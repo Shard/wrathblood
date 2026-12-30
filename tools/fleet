@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Measures many characters that play by themselves: WrathPlus's Lua library for agents, and no LLM.
+
+  tools/fleet NAME STAGES SECONDS [WARM]
+
+STAGES is a list like 100,250,500: so many are in the world in each stage, and each stage keeps those of the
+one before. A stage waits until all are in and WARM seconds more (30), then measures for SECONDS. The realm is
+a leyline of its own, with an empty state, on this machine only. The course is printed, and it is in
+KEEP/NAME/fleet.log with the numbers in rows.json.
+
+  LEYLINE                     the realm's program, built from https://github.com/Shard/leyline
+  LEYLINE_DATA, LEYLINE_CONTENT, LEYLINE_MODS   as for leyline
+  WOW_DATA, WOW_NAV_MMAPS     as for the client
+  FLEET_KEEP                  where the runs go. A run with the same NAME is replaced
+  FLEET_CLIENT                another program than out/wrathblood
+  FLEET_FLAGS                 more flags for `wrathblood host`
+  FLEET_WRATHPLUS             WrathPlus's program: measures that instead, one process each, without window and sound
+  FLEET_LEAN=1                WrathPlus with the settings that its LINUX-HEADLESS.md advises: 5 pictures a second of 640x360
+  FLEET_RACE, FLEET_KINDS     only characters of this race; only the first so many kinds
+  FLEET_WHY=1                 says of up to eight characters that gained nothing what they are doing
+  FLEET_PORT                  the realm's logon port (13726). Its world port is 5000 above, WrathPlus's ports 6000 above
+"""
+import concurrent.futures, ctypes, importlib.machinery, importlib.util, json, os, secrets, shutil, signal, struct, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = importlib.machinery.SourceFileLoader("playrealm", HERE + "/tools/play-realm")
+sys.dont_write_bytecode = True
+P = importlib.util.module_from_spec(importlib.util.spec_from_loader("playrealm", loader))
+loader.exec_module(P)
+
+KINDS = [("Human", "Warrior"), ("Dwarf", "Hunter"), ("NightElf", "Druid"), ("Draenei", "Shaman"), ("Orc", "Warrior"), ("Scourge", "Warlock"), ("Tauren", "Hunter"), ("BloodElf", "Paladin"),
+         ("Human", "Mage"), ("Gnome", "Rogue"), ("NightElf", "Priest"), ("Draenei", "Paladin"), ("Troll", "Priest"), ("Scourge", "Rogue"), ("Tauren", "Warrior"), ("BloodElf", "Mage")]
+
+# Counts what each character does, from the messages the game shows, and times how long the realm takes to answer a question.
+COUNT = """FLEETK,FLEETD,FLEETQ=0,0,0
+do local f=CreateFrame("Frame") f:RegisterEvent("CHAT_MSG_COMBAT_XP_GAIN") f:RegisterEvent("PLAYER_DEAD") f:RegisterEvent("CHAT_MSG_SYSTEM") f:RegisterEvent("TIME_PLAYED_MSG")
+f:SetScript("OnEvent",function(_,e,m) if e=="TIME_PLAYED_MSG" then FLEETL=GetTime()-(FLEETT or GetTime()) elseif e=="PLAYER_DEAD" then FLEETD=FLEETD+1 elseif e=="CHAT_MSG_COMBAT_XP_GAIN" then if m:find(" dies") then FLEETK=FLEETK+1 end elseif m:find(" completed%.") then FLEETQ=FLEETQ+1 end end) end
+"""
+LOOK = """return UnitLevel('player') or 0, UnitXP('player') or 0, UnitIsDeadOrGhost('player') and 1 or 0, FLEETL or -1, PLAY and PLAY.times or -1, FLEETK or 0, FLEETD or 0, FLEETQ or 0, AgentNearby and #AgentNearby(100) or -1"""
+LEVEL, XP, DEAD, ANSWER, ERRORS, KILLS, DEATHS, QUESTS, NEAR = range(9)
+
+
+class Usage:
+    """What a process has used: seconds of a processor, and MiB that are its own."""
+    if sys.platform == "darwin":
+        lib, tick = ctypes.CDLL("/usr/lib/libproc.dylib"), (ctypes.c_uint32 * 2)()
+        ctypes.CDLL(None).mach_timebase_info(tick)
+
+    @classmethod
+    def of(cls, pid):
+        if sys.platform == "darwin":
+            b = ctypes.create_string_buffer(512)
+            if cls.lib.proc_pid_rusage(pid, 2, b) != 0:
+                return 0.0, 0.0
+            v = struct.unpack("<16s16Q", b.raw[:144])
+            return (v[1] + v[2]) * cls.tick[0] / cls.tick[1] / 1e9, v[8] / 2**20
+        try:
+            f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            own = sum(int(l.split()[1]) for l in open(f"/proc/{pid}/smaps_rollup") if l.startswith(("Private_", "Swap:")))
+        except OSError:
+            return 0.0, 0.0
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK"), own / 1024
+
+
+def cost(pids):
+    each = [Usage.of(p) for p in pids]
+    return sum(c for c, _ in each), sum(m for _, m in each)
+
+
+def children(pid):
+    return [int(x) for x in subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()]
+
+
+def at(values, share):
+    """The value that this share of all are below."""
+    v = sorted(values)
+    return v[min(len(v) - 1, int(len(v) * share))] if v else None
+
+
+def who(i):
+    return "Fl" + "".join(chr(97 + i // 26**k % 26) for k in range(3))
+
+
+class Fleet:
+    def __init__(self, name, most):
+        env = os.environ.get
+        self.keep = env("FLEET_KEEP") or P.fail("FLEET_KEEP must name a folder for the runs")
+        self.server = env("LEYLINE") or P.fail("LEYLINE must name leyline's program")
+        for need in ("LEYLINE_DATA", "LEYLINE_CONTENT", "WOW_DATA"):
+            env(need) or P.fail(need + " isn't set")
+        self.most, self.wrathplus, self.lean = most, env("FLEET_WRATHPLUS"), env("FLEET_LEAN") == "1"
+        self.port = int(env("FLEET_PORT", "13726"))
+        self.kinds = [k for k in KINDS if env("FLEET_RACE", k[0]) == k[0]][: int(env("FLEET_KINDS", "16"))]
+        self.dir = os.path.join(self.keep, name)
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir + "/home")
+        self.began, self.log = time.time(), open(self.dir + "/fleet.log", "w")
+        self.token, self.realm, self.host, self.base, self.alone = secrets.token_hex(24), None, None, "", {}
+        self.pool = concurrent.futures.ThreadPoolExecutor(48)
+
+    def say(self, *words):
+        line = f"{time.time() - self.began:7.1f} " + " ".join(str(w) for w in words)
+        print(line, flush=True)
+        self.log.write(line + "\n")
+        self.log.flush()
+
+    def accounts(self):
+        """A state with enough accounts and their password. Making them takes longer than all else, so it is kept for the next run."""
+        made = f"{self.keep}/accounts-{self.most}"
+        if not os.path.exists(made + "/password"):
+            shutil.rmtree(made, ignore_errors=True)
+            os.makedirs(made + "/state")
+            password = secrets.token_hex(8)
+            env = self.realm_env(made + "/state")
+            for i in range(self.most):
+                r = subprocess.run([self.server, "account", f"FLEET{i}"], env=dict(env, LEYLINE_PASSWORD=password), capture_output=True, text=True)
+                if r.returncode:
+                    P.fail(f"no account FLEET{i}: {r.stderr[-400:]}")
+            with open(os.open(made + "/password", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+                f.write(password)
+        shutil.copytree(made + "/state", self.dir + "/state")
+        self.password = open(made + "/password").read()
+
+    def realm_env(self, state):
+        return dict(os.environ, LEYLINE_STATE=state, LEYLINE_LISTEN="127.0.0.1", LEYLINE_LOGIN_PORT=str(self.port), LEYLINE_WORLD_PORT=str(self.port + 5000), LEYLINE_COMMANDS="1")
+
+    def start(self):
+        self.accounts()
+        log = self.dir + "/realm.log"
+        self.realm = subprocess.Popen([self.server, "serve"], env=self.realm_env(self.dir + "/state"), stdout=open(log, "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        end = time.time() + 120
+        while "login on" not in open(log).read():
+            if self.realm.poll() is not None or time.time() > end:
+                raise SystemExit("the realm doesn't start: " + open(log).read()[-800:])
+            time.sleep(0.2)
+        self.say(f"the realm is process {self.realm.pid}, empty it has {cost([self.realm.pid])[1]:.0f} MiB")
+        self.env = dict(os.environ, FLEET_PW=self.password, WOW_AGENT_TOKEN=self.token)
+        if not self.wrathplus:
+            json.dump({"sessions": []}, open(self.dir + "/roster.json", "w"))
+            flags = ["host", "--port", "0", "--roster", self.dir + "/roster.json", "--home", self.dir + "/home", "--views", "none", *os.environ.get("FLEET_FLAGS", "").split()]
+            self.host, port = P.launch(os.environ.get("FLEET_CLIENT", HERE + "/out/wrathblood"), flags, self.dir, "host", f"127.0.0.1:{self.port}", self.env)
+            self.base = f"http://127.0.0.1:{port}"
+            self.say(f"the host is process {self.host.pid}")
+
+    def session(self, i):
+        return P.Port(self.alone[i][1] if self.wrathplus else f"{self.base}/s/{who(i).lower()}", self.token)
+
+    def start_wrathplus(self, i):
+        home = f"{self.dir}/home/{who(i)}"
+        os.makedirs(home, exist_ok=True)
+        env = dict(self.env, WRATHPLUS_HOME=home, WOW_HEADLESS="1", WOW_NOSOUND="1", WOW_UNATTENDED="1", WOW_ALLOW_ACCOUNT="1", WOW_CLIENT_PROFILE="wrath", WOW_LOCALE="enUS")
+        if self.lean:
+            env.update(WOW_HEADLESS_FPS="5", WOW_WIN="640x360")
+        flags = ["--account", f"FLEET{i}", "--password-env", "FLEET_PW", "--agent-port", str(self.port + 6000 + i)]
+        program, port = P.launch(self.wrathplus, flags, self.dir, f"wrathplus{i}", f"127.0.0.1:{self.port}", env)
+        self.alone[i] = program, f"http://127.0.0.1:{port}"
+
+    def enter(self, i):
+        """Brings one character into the world, playing. Gives back what went wrong, or None."""
+        name, (race, kind), plays = who(i).lower(), self.kinds[i % len(self.kinds)], P.START + COUNT + P.GOALS
+        try:
+            if self.wrathplus:
+                self.start_wrathplus(i)
+                port = self.session(i)
+                port.till(lambda: port.get("/status"), 120, "no answer")
+                port.ask("PUT", "/files/autoexec", plays)
+            else:
+                port, scripts = self.session(i), f"{self.dir}/home/sessions/{name}/Agent/scripts"
+                os.makedirs(scripts, exist_ok=True)
+                open(scripts + "/autoexec.lua", "w").write(plays)
+                P.Port(self.base, self.token).ask("POST", "/sessions", json.dumps({"name": name, "account": f"FLEET{i}", "password": self.password}))
+            port.till(lambda: (lambda s: s["state"] == "CharSelect" and s["ui_ready"])(port.get("/status")), 120, "no character screen")
+            listed = lambda: who(i) in [c["name"] for c in port.lua("return Character.list()")[0]]
+            # WrathPlus sometimes loses the first request, when its character screen has only just come up.
+            for again in range(6 if self.wrathplus else 1):
+                made = port.lua(f"return Character.create{{ name = '{who(i)}', race = '{race}', class = '{kind}' }}")
+                try:
+                    port.till(listed, 6 if self.wrathplus else 60, f"not made ({made})")
+                    break
+                except RuntimeError:
+                    if again == 5 or not self.wrathplus:
+                        raise
+            port.lua(f"return Character.enter('{who(i)}')")
+            port.till(lambda: port.get("/status")["in_world"], 120, "not in the world")
+        except Exception as why:
+            return f"{name} {race} {kind}: {str(why)[:200]} " + (why.read().decode()[:300] if hasattr(why, "read") else "")
+
+    def look(self, i):
+        t = time.time()
+        try:
+            return i, self.session(i).lua(LOOK), time.time() - t
+        except Exception as why:
+            return i, str(why)[:160], time.time() - t
+
+    def ask(self, i):
+        try:
+            self.session(i).lua("FLEETL=99 FLEETT=GetTime() RequestTimePlayed()")
+        except Exception:
+            pass  # look() says who doesn't answer
+
+    def stage(self, have, n, seconds, warm):
+        t = time.time()
+        wrong = [r for r in self.pool.map(self.enter, range(have, n)) if r]
+        self.say(f"== {n}: in after {time.time() - t:.1f} s, trouble {len(wrong)}", wrong[:3] or "")
+        time.sleep(warm)
+        before = {i: v for i, v, _ in self.pool.map(self.look, range(n)) if not isinstance(v, str)}
+        # The host's processes are looked up at both ends: one that was started again would hide what it had used.
+        pids = [p.pid for p, _ in self.alone.values()] if self.wrathplus else [self.host.pid] + children(self.host.pid)
+        c0, r0, t0, most = cost(pids), cost([self.realm.pid]), time.time(), 0
+        while time.time() - t0 < seconds:
+            time.sleep(min(5, max(0.1, seconds - (time.time() - t0))))
+            most = max(most, cost(pids)[1])
+            if self.realm.poll() is not None:
+                raise SystemExit("the realm ended by itself: " + open(self.dir + "/realm.log").read()[-600:])
+        c1, r1, took = cost(pids), cost([self.realm.pid]), time.time() - t0
+        same = self.wrathplus or pids == [self.host.pid] + children(self.host.pid)
+        list(self.pool.map(self.ask, range(n)))
+        time.sleep(3)
+        got = list(self.pool.map(self.look, range(n)))
+        after = {i: v for i, v, _ in got if not isinstance(v, str)}
+        both = [i for i in after if i in before]
+        up = {i for i in both if after[i][:2] > before[i][:2]}
+        gained = lambda what: sum(after[i][what] - before[i][what] for i in both)
+        levels = {}
+        for v in after.values():
+            levels[v[LEVEL]] = levels.get(v[LEVEL], 0) + 1
+        row = dict(sessions=n, processes=len(pids), cores=(c1[0] - c0[0]) / took, mib=c1[1], most_mib=most, realm_cores=(r1[0] - r0[0]) / took, realm_mib=r1[1],
+                   realm_ms=[round(1000 * at([v[ANSWER] for v in after.values()] or [0], s)) for s in (0.5, 0.95, 1)], answer_ms=[round(1000 * at([x for _, _, x in got], s), 1) for s in (0.5, 0.95, 1)],
+                   near=[at([v[NEAR] for v in after.values()], s) for s in (0.5, 1)], gained=len(up), kills=gained(KILLS), quests=gained(QUESTS), deaths=gained(DEATHS), dead=sum(v[DEAD] for v in after.values()),
+                   levels=dict(sorted(levels.items())), lua_errors=sum(max(0, v[ERRORS]) for v in after.values()), silent=n - len(after), trouble=len(wrong), restarted=not same, seconds=took, load=os.getloadavg()[0])
+        self.say(f"   client {row['cores']:.3f} of a core, {row['mib']:.0f} MiB in {len(pids)} processes{'' if same else ' (SOME WERE STARTED AGAIN)'} | realm {row['realm_cores']:.3f} of a core, {row['realm_mib']:.0f} MiB"
+                 f" | the realm answers in {row['realm_ms']} ms, the control port in {row['answer_ms']} ms | load {row['load']:.1f}")
+        self.say(f"   in {took:.0f} s {row['gained']} of {n} gained experience, {row['kills']} kills, {row['quests']} quests, {row['deaths']} deaths, {row['dead']} are dead | levels {row['levels']}"
+                 f" | near {row['near']} | Lua errors {row['lua_errors']} | no answer {row['silent']}", [v for _, v, _ in got if isinstance(v, str)][:2] or "")
+        races = {}
+        for i in both:
+            races.setdefault(self.kinds[i % len(self.kinds)][0], []).append(i in up)
+        self.say("   gained by race: " + ", ".join(f"{r} {sum(v)}/{len(v)}" for r, v in sorted(races.items())))
+        if os.environ.get("FLEET_WHY"):
+            for i in [i for i in both if i not in up][:8]:
+                try:
+                    self.say("   stuck", who(i), *self.kinds[i % len(self.kinds)], json.dumps(self.session(i).lua(P.STATE)[0])[:1800])
+                except Exception as why:
+                    self.say("   stuck", who(i), str(why)[:200])
+        return row
+
+    def stop(self, program, name):
+        if program and program.poll() is None:
+            program.send_signal(signal.SIGTERM)
+            try:
+                program.wait(60)
+            except subprocess.TimeoutExpired:
+                program.kill()
+                self.say(name, "had to be killed")
+        if program and program.wait():
+            self.say(name, "ended with", program.returncode)
+
+    def end(self):
+        list(self.pool.map(lambda p: self.stop(p[0], "wrathplus"), list(self.alone.values())))
+        self.stop(self.host, "the host")
+        self.stop(self.realm, "the realm")
+        self.pool.shutdown(wait=False)
+
+
+def main():
+    if len(sys.argv) not in (4, 5) or sys.argv[1].startswith("-"):
+        P.fail(__doc__)
+    stages = [int(x) for x in sys.argv[2].split(",")]
+    fleet, rows, have = Fleet(sys.argv[1], max(stages)), [], 0
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        fleet.start()
+        for n in stages:
+            rows.append(fleet.stage(have, n, int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) == 5 else 30))
+            have = max(have, n)
+            json.dump(rows, open(fleet.dir + "/rows.json", "w"), indent=1)
+    finally:
+        fleet.end()
+
+
+main()
