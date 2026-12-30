@@ -29,6 +29,9 @@ pub struct Walk {
     pub act: bool = false,
     /// Going after `toward` until told otherwise, without a route.
     pub follows: bool = false,
+    /// Through the air: air.blood. `cut` when the way there comes in parts.
+    pub flies: bool = false,
+    cut: bool = false,
     pub walker: nav.Walker,
     /// The question that is out, or 0.
     ticket: u32 = 0,
@@ -73,6 +76,15 @@ pub enum MoveRefusal {
     Rooted,
     /// That one isn't in view.
     OutOfView,
+    /// We can't fly.
+    Grounded,
+    /// We don't swim.
+    Dry,
+    /// That is no ship and no lift, or we stand on none.
+    NoDeck,
+    TooFar,
+    /// No land is loaded here, only the ways that routes take.
+    NoLand,
 }
 
 pub fn MoveRefusal.text(r: MoveRefusal) -> str {
@@ -82,6 +94,11 @@ pub fn MoveRefusal.text(r: MoveRefusal) -> str {
         .Helpless => "you can't control your movement now",
         .Rooted => "you can't move",
         .OutOfView => "out of view",
+        .Grounded => "you can't fly now",
+        .Dry => "you aren't in the water",
+        .NoDeck => "no deck to stand on",
+        .TooFar => "too far away",
+        .NoLand => "this client has no land to walk on by hand",
     }
 }
 
@@ -95,15 +112,19 @@ const FLEEING: u32 = 0x0080_0000
 pub fn Game.cant_walk(g: Game, see: play.See) -> Option<MoveRefusal> {
     if !g.body.is_here() { return .Some(.Nowhere) }
     if g.play.death.life == .Dead { return .Some(.Dead) }
-    if !g.body.is_ours() || g.body.is_riding() || see.unit_flags(see.me()) & (DISABLED | STUNNED | ON_TAXI | CONFUSED | FLEEING) != 0 { return .Some(.Helpless) }
+    if !g.body.is_ours() || g.body.is_riding() || see.unit_flags(g.mover(see.objects)) & (DISABLED | STUNNED | ON_TAXI | CONFUSED | FLEEING) != 0 { return .Some(.Helpless) }
     if g.body.is_rooted() { return .Some(.Rooted) }
+    // Who sits in a seat goes where it goes.
+    if g.body.carrier() != 0 && !see.objects.is_round(g.body.carrier()) { return .Some(.Helpless) }
     .None
 }
 
 /// Walks to a place. With `any_height` its z is a guess. A walk under way ends without a word.
 pub fn Game.go(mut g: Game, to: [f32; 3], any_height: bool, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
     if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
+    let flies = g.would_fly(to, any_height, now_ms)
     g.begin(to, any_height, 0, false)
+    g.walk.flies = flies
     g.wake = .Some(now_ms)
     .None
 }
@@ -112,7 +133,9 @@ pub fn Game.go(mut g: Game, to: [f32; 3], any_height: bool, now_ms: u64, see: pl
 pub fn Game.go_to(mut g: Game, whom: u64, act: bool, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
     if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
     let .Some(p) = see.objects.position(whom) else { return .Some(.OutOfView) }
+    let flies = g.would_fly([p.x, p.y, p.z], false, now_ms)
     g.begin([p.x, p.y, p.z], false, whom, act)
+    g.walk.flies = flies
     g.wake = .Some(now_ms)
     .None
 }
@@ -130,6 +153,7 @@ pub fn Game.follow(mut g: Game, whom: u64, now_ms: u64, see: play.See) -> Option
 
 /// Ends the walk where we are. The next turn says so to the server.
 pub fn Game.stop(mut g: Game, now_ms: u64) {
+    g.let_go()
     if g.walk.is_on() {
         g.walk.state = .Stopped
         g.walk.note = "stopped"
@@ -168,7 +192,8 @@ pub fn Game.amble(mut g: Game, on: bool, now_ms: u64) {
     g.wake = .Some(now_ms)
 }
 
-priv fn Game.begin(mut g: Game, to: [f32; 3], any_height: bool, toward: u64, act: bool) {
+fn Game.begin(mut g: Game, to: [f32; 3], any_height: bool, toward: u64, act: bool) {
+    g.let_go()
     let w = nav.Walker.new(to, any_height)
     g.walk = Walk { state: .Routing, asked: to, any_height, toward, act, walker: move w }
     g.done = false
@@ -197,6 +222,7 @@ fn Game.walk_on(mut g: Game, at: u64, see: play.See, mut kit: Kit) -> bool {
     if !g.walk.is_on() { return false }
     let here = spot(g.body.at(at))
     if g.walk.follows { return g.go_after(at, here, see) }
+    if g.walk.flies && !g.walk.close { return g.fly_on(at, here, see, mut kit) }
     let held = g.body.is_falling() || g.body.is_riding() || !g.body.is_ours()
     if g.walk.close {
         if g.body.is_walking() || held { return false }
@@ -214,10 +240,13 @@ fn Game.walk_on(mut g: Game, at: u64, see: play.See, mut kit: Kit) -> bool {
         .Wait => false,
         .Walk { to } => {
             let over = g.walk.walker.leg(here)
+            let wet = g.walk.walker.leg_wet(here)
             if over.is_empty() { over.push(to) }
             if g.walk.act && g.walk.walker.ahead().len() <= 1 { over = short_of(here, over, SHORT) }
             g.walk.state = .Walking
-            g.body.walk(over, at)
+            // The mesh knows no decks: from one we go ashore first.
+            g.body.unboard(at)
+            g.body.wade(over, wet, at)
             true
         },
         .Ask => {
@@ -253,7 +282,7 @@ priv fn Game.near(g: Game, here: [f32; 3], see: play.See) -> bool {
 }
 
 /// The route is behind us. To someone there may be some yards left, or he has walked off.
-priv fn Game.arrived(mut g: Game, here: [f32; 3], at: u64, see: play.See) {
+fn Game.arrived(mut g: Game, here: [f32; 3], at: u64, see: play.See) {
     let note = g.walk.note.clone()
     if g.walk.toward == 0 || !g.walk.act { return g.over(.Arrived, note) }
     let .Some(p) = see.objects.position(g.walk.toward) else { return g.over(.Failed, "out of view") }
@@ -304,8 +333,8 @@ priv fn Game.go_after(mut g: Game, at: u64, here: [f32; 3], see: play.See) -> bo
 
 /// When the walk wants its next step.
 fn Game.walk_due(g: Game) -> Option<u64> {
-    if !g.walk.is_on() { return .None }
-    if g.walk.follows { .Some(g.walk.look_at) } else { g.walk.walker.due() }
+    if !g.walk.is_on() || g.body.steered { return .None }
+    if g.walk.follows { .Some(g.walk.look_at) } else if g.walk.flies { .None } else { g.walk.walker.due() }
 }
 
 /// The way over these points, but it ends some yards early.

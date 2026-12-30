@@ -1,0 +1,410 @@
+/// Moving by hand: keys and the mouse, one step after another over the land.
+///
+/// From player/{controller,input,posture,follow,walk}.rs and movement_net.rs in wrathplus-app-world/src.
+/// There a controller runs in every frame, whatever happens. Here a key is told when it is pressed, and its
+/// packet goes out at once. After that a step is due every `pace` milliseconds, as long as something moves:
+/// ten times a second when nobody watches, and as often as the host draws when somebody plays. Whoever
+/// stands has no step due. What a step does is in `motion.foot`, and the land it asks in country.blood.
+///
+/// Nothing of this exists in a session until somebody presses a key: `Game.hand` is one pointer.
+///
+/// What differs from WrathPlus: one who comes to land that isn't loaded stops there and goes on when it is;
+/// a follow without a hand, as agents use it, still goes straight and without the land. Left out: the wobble
+/// of the drunk, and CMSG_MOVE_TIME_SKIPPED after a long pause.
+namespace game
+
+pub struct Hand {
+    pub keys: motion.keys.Keys = motion.keys.Keys {},
+    foot: motion.foot.Foot = motion.foot.Foot {},
+    near: ground.Nearby = ground.Nearby.new(),
+    /// The time between two steps, in milliseconds.
+    pace: u64 = COARSE_MS,
+    /// A walk to somewhere has begun, and the keys that are still held don't count.
+    mute: bool = false,
+    /// The land here is still being fetched, and how often we have looked.
+    waits: bool = false,
+    tries: u64 = 0,
+    /// When we last looked whether the land ahead is there.
+    looked: u64 = 0,
+    /// Whom we follow, or 0.
+    guide: u64 = 0,
+    /// Whether there is ground under us isn't known: we have come here some other way than on foot. The next
+    /// step finds out, and we fall if there is none.
+    feel: bool = true,
+    /// We were thrown. Until we land the flags say forward, whatever is held.
+    thrown: bool = false,
+    /// How we asked to stand, until the server has said so.
+    stance: Option<u32> = .None,
+}
+
+/// A step for whom nobody watches.
+pub const COARSE_MS: u64 = 100
+/// No single piece of a step is longer. At running speed that is a third of a yard.
+const PIECE_MS: u64 = 50
+/// After a longer pause than this the rest of it is lost.
+const MOST_MS: u64 = 2_000
+/// How often to look whether land has come, whether more is wanted ahead, and where the one is whom we
+/// follow while we stand.
+const FETCH_MS: u64 = 20
+const LOOK_MS: u64 = 1_000
+const GUIDE_MS: u64 = 250
+
+const GOES: u32 = 0x00c0_000f
+
+// --- What is asked for ----------------------------------------------------------------------------
+
+/// Holds exactly these keys from now on (`motion.keys`, the same bits as `ui.STEER_*`), and with `look`
+/// turns to where the mouse looks: facing and pitch. Moves the character up to now first. A host that
+/// draws calls it before each picture. What is still held comes back: autorun may have ended.
+pub fn Call.steer(mut c: Call, held: u32, look: Option<[f32; 2]>) -> u32 { c.game.steer(held, look, c.see, c.land, mut c.kit, c.now) }
+
+/// Presses keys or lets them go. The packet goes out when the loan ends.
+pub fn Call.press(mut c: Call, bits: u32, on: bool) -> Option<MoveRefusal> {
+    if !c.game.is_here() { return .Some(.Nowhere) }
+    if c.land is .None { return .Some(.NoLand) }
+    let held = c.game.held()
+    let _ = c.game.steer(if on { held | bits } else { held & ~bits }, .None, c.see, c.land, mut c.kit, c.now)
+    .None
+}
+
+/// Runs on by itself, or no longer.
+pub fn Call.autorun(mut c: Call) -> Option<MoveRefusal> { c.press(motion.keys.AUTORUN, c.game.held() & motion.keys.AUTORUN == 0) }
+
+/// The time between two steps when nobody calls `steer`. A host that draws gives its own.
+pub fn Call.pace(mut c: Call, ms: u64) {
+    if c.land is .None { return }
+    let b = c.game.take_hand()
+    let h = b.view_of_mut()
+    h[0].pace = std.num.clamp(ms, 5, motion.foot.LONGEST_MS)
+    c.game.hand = .Some(move b)
+    // The land is there before the first key then.
+    c.game.put_by_hand()
+    c.game.wake = .Some(c.now)
+}
+
+/// Sits down, or gets up. Nobody sits down while he moves.
+pub fn Call.sit_or_stand(mut c: Call) {
+    let was = c.game.stance(c.see)
+    let want: u32 = if was == 0u32 { 1 } else { 0 }
+    let _ = c.game.take_stance(want, c.see, mut c.kit)
+}
+
+/// The keys that are held.
+pub fn Game.held(g: Game) -> u32 { if g.hand is .Some(b) { b.view().keys.held() } else { 0 } }
+
+/// How we stand: 0 upright, 1 sitting. What we asked for counts before the server has said so.
+pub fn Game.stance(g: Game, see: play.See) -> u32 {
+    let told = see.field(see.me(), fields.UNIT_BYTES1) & 0xff
+    if g.hand is .Some(b) && b.view().stance is .Some(s) { s } else { told }
+}
+
+/// Stands (0), sits (1), sleeps (3) or kneels (8). False when that isn't possible now.
+pub fn Game.take_stance(mut g: Game, want: u32, see: play.See, mut k: Kit) -> bool {
+    if !g.is_here() || g.stance(see) == want { return false }
+    if motion.keys.stance_refused(g.play.death.life != .Alive, g.body.at(g.body.since).flags | g.body.goes_flag(), want) { return false }
+    let at = play.begin(mut k.tx, wire.CMSG_STANDSTATECHANGE)
+    k.tx.push_u32_le(want)
+    play.end(mut k.tx, at)
+    if g.hand is .Some(_) {
+        let b = g.take_hand()
+        let h = b.view_of_mut()
+        h[0].stance = .Some(want)
+        g.hand = .Some(move b)
+    }
+    true
+}
+
+/// A walk on a route has its flag only while it is asked for.
+priv fn Body.goes_flag(b: Body) -> u32 { if b.is_walking() { proto.movement.FORWARD } else { 0 } }
+
+fn Game.take_hand(mut g: Game) -> Box<Hand> { std.mem.take(mut g.hand) ?? Box.new(Hand {}) }
+
+fn Game.steer(mut g: Game, held: u32, look: Option<[f32; 2]>, see: play.See, land: Option<view Country>, mut k: Kit, now_ms: u64) -> u32 {
+    if !g.is_here() || land is .None { return 0 }
+    let same = g.held() == held
+    if same && look is .None && !g.body.steered { return held }
+    let _ = g.stride(see, land, mut k, now_ms, true)
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    if h[0].keys.hold(held) {
+        h[0].mute = false
+        h[0].guide = 0
+        h[0].keys.led = false
+        if g.walk.is_on() { g.over(.Stopped, "stopped") }
+    }
+    let left = h[0].keys.held()
+    if !g.body.steered && !h[0].mute && !h[0].keys.idle() { g.take_over(mut h[0], now_ms) }
+    g.hand = .Some(move b)
+    if look is .Some(to) { g.look_to(to, see, now_ms) }
+    if g.body.steered { g.go_by_keys(see, land, mut k, now_ms) } else if look is .Some(_) { g.body.tell(see.me(), now_ms, false, mut k.tx) }
+    g.stand_there()
+    g.wake = .Some(now_ms)
+    left
+}
+
+/// Whoever draws or casts next sees us where we are now. The world hears of it with the next turn.
+priv fn Game.stand_there(mut g: Game) {
+    let i = g.body.at(g.body.since)
+    g.play.stand = play.Stand { x: i.x, y: i.y, z: i.z, facing: i.facing, flags: i.flags, speed: g.body.speed(), walk: g.body.speeds[0] }
+}
+
+/// From now on steps move us, and no route or formula.
+priv fn Game.take_over(mut g: Game, mut h: Hand, now_ms: u64) {
+    let falls = g.body.is_falling()
+    g.body.stop(now_ms)
+    g.body.landing = .None
+    g.body.steered = true
+    h.foot = motion.foot.Foot {}
+    if falls { h.foot.thrown() }
+}
+
+/// The mouse turns only who stands on his feet and may move.
+priv fn Game.look_to(mut g: Game, to: [f32; 2], see: play.See, now_ms: u64) {
+    if !to[0].is_finite() || !to[1].is_finite() || !g.may_turn(see) || g.stance(see) != 0u32 || g.body.is_walking() || g.body.is_riding() { return }
+    if !g.body.steered { g.body.settle(now_ms) }
+    g.body.base.facing = motion.facing(to[0])
+    if g.body.base.has(proto.movement.AFLOAT) { g.body.base.pitch = to[1].max(-1.5533431).min(1.5533431) }
+}
+
+fn Game.may_turn(g: Game, see: play.See) -> bool { g.play.death.life != .Dead && g.body.is_ours() && see.unit_flags(see.me()) & STUNNED == 0 }
+fn Game.may_go(g: Game, see: play.See) -> bool { g.may_turn(see) && !g.body.is_rooted() }
+
+/// Jumps now. The packet says from where.
+fn Game.leap(mut g: Game, see: play.See, land: Option<view Country>, mut k: Kit, now_ms: u64) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) { return .Some(why) }
+    let _ = g.stride(see, land, mut k, now_ms, true)
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    let i = g.body.base
+    // On a mount that stands it rears up instead, and while it turns nothing happens.
+    if !i.has(GOES | proto.movement.FALLING | proto.movement.AFLOAT) && see.field(see.me(), fields.UNIT_MOUNT_DISPLAY_ID) != 0u32 {
+        if !i.has(proto.movement.TURN) { play.send_empty(mut k.tx, wire.CMSG_MOUNTSPECIAL_ANIM) }
+        g.hand = .Some(move b)
+        return .None
+    }
+    let foot = motion.foot.Foot {}
+    let wet: Option<f32> = .None
+    if i.has(proto.movement.AFLOAT) && land is .Some(c) { let map = g.map; c.with { l => wet = surface_at(l, map, spot(i)) } }
+    let up: Option<proto.movement.Info> = match motion.afloat.jump_key(i, wet) {
+        .Jump => foot.jump(i, g.body.speeds),
+        .Breach => {
+            foot.thrown()
+            .Some(motion.afloat.breach(i, g.body.speeds))
+        },
+        .TakeOff => .Some(motion.medium.take_off(i)),
+        .Ascend | .Nothing => .None,
+    }
+    if up is .Some(n) {
+        if !g.body.steered { g.take_over(mut h[0], now_ms) }
+        h[0].foot = foot
+        g.body.base = n
+        g.body.since = now_ms
+        g.set_off(see, mut k, now_ms)
+        if h[0].stance is .Some(_) { h[0].stance = .None }
+        g.body.tell(see.me(), now_ms, false, mut k.tx)
+        if n.has(proto.movement.FALLING) { k.news.push((g.who, .Jumped)) }
+        g.wake = .Some(now_ms)
+    }
+    g.hand = .Some(move b)
+    .None
+}
+
+/// Goes after someone with the keys of a hand, over the land.
+fn Game.follow_by_hand(mut g: Game, whom: u64, see: play.See, now_ms: u64) -> Option<MoveRefusal> {
+    let no = g.follow(whom, now_ms, see)
+    if no is .Some(_) { return no }
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    h[0].guide = whom
+    h[0].mute = false
+    h[0].keys.led = false
+    if !g.body.steered { g.take_over(mut h[0], now_ms) }
+    g.hand = .Some(move b)
+    .None
+}
+
+/// A walk to somewhere has begun: the keys are let go, and those still held count when they are pressed anew.
+fn Game.let_go(mut g: Game) {
+    if g.hand is .None { return }
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    h[0].mute = true
+    h[0].guide = 0
+    h[0].keys.led = false
+    g.hand = .Some(move b)
+}
+
+/// The server has put us somewhere else. Whoever is played by hand falls from there if it was in the air.
+fn Game.put_by_hand(mut g: Game) {
+    if g.hand is .None { return }
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    h[0].feel = true
+    h[0].looked = 0
+    h[0].foot = motion.foot.Foot {}
+    h[0].thrown = false
+    g.hand = .Some(move b)
+    g.body.steered = true
+}
+
+/// The server has thrown us.
+fn Game.thrown_by_hand(mut g: Game) {
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    h[0].foot.thrown()
+    h[0].thrown = true
+    g.body.steered = true
+    g.hand = .Some(move b)
+}
+
+// --- Steps ----------------------------------------------------------------------------------------
+
+/// When the next step is due.
+fn Game.hand_due(g: Game) -> Option<u64> {
+    if !g.body.steered || !g.is_here() || g.body.is_riding() { return .None }
+    let .Some(x) = g.hand else { return .None }
+    let h = x.view()
+    let b = g.body.base
+    let wait = if h.feel && !h.waits { 1 } else if h.waits { FETCH_MS * std.num.clamp(h.tries, 1, 25) } else if b.has(GOES | proto.movement.TURN | proto.movement.PITCH | proto.movement.FALLING) { h.pace } else if h.guide != 0 { GUIDE_MS } else { return .None }
+    .Some(g.body.since + wait)
+}
+
+/// Moves one who is steered up to now, if it is time or `must`, and tells the server what is new. False when
+/// nobody steers him, or not any more: then he stands.
+fn Game.stride(mut g: Game, see: play.See, land: Option<view Country>, mut k: Kit, now_ms: u64, must: bool) -> bool {
+    if !g.body.steered { return false }
+    if !g.is_here() || g.body.is_riding() || land is .None { return true }
+    let due = g.hand_due()
+    let beat = g.body.is_ours() && g.body.said is .Some(s) && s.due() is .Some(at) && now_ms >= at
+    if !must && !beat && !(due is .Some(at) && now_ms >= at) && g.wake is .None { return true }
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    if h[0].stance is .Some(s) && s == see.field(see.me(), fields.UNIT_BYTES1) & 0xff { h[0].stance = .None }
+    if h[0].guide != 0 { g.steer_after(mut h[0], see, now_ms) }
+    let left = now_ms.saturating_sub(g.body.since)
+    if left > MOST_MS { left = MOST_MS }
+    let ready = !h[0].waits && now_ms.saturating_sub(h[0].looked) < LOOK_MS
+    if !ready {
+        ready = g.has_land(land, mut k, now_ms)
+        if h[0].waits { left = 0 }
+        h[0].waits = !ready
+        h[0].tries = if ready { 0 } else { h[0].tries + 1 }
+        h[0].looked = now_ms
+    }
+    if h[0].feel && ready { left = std.num.max(left, 1) }
+    if ready && left > 0 && (h[0].feel || g.body.base.has(GOES | proto.movement.TURN | proto.movement.PITCH | proto.movement.FALLING)) {
+        h[0].feel = false
+        if land is .Some(c) { g.steps(mut h[0], see, c, mut k, now_ms - left, left) }
+    }
+    g.body.since = std.num.max(g.body.since, now_ms)
+    let idle = (h[0].mute || h[0].keys.idle()) && h[0].guide == 0 && !h[0].feel && !g.body.is_falling()
+    g.hand = .Some(move b)
+    g.go_by_keys(see, land, mut k, now_ms)
+    if idle { g.body.steered = false }
+    !idle
+}
+
+fn Game.has_land(g: Game, land: Option<view Country>, mut k: Kit, now_ms: u64) -> bool {
+    let i = g.body.base
+    if land is .Some(c) { c.need(g.map, [i.x, i.y, i.z], now_ms, mut k.tiles) } else { false }
+}
+
+/// The steps from `from_ms` on, over `ms` in all. A landing is told when it happens, and so is the way into
+/// the water and out of it.
+priv fn Game.steps(mut g: Game, mut h: Hand, see: play.See, c: Country, mut k: Kit, from_ms: u64, ms: u64) {
+    let near = std.mem.replace(mut h.near, ground.Nearby.new())
+    let foot = h.foot
+    let (map, speeds, me) = (g.map, g.body.speeds, see.me())
+    let (at, left) = (from_ms, ms)
+    let i = g.body.base
+    while left > 0 {
+        let came: motion.foot.Came = .Nothing
+        let turned = false
+        c.there.with { mut t =>
+            let u = Under { land: t.land, map, near: std.mem.replace(mut near, ground.Nearby.new()) }
+            while left > 0 && came is .Nothing && !turned {
+                let piece = std.num.min(left, PIECE_MS)
+                let wet = surface_at(t.land, map, spot(i))
+                let was = i.flags & proto.movement.AFLOAT
+                if was != 0u32 {
+                    i = motion.afloat.step(i, speeds, piece, wet, { feet, v, s => u.fly(feet, v, s) })
+                } else {
+                    let (n, what, used) = foot.step(i, speeds, piece, if i.has(proto.movement.WATER_WALKING) { wet } else { .None }, mut u)
+                    i = n
+                    came = what
+                    piece = used
+                }
+                left -= piece
+                at += piece
+                if wet is .Some(_) || was != 0u32 { i = motion.afloat.change(i, if wet is .Some(w) { .Some(w - i.z) } else { .None }) }
+                turned = i.flags & proto.movement.AFLOAT != was
+            }
+            near = std.mem.replace(mut u.near, ground.Nearby.new())
+        }
+        if came is .Landed || turned {
+            if !i.has(proto.movement.FALLING) { h.thrown = false }
+            if turned { foot = motion.foot.Foot {} }
+            g.body.base = i
+            g.body.base.flags = (i.flags & ~motion.keys.FLAGS) | g.wanted(h, see)
+            g.body.tell(me, at, false, mut k.tx)
+            i = g.body.base
+            if came is .Landed { k.news.push((g.who, .Landed)) }
+        }
+    }
+    g.body.base = i
+    h.foot = foot
+    h.near = move near
+}
+
+/// The flags that the keys come to now.
+priv fn Game.wanted(g: Game, h: Hand, see: play.See) -> u32 {
+    let (go, turn) = (g.may_go(see) && !h.waits, g.may_turn(see))
+    let f = if h.mute { 0 } else if g.body.base.has(proto.movement.AFLOAT) { h.keys.afloat(go, turn) } else { h.keys.flags(go, turn) }
+    if h.thrown && g.body.is_falling() { f = (f & ~proto.movement.BACKWARD) | proto.movement.FORWARD }
+    f
+}
+
+/// Turns the keys into flags, and tells the server when that is news to it. Setting off breaks casts.
+fn Game.go_by_keys(mut g: Game, see: play.See, land: Option<view Country>, mut k: Kit, now_ms: u64) {
+    let sits = g.stance(see)
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    if !h[0].waits && h[0].looked == 0 {
+        h[0].waits = !g.has_land(land, mut k, now_ms)
+        h[0].looked = now_ms
+    }
+    // Whoever can't move doesn't run on by himself afterwards.
+    if !g.may_go(see) { let _ = h[0].keys.press(motion.keys.AUTORUN, false) }
+    let was = g.body.base.flags
+    g.body.base.flags = (was & ~motion.keys.FLAGS) | g.wanted(h[0], see)
+    let new = g.body.base.flags & ~was
+    let sets_off = new & GOES != 0 && !g.body.is_falling()
+    if sets_off { g.set_off(see, mut k, now_ms) }
+    // One who sits gets up, also for a turn.
+    if new & (GOES | proto.movement.TURN) != 0 && sits != 0u32 {
+        if !sets_off { play.stand_up(see, mut k.tx) }
+        h[0].stance = .Some(0)
+    }
+    g.hand = .Some(move b)
+    g.body.tell(see.me(), now_ms, false, mut k.tx)
+}
+
+/// Turns toward the one we follow, and holds the forward key while he is too far away.
+priv fn Game.steer_after(mut g: Game, mut h: Hand, see: play.See, now_ms: u64) {
+    let i = g.body.base
+    let why = ""
+    if see.objects.position(h.guide) is .Some(p) {
+        match motion.keys.lead(spot(i), i.facing, [p.x, p.y, p.z], h.keys.led, g.body.speed(), now_ms.saturating_sub(g.body.since)) {
+            .Lost => why = "right above or below you",
+            .On { facing, goes } => {
+                if g.may_turn(see) { g.body.base.facing = facing }
+                h.keys.led = goes
+            },
+        }
+    } else { why = "out of view" }
+    if g.play.death.life == .Dead { why = "you are dead" }
+    if why.is_empty() { return }
+    h.guide = 0
+    h.keys.led = false
+    g.over(.Stopped, why)
+}

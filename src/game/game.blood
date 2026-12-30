@@ -54,6 +54,10 @@ pub struct Game {
     calm: f32 = 0.0,
     /// When we could be in one, at the speed we have.
     look: Option<u64> = .None,
+    /// Our own body while we steer another: steer.blood.
+    parked: Option<Box<Parked>> = .None,
+    /// Whoever is moved by hand has one, and nobody else.
+    pub hand: Option<Box<Hand>> = .None,
     /// Units that were hurt and may die, and when that was, for the combat log.
     hurt: Vec<(u64, u64)> = [],
 }
@@ -73,6 +77,8 @@ pub struct Kit {
     /// What happened to whom.
     pub news: Vec<(u32, News)>,
     pub wishes: Vec<Wish>,
+    /// Land that somebody needs and that isn't there: see country.blood.
+    pub tiles: Vec<ground.TileName> = [],
     /// Answers for sessions that wait for the same question.
     errands: Vec<play.Errand>,
     tickets: u32 = 0,
@@ -80,6 +86,8 @@ pub struct Kit {
     pub blows: bool = true,
     /// How many of `notes` were passed on already.
     passed: u64 = 0,
+    /// Ships and lifts that somebody saw: decks.blood.
+    fleet: Fleet = Fleet {},
 }
 
 fn Kit.new() -> Kit {
@@ -96,13 +104,17 @@ fn Kit.ticket(mut k: Kit) -> u32 {
 // --- Packets ------------------------------------------------------------------------------------
 
 /// Hears one packet that the world has seen. False when the stream can't be trusted any more.
-fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Tables, land: Option<view Country>, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
     w.objects.clock(now_ms)
     match op {
         wire.SMSG_MONSTER_MOVE | wire.SMSG_MONSTER_MOVE_TRANSPORT => {
             let .Some(p) = proto.monster_move.read(op, body) else { return g.spoiled() }
             let _ = w.objects.follow(p, body)
-            if p.guid == w.objects.me() && g.is_here() { g.carried(p, mut w, now_ms) }
+            if p.guid == g.mover(w.objects) && g.is_here() { g.carried(p, mut w, now_ms) }
+            else if g.steers() != 0 && p.guid == w.objects.me() { g.parked_rides(p, if w.objects.arrives(p.guid) is .Some(a) { .Some(a.0) } else { .None }, now_ms) }
+            let see = play.See { who: g.who, objects: w.objects, tables: t }
+            g.play.vehicles.moves(p, see, mut k.notes)
+            if k.notes.list.len() > k.passed { g.pass_on(see, mut k, now_ms, mut tx) }
             return true
         },
         wire.SMSG_MULTIPLE_MOVES | wire.SMSG_COMPRESSED_MOVES => {
@@ -110,19 +122,20 @@ fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Table
             let whole = if op == wire.SMSG_COMPRESSED_MOVES { proto.authority.packed_moves(body, { part, inner => parts.push((part, inner.to_vec())) }) } else { proto.authority.bundle(body, { part, inner => parts.push((part, inner.to_vec())) }) }
             if !whole { return g.spoiled() }
             // A bundle holds no bundle.
-            for p in parts { if p.0 != wire.SMSG_MULTIPLE_MOVES && p.0 != wire.SMSG_COMPRESSED_MOVES && !g.hear(p.0, p.1, mut w, t, mut k, now_ms, mut tx) { return false } }
+            for p in parts { if p.0 != wire.SMSG_MULTIPLE_MOVES && p.0 != wire.SMSG_COMPRESSED_MOVES && !g.hear(p.0, p.1, mut w, t, land, mut k, now_ms, mut tx) { return false } }
             return true
         },
         _ => (),
     }
     if proto.movement.is_relay(op) {
         let .Some(m) = proto.movement.relayed(op, body) else { return g.spoiled() }
-        if m.guid != w.objects.me() { let _ = w.objects.moved(m.guid, m.info) }
+        if m.guid != w.objects.me() && m.guid != g.steers() { let _ = w.objects.moved(m.guid, m.info) }
         return true
     }
     if proto.authority.is_order(op) {
         let .Some(o) = proto.authority.read(op, body) else { return g.spoiled() }
-        return g.ordered(o, mut w, mut k, now_ms, mut tx)
+        if g.body.steered { let _ = g.stride(play.See { who: g.who, objects: w.objects, tables: t }, land, mut k, now_ms, true); tx.push_bytes(k.tx); k.tx.clear() }
+        return g.ordered(o, mut w, t, mut k, now_ms, mut tx)
     }
     if proto.speeds.is_change(op) {
         let .Some(c) = proto.speeds.change(op, body) else { return g.spoiled() }
@@ -140,6 +153,8 @@ fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Table
         wire.SMSG_TRANSFER_ABORTED => { g.body.ours = true },
         wire.SMSG_NEW_WORLD => if proto.transfer.arrival(body) is .Some(p) {
             if g.walk.is_on() { g.over(.Stopped, "left the map") }
+            // Nobody steers anything on the other map.
+            g.parked = .None
             g.body.vanish()
             g.map = p.map
             g.inside = 0
@@ -147,7 +162,10 @@ fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Table
         },
         wire.SMSG_CLIENT_CONTROL_UPDATE => {
             let .Some((guid, ours)) = proto.authority.control(body) else { return g.spoiled() }
-            if guid == w.objects.me() { g.control(ours, w, mut k, now_ms, mut tx) }
+            if guid == g.mover(w.objects) { g.control(ours, w, mut k, now_ms, mut tx) }
+            else if guid == w.objects.me() { g.parked_control(ours) }
+            // Our own body stops before we let go of it.
+            else if ours && g.steers() == 0 { g.body.halt(w.objects.me(), now_ms, mut tx) }
         },
         wire.SMSG_INIT_WORLD_STATES => if proto.states.read_world(body) is .Some(s) && (s.zone != g.zone || s.area != g.area) {
             g.zone = s.zone
@@ -159,7 +177,7 @@ fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Table
             play.send_empty(mut tx, wire.CMSG_COMPLETE_CINEMATIC)
             k.news.push((g.who, .Cinematic { id: proto.states.read_word(body) ?? 0 }))
         },
-        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => if !g.is_here() { g.appear(mut w, mut k, now_ms, mut tx) },
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => if !g.is_here() { if g.steers() != 0 { g.reach_for(w, now_ms) } else { g.appear(mut w, mut k, now_ms, mut tx) } },
         _ => (),
     }
     // One who stands is where he was: whatever moved him said so by itself.
@@ -167,6 +185,7 @@ fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Table
     let see = play.See { who: g.who, objects: w.objects, tables: t }
     if k.blows { g.strike(op, body, see, mut k, now_ms) }
     let _ = g.play.packet(op, body, now_ms, mut k.notes, see, mut k.shared)
+    if g.play.vehicles.steers != g.steers() && op != wire.SMSG_NEW_WORLD { g.take_reins(w, mut k, now_ms) }
     g.pass_on(see, mut k, now_ms, mut tx)
     true
 }
@@ -183,7 +202,12 @@ priv fn Game.appear(mut g: Game, mut w: world.World, mut k: Kit, now_ms: u64, mu
     let .Some((flags, speeds)) = w.objects.gait(me) else { return }
     let login = g.play.death.life == .Unknown
     g.body.appear(at, flags, speeds, now_ms)
+    if w.objects.aboard(me) is .Some(d) {
+        g.seat(.Some(d), w, now_ms)
+        g.body.believed(now_ms)
+    }
     g.was = [at.x, at.y, at.z]
+    g.put_by_hand()
     for o in std.mem.take(mut g.body.early) { let _ = g.follow_up(g.body.answer(o, me, now_ms, mut tx), k, now_ms) }
     // WrathPlus says where it is as soon as it knows.
     g.body.greet(me, now_ms, mut tx)
@@ -195,13 +219,18 @@ priv fn Game.appear(mut g: Game, mut w: world.World, mut k: Kit, now_ms: u64, mu
 }
 
 /// An order about how we move.
-priv fn Game.ordered(mut g: Game, o: proto.authority.Order, mut w: world.World, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
-    let me = w.objects.me()
+priv fn Game.ordered(mut g: Game, o: proto.authority.Order, mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    if g.steers() != 0 && o.guid == w.objects.me() { return g.parked_obeys(o, o.guid, now_ms, mut tx) }
+    let me = g.mover(w.objects)
+    g.steady(w, t, mut k, now_ms)
     // What has ended by now ended before the order.
     let how = g.body.obey(o, me, now_ms, mut tx)
     if !g.follow_up(how, k, now_ms) { return false }
-    if how is .Thrown { g.ask_landing(mut k) }
-    if how is .Moved { k.news.push((g.who, .Displaced)) }
+    if how is .Thrown { if g.hand is .Some(_) { g.thrown_by_hand() } else { g.ask_landing(mut k) } }
+    if how is .Moved {
+        k.news.push((g.who, .Displaced))
+        g.put_by_hand()
+    }
     g.place(mut w, now_ms)
     true
 }
@@ -221,7 +250,7 @@ priv fn Game.follow_up(mut g: Game, how: Obeyed, k: Kit, now_ms: u64) -> bool {
 }
 
 /// Asks where the fall under way ends.
-priv fn Game.ask_landing(mut g: Game, mut k: Kit) {
+fn Game.ask_landing(mut g: Game, mut k: Kit) {
     let b = g.body.base
     let ticket = k.ticket()
     g.fall = ticket
@@ -243,7 +272,7 @@ priv fn Game.carried(mut g: Game, p: proto.monster_move.Path, mut w: world.World
 /// The server takes our movement away, or gives it back.
 priv fn Game.control(mut g: Game, ours: bool, w: world.World, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
     if ours == g.body.ours { return }
-    if !ours { g.body.halt(w.objects.me(), now_ms, mut tx) }
+    if !ours { g.body.halt(g.mover(w.objects), now_ms, mut tx) }
     g.body.ours = ours
     if ours { g.astray() }
     g.wake = .Some(now_ms)
@@ -253,14 +282,14 @@ priv fn Game.control(mut g: Game, ours: bool, w: world.World, mut k: Kit, now_ms
 /// Tells `Play` and the world where we are.
 fn Game.place(mut g: Game, mut w: world.World, now_ms: u64) {
     if !g.is_here() { return }
-    let me = w.objects.me()
+    let me = g.mover(w.objects)
     let i = g.body.at(now_ms)
     if g.body.is_riding() {
         let .Some(p) = w.objects.position(me) else { return }
         g.play.stand = play.Stand { x: p.x, y: p.y, z: p.z, facing: p.facing, flags: i.flags | proto.movement.FORWARD, speed: g.body.speed(), walk: g.body.speeds[0] }
         return
     }
-    w.objects.stands(me, world.Pose { x: i.x, y: i.y, z: i.z, facing: i.facing })
+    if g.body.carrier() != 0 { w.objects.rides(me, i) } else { w.objects.stands(me, world.Pose { x: i.x, y: i.y, z: i.z, facing: i.facing }) }
     g.play.stand = play.Stand { x: i.x, y: i.y, z: i.z, facing: i.facing, flags: i.flags, speed: g.body.speed(), walk: g.body.speeds[0] }
 }
 
@@ -295,16 +324,17 @@ fn Game.run_errand(mut g: Game, e: play.Errand, mut k: Kit, now_ms: u64) {
 /// When it wants its next turn even if no packet comes.
 fn Game.due(g: Game) -> Option<u64> {
     let next = g.wake
-    for d in [g.body.due(), g.walk_due(), g.tend, g.complain, g.look] { if d is .Some(at) { next = .Some(std.num.min(next ?? at, at)) } }
+    for d in [g.body.due(), g.hand_due(), g.walk_due(), g.tend, g.complain, g.look] { if d is .Some(at) { next = .Some(std.num.min(next ?? at, at)) } }
     if g.play.death.life == .Dead && g.play.death.release_at != 0 { next = .Some(std.num.min(next ?? g.play.death.release_at, g.play.death.release_at)) }
     next
 }
 
 /// Does what is due: after each round of packets, and at `due`.
-fn Game.turn(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+fn Game.turn(mut g: Game, mut w: world.World, t: play.Tables, land: Option<view Country>, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
     w.objects.clock(now_ms)
     // What stands after this turn was found in it. A time left over from before would come due for ever.
-    let stands = g.wake is .None && !g.moving && !g.body.is_moving() && !g.walk.is_on() && !g.done && g.answers.is_empty()
+    let stands = g.wake is .None && !g.body.steered && !g.moving && !g.body.is_moving() && !g.walk.is_on() && !g.done && g.answers.is_empty()
+    let by_hand = g.body.steered && g.stride(play.See { who: g.who, objects: w.objects, tables: t }, land, mut k, now_ms, false)
     g.wake = .None
     g.look = .None
     for e in std.mem.take(mut g.inbox) { g.run_errand(e, mut k, now_ms) }
@@ -314,7 +344,7 @@ fn Game.turn(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit, now_ms
         g.take_in(ticket, move a, mut k, now_ms)
     }
     // Most turns follow a packet about somebody else, and most characters stand.
-    if g.is_here() && !stands { g.move_on(mut w, t, mut k, now_ms, mut tx) }
+    if g.is_here() && !stands { g.move_on(mut w, t, by_hand, mut k, now_ms, mut tx) }
     let see = play.See { who: g.who, objects: w.objects, tables: t }
     // First of all channels, so that Trade is always number 2 and our own begin with 5.
     if g.is_here() && g.tuned != g.zone {
@@ -341,7 +371,12 @@ priv fn Game.take_in(mut g: Game, ticket: u32, move a: Answer, mut k: Kit, now_m
     if ticket == g.walk.ticket {
         g.walk.ticket = 0
         match move a {
-            .Route(r) => g.walk.walker.take(move r),
+            .Route(r) => if g.walk.flies {
+                g.walk.cut = r.cut
+                g.walk.state = .Walking
+                if r.points.len() > 1 { g.body.fly(r.points.view_of()[1..], r.complete, now_ms) }
+                g.wake = .Some(now_ms)
+            } else { g.walk.walker.take(wade(move r, g.body.is_swimming())) },
             .NoRoute(why) => if g.walk.walker.refuse(why) is .Done { end } { g.walk.end = .Some(end) },
             .Landing(_) => (),
         }
@@ -349,9 +384,11 @@ priv fn Game.take_in(mut g: Game, ticket: u32, move a: Answer, mut k: Kit, now_m
     }
     if ticket == g.fall {
         if move a is .Landing(l) {
-            let end: Option<Landing> = .None
-            if l is .Some((ms, at)) { end = .Some(Landing { at_ms: g.fell_ms + ms, at }) }
-            g.body.lands(end, now_ms)
+            if l is .Some((ms, at)) && ms & IN_WATER != 0 { g.body.splashes(Landing { at_ms: g.fell_ms + (ms & ~IN_WATER), at }, now_ms) } else {
+                let end: Option<Landing> = .None
+                if l is .Some((ms, at)) { end = .Some(Landing { at_ms: g.fell_ms + ms, at }) }
+                g.body.lands(end, now_ms)
+            }
         }
         return
     }
@@ -365,19 +402,25 @@ priv fn Game.take_in(mut g: Game, ticket: u32, move a: Answer, mut k: Kit, now_m
 const MOST_ROUTES: u64 = 12
 
 /// Moves us up to this moment, and tells the server.
-priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
-    let me = w.objects.me()
+priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, by_hand: bool, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    let me = g.mover(w.objects)
+    g.steady(w, t, mut k, now_ms)
     if g.walk.is_on() && g.play.death.life == .Dead {
         g.body.stop(now_ms)
         g.over(.Failed, "you are dead")
     }
     // Every step changes something, and a few follow each other: a corner, the next leg, its end.
-    for _n in 0u32..32u32 {
+    for _n in 0u32..(if by_hand { 0u32 } else { 32 }) {
         let e = g.body.event(now_ms)
         let at = now_ms
         match e {
             .None => (),
             .WayEnd { at: then } => { at = then },
+            // Each bend is told, or others would see us go straight on.
+            .Bend { at: then } => {
+                at = then
+                g.body.tell(me, now_ms, false, mut tx)
+            },
             .Landed { at: then } => {
                 at = then
                 k.news.push((g.who, .Landed))
@@ -387,6 +430,10 @@ priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit
             .RideEnd { at: then } => {
                 at = then
                 if w.objects.position(me) is .Some(p) { g.body.ride_off(p, me, now_ms, mut tx) }
+                if w.objects.aboard(me) is .Some(d) {
+                    g.seat(.Some(d), w, now_ms)
+                    g.body.believed(now_ms)
+                }
                 g.astray()
                 k.news.push((g.who, .Displaced))
             },
@@ -397,7 +444,7 @@ priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit
         if went && still && g.body.is_walking() && !g.moving { g.set_off(see, mut k, now_ms) }
         if !went && e is .None { break }
     }
-    if g.leaps {
+    if g.leaps && !by_hand {
         g.leaps = false
         if g.body.jump(now_ms) {
             let see = play.See { who: g.who, objects: w.objects, tables: t }
@@ -419,7 +466,7 @@ priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit
         g.was = here
         g.play.walked(g.play.stand.pose(), see, mut k.notes)
     }
-    g.tread(me, here, t, mut k, now_ms, mut tx)
+    if g.steers() == 0 { g.tread(me, here, t, mut k, now_ms, mut tx) }
     if g.moving != g.body.is_moving() {
         g.moving = g.body.is_moving()
         k.news.push((g.who, .Moving { on: g.moving }))
@@ -434,12 +481,12 @@ priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit
         let _ = g.face(whom, now_ms, see)
         g.body.tell(me, now_ms, false, mut tx)
         g.wake = .None
-        let _ = g.click(whom, now_ms, see, mut k)
+        let _ = g.use_it(whom, now_ms, see, mut k)
     }
 }
 
 /// We begin to move: casts break, and one who sits gets up.
-priv fn Game.set_off(mut g: Game, see: play.See, mut k: Kit, now_ms: u64) {
+fn Game.set_off(mut g: Game, see: play.See, mut k: Kit, now_ms: u64) {
     g.play.moved(now_ms, see, mut k.notes, mut k.tx)
     if see.field(see.me(), fields.UNIT_BYTES1) & 0xff != 0 && g.play.death.life == .Alive {
         let at = play.begin(mut k.tx, wire.CMSG_STANDSTATECHANGE)

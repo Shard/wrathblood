@@ -1,0 +1,75 @@
+/// The thread that fetches land for those who are moved by hand: one for the process.
+///
+/// Replaces the streaming of terrain in wrathplus-app-world, where each client loads the land around
+/// itself. A tile with its buildings takes 20 to 300 milliseconds, too long for the thread that serves all
+/// sessions, and longer than anybody should wait for a route. As long as nobody asks for land, nothing is
+/// opened and nothing kept. Land that
+/// nobody has wanted for a minute goes back to this thread, and five minutes later out of memory.
+namespace wrathblood
+
+/// Land in memory that nobody stands on, in case he comes back.
+const LAND_BYTES: u64 = 256_000_000
+
+/// A tile on its way to those who walk on it.
+linear struct Dug { name: ground.TileName, lease: ground.Lease }
+
+/// What the threads say to each other about land.
+struct Spade {
+    country: view game.Country,
+    /// Tiles that somebody needs, and those that are there.
+    asked: view std.sync.Channel<ground.TileName>,
+    dug: view std.sync.Channel<Dug>,
+}
+
+/// Brings land to those who asked for it, and asks for more. The thread that serves the sessions does this
+/// once in each turn.
+fn Spade.turn(s: Spade, mut crew: game.Crew) needs { std.sys.Clock } {
+    for t in crew.take_tiles() { let _ = s.asked.try_send(t) }
+    while true {
+        let .Ok(d) = move s.dug.try_recv() else { break }
+        let Dug { name, lease } = move d
+        s.country.bring(name, move lease, now_ms())
+    }
+}
+
+/// Fetches what is asked for, and ends when `asked` is closed.
+fn dig(data: str, locale: str, tables: play.Tables, asked: std.sync.Channel<ground.TileName>, dug: std.sync.Channel<Dug>, up: std.sys.Waker) needs { std.sys.Fs } {
+    while true {
+        let first: Result<ground.TileName, std.sync.ChannelClosed> = try asked.recv()
+        let .Ok(name) = first else { return }
+        // Without archives there is nothing under anybody's feet, and whoever wants to go stays where he is.
+        let _: Option<()> = try dig_on(data, locale, tables, asked, dug, up, name)
+        let _ = std.mem.trim_heap()
+    }
+}
+
+/// From the first tile until nobody has asked for one for a while. What was lent stays good.
+priv fn dig_on(data: str, locale: str, tables: play.Tables, asked: std.sync.Channel<ground.TileName>, dug: std.sync.Channel<Dug>, up: std.sys.Waker, first: ground.TileName)
+    needs { std.sys.Fs } fails { std.sys.IoError, archive.PlanError, archive.OpenError, archive.Error, gamedata.TableError } {
+    let c = archive.Chain.open(archive.Plan.read(data, archive.Mount.stock(locale))?)?
+    defer archive.Chain.close(move c)
+    let u = archive.Unpacker.new()
+    let kinds: Vec<u8> = []
+    c.read("DBFilesClient\\LiquidType.dbc", mut u, mut kinds)?
+    let store = ground.Store.open(LAND_BYTES, ground.Liquids.read(kinds)?)
+    defer ground.Store.close(move store)
+    let name = first
+    while true {
+        let folder = if tables.data.map(name.map) is .Some(m) { std.text.from_utf8_lossy(m.directory()) } else { "" }
+        let lease = store.tile(name.map, folder, name.x, name.y, { file, mut out => (try c.read(file, mut u, mut out)) is .Ok(_) })
+        let d = Dug { name, lease: move lease }
+        match move dug.try_send(move d) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let Dug { lease: back, .. } = move item
+                ground.Lease.release(move back)
+                return
+            },
+        }
+        up.wake()
+        match asked.recv_timeout(game.KEEP_MS * 5 * 1_000_000) {
+            .Ok(n) => name = n,
+            .Err(_) => return,
+        }
+    }
+}

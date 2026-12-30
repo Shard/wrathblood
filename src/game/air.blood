@@ -1,0 +1,268 @@
+/// Flying: over the hills to a place and down again, and ways that lead up and down as well as along.
+///
+/// From wrathplus-agent/src/{nav.rs,nav/walker.rs} (flight_route, FLY_*) and steer_fly in
+/// wrathplus-app-world/src/player/flight.rs. There a flier goes up 25 yards, straight on, and tries
+/// 30 yards higher when a mountain stops him, four times. Here nothing stops him, since we have no
+/// mountain, only the navigation mesh. So the way is laid over the ground that the mesh knows,
+/// before he sets out. Where it knows none, over sheer cliffs and the sea, the way goes straight.
+namespace game
+
+/// So far above the ground he flies.
+const CLEAR: f32 = 25.0
+/// How often the ground is looked at, and the longest flight asked for at once.
+const LOOK_EVERY: f32 = 15.0
+const LONGEST_FLIGHT: f32 = 2000.0
+/// Shorter and more level than this he goes on foot, if he stands.
+const SHORT_HOP: f32 = 25.0
+const LEVEL_HOP: f32 = 8.0
+/// A way this short needs no height.
+const LOW_HOP: f32 = 15.0
+/// Up to so far over the ground under his goal he comes down to it.
+const LANDS_FROM: f32 = 4.0
+
+/// Lays the way of a flight. `points` begins where he is. It is `complete` when it comes down on the
+/// ground, and `cut` when it is only the first part and ends in the air.
+pub fn fly_over(mut maps: nav.Maps, q: nav.Query) -> nav.Route needs { nav.Detour, std.sys.Fs } {
+    let (map, from, to, any_height) = (q.map, q.from, q.to, q.any_height)
+    let far = level(from, to)
+    let cut = far > LONGEST_FLIGHT
+    let end = if cut { motion.lerp(from, to, LONGEST_FLIGHT / far) } else { to }
+    let ground: Vec<Option<f32>> = []
+    let n = std.num.max((level(from, end) / LOOK_EVERY).ceil().to_u64(), 1)
+    for i in 0u64..n + 1 {
+        let p = motion.lerp(from, end, i.to_f32() / n.to_f32())
+        ground.push(match try { maps.floors(map, p, 2000.0)? } { .Ok(all) => if all.is_empty() { Option<f32>.None } else { .Some(all[all.len() - 1]) }, .Err(_) => .None })
+    }
+    let lands = false
+    if !cut {
+        let floor = match try { maps.floor(map, to, if any_height { 2000.0 } else { LANDS_FROM })? } { .Ok(z) => z, .Err(_) => Option<f32>.None }
+        if floor is .Some(z) {
+            end[2] = z
+            lands = true
+        }
+    }
+    let points: Vec<[f32; 3]> = [from]
+    for p in over_hills(from, end, ground) { points.push(p) }
+    nav.Route { points: move points, ground: [], marks: [], complete: lands, steep: false, cut }
+}
+
+/// Up, along, and down: over every hill with `CLEAR` to spare. `ground` is its height at even
+/// distances from `from` to `to`.
+fn over_hills(from: [f32; 3], to: [f32; 3], ground: [Option<f32>]) -> Vec<[f32; 3]> {
+    let n = ground.len()
+    if n < 2 || level(from, to) < LOW_HOP { return [to] }
+    let tall: Vec<f32> = []
+    for i in 0u64..n {
+        let z = from[2] + (to[2] - from[2]) * (i.to_f32() / (n - 1).to_f32())
+        // The hill before and the one behind count too, so that he doesn't graze a slope.
+        for k in [i.saturating_sub(1), i, std.num.min(i + 1, n - 1)] { if ground[k] is .Some(g) { z = z.max(g) } }
+        tall.push(z + CLEAR)
+    }
+    let out: Vec<[f32; 3]> = [[from[0], from[1], tall[0].max(from[2])]]
+    // Points that lie on a line with their neighbours say nothing.
+    let anchor = 0u64
+    for i in 1u64..n {
+        let keep = i == n - 1
+        if !keep {
+            // The line from the anchor to the next one, at each point between.
+            for k in anchor + 1..i + 1 {
+                let u = (k - anchor).to_f32() / (i + 1 - anchor).to_f32()
+                if (tall[anchor] + (tall[i + 1] - tall[anchor]) * u - tall[k]).abs() > 3.0 { keep = true }
+            }
+        }
+        if !keep { continue }
+        let u = i.to_f32() / (n - 1).to_f32()
+        out.push([from[0] + (to[0] - from[0]) * u, from[1] + (to[1] - from[1]) * u, tall[i]])
+        anchor = i
+    }
+    out.push(to)
+    out
+}
+
+/// What only few bodies need: whoever swims, flies or rides along.
+pub struct Rare {
+    /// For each point of the way whether it is reached swimming.
+    wet: Vec<bool> = [],
+    /// The flight ends on the ground.
+    lands: bool = false,
+    /// The fall under way ends in water, as deep as one swims.
+    splash: bool = false,
+    /// Where the deck is on which we stand.
+    deck: Option<world.Pose> = .None,
+}
+
+/// Whether the way leads up and down through water or air, so that its points are timed one by one.
+fn Body.is_light(b: Body) -> bool { b.base.has(proto.movement.FLYING) || b.rare is .Some(r) && !r.view().wet.is_empty() }
+
+fn Body.may_fly(b: Body) -> bool { b.base.has(proto.movement.CAN_FLY) }
+/// Whether we are in the air on wings.
+pub fn Body.is_flying(b: Body) -> bool { b.base.has(proto.movement.FLYING) }
+pub fn Body.is_swimming(b: Body) -> bool { b.base.has(proto.movement.SWIMMING) }
+
+/// How we go along the stretch that ends at point `i` of the way, and how long that takes.
+fn Body.stretch(b: Body, i: u64) -> (proto.movement.Info, f32) {
+    let (from, to) = (b.way[i - 1], b.way[i])
+    let n = b.base
+    n.flags = n.flags & ~(proto.movement.AHEAD | proto.movement.VERTICAL)
+    if !n.has(proto.movement.FLYING) {
+        let wet = b.rare is .Some(r) && i < r.view().wet.len() && r.view().wet[i]
+        n.flags = if wet { n.flags | proto.movement.SWIMMING } else { n.flags & ~proto.movement.SWIMMING }
+    }
+    let flat = level(from, to)
+    let up = to[2] - from[2]
+    n.pitch = 0.0
+    let far = flat
+    if n.has(proto.movement.AFLOAT) {
+        far = flat.hypot(up)
+        if flat < 0.05 { n.flags = n.flags | (if up > 0.0 { proto.movement.ASCENDING } else { proto.movement.DESCENDING }) }
+        else {
+            n.flags = n.flags | proto.movement.FORWARD
+            n.pitch = up.atan2(flat)
+        }
+    } else { n.flags = n.flags | proto.movement.FORWARD }
+    if flat > 0.01 { n.facing = motion.bearing(from, to) ?? n.facing }
+    let v = motion.speed(n.flags, b.speeds)
+    (n, if v > 0.0 { far / v } else { 1.0e9 })
+}
+
+/// Where we are on such a way.
+fn Body.drift(b: Body, ms: u64) -> proto.movement.Info {
+    let left = ms.to_f32() / 1000.0
+    let last = b.way.len() - 1
+    for i in 1u64..last + 1 {
+        let (n, takes) = b.stretch(i)
+        if left < takes || i == last {
+            let u = if takes > 0.0 { (left / takes).min(1.0) } else { 1.0 }
+            return placed(n, motion.lerp(b.way[i - 1], b.way[i], u))
+        }
+        left = left - takes
+    }
+    b.base
+}
+
+/// The end of the first stretch is reached. True when that was the last.
+fn Body.pass_bend(mut b: Body, at: u64) -> bool {
+    let (n, _) = b.stretch(1)
+    b.base = placed(n, b.way[1])
+    b.since = std.num.max(b.since, at)
+    if b.way.len() > 2 {
+        let _ = try { b.way.remove(0)? }
+        if b.rare is .Some(_) { b.rarely({ mut r => if !r.wet.is_empty() { let _ = try { r.wet.remove(0)? } } }) }
+        return false
+    }
+    b.base.flags = b.base.flags & ~(proto.movement.AHEAD | proto.movement.VERTICAL)
+    b.base.pitch = 0.0
+    if b.base.has(proto.movement.FLYING) && b.rare is .Some(r) && r.view().lands { b.base = proto.authority.landed(b.base) }
+    b.end_way()
+    true
+}
+
+/// There is no way any more.
+fn Body.end_way(mut b: Body) {
+    b.way = []
+    if b.rare is .None { return }
+    b.rarely({ mut r =>
+        r.wet = []
+        r.lands = false
+    })
+}
+
+/// Changes what only few bodies have, and drops it when it says nothing any more.
+fn Body.rarely(mut b: Body, on: |mut Rare| -> ()) {
+    let x = std.mem.take(mut b.rare) ?? Box.new(Rare {})
+    let r = x.view_of_mut()
+    on(mut r[0])
+    let empty = r[0].wet.is_empty() && !r[0].lands && !r[0].splash && r[0].deck is .None
+    b.rare = if empty { .None } else { .Some(move x) }
+}
+
+/// Walks and swims over these points. `wet` tells which of them are reached swimming.
+fn Body.wade(mut b: Body, over: [[f32; 3]], wet: [bool], now_ms: u64) {
+    b.walk(over, now_ms)
+    if b.way.is_empty() || !wet.any({ x => x }) { return }
+    let all: Vec<bool> = [false]
+    for i in 0u64..over.len() { all.push(i < wet.len() && wet[i]) }
+    b.rarely({ mut r => r.wet = all.clone() })
+}
+
+/// Flies over these points, taking off first if we stand. In the air already it goes on from there.
+fn Body.fly(mut b: Body, over: [[f32; 3]], lands: bool, now_ms: u64) {
+    b.settle(now_ms)
+    if !b.may_fly() || b.is_riding() || b.is_rooted() || over.is_empty() { return }
+    b.base = motion.medium.take_off(motion.medium.leave_water(b.base))
+    b.landing = .None
+    b.end_way()
+    b.way = [spot(b.base)]
+    for p in over { b.way.push(p) }
+    b.rarely({ mut r => r.lands = lands })
+}
+
+/// Swims straight to a place in the water. Whoever calls it knows that there is water all the way.
+fn Body.dive(mut b: Body, to: [f32; 3], now_ms: u64) {
+    b.settle(now_ms)
+    if !b.is_swimming() { return }
+    b.wade([to], [true], now_ms)
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Flies to a place, or walks if that is only a few steps. With `any_height` it comes down to the
+/// highest ground there. `Game.go` does this by itself for whoever can fly.
+pub fn Game.fly(mut g: Game, to: [f32; 3], any_height: bool, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
+    if !g.body.may_fly() { return .Some(.Grounded) }
+    g.begin(to, any_height, 0, false)
+    g.walk.flies = true
+    g.wake = .Some(now_ms)
+    .None
+}
+
+/// Whether the way to a place is one to fly. From wrathplus-agent/src/nav/api.rs (go).
+fn Game.would_fly(g: Game, to: [f32; 3], any_height: bool, now_ms: u64) -> bool {
+    if !g.body.may_fly() || g.body.is_swimming() { return false }
+    let i = g.body.at(now_ms)
+    g.body.is_flying() || level(spot(i), to) > SHORT_HOP || (!any_height && (to[2] - i.z).abs() > LEVEL_HOP)
+}
+
+/// Swims straight to a place under water or at the surface. The water has to reach that far: a session
+/// without land can't tell.
+pub fn Game.dive(mut g: Game, to: [f32; 3], now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) { return .Some(why) }
+    if !g.body.is_swimming() { return .Some(.Dry) }
+    g.stop(now_ms)
+    g.body.dive(to, now_ms)
+    .None
+}
+
+/// The next step of a flight. True when that changed how we move.
+fn Game.fly_on(mut g: Game, at: u64, here: [f32; 3], see: play.See, mut kit: Kit) -> bool {
+    if g.body.is_walking() || g.walk.ticket != 0 || g.body.is_falling() || g.body.is_riding() { return false }
+    if g.walk.state is .Walking && !g.walk.cut {
+        // The place where we land may have moved away from under a goal without a height.
+        g.arrived(here, at, see)
+        return g.body.is_walking() || g.walk.state == .Routing
+    }
+    if !g.body.is_ours() || g.body.is_rooted() { return false }
+    if !g.body.may_fly() {
+        g.over(.Failed, "we can't fly any more")
+        return false
+    }
+    g.walk.state = .Routing
+    g.walk.ticket = kit.ticket()
+    let to = g.walk.asked
+    if g.walk.toward != 0 && see.objects.position(g.walk.toward) is .Some(p) {
+        let there = [p.x, p.y, p.z]
+        to = motion.lerp(there, [here[0], here[1], there[2]], (SHORT / level(here, there).max(SHORT)))
+    }
+    kit.wishes.push(Wish { who: g.who, ticket: g.walk.ticket, ask: .Route(nav.Query { map: g.map, from: here, to, any_height: g.walk.any_height, flies: true }) })
+    false
+}
+
+pub fn Call.fly(mut c: Call, to: [f32; 3], any_height: bool) -> Option<MoveRefusal> {
+    c.game.let_go()
+    c.game.fly(to, any_height, c.now, c.see)
+}
+pub fn Call.dive(mut c: Call, to: [f32; 3]) -> Option<MoveRefusal> {
+    c.game.let_go()
+    c.game.dive(to, c.now, c.see)
+}

@@ -21,6 +21,8 @@ enum Event {
     None,
     /// It came to the end of its way, at this time.
     WayEnd { at: u64 },
+    /// It goes on another way: into the water, or down.
+    Bend { at: u64 },
     Landed { at: u64 },
     RideEnd { at: u64 },
 }
@@ -61,6 +63,10 @@ pub struct Body {
     early: Vec<proto.authority.Order> = [],
     /// Whether the server lets us move.
     ours: bool = true,
+    /// Water, air and decks: air.blood.
+    rare: Option<Box<Rare>> = .None,
+    /// Keys move us, a step at a time, and `base` is where the last step left us: see hand.blood.
+    steered: bool = false,
 }
 
 /// The clock that goes on the wire, which is also the one in the answers to SMSG_TIME_SYNC_REQ.
@@ -79,7 +85,7 @@ pub fn Body.is_rooted(b: Body) -> bool { b.base.has(proto.movement.ROOT) }
 /// Whether the server lets us move, apart from roots.
 pub fn Body.is_ours(b: Body) -> bool { b.ours }
 /// Whether our place is changing.
-pub fn Body.is_moving(b: Body) -> bool { b.is_falling() || b.is_riding() || (b.is_walking() && !b.is_rooted()) }
+pub fn Body.is_moving(b: Body) -> bool { b.is_falling() || (b.steered && b.base.has(GOES)) || b.is_riding() || (b.is_walking() && !b.is_rooted()) }
 
 /// The speed of the way we go, or would go.
 pub fn Body.speed(b: Body) -> f32 { motion.speed((b.base.flags & ~proto.movement.AHEAD) | proto.movement.FORWARD, b.speeds) }
@@ -89,7 +95,7 @@ fn level(a: [f32; 3], b: [f32; 3]) -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]) }
 /// Where we are and how we move at a moment that isn't before the last change. A server can throw us
 /// so hard that no number holds the place. Then we stay where we were.
 pub fn Body.at(b: Body, now_ms: u64) -> proto.movement.Info {
-    let n = b.reckon(now_ms)
+    let n = if b.carrier() != 0 && !b.steered && !b.is_falling() { b.on_deck(now_ms.saturating_sub(b.since)) } else { b.reckon(now_ms) }
     if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) {
         n.x = b.base.x
         n.y = b.base.y
@@ -99,6 +105,7 @@ pub fn Body.at(b: Body, now_ms: u64) -> proto.movement.Info {
 }
 
 priv fn Body.reckon(b: Body, now_ms: u64) -> proto.movement.Info {
+    if b.steered { return b.base }
     let ms = now_ms.saturating_sub(b.since)
     if b.is_falling() {
         let n = motion.glide(b.base, b.speeds, ms)
@@ -106,6 +113,7 @@ priv fn Body.reckon(b: Body, now_ms: u64) -> proto.movement.Info {
         if b.landing is .Some(l) && now_ms >= l.at_ms { return placed(n, l.at) }
         return n
     }
+    if b.is_light() && !b.way.is_empty() && !b.is_rooted() { return b.drift(ms) }
     let n = b.base
     // Whether we go is for `way` to say, so that a root can hold us and let us go on.
     n.flags = n.flags & ~proto.movement.AHEAD
@@ -138,11 +146,15 @@ fn spot(i: proto.movement.Info) -> [f32; 3] { [i.x, i.y, i.z] }
 
 /// Makes `now_ms` the moment that everything is counted from.
 fn Body.settle(mut b: Body, now_ms: u64) {
+    if b.is_walking() && b.is_light() && !b.is_rooted() {
+        while !b.way.is_empty() && b.ends() is .Some(at) && now_ms >= at { let _ = b.pass_bend(at) }
+    }
     let n = b.at(now_ms)
-    if b.is_walking() && !b.is_falling() {
+    if b.is_walking() && b.is_light() { b.way[0] = spot(n) }
+    else if b.is_walking() && !b.is_falling() {
         // What of the way is still ahead.
         let gone = if b.is_rooted() { 0.0 } else { b.speed() * (now_ms.saturating_sub(b.since).to_f32() / 1000.0) }
-        let rest: Vec<[f32; 3]> = [spot(n)]
+        let rest: Vec<[f32; 3]> = [foot(n)]
         let sum: f32 = 0.0
         for i in 1u64..b.way.len() {
             sum = sum + level(b.way[i - 1], b.way[i])
@@ -169,6 +181,7 @@ fn Body.ends(b: Body) -> Option<u64> {
     if b.ride is .Some(r) { return .Some(r.ends) }
     if b.is_falling() { return .Some(b.landing?.at_ms) }
     if b.way.is_empty() || b.is_rooted() { return .None }
+    if b.is_light() { return .Some(b.since + (b.stretch(1).1 * 1000.0).ceil().min(1.0e12).to_u64()) }
     let v = b.speed()
     if !(v > 0.0) { return .None }
     // At next to no speed that would be more than a clock can hold.
@@ -180,9 +193,12 @@ fn Body.event(mut b: Body, now_ms: u64) -> Event {
     let .Some(at) = b.ends() else { return .None }
     if now_ms < at { return .None }
     if b.ride is .Some(_) { return .RideEnd { at } }
+    if b.is_walking() && b.is_light() && !b.is_falling() { return if b.pass_bend(at) { .WayEnd { at } } else { .Bend { at } } }
+    let wet = b.rare is .Some(r) && r.view().splash
+    if wet { b.rarely({ mut r => r.splash = false }) }
     b.settle(at)
     if b.is_falling() {
-        b.base = motion.medium.grounded(b.base)
+        b.base = if wet { motion.medium.enter_water(b.base) } else { motion.medium.grounded(b.base) }
         b.base.flags = b.base.flags & ~proto.movement.AHEAD
         b.landing = .None
         b.way = []
@@ -202,6 +218,7 @@ fn Body.appear(mut b: Body, at: world.Pose, flags: u32, speeds: [f32; 9], now_ms
     b.since = now_ms
     b.speeds = speeds
     b.way = []
+    b.rare = .None
     b.landing = .None
     b.ride = .None
     b.said = .Some(s)
@@ -210,6 +227,7 @@ fn Body.appear(mut b: Body, at: world.Pose, flags: u32, speeds: [f32; 9], now_ms
 /// We go to another map. What the server knows of us, and the count of its orders, start anew there.
 fn Body.vanish(mut b: Body) {
     b.way = []
+    b.rare = .None
     b.said = .None
     b.landing = .None
     b.ride = .None
@@ -250,15 +268,16 @@ fn Body.halt(mut b: Body, me: u64, now_ms: u64, mut tx: std.bytes.Bytes) {
 /// Goes no farther. A fall goes on.
 fn Body.stop(mut b: Body, now_ms: u64) {
     b.settle(now_ms)
-    b.way = []
-    if !b.is_falling() { b.base.flags = b.base.flags & ~(proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.TURN) }
+    b.end_way()
+    if !b.is_falling() { b.base.flags = b.base.flags & ~(proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.TURN | proto.movement.VERTICAL) }
 }
 
 /// Walks over this ground, from where we are. In the air it does nothing.
 fn Body.walk(mut b: Body, over: [[f32; 3]], now_ms: u64) {
     b.settle(now_ms)
     if b.is_falling() || b.is_riding() || over.is_empty() { return }
-    b.way = [spot(b.base)]
+    b.end_way()
+    b.way = [foot(b.base)]
     b.long = 0.0
     for p in over {
         b.long = b.long + level(b.way[b.way.len() - 1], p)
@@ -282,8 +301,9 @@ fn Body.amble(mut b: Body, on: bool, now_ms: u64) {
 /// Leaves the ground. A jump on the spot comes down where it began. One on the way comes down on the
 /// way, unless that ends too soon: then `landing` stays open. False when this isn't the time to jump.
 fn Body.jump(mut b: Body, now_ms: u64) -> bool {
-    if b.is_falling() || b.is_riding() || b.is_rooted() || !b.ours || !b.is_here() { return false }
+    if b.is_falling() || b.is_riding() || b.is_rooted() || !b.ours || !b.is_here() || b.base.has(proto.movement.AFLOAT | proto.movement.ON_TRANSPORT) { return false }
     b.settle(now_ms)
+    if b.is_light() { return false }
     let feather = b.base.has(proto.movement.FEATHER_FALL)
     let flat = motion.fall.lands(motion.fall.JUMP, 0.0, feather) ?? 0
     let v = if b.is_walking() { b.speed() } else { 0.0 }
@@ -311,6 +331,7 @@ fn Body.jump(mut b: Body, now_ms: u64) -> bool {
 /// Somebody found out where our fall ends, or that no floor is known there.
 fn Body.lands(mut b: Body, l: Option<Landing>, now_ms: u64) {
     if !b.is_falling() || b.landing is .Some(_) { return }
+    if b.rare is .Some(r) && r.view().splash { b.rarely({ mut r => r.splash = false }) }
     if l is .Some(x) {
         b.landing = .Some(Landing { at_ms: std.num.max(x.at_ms, now_ms), at: x.at })
         return
@@ -322,11 +343,18 @@ fn Body.lands(mut b: Body, l: Option<Landing>, now_ms: u64) {
     b.landing = .Some(Landing { at_ms: at, at: [n.x, n.y, b.base.z] })
 }
 
+/// The same, and it ends in water.
+fn Body.splashes(mut b: Body, l: Landing, now_ms: u64) {
+    if !b.is_falling() || b.landing is .Some(_) { return }
+    b.lands(.Some(l), now_ms)
+    b.rarely({ mut r => r.splash = true })
+}
+
 /// The server moves us along a path, or has stopped doing so.
 fn Body.ride_on(mut b: Body, p: proto.monster_move.Path, ends: Option<u64>, now_ms: u64) {
-    b.way = []
+    b.end_way()
     b.landing = .None
-    b.base = proto.authority.halted(motion.medium.grounded(b.base))
+    b.base = motion.deck.leave(proto.authority.halted(motion.medium.grounded(b.base)))
     b.base = placed(b.base, p.start)
     b.since = now_ms
     b.ride = .Some(Ride { ends: ends ?? now_ms, id: p.id, owes_done: p.owes_done() })
@@ -390,15 +418,28 @@ fn Body.answer(mut b: Body, o: proto.authority.Order, me: u64, now_ms: u64, mut 
             Obeyed.Done
         },
         .Mode { flag, on } => {
-            if flag == proto.movement.CAN_FLY && !on { b.base = proto.authority.landed(b.base) }
+            let falls = flag == proto.movement.CAN_FLY && !on && b.is_flying()
+            if falls {
+                b.end_way()
+                b.base = proto.authority.landed(b.base)
+            }
             b.base.flags = if on { b.base.flags | flag } else { b.base.flags & ~flag }
             if flag == proto.movement.ROOT {
+                // The keys come back into the flags with the next step.
+                if on && b.steered { b.base.flags = b.base.flags & ~proto.movement.MOVING }
                 if on && b.is_falling() {
                     // A root in the air holds us there.
                     b.base = motion.medium.grounded(b.base)
                     b.landing = .None
                 }
                 return .Rooted { on }
+            }
+            if falls && !b.is_rooted() {
+                // Whoever loses his wings in the air falls from there, and is told so first: a fall that
+                // begins at an edge is silent.
+                b.landing = .None
+                b.base = motion.report.thrown(b.base, proto.movement.Arc {})
+                return .Thrown
             }
             if flag == proto.movement.FEATHER_FALL && b.is_falling() {
                 // It lands at another time.
@@ -408,7 +449,7 @@ fn Body.answer(mut b: Body, o: proto.authority.Order, me: u64, now_ms: u64, mut 
             .Done
         },
         .Knock { arc } => {
-            b.way = []
+            b.end_way()
             b.ride = .None
             b.landing = .None
             b.base = motion.report.thrown(b.base, arc)
@@ -416,16 +457,25 @@ fn Body.answer(mut b: Body, o: proto.authority.Order, me: u64, now_ms: u64, mut 
         },
         .Height { .. } => .Done,
         .Teleport { to } => {
-            b.way = []
+            b.end_way()
             b.ride = .None
             b.landing = .None
             b.base = proto.authority.halted(motion.medium.grounded(b.base))
-            b.base = placed(b.base, spot(to))
+            b.base = motion.deck.leave(placed(b.base, spot(to)))
+            if to.has(proto.movement.ON_TRANSPORT) {
+                b.base.flags = b.base.flags | proto.movement.ON_TRANSPORT
+                b.base.deck = to.deck
+            }
             b.base.facing = motion.facing(to.facing)
             b.base.fall_ms = 0
             .Moved
         },
     }
+}
+
+/// The server knows all of this already.
+fn Body.believed(mut b: Body, now_ms: u64) {
+    if b.said is .Some(_) { b.said = .Some(motion.report.Said.new(b.base, now_ms)) }
 }
 
 /// Says where we are, without being asked.

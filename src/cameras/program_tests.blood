@@ -1,0 +1,72 @@
+/// The whole program, asked over HTTP. It needs WOW_DATA and a graphics card.
+namespace cameras
+
+priv const SECRET: str = "a-token-for-tests-0001"
+
+/// One request. The answer's status, its headers and its body.
+priv fn call(port: u16, method: str, path: str, body: str) -> (u16, str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nAuthorization: Bearer $SECRET\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let b = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut b, 65536)? > 0 {}
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+    let head = std.text.from_utf8_lossy(b.view_of()[0..end])
+    let status: Option<u64> = if head.len() > 12 { try std.num.parse_u64(head[9..12]) } else { .None }
+    ((status ?? 0).to_u16(), move head, [c for c in b.view_of()[std.num.min(end + 4, b.len())..b.len()]])
+}
+priv fn text(port: u16, method: str, path: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } { let (s, _, b) = call(port, method, path, body)?; "$s ${std.text.from_utf8_lossy(b)}" }
+
+priv fn ask_all(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    // Until it listens.
+    let end = std.sys.Clock.now() + 60_000 * MS
+    while std.sys.Clock.now() < end { if (try text(port, "GET", "/status", "")) is .Ok(t) && t.starts_with("200 ") { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+    assert text(port, "GET", "/sessions", "")? == "200 {\"sessions\":[]}" && text(port, "GET", "/cameras", "")? == "200 {\"cameras\":[]}"
+    let eye = "{\"name\":\"gate\",\"eye\":[-8913,-133,95],\"map\":0,\"yaw\":60,\"size\":\"320x180\"}"
+    let made = text(port, "POST", "/cameras", eye)?
+    assert made.starts_with("201 {\"name\":\"gate\",\"eye\":[-8913,-133,95],\"map\":0,") && made.contains("\"automatic\":false,\"watched\":false,\"pictures\":0")
+    assert text(port, "POST", "/cameras", eye)?.starts_with("409 ") && text(port, "POST", "/cameras", "{\"name\":\"x\"}")?.starts_with("400 {\"error\":\"say what it looks at")
+    let (status, head, png) = call(port, "GET", "/cameras/gate/picture", "")?
+    assert status == 200 && head.contains("Content-Type: image/png\r\n") && png.len() > 10_000 && png[1..4] == b"PNG"
+    let (status, head, jpg) = call(port, "GET", "/cameras/gate/picture?format=jpg&scale=0.5", "")?
+    assert status == 200 && head.contains("Content-Type: image/jpeg\r\n")
+    // Height and width stand in the frame's header.
+    let at = std.bytes.find(jpg, 0, jpg.len(), [0xff, 0xc0])
+    assert at + 9 < jpg.len() && jpg[at + 5..at + 9] == [0u8, 90, 0, 160]
+    assert text(port, "PATCH", "/cameras/gate", "{\"yaw\":-90}")?.contains("\"map\":0,\"from\":\"behind\",\"yaw\":-90,") && text(port, "GET", "/cameras/gate", "")?.contains("\"yaw\":-90,")
+    assert text(port, "PATCH", "/cameras/gate", "{\"name\":\"other\"}")?.starts_with("400 ") && text(port, "PATCH", "/cameras/gate", "{\"yaw\":\"left\"}")?.starts_with("400 ")
+    let (status, head, _) = call(port, "GET", "/cameras/gate/stream?fps=5", "")?
+    assert status == 307 && head.contains("Location: http://127.0.0.1:") && head.ends_with("/s/gate/stream?fps=5")
+    // Somebody who isn't there has a camera all the same, and no picture.
+    assert text(port, "POST", "/cameras", "{\"name\":\"nobody\",\"look\":\"nobody\"}")?.starts_with("201 ")
+    assert text(port, "GET", "/cameras/nobody/picture", "")? == "503 {\"error\":\"nobody called nobody plays here\"}"
+    for (method, path, want) in [("GET", "/", "404"), ("GET", "/cameras/none", "404"), ("GET", "/cameras/gate/sound", "404"), ("PUT", "/cameras/gate", "405"), ("POST", "/cameras/gate/picture", "405"), ("DELETE", "/cameras", "405"), ("GET", "/status/x", "404")] {
+        assert text(port, method, path, "")?.starts_with("$want ")
+    }
+    assert text(port, "DELETE", "/cameras/gate", "")? == "200 {}" && text(port, "GET", "/cameras/gate", "")?.starts_with("404 ")
+}
+
+test "the program answers over HTTP, draws what it is asked for, and ends when it is told to" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Test, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, gfx.Gpu, std.os.Libc } {
+        let data = std.sys.Env.var("WOW_DATA") ?? ""
+        if data.is_empty() { std.sys.Stdio.eprintln("skipped: WOW_DATA isn't set"); return }
+        let card: Result<gfx.Device, gfx.Failed> = try gfx.Device.open(.{})
+        match card { .Ok(d) => d.close(), .Err(e) => { std.sys.Stdio.eprintln("skipped, no graphics card: ${e.text()}"); return } }
+        // One that is free now.
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+        let port = std.sys.Net.local_port(probe) ?? 0
+        std.sys.Net.close_quiet(move probe)
+        let a = Args { port, data: .Some(move data), views: ["/nonexistent"] }
+        let (asked, code) = scope {
+            let caller = fork {
+                let r = try ask_all(port)
+                std.sys.Signals.Test.inject(.Term)
+                r
+            }
+            let code = run(a, SECRET) ?? 9
+            (std.tasks.Task.join_ok(move caller), code)
+        }
+        asked?
+        assert code == 0
+    }
+}

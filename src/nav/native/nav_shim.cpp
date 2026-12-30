@@ -254,14 +254,18 @@ bool prepare(NavFinder* f, const NavMesh* m, const NavAsk* a, const float* zones
 struct Profile {
     float* out;
     size_t room;
+    uint8_t* wet;                        // for each point kept, whether the way to it is water
+    size_t wet_room;
+    bool in_water = false;               // whether the way at this moment is
     size_t count = 0;                    // points kept, or wanted when there is no more room
     float anchor[3] = {}, last[3] = {};  // the last point kept, and the last one seen after it
     float low = 0.0f, high = 0.0f;       // the slopes from the anchor that fit every point since
     bool any = false;                    // whether there is such a point
 
-    Profile(float* o, size_t r) : out(o), room(r) {}
+    Profile(float* o, size_t r, uint8_t* w, size_t wr) : out(o), room(r), wet(w), wet_room(wr) {}
     void keep(const float* p) {
         if (count < room) to_wow(p, out + count * 3);
+        if (count < wet_room) wet[count] = in_water;
         count++;
         dtVcopy(anchor, p);
         any = false;
@@ -297,13 +301,19 @@ void on_ground(const NavFinder* f, dtPolyRef ref, const float* p, float* out) {
     out[1] -= LIFT;
 }
 
+bool is_water(const dtNavMesh& mesh, dtPolyRef ref) {
+    unsigned short flags = 0;
+    return ref && dtStatusSucceed(mesh.getPolyFlags(ref, &flags)) && (flags & 0x08);
+}
+
 // Fills `ground` with the way over the ground, and `marks` with where in it each corner is.
 uint32_t follow_ground(NavFinder* f, const NavEnds* e, const float* end, int polys, int corners,
-                       float* ground, size_t room, uint32_t* marks, size_t marks_room) {
+                       float* ground, size_t room, uint32_t* marks, size_t marks_room, uint8_t* wet, size_t wet_room,
+                       const dtNavMesh& mesh) {
     int n = 0;
     f->query.findStraightPath(e->from, end, f->polys, polys, f->crossings, nullptr, f->crossing_polys, &n,
                               MAX_CROSSINGS, DT_STRAIGHTPATH_ALL_CROSSINGS);
-    Profile way(ground, room);
+    Profile way(ground, room, wet, wet_room);
     int corner = 0;
     float p[3];
     for (int i = 0; i < n && corner < corners; ++i) {
@@ -315,9 +325,12 @@ uint32_t follow_ground(NavFinder* f, const NavEnds* e, const float* end, int pol
             const uint32_t mark = way.corner(p);
             if ((size_t)corner < marks_room) marks[corner] = mark;
             corner++;
+        } else if (is_water(mesh, ref) != way.in_water) {
+            way.corner(p); // the shore
         } else {
             way.add(p);
         }
+        way.in_water = is_water(mesh, ref);
         if (i + 1 == n) break;
         const float* next = at + 3;
         const float far = dtVdist2D(at, next);
@@ -429,7 +442,7 @@ bool nav_ends(NavFinder* f, const NavMesh* m, const NavAsk* a, NavEnds* e) {
 // findPath and findStraightPath between two ends that nav_ends found for the same question.
 void nav_route(NavFinder* f, const NavMesh* m, const NavAsk* a, const NavEnds* e, const float* zones, size_t floats,
                float* corners, size_t corners_len, float* ground, size_t ground_len, uint32_t* marks,
-               size_t marks_len, NavFound* found) {
+               size_t marks_len, uint8_t* wet, size_t wet_len, NavFound* found) {
     *found = NavFound{};
     found->status = DT_FAILURE;
     if (!prepare(f, m, a, zones, floats)) return;
@@ -448,7 +461,7 @@ void nav_route(NavFinder* f, const NavMesh* m, const NavAsk* a, const NavEnds* e
     found->status = st2 | (st & DT_STATUS_DETAIL_MASK);
     found->corners = (uint32_t)n;
     found->polys = (uint32_t)polys;
-    if (n > 0) found->ground = follow_ground(f, e, end, polys, n, ground, ground_len / 3, marks, marks_len);
+    if (n > 0) found->ground = follow_ground(f, e, end, polys, n, ground, ground_len / 3, marks, marks_len, wet, wet_len, m->mesh);
 }
 
 // Where feet would stand on every floor at a->from's x and y, about a->tall up and down from its z.

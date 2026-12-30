@@ -1,0 +1,184 @@
+/// One step after another over land: walking, jumping, stepping off an edge, falling and landing.
+///
+/// From player/{mover,arc,flags}.rs in wrathplus-app-world/src, with the numbers of player.rs. There the
+/// step has the collision in it. Here it asks a `Soil`, which `game` makes of `ground.Land`, so that the
+/// laws can be tried on floors made up for a test. What differs:
+/// - The speed of a fall comes from the one formula of `motion.fall` and not from a sum.
+/// - A landing is told with the time at which the feet met the ground, and not with that of the next frame.
+/// - Someone pinched between steep faces lands after 50 milliseconds, and not after three frames.
+/// - Someone who hovers walks as if he stood on the ground a yard below him.
+/// Left out: water and flight (`motion.afloat`), decks, and the wobble of the drunk.
+namespace motion.foot
+
+/// What feet can ask of the land. `feet` is the lowest point of the body.
+pub trait Soil {
+    /// Walks for some seconds, a quarter of one at most, up and down steps and along walls. `v` is the
+    /// speed over the ground, north and west. `steep` is what the last `Tread` said.
+    fn walk(mut s: Self, feet: [f32; 3], v: [f32; 2], seconds: f32, steep: bool, water: Option<f32>) -> Tread
+    /// Goes through the air, and slides along what it meets.
+    fn fly(mut s: Self, feet: [f32; 3], v: [f32; 3], seconds: f32) -> [f32; 3]
+    /// Whether there is something to stand on so close below.
+    fn carries(mut s: Self, feet: [f32; 3], reach: f32) -> bool
+    /// Whether there is anything so close below, however steep.
+    fn near(mut s: Self, feet: [f32; 3], reach: f32) -> bool
+    /// The first floor straight below a point, if one can stand on it.
+    fn floor(mut s: Self, from: [f32; 3], reach: f32) -> Option<f32>
+}
+
+/// Where a walk ended: on a floor, on something too steep to stand on that it still climbs, or on
+/// neither.
+@derive(Copy, Eq, Show)
+pub struct Tread { pub feet: [f32; 3], pub stands: bool, pub steep: bool }
+
+/// The longest step at once, in milliseconds. WrathPlus's client skips the rest of a longer frame.
+pub const LONGEST_MS: u64 = 250
+
+/// How near the ground is for one who walks, and for one who falls.
+const NEAR: f32 = 0.2
+const TOUCH: f32 = 0.05
+/// Falling faster than this and getting less than this part of the way for so long is being stuck.
+const LEAST_FALL: f32 = 1.0
+const STALLED: f32 = 0.15
+const STUCK_MS: u64 = 50
+
+/// What feet remember from one step to the next.
+@derive(Copy, Eq, Show)
+pub struct Foot {
+    /// Halfway up something steep.
+    steep: bool = false,
+    /// Pinched between steep faces. That counts as standing.
+    wedged: bool = false,
+    stuck_ms: u64 = 0,
+    /// The fall has a direction, so no key can give it one.
+    set: bool = false,
+}
+
+/// What became of us in a step.
+@derive(Copy, Eq, Show)
+pub enum Came { Nothing, Fell, Landed }
+
+/// Which way the keys in the flags lead, or `.None` for nowhere.
+pub fn heading(i: proto.movement.Info) -> Option<[f32; 2]> {
+    let ahead = part(i, proto.movement.FORWARD) - part(i, proto.movement.BACKWARD)
+    let left = part(i, proto.movement.STRAFE_LEFT) - part(i, proto.movement.STRAFE_RIGHT)
+    let all = ahead.hypot(left)
+    if all == 0.0 { return .None }
+    let (s, c) = i.facing.sin_cos()
+    .Some([(ahead * c - left * s) / all, (ahead * s + left * c) / all])
+}
+priv fn part(i: proto.movement.Info, flag: u32) -> f32 { if i.has(flag) { 1.0 } else { 0.0 } }
+
+/// Leaves the ground, or `.None` when that isn't possible: in the air, rooted, hovering or in the water.
+pub fn Foot.jump(mut f: Foot, i: proto.movement.Info, speeds: [f32; 9]) -> Option<proto.movement.Info> {
+    if i.has(proto.movement.FALLING | proto.movement.ROOT | proto.movement.HOVER | proto.movement.AFLOAT) { return .None }
+    .Some(f.leave(i, motion.fall.JUMP, speeds))
+}
+
+/// Begins a fall at this speed upwards, in the direction that the keys lead.
+pub fn Foot.leave(mut f: Foot, i: proto.movement.Info, up: f32, speeds: [f32; 9]) -> proto.movement.Info {
+    let n = i
+    let way = heading(i)
+    let (s, c) = i.facing.sin_cos()
+    let to = way ?? [c, s]
+    f = Foot { set: way is .Some(_) }
+    n.flags = (n.flags | proto.movement.FALLING) & ~proto.movement.FALLING_FAR
+    n.fall_ms = 0
+    n.arc = proto.movement.Arc { up, sin: to[1], cos: to[0], speed: if way is .Some(_) { motion.speed(i.flags, speeds) } else { 0.0 } }
+    n
+}
+
+/// The server has thrown us. No key changes where to.
+pub fn Foot.thrown(mut f: Foot) { f = Foot { set: true } }
+
+/// The movement `ms` later, `LONGEST_MS` at most. Its flags say which keys are held. `water` is a surface
+/// that carries us.
+///
+/// `.Landed` may come before any time has passed: then the fall was over already. `fall_ms` has the whole
+/// fall for the report, and whoever has reported it steps again.
+pub fn Foot.step<S: Soil>(mut f: Foot, i: proto.movement.Info, speeds: [f32; 9], ms: u64, water: Option<f32>, mut soil: S) -> (proto.movement.Info, Came, u64) {
+    let ms = std.num.min(ms, LONGEST_MS)
+    let hover: f32 = if i.has(proto.movement.HOVER) { motion.HOVER_HEIGHT } else { 0.0 }
+    if i.has(proto.movement.FALLING) && !i.has(proto.movement.ROOT) && f.touches(i, hover, water, mut soil) { return (motion.medium.grounded(i), .Landed, 0) }
+    let n = i
+    let t = ms.to_f32() / 1000.0
+    let turn = part(i, proto.movement.TURN_LEFT) - part(i, proto.movement.TURN_RIGHT)
+    if turn != 0.0 { n.facing = motion.facing(i.facing + turn * motion.own_turn(i.flags, speeds[7]) * t) }
+    if i.has(proto.movement.ROOT) || t <= 0.0 { return (n, .Nothing, ms) }
+    if n.has(proto.movement.FALLING) {
+        let (after, landed, used) = f.fall(n, speeds, ms, hover, mut soil)
+        return (after, if landed { .Landed } else { .Nothing }, used)
+    }
+    let way = heading(n)
+    let v: f32 = if way is .Some(_) { motion.speed(n.flags, speeds) } else { 0.0 }
+    let to = way ?? [0.0f32, 0.0]
+    let s = soil.walk([n.x, n.y, n.z - hover], [to[0] * v, to[1] * v], t, f.steep, water)
+    n.x = s.feet[0]
+    n.y = s.feet[1]
+    n.z = s.feet[2] + hover
+    f.steep = s.steep
+    if s.stands || s.steep || carried(s.feet, water, NEAR) || soil.carries(s.feet, NEAR) {
+        f.wedged = false
+        return (n, .Nothing, ms)
+    }
+    if f.wedged && soil.near(s.feet, TOUCH) { return (n, .Nothing, ms) }
+    // Over an edge, or on a slope too steep to stand on.
+    (f.leave(n, 0.0, speeds), .Fell, ms)
+}
+
+priv fn carried(feet: [f32; 3], water: Option<f32>, reach: f32) -> bool { if water is .Some(w) { feet[2] - w <= reach } else { false } }
+
+/// Whether the fall is over: it goes down, and there is something to stand on right below.
+priv fn Foot.touches<S: Soil>(f: Foot, n: proto.movement.Info, hover: f32, water: Option<f32>, mut soil: S) -> bool {
+    if motion.fall.velocity(n.arc.up, n.fall_ms.to_u64(), n.has(proto.movement.FEATHER_FALL)) > 0.0 { return false }
+    let feet = [n.x, n.y, n.z - hover]
+    f.wedged && soil.near(feet, TOUCH) || carried(feet, water, TOUCH) || soil.carries(feet, TOUCH)
+}
+
+/// A step through the air, whether it ended on the ground, and after how long.
+priv fn Foot.fall<S: Soil>(mut f: Foot, i: proto.movement.Info, speeds: [f32; 9], ms: u64, hover: f32, mut soil: S) -> (proto.movement.Info, bool, u64) {
+    let n = i
+    let t = ms.to_f32() / 1000.0
+    let feather = n.has(proto.movement.FEATHER_FALL)
+    // Who jumped on the spot may choose a direction once, at the pace of a walk.
+    if !f.set && heading(n) is .Some(to) {
+        n.arc.cos = to[0]
+        n.arc.sin = to[1]
+        n.arc.speed = speeds[0].min(speeds[1])
+        f.set = true
+    }
+    let from = n.fall_ms.to_u64()
+    let to = from + ms
+    let sinks = motion.fall.rise(n.arc.up, to, feather) - motion.fall.rise(n.arc.up, from, feather)
+    let feet = [n.x, n.y, n.z - hover]
+    let v = [n.arc.cos * n.arc.speed, n.arc.sin * n.arc.speed, sinks / t]
+    let at = soil.fly(feet, v, t)
+    let lands = false
+    if sinks < 0.0 && at[2] > feet[2] + sinks + 0.001 && soil.carries(at, TOUCH) {
+        // It was over before the step was. What is left of the step is walked.
+        let part = ((at[2] - feet[2]) / sinks).max(0.0).min(1.0) * ms.to_f32()
+        to = from + std.num.clamp(part.ceil().to_u64(), 1, ms)
+        at = soil.fly(feet, v, (to - from).to_f32() / 1000.0)
+        lands = true
+    }
+    // The feet's own way may not lead through a floor, whatever the body around them did.
+    if !lands && at[2] < feet[2] && soil.floor([at[0], at[1], feet[2]], feet[2] - at[2]) is .Some(z) && z > at[2] + 0.001 {
+        at[2] = z
+        lands = true
+    }
+    n.x = at[0]
+    n.y = at[1]
+    n.z = at[2] + hover
+    n.fall_ms = std.num.min(to, 0xffff_ffff).to_u32()
+    if to >= motion.fall.far(n.arc.up, feather) { n.flags = n.flags | proto.movement.FALLING_FAR }
+    if !lands && sinks / t < -LEAST_FALL && feet[2] - at[2] < -sinks * STALLED {
+        f.stuck_ms += ms
+        if f.stuck_ms >= STUCK_MS {
+            f.wedged = true
+            lands = true
+        }
+    } else { f.stuck_ms = 0 }
+    if !lands { return (n, false, ms) }
+    f.steep = false
+    f.stuck_ms = 0
+    (motion.medium.grounded(n), true, to - from)
+}
