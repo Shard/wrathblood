@@ -105,6 +105,18 @@ All of this was measured on 30 December 2026 on an M5 Ultra that was busy with o
 
 The driver asks each client for its character's state once a second, which is in these numbers.
 
+With the settings that WrathPlus's documents advise for agents (5 pictures a second at 640x360), two of its clients took 0.18 of a core each, in one trial of 25 seconds.
+
+**Crowds that play,** each character with WrathPlus's Lua library, on a leyline of their own on the same machine:
+
+| Characters | Measured for | Processor | Memory |
+|---|---|---|---|
+| 64 of every race, in one process | 20 minutes | 0.08 of a core together | 192 to 215 MiB |
+| 1,000 in eight areas, in four processes | 45 seconds, four runs | 2.1 to 2.9 cores | 1.7 GiB |
+| 2,000 in eight processes | 45 seconds, one run | 6.2 cores | 3.8 GiB |
+
+What a character costs goes mostly by how many others it sees. In the crowds of 1,000 and 2,000 that is around 200.
+
 **Characters that stand in the world** in one process of `host`, on `tools/fakerealm`, with 30 units in view and 4 packets a second for each, every connection at its own time. Looked at for 20 seconds, 90 seconds after the start:
 
 | | One session | Many | One more session |
@@ -141,8 +153,9 @@ What costs most is reading a socket, not what is in the packet.
 
 What nobody has tried:
 
-- **Hundreds of playing characters for hours.** The longest run on a real realm was ten minutes with five. Hundreds have only stood on a fake realm.
-- **Servers other than one leyline** on the same machine. It is young itself: with it the dungeon finder and stables give no answer.
+- **Hundreds of playing characters for hours.** The longest run was 64 for twenty minutes. A thousand have played for less than a minute at a time.
+- **A real screen and real speakers.** The window was tested hidden, with orders in place of mouse and keys, and the sound went into files.
+- **Servers other than one leyline** on the same machine. It is young itself. The group finder has only met a made-up server.
 - **Linux,** and high levels: agents have played by themselves up to level 3. Dungeons, raids, battlegrounds and arenas have their functions and windows, but no group has gone through one.
 
 What is missing:
@@ -150,7 +163,7 @@ What is missing:
 - **Warden.** A session ends when the server asks for it, because we have no answer.
 - **Server names.** Addresses must be numbers, because looking a name up would hold up every session of a thread.
 - **A crash ends its whole process,** and with it the up to 250 sessions there. They log in again after a second or two.
-- **92 functions that Lua can call in WrathPlus:** tickets to game masters and the pages of help, aiming and seats in vehicles, the list of currencies, dragging companions and sets of equipment to the bars, and being raised by a spirit guide in a battleground, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
+- **Some functions that Lua can call in WrathPlus:** tickets to game masters and the pages of help, and aiming and seats in vehicles, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
 - **Some answers differ from WrathPlus's.** `GetQuestResetTime()` counts to 6 o'clock by the realm's clock and not by what the server says. Of 712 functions called with 60 different sets of arguments each, 89% of the answers were the same, and 23 functions still raise an error now and then where WrathPlus answers.
 - **Some of the sounds:** there are none on Linux, the introduction films and their narrator are missing, and every river sounds as if it stood still.
 - **Speech bubbles,** and `$` words in what creatures say about others.

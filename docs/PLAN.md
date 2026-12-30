@@ -17,7 +17,7 @@ What gets built, in what order, and how each step is proven. Facts and measureme
 
 The order is what depends on what. Steps are built side by side where they don't.
 
-## Where it stands on 30 December 2026
+## Where it stands on 31 December 2026
 
 "The realm" is a leyline on the same machine, the only real server so far. The README has the numbers.
 
@@ -29,9 +29,9 @@ The order is what depends on what. Steps are built side by side where they don't
 | 4 | Done. A session's area and roof come from a small extract of the maps. At 94% of 16,073 places round eleven towns it names the same area as the whole land does | Nearly all others are in the quarters of Dalaran |
 | 5 | Done | |
 | 6 | New characters play by themselves up to level 3 and back from the dead (`tools/play-realm`), also five at once and two in a group | Higher levels, dungeons, battlegrounds |
-| 7 | Built: worker processes, a host that starts a crashed or hanging one again, limits against bad servers and bad Lua | **The proof.** The longest run was ten minutes with five characters. Hundreds have only stood on the fake realm |
+| 7 | Built: worker processes, a host that starts a crashed or hanging one again, limits against bad servers and bad Lua | **The proof.** The longest run was twenty minutes with 64 characters. Hundreds have only stood on the fake realm |
 | 8 | Done: `wrathblood-desktop`, `--picture` | |
 | 9 | Works: windows, streams, pipes, recordings, eight views at once | Eight cameras on a full host of playing clients |
-| 10 | The game's own interface runs, with addons, macros and key bindings | A person who plays a whole level with it. Sound |
+| 10 | The game's own interface runs from the login screen on, with sound, addons, macros and key bindings | A person who plays a whole level with it, on a real screen and with real speakers |
 
 Next comes step 7: many characters for hours on a realm that can bear them, with memory and processor time beside WrathPlus's.
