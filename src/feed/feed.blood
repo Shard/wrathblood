@@ -1,0 +1,493 @@
+/// Finished pictures going out to whoever watches: a live MJPEG stream over HTTP, and plain frames
+/// on a pipe or a socket.
+///
+/// The stream answers as WrathPlus's does (wrathplus-agent/src/stream.rs and stream_port.rs), so its
+/// tools work with it. There each watcher has a thread and an encoder of its own. Here one thread
+/// serves all watchers of all cameras, and those who ask for the same share one JPEG. Left out are
+/// `drive`, which is the cameras' work, and the 503 for sockets without a write deadline: here none
+/// is needed. Plain frames are new.
+///
+/// Where to start:
+/// - feed.blood: `Feed`, which has a thread of its own, and `Desk`, the cameras' side of it.
+/// - picture.blood: `Picture`, and `still` for a single PNG or JPEG.
+/// - ask.blood: requests and answers. board.blood: who is due what. seat.blood: one watcher.
+///
+/// A camera asks its desk who wants a picture (`Desk.wanted`), draws those and hands them over
+/// (`Desk.give`), which never waits. Somebody who can't keep up misses pictures and holds up nobody.
+/// While nobody watches, no camera is wanted, nothing is encoded, and the feed sleeps.
+///
+///     let f = feed.Feed.open(.{ token }, .None)?
+///     let desk = f.desk()                      // goes to the cameras' thread through a channel
+///     while going { f.step(1_000_000_000)? }
+///     f.close()
+namespace feed
+
+/// How watchers are kept honest, in nanoseconds. WrathPlus's values.
+@derive(Copy)
+pub struct Timing {
+    /// With no new picture for so long the last one is sent again, or an empty line before the
+    /// first. That is how a watcher that left is noticed.
+    pub resend: u64 = 2_000_000_000,
+    /// With no new picture for so long a stream ends. The watcher may come back.
+    pub stale: u64 = 10_000_000_000,
+    /// The time a watcher has to take a whole picture, however it reads. A pipe has all the time it
+    /// wants.
+    pub part: u64 = 5_000_000_000,
+    /// The time a request has to arrive, from the connection on.
+    pub head: u64 = 5_000_000_000,
+    /// How many may be sending their request at once. One more is hung up on.
+    pub waiting: u64 = 8,
+}
+
+pub struct Config {
+    /// The port of the streams, on this machine only. 0 takes a free one.
+    pub port: u16 = 0,
+    /// The token that opens every client by its name, or empty for none.
+    pub token: str = "",
+    pub timing: Timing = Timing {},
+}
+
+/// Plain frames, for ffmpeg and the like: 4 bytes a pixel, rows packed, in the order the camera has
+/// them (`-pix_fmt bgra` when `Picture.bgra`).
+@derive(Copy)
+pub struct Plain {
+    pub fps: f64 = 30.0,
+    pub scale: f32 = 1.0,
+    /// Nothing but pixels, as `ffmpeg -f rawvideo` reads them. Its clock counts frames, so there are
+    /// exactly `fps` a second, with the last one again where a new one is missing. All have the size
+    /// of the first, and it ends if the camera's size changes.
+    ///
+    /// Otherwise each frame has a header of 32 bytes, all little-endian, and there are only new
+    /// ones: `WBFR`, `BGRA` or `RGBA`, width, height (4 bytes each), the frame's number and
+    /// `Picture.at_ms` (8 bytes each). Gaps in the numbers are frames that were left out.
+    pub bare: bool = false,
+}
+
+/// What plain frames go to.
+@derive(Copy, Eq, Show)
+pub enum Way { Pipe, Socket }
+
+/// The largest head of a request.
+const HEAD_MAX: u64 = 16_384
+/// A pipe that takes no byte for so long gets no new pictures drawn for it until it has taken what
+/// it was given. It is also tried again this often, because macOS doesn't tell when the reader of a
+/// named pipe has gone.
+const HOLD: u64 = 1_000_000_000
+
+const DOOR: std.sys.Token = std.sys.Token { raw: 0xffff_fffe }
+const BELL: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
+
+/// The cameras' side of a feed. Each thread has its own, from `share`.
+pub linear struct Desk { board: std.sync.Shared<std.sync.Mutex<Board>>, feed: std.sys.Waker }
+
+pub linear struct Feed {
+    config: Config,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    /// Wakes `step`.
+    waker: std.sys.Waker,
+    /// Wakes the cameras.
+    bell: Option<std.sys.Waker>,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    door: std.os.Fd,
+    seats: Vec<Seat>,
+    shots: Vec<Shot>,
+    /// Where pictures are scaled.
+    room: Vec<u8>,
+    /// JPEGs made so far.
+    encoded: u64,
+}
+
+/// `bell` belongs to the poller where the cameras sleep. It rings when somebody begins to watch, or
+/// takes pictures again.
+pub fn Feed.open(move config: Config, move bell: Option<std.sys.Waker>) -> Feed needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer hush(move bell)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(config.port), .{})?
+    errdefer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, door.borrow(), DOOR, std.sys.Interest.of(.Readable))?
+    let waker = poller.waker(BELL)?
+    Feed {
+        config, board: std.sync.Shared.new_mutex(Board.new()), waker: move waker, bell: move bell, poller: move poller,
+        events: Vec.with_capacity(std.sys.Poll.batch_capacity()), door: move door, seats: Vec.new_linear(),
+        shots: Vec.new_linear(), room: [], encoded: 0,
+    }
+}
+
+priv fn hush(move bell: Option<std.sys.Waker>) { if move bell is .Some(w) { std.sys.Waker.release(move w) } }
+
+/// Hangs up on everyone at once. `Desk.end` a camera first where its streams should end properly.
+pub fn Feed.close(move f: Feed) needs { std.sys.Net, std.sys.Poll } {
+    let Feed { board, waker, bell, poller, door, seats, shots, .. } = move f
+    // Desks may stay for longer. They find that nobody watches.
+    std.sync.Shared.with_mutex(board, { mut b => b.spots = [] })
+    std.sync.Shared.release_mutex(move board)
+    std.sys.Waker.release(move waker)
+    hush(move bell)
+    std.sys.Net.close_quiet(move door)
+    Vec.drain_with(move seats) { move s => s.close() }
+    Vec.drain_with(move shots) { move s => s.release() }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// The port of the streams, for `moved`.
+pub fn Feed.port(f: Feed) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(f.door)? }
+
+pub fn Feed.desk(f: Feed) -> Desk { Desk { board: f.board.share(), feed: f.waker.share() } }
+
+/// Pipes and sockets with plain frames that are still open.
+pub fn Feed.pouring(f: Feed) -> u64 { f.count({ s => s.plain.is_some() }) }
+
+/// JPEGs made so far.
+pub fn Feed.encoded(f: Feed) -> u64 { f.encoded }
+
+fn Feed.count(f: Feed, which: |Seat| -> bool) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..f.seats.len_linear() { if f.seats[i].fd.is_some() && which(f.seats[i]) { n = n + 1 } }
+    n
+}
+
+/// Sends a camera's plain frames to a pipe or a connected socket, until its reader or the camera is
+/// gone. Whoever pours into a pipe has called `std.sys.Process.ignore_sigpipe` before.
+pub fn Feed.pour(mut f: Feed, camera: u64, move to: std.os.Fd, way: Way, as: Plain) needs { std.sys.Net } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move to)
+    std.sys.Net.set_nonblocking(to, true)?
+    let i = f.place()
+    let fps = rate(as.fps)
+    let scale: f32 = if as.scale > 0.0 && as.scale <= 1.0 { as.scale } else { 1.0 }
+    f.sit(i, Seat { fd: .Some(move to), way, doing: .Watching, camera, plain: .Some(Plain { fps, scale, bare: as.bare }) })
+    let _ = std.sync.Shared.with_mutex(f.board, { mut b => b.watch(camera, i, fps, false) })
+    f.ring()
+}
+
+priv fn Feed.ring(f: Feed) { if f.bell is .Some(w) { std.sys.Waker.wake(w) } }
+
+/// A free seat.
+priv fn Feed.place(mut f: Feed) -> u64 {
+    for i in 0u64..f.seats.len_linear() { if f.seats[i].fd is .None { return i } }
+    f.seats.push_linear(Seat {})
+    f.seats.len_linear() - 1
+}
+
+/// Gives a new watcher the free seat `i`.
+priv fn Feed.sit(mut f: Feed, i: u64, move s: Seat) needs { std.sys.Net } { std.mem.replace(mut f.seats[i], move s).close() }
+
+/// One turn: waits for up to `longest` nanoseconds, then does whatever there is to do. It fails only
+/// when the poller itself does.
+pub fn Feed.step(mut f: Feed, longest: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let due = std.u64.MAX
+    for i in 0u64..f.seats.len_linear() { due = std.num.min(due, f.seats[i].due(f.config.timing)) }
+    let wait = std.num.min(longest, due.saturating_sub(std.sys.Clock.now()))
+    let _ = std.sys.Poll.wait(mut f.poller, mut f.events, .Some(wait))?
+    let now = std.sys.Clock.now()
+    f.collect()
+    let knocks = false
+    for k in 0u64..f.events.len() {
+        let token = f.events[k].token
+        if token == DOOR { knocks = true } else if token != BELL { f.on_event(token.raw, now) }
+    }
+    for i in 0u64..f.seats.len_linear() { f.tend(i, now) }
+    // New connections come last, so no event of this turn can be for one of them.
+    if knocks { f.welcome(now) }
+}
+
+priv fn Feed.welcome(mut f: Feed, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let next = try std.sys.Net.accept_nonblocking(f.door)
+        let fd = match move next { .Ok(fd) => move fd, .Err(_) => return }
+        if f.count({ s => s.doing == .Asking }) >= f.config.timing.waiting {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let i = f.place()
+        f.sit(i, Seat { fd: .Some(move fd), since: now })
+        f.watch(i, .Some(.Readable))
+    }
+}
+
+/// Something happened to a watcher's connection, or to one that had this seat earlier in the turn.
+/// That is harmless, because no call here waits.
+priv fn Feed.on_event(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if f.seats[i].fd is .None { return }
+    if f.seats[i].doing != .Asking { return f.write(i, now) }
+    match f.seats[i].read() {
+        .Later => {},
+        .Lost => f.hang_up(i),
+        .Done => f.answer(i, now),
+    }
+}
+
+/// The request is whole.
+priv fn Feed.answer(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    f.watch(i, .None)
+    if f.seats[i].fd is .None { return }
+    let head = std.mem.take(mut f.seats[i].note)
+    let r: Result<(u64, u64, Ask), Refusal> = std.sync.Shared.with_mutex(f.board, { mut b => enter(mut b, i, head, f.config.token) })
+    match r {
+        .Ok((camera, opened_ms, ask)) => {
+            f.seats[i].doing = .Watching
+            f.seats[i].camera = camera
+            f.seats[i].opened_ms = opened_ms
+            f.seats[i].ask = ask
+            f.seats[i].newest = now
+            put_head(mut f.seats[i].note, ask.fps)
+            f.ring()
+        },
+        .Err(no) => {
+            f.seats[i].doing = .Leaving
+            put_refusal(mut f.seats[i].note, no)
+        },
+    }
+    f.begin(i, now)
+}
+
+/// Lets a request in to its camera, or says why not.
+priv fn enter(mut b: Board, seat: u64, head: [u8], operator: str) -> Result<(u64, u64, Ask), Refusal> {
+    match admit(head, b.gates, operator) {
+        .Ok((g, ask)) => {
+            let camera = b.gates[g].camera
+            let opened_ms = b.gates[g].opened_ms
+            if !b.watch(camera, seat, ask.fps, true) { return .Err(.{ status: 503, why: "$MAX_WATCHERS streams are open; close one", fallback: true }) }
+            .Ok((camera, opened_ms, ask))
+        },
+        .Err(no) => .Err(no),
+    }
+}
+
+/// A camera's new picture, and the seats that are to get it.
+priv struct News { camera: u64, number: u64, picture: Picture, takers: Vec<u64> }
+
+/// Takes new pictures from the board, and forgets those of cameras that nobody watches any more.
+priv fn Feed.collect(mut f: Feed) {
+    let ended: Vec<u64> = []
+    let quiet: Vec<u64> = []
+    let news: Vec<News> = []
+    for k in 0u64..f.shots.len_linear() { quiet.push(f.shots[k].camera) }
+    std.sync.Shared.with_mutex(f.board, { mut b =>
+        ended = std.mem.take(mut b.ended)
+        quiet.retain { c => !b.is_watched(c) }
+        for k in 0u64..b.spots.len() {
+            let camera = b.spots[k].camera
+            let number = b.spots[k].number
+            if std.mem.take(mut b.spots[k].fresh) is .Some(p) {
+                news.push(News { camera, number, picture: move p, takers: std.mem.take(mut b.spots[k].takers) })
+            }
+        }
+    })
+    for c in quiet { f.forget(c) }
+    for n in move news {
+        let News { camera, number, picture, takers } = move n
+        f.forget(camera)
+        f.shots.push_linear(Shot.new(camera, number, move picture))
+        for i in takers { f.seats[i].fresh = true }
+    }
+    for c in ended {
+        for i in 0u64..f.seats.len_linear() { if f.seats[i].doing == .Watching && f.seats[i].camera == c { f.seats[i].ending = true } }
+    }
+}
+
+priv fn Feed.shot(f: Feed, camera: u64) -> Option<u64> {
+    for k in 0u64..f.shots.len_linear() { if f.shots[k].camera == camera { return .Some(k) } }
+    .None
+}
+
+priv fn Feed.forget(mut f: Feed, camera: u64) {
+    let .Some(k) = f.shot(camera) else { return }
+    if (try f.shots.pop_linear()) is .Ok(last) {
+        if k < f.shots.len_linear() { std.mem.replace(mut f.shots[k], move last).release() } else { last.release() }
+    }
+    if f.shots.is_empty_linear() { f.room = [] }
+}
+
+/// Does what is due for a seat.
+priv fn Feed.tend(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let t = f.config.timing
+    if now < f.seats[i].due(t) { return }
+    let plain = f.seats[i].plain.is_some()
+    // It took too long over its request, its last bytes or a whole picture.
+    if f.seats[i].doing != .Watching || f.seats[i].busy && !plain { return f.hang_up(i) }
+    if f.seats[i].busy {
+        if f.seats[i].ending && now >= f.seats[i].since + t.part { return f.hang_up(i) }
+        if !f.seats[i].held { f.hold(i, true) }
+        f.seats[i].again = now + HOLD
+        return f.write(i, now)
+    }
+    if f.seats[i].ending { return if plain { f.hang_up(i) } else { f.finish(i, now) } }
+    if std.mem.replace(mut f.seats[i].fresh, false) {
+        if f.show(i, now) { f.begin(i, now) }
+        return
+    }
+    if !plain && now >= f.seats[i].newest + t.stale { return f.finish(i, now) }
+    // The same again, or an empty line before the first picture, which readers skip.
+    if f.seats[i].sent == 0 {
+        f.seats[i].serve(.None)
+        f.seats[i].note.push_str("\r\n")
+    } else {
+        f.seats[i].sent = f.seats[i].sent + 1
+    }
+    f.begin(i, now)
+}
+
+/// Gets the newest picture ready for a watcher. False when there is none for it.
+priv fn Feed.show(mut f: Feed, i: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(k) = f.shot(f.seats[i].camera) else { return false }
+    let size = [f.shots[k].w, f.shots[k].h]
+    if f.seats[i].is_bare() && f.seats[i].sent > 0 && f.seats[i].size != size {
+        f.hang_up(i)
+        return false
+    }
+    let ask = f.seats[i].ask
+    let (scale, form) = if f.seats[i].plain is .Some(p) { (p.scale, Form.Plain) } else { (ask.scale, Form.Jpeg { quality: ask.quality }) }
+    let had = f.shots[k].made.len_linear()
+    let .Some(m) = f.shots[k].make(scale, form, mut f.room) else { return false }
+    if form != .Plain && m == had { f.encoded = f.encoded + 1 }
+    let bytes = f.shots[k].made[m].bytes.share()
+    let (w, h) = scaled(size[0], size[1], scale)
+    let length = std.sync.Shared.with(bytes, { b => b.len() })
+    f.seats[i].serve(.Some(move bytes))
+    let number = f.shots[k].number
+    let at_ms = f.shots[k].at_ms
+    if f.seats[i].plain is .None {
+        put_part(mut f.seats[i].note, length - 2, number, at_ms.saturating_sub(f.seats[i].opened_ms), w, h)
+    } else if !f.seats[i].is_bare() {
+        put_frame(mut f.seats[i].note, w, h, f.shots[k].bgra, number, at_ms)
+    }
+    if f.seats[i].sent == 0 { f.seats[i].size = size }
+    if !f.seats[i].is_bare() || f.seats[i].sent == 0 { f.seats[i].newest = now }
+    f.seats[i].sent = f.seats[i].sent + 1
+    true
+}
+
+/// The header of a plain frame.
+fn put_frame(mut to: std.bytes.Bytes, w: u32, h: u32, bgra: bool, number: u64, at_ms: u64) {
+    to.push_str("WBFR")
+    to.push_str(if bgra { "BGRA" } else { "RGBA" })
+    to.push_u32_le(w)
+    to.push_u32_le(h)
+    to.push_u64_le(number)
+    to.push_u64_le(at_ms)
+}
+
+/// Starts to send what a seat has ready.
+priv fn Feed.begin(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    f.seats[i].at = 0
+    f.seats[i].busy = true
+    f.seats[i].since = now
+    f.seats[i].again = now + HOLD
+    f.write(i, now)
+}
+
+priv fn Feed.write(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if !f.seats[i].busy { return }
+    let had = f.seats[i].at
+    match f.seats[i].send() {
+        .Later => {
+            f.watch(i, .Some(.Writable))
+            if f.seats[i].plain.is_some() && f.seats[i].at > had {
+                f.seats[i].since = now
+                f.seats[i].again = now + HOLD
+            }
+        },
+        .Lost => f.hang_up(i),
+        .Done => {
+            if f.seats[i].doing == .Leaving { return f.hang_up(i) }
+            f.watch(i, .None)
+            f.seats[i].busy = false
+            f.seats[i].since = now
+            if f.seats[i].held { f.hold(i, false) }
+        },
+    }
+}
+
+/// Tells the cameras whether a watcher can take anything.
+priv fn Feed.hold(mut f: Feed, i: u64, held: bool) {
+    f.seats[i].held = held
+    let camera = f.seats[i].camera
+    std.sync.Shared.with_mutex(f.board, { mut b => b.hold(camera, i, held) })
+    if !held { f.ring() }
+}
+
+/// Ends a stream with its closing line.
+priv fn Feed.finish(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    f.leave(i)
+    f.seats[i].doing = .Leaving
+    f.seats[i].serve(.None)
+    put_end(mut f.seats[i].note)
+    f.begin(i, now)
+}
+
+/// Nobody draws for this seat any more.
+priv fn Feed.leave(mut f: Feed, i: u64) {
+    if f.seats[i].doing != .Watching { return }
+    let camera = f.seats[i].camera
+    std.sync.Shared.with_mutex(f.board, { mut b => b.leave(camera, i) })
+}
+
+/// Ends a watcher's connection and frees its seat.
+priv fn Feed.hang_up(mut f: Feed, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.leave(i)
+    if f.seats[i].interest.is_some() && f.seats[i].fd is .Some(fd) {
+        // The poller remembers connections by number, and the next one may get this number.
+        let _ = try std.sys.Poll.deregister_fd(mut f.poller, fd.borrow())
+    }
+    f.sit(i, Seat {})
+}
+
+/// Tells the poller what to wait for, if anything. A connection it refuses is hung up on.
+priv fn Feed.watch(mut f: Feed, i: u64, what: Option<std.sys.InterestFlag>) needs { std.sys.Net, std.sys.Poll } {
+    let was = std.mem.replace(mut f.seats[i].interest, what)
+    if was == what { return }
+    let done = if f.seats[i].fd is .Some(fd) {
+        if what is .Some(w) {
+            let one = std.sys.Interest.of(w)
+            if was is .None { try std.sys.Poll.register_fd(mut f.poller, fd.borrow(), .{ raw: i }, one) } else { try std.sys.Poll.modify_fd(mut f.poller, fd.borrow(), .{ raw: i }, one) }
+        } else {
+            try std.sys.Poll.deregister_fd(mut f.poller, fd.borrow())
+        }
+    } else {
+        return
+    }
+    if done is .Err(_) { f.hang_up(i) }
+}
+
+// ---- the cameras' side ----
+
+/// Another desk, for another thread.
+pub fn Desk.share(d: Desk) -> Desk { Desk { board: d.board.share(), feed: d.feed.share() } }
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { board, feed } = move d
+    std.sync.Shared.release_mutex(move board)
+    std.sys.Waker.release(move feed)
+}
+
+/// Lets a camera be watched under a client's name. A gate of the same name goes, and who came in
+/// through it stays.
+pub fn Desk.admit(d: Desk, move g: Gate) { std.sync.Shared.with_mutex(d.board, { mut b => b.admit(move g) }) }
+
+/// Ends the wait of `Feed.step`, for a program that has something for the feed's thread.
+pub fn Desk.wake(d: Desk) { std.sys.Waker.wake(d.feed) }
+
+/// A camera is gone. Its gates close, and its streams and pipes end after what they are sending.
+pub fn Desk.end(d: Desk, camera: u64) {
+    std.sync.Shared.with_mutex(d.board, { mut b => b.end(camera) })
+    std.sys.Waker.wake(d.feed)
+}
+
+/// Fills `cameras` with those of which somebody wants a picture that is ready at `at`, on the clock
+/// of `std.sys.Clock.now`. Draw these and `give` them. Returns the time from which there will be one,
+/// or `.None` while nobody watches: then sleep until the bell.
+pub fn Desk.wanted(d: Desk, at: u64, mut cameras: Vec<u64>) -> Option<u64> { std.sync.Shared.with_mutex(d.board, { mut b => b.wanted(at, mut cameras) }) }
+
+/// Hands over a camera's newest picture. False when nobody wanted it now, or when `pixels` doesn't
+/// fit its size.
+pub fn Desk.give(d: Desk, camera: u64, move p: Picture) -> bool needs { std.sys.Clock } {
+    if !p.whole() { return false }
+    let now = std.sys.Clock.now()
+    // What is left over is freed outside of the lock.
+    let (_left, taken) = std.sync.Shared.with_mutex(d.board, { mut b => b.give(camera, now, move p) })
+    if taken { std.sys.Waker.wake(d.feed) }
+    taken
+}

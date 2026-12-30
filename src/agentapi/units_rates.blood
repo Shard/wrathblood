@@ -1,0 +1,198 @@
+/// What ratings and attributes are worth: ten small tables of the client, and the functions that read them.
+///
+/// From wrathplus-formats/src/game_tables.rs, wrathplus-app-ui/src/ui_paperdoll.rs and
+/// wrathplus-ui/src/script/{wrath_paperdoll,wrath_stats,wrath_character,char_skill}.rs. The tables lie in
+/// `Goods`, once for the process, 26 KB together. Without them the functions raise.
+///
+/// Left out: these figures for a pet, which are 0 as in WrathPlus.
+namespace agentapi
+
+/// The files `gt*.dbc`.
+@derive(Copy, Eq, Show)
+pub enum RateFile {
+    /// What a rating is divided by, by rating and level, and what it is multiplied with, by class and rating.
+    Ratings, RatingShares,
+    /// Critical hits for each point of agility and intellect, by class and level, and without any.
+    MeleeCrit, MeleeCritBase, SpellCrit, SpellCritBase,
+    /// Health in a second for each of the first 50 points of spirit and for those after, and mana.
+    LifeOfSpirit, LifeOfMoreSpirit, ManaOfSpirit,
+}
+
+pub fn RateFile.file(k: RateFile) -> str {
+    match k {
+        .Ratings => "DBFilesClient\\gtCombatRatings.dbc",
+        .RatingShares => "DBFilesClient\\gtOCTClassCombatRatingScalar.dbc",
+        .MeleeCrit => "DBFilesClient\\gtChanceToMeleeCrit.dbc",
+        .MeleeCritBase => "DBFilesClient\\gtChanceToMeleeCritBase.dbc",
+        .SpellCrit => "DBFilesClient\\gtChanceToSpellCrit.dbc",
+        .SpellCritBase => "DBFilesClient\\gtChanceToSpellCritBase.dbc",
+        .LifeOfSpirit => "DBFilesClient\\gtOCTRegenHP.dbc",
+        .LifeOfMoreSpirit => "DBFilesClient\\gtRegenHPPerSpt.dbc",
+        .ManaOfSpirit => "DBFilesClient\\gtRegenMPPerSpt.dbc",
+    }
+}
+
+const RATE_FILES: u64 = 9
+
+priv fn RateFile.place(k: RateFile) -> u64 {
+    match k { .Ratings => 0, .RatingShares => 1, .MeleeCrit => 2, .MeleeCritBase => 3, .SpellCrit => 4, .SpellCritBase => 5, .LifeOfSpirit => 6, .LifeOfMoreSpirit => 7, .ManaOfSpirit => 8 }
+}
+
+/// Levels in each of the tables.
+const RATE_LEVELS: u64 = 100
+/// No table has more rows than this.
+const MOST_RATES: u64 = 10_000
+
+struct Rates { tables: [Vec<f32>; 9] = [[], [], [], [], [], [], [], [], []] }
+
+fn Rates.full(r: Rates) -> bool {
+    for i in 0u64..RATE_FILES { if r.tables[i].is_empty() { return false } }
+    true
+}
+
+/// Reads one table: a number in each row, and before it, in some, the row's own number.
+fn Rates.load(mut r: Rates, k: RateFile, file: [u8]) -> bool {
+    let b = std.bytes.Reader.new(file)
+    let (Some(magic), Some(rows), Some(columns), Some(size)) = (b.u32_le(), b.u32_le(), b.u32_le(), b.u32_le()) else { return false }
+    if magic != 0x4342_4457 || rows.to_u64() > MOST_RATES || (columns != 1 && columns != 2) || size != columns * 4 || b.u32_le() is .None { return false }
+    let out: Vec<f32> = []
+    for i in 0u64..rows.to_u64() {
+        let at = i
+        if columns == 2 { at = (b.u32_le() ?? 0xffff_ffff).to_u64() }
+        let .Some(word) = b.u32_le() else { return false }
+        if at >= MOST_RATES { return false }
+        while out.len() <= at { out.push(0.0) }
+        out[at] = std.f32.from_bits(word)
+    }
+    r.tables[k.place()] = move out
+    true
+}
+
+fn Rates.get(r: Rates, k: RateFile, at: u64) -> Option<f32> {
+    let i = k.place()
+    if at < r.tables[i].len() && r.tables[i][at] == r.tables[i][at] { .Some(r.tables[i][at]) } else { .None }
+}
+
+/// The figure of our class at our level.
+priv fn Rates.mine(r: Rates, k: RateFile, c: game.Call) -> Option<f32> {
+    let (class, level) = (c.see.class(c.see.me()).to_u64(), c.see.level(c.see.me()).to_u64())
+    if class == 0 || level == 0 { return .None }
+    r.get(k, (class - 1) * RATE_LEVELS + std.num.min(level, RATE_LEVELS) - 1)
+}
+
+/// What a rating of ours gives, in per cent or points of a skill. `which` counts from 0. Either row missing: 0.
+priv fn Rates.bonus(r: Rates, which: u64, c: game.Call) -> f32 {
+    let (class, level) = (c.see.class(c.see.me()).to_u64(), c.see.level(c.see.me()).to_u64())
+    if class == 0 || level == 0 || which >= 25 { return 0.0 }
+    let (Some(share), Some(by)) = (r.get(.RatingShares, (class - 1) * 32 + which + 1), r.get(.Ratings, which * RATE_LEVELS + std.num.min(level, RATE_LEVELS) - 1)) else { return 0.0 }
+    if by <= 0.0 { return 0.0 }
+    worth(c.see.field(c.see.me(), fields.PLAYER_COMBAT_RATING1 + which.to_u16()), share, by)
+}
+
+fn worth(rating: u32, share: f32, by: f32) -> f32 { rating.to_f32() * share / by }
+
+/// The points that ratings add to a skill: each less a half, to the nearest, and to an even one between two.
+fn rated_points(c: game.Call, goods: Goods, which: [u64]) -> i32 {
+    let n: i32 = 0
+    for w in which { n += nearest_even(goods.rates.bonus(w, c).to_f64() - 0.5) }
+    n
+}
+
+fn nearest_even(x: f64) -> i32 {
+    if !(x > -1.0e6 && x < 1.0e6) { return 0 }
+    let low = x.floor()
+    let (n, rest) = (low.to_i32(), x - low)
+    if rest > 0.5 || (rest == 0.5 && n % 2 != 0) { n + 1 } else { n }
+}
+
+/// Whether any of these ratings is there without the tables that say what it is worth.
+fn lacks_rates(c: game.Call, goods: Goods, which: [u64]) -> bool {
+    if goods.rates.full() { return false }
+    which.any({ w => c.see.field(c.see.me(), fields.PLAYER_COMBAT_RATING1 + w.to_u16()) != 0 })
+}
+
+const NO_RATES: str = "the client's tables of combat ratings and attributes (gt*.dbc) aren't loaded"
+
+/// `GetCombatRatingBonus(1 .. 25)`, and `GetArmorPenetration()`, 100 at most
+fn get_rating_bonus(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetCombatRatingBonus(ratingIndex)") }
+    if n < 1 || n > 25 { return vm.fail("ratingIndex is in the range 1 .. 25") }
+    if !goods.rates.full() { return vm.fail("GetCombatRatingBonus: $NO_RATES") }
+    number(vm, goods.rates.bonus((n - 1).to_u64(), c).to_f64())
+}
+
+fn get_armor_penetration(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !goods.rates.full() { return vm.fail("GetArmorPenetration: $NO_RATES") }
+    number(vm, std.num.min(goods.rates.bonus(24, c).to_f64(), 100.0))
+}
+
+/// `(attribute * ratio + base) * 100`, and 0 for a class that gets nothing by it.
+fn crit_of(attribute: i32, ratio: Option<f32>, base: Option<f32>) -> f64 {
+    let (Some(r), Some(b)) = (ratio, base) else { return 0.0 }
+    if r == 0.0 { 0.0 } else { (std.num.max(attribute, 0).to_f64() * r.to_f64() + b.to_f64()) * 100.0 }
+}
+
+priv fn attribute(c: game.Call, i: u16) -> i32 { std.num.max(c.see.field(c.see.me(), fields.UNIT_STAT0 + i).to_i32(), 0) }
+
+/// Which figure `get_worth` tells.
+@derive(Copy, Eq)
+enum Worth { AgilityCrit, IntellectCrit, SpiritLife, SpiritMana }
+
+/// `GetCritChanceFromAgility(unit)` and its kin. 0 for anybody but us.
+fn get_worth(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, f: str, what: Worth) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "$f(\"unit\")") }
+    if who != c.see.me() || who == 0 { return number(vm, 0.0) }
+    if !goods.rates.full() { return vm.fail("$f: $NO_RATES") }
+    let r = goods.rates
+    let class = c.see.class(who).to_u64()
+    if class == 0 { return number(vm, 0.0) }
+    number(vm, match what {
+        .AgilityCrit => crit_of(attribute(c, 1), r.mine(.MeleeCrit, c), r.get(.MeleeCritBase, class - 1)),
+        .IntellectCrit => crit_of(attribute(c, 3), r.mine(.SpellCrit, c), r.get(.SpellCritBase, class - 1)),
+        .SpiritLife => life_of(attribute(c, 4), r.mine(.LifeOfSpirit, c) ?? 0.0, r.mine(.LifeOfMoreSpirit, c) ?? 0.0),
+        // The game adds a hair.
+        .SpiritMana => mana_of(attribute(c, 4), attribute(c, 3), r.mine(.ManaOfSpirit, c) ?? 0.0) + (0.001f32).to_f64(),
+    })
+}
+
+fn life_of(spirit: i32, first: f32, more: f32) -> f64 {
+    let few = std.num.min(spirit, 50)
+    few.to_f64() * first.to_f64() + (spirit - few).to_f64() * more.to_f64()
+}
+
+fn mana_of(spirit: i32, intellect: i32, ratio: f32) -> f64 { ratio.to_f64() * intellect.to_f64().sqrt() * spirit.to_f64() }
+
+/// `GetAttackPowerForStat(1 strength | 2 agility, value)`
+fn get_attack_power_for(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (Some(stat), Some(value)) = (whole(vm.num(1)), whole(vm.num(2))) else { return vm.fail("Usage: Script_GetAttackPowerForStat(stat, value)") }
+    let me = c.see.me()
+    let .Some(row) = c.see.tables.data.table(.ChrClasses).find(c.see.class(me)) else { return number(vm, 0.0) }
+    let agile = row.u32(1) == 1
+    let v = std.num.max(std.num.min(value, 0x7fff_ffff), -0x7fff_ffff).to_f64()
+    let more = if v > 10.0 { v - 10.0 } else { 0.0 }
+    let form = c.see.form(me)
+    let feral = form != 0 && c.see.tables.table(.Forms).find(form) is .Some(f) && f.u32(19) & 0x20 != 0
+    number(vm, if stat == 1 { if agile { more } else { more * 2.0 } } else if stat == 2 { (if agile { more } else { 0.0 }) + (if feral { v } else { 0.0 }) } else { 0.0 })
+}
+
+/// `GetUnitMaxHealthModifier(unit)`: 1 and what is added, for us and our pet
+fn get_life_share(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "GetUnitMaxHealthModifier(\"unit\")") }
+    if who == 0 || (who != c.see.me() && who != my_pet_of(c, c.see.me())) { return number(vm, 0.0) }
+    let x = std.f32.from_bits(c.see.field(who, fields.UNIT_MAXHEALTHMODIFIER))
+    number(vm, if x > -1.0e30 && x < 1.0e30 { x.to_f64() + 1.0 } else { 1.0 })
+}
+
+/// `GetUnitHealthModifier(unit)`, `GetUnitPowerModifier(unit)`: how a pet's kind differs from others. 0 without a pet.
+fn get_pet_share(mut c: game.Call, m: Mind, vm: luavm.Vm, f: str, power: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "$f(\"unit\")") }
+    let me = c.see.me()
+    if who == 0 || who != my_pet_of(c, me) || !c.see.is_unit(who) { return number(vm, 0.0) }
+    // Those of a hunter have grown the same.
+    if c.see.class(me) == 3 && c.see.guid(who, fields.UNIT_CREATEDBY) == me { return number(vm, 1.0) }
+    let entry = c.see.entry(who)
+    if !c.ask(.Creature, entry.to_u64(), who) { return number(vm, 0.0) }
+    let .Some(k) = c.kit.shared.creature(entry) else { return number(vm, 0.0) }
+    let x = if power { k.power_factor } else { k.health_factor }
+    number(vm, if x > -1.0e30 && x < 1.0e30 { x.to_f64() } else { 0.0 })
+}

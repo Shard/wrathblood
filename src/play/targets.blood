@@ -1,0 +1,229 @@
+/// The target, and finding one without a camera.
+///
+/// From wrathplus-app-world/src/target/{scan,script,click,ring}.rs. WrathPlus ranks the nearest
+/// enemies by where they are on the screen first. There is no screen here, so its second half
+/// decides: the distance, with everyone who fights us before the others. Left out: the ring, the
+/// party and raid cycles (ask the party for its members), and targeting by name.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TargetNote {
+    /// 0 when nothing is selected any more.
+    Changed { target: u64 },
+}
+
+@derive(Copy, Eq)
+priv enum Stood { Unseen, Alive, Dead }
+
+pub struct Targets {
+    /// The selected object, or 0. The server knows it too.
+    pub now: u64,
+    pub last: u64,
+    pub last_enemy: u64,
+    pub last_friend: u64,
+    /// How `now` was when we last looked: a target that dies is let go once.
+    stood: Stood,
+    /// Whom the search for the nearest took lately, and until when it passes them over.
+    recent: Vec<(u64, u64)>,
+}
+
+pub fn Targets.new() -> Targets { Targets { now: 0, last: 0, last_enemy: 0, last_friend: 0, stood: .Unseen, recent: [] } }
+
+/// How far the search for the nearest looks, in yards.
+pub const SEARCH_YARDS: f32 = 41.0
+/// How long the search passes over whom it has already taken.
+const RECENT_MS: u64 = 4_000
+
+/// Whether a click could select it. Objects, items and corpses can't be selected.
+pub fn Play.selectable(_p: Play, guid: u64, see: See) -> bool {
+    // A party member out of view can be selected all the same.
+    if !see.known(guid) { return true }
+    if !see.is_unit(guid) { return false }
+    see.unit_flags(guid) & NOT_SELECTABLE == 0 || (guid != 0 && guid == see.guid(see.me(), fields.UNIT_SUMMON))
+}
+
+/// Selects a unit. While we attack, the attack goes over to it if it can be attacked. False when
+/// nothing changed.
+pub fn Play.select(mut p: Play, guid: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    if guid == 0 { return p.deselect(now_ms, see, mut notes, mut tx) }
+    if !p.selectable(guid, see) || p.targets.now == guid { return false }
+    let old = p.targets.now
+    p.targets.last = old
+    if old != 0 { p.close_loot_of(old, now_ms, mut notes, mut tx) }
+    p.targets.now = guid
+    p.targets.stood = stand_of(guid, see)
+    let moves = p.combat.victim != 0 && old != 0
+    if moves { p.halt(mut tx) }
+    select_order(guid, mut tx)
+    // Its name, and what its template says about it, will be asked for next.
+    if see.is_player(guid) {
+        let _ = shared.ask(.Player, guid, guid, see.who, now_ms, mut tx)
+    } else if see.entry(guid) != 0 {
+        let _ = shared.ask(.Creature, see.entry(guid).to_u64(), guid, see.who, now_ms, mut tx)
+    }
+    p.remember(see, shared)
+    if moves && guid != see.me() && p.fair_target(guid, see) { p.swing(guid, true, see, mut tx) }
+    notes.add(.Targets(.Changed { target: guid }))
+    true
+}
+
+priv fn select_order(guid: u64, mut tx: std.bytes.Bytes) { send_guid(mut tx, wire.CMSG_SET_SELECTION, guid) }
+
+/// Remembers the target as the last enemy or friend, unless we are dead or riding.
+priv fn Play.remember(mut p: Play, see: See, shared: Shared) {
+    let (me, guid) = (see.me(), p.targets.now)
+    if see.is_dead_or_ghost(me) || see.field(me, fields.UNIT_MOUNT_DISPLAY_ID) != 0 || !see.known(guid) { return }
+    if see.is_dead(guid) && see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 0x20 == 0 { return }
+    if p.can_attack(guid, see) { p.targets.last_enemy = guid } else if guid != me && p.can_assist(guid, see, shared, false) {
+        p.targets.last_friend = guid
+    }
+}
+
+/// Selects nothing, as the Escape key does.
+pub fn Play.deselect(mut p: Play, now_ms: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    if p.targets.now == 0 { return false }
+    p.targets.last = p.targets.now
+    p.let_go(now_ms, mut notes, mut tx)
+    true
+}
+
+/// The target is gone. Other than `deselect`, this doesn't make it the last target.
+pub fn Play.let_go(mut p: Play, now_ms: u64, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    let old = p.targets.now
+    if old == 0 { return }
+    p.targets.now = 0
+    p.close_loot_of(old, now_ms, mut notes, mut tx)
+    select_order(0, mut tx)
+    p.halt(mut tx)
+    p.casting.end_repeat(mut tx)
+    notes.add(.Targets(.Changed { target: 0 }))
+}
+
+/// Selects the target before this one, so that two calls end where they began. Without one it
+/// deselects.
+pub fn Play.select_last(mut p: Play, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    let last = p.targets.last
+    if last == 0 { return p.deselect(now_ms, see, mut notes, mut tx) }
+    see.known(last) && p.select(last, now_ms, see, mut shared, mut notes, mut tx)
+}
+
+/// Selects whatever the unit has selected.
+pub fn Play.assist(mut p: Play, guid: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    let its = see.guid(guid, fields.UNIT_TARGET)
+    its != 0 && see.known(its) && p.select(its, now_ms, see, mut shared, mut notes, mut tx)
+}
+
+/// Whom to look for.
+@derive(Copy, Eq, Show)
+pub enum Side { Enemy, Friend, EnemyPlayer, FriendPlayer }
+
+/// The unit has us as its target and is in combat.
+pub fn See.fights_me(s: See, guid: u64) -> bool {
+    let me = s.me()
+    me != 0 && s.unit_flags(guid) & 0x0008_0000 != 0 && s.guid(guid, fields.UNIT_TARGET) == me
+}
+
+/// The best target in view. It passes over whom it chose in the last four seconds, so that asking
+/// again goes round, and over critters. `.None` when nobody fits.
+pub fn Play.find_near(p: Play, side: Side, now_ms: u64, see: See, shared: Shared) -> Option<u64> {
+    let best = Best { guid: 0, rank: 3, score: 0.0 }
+    see.objects.each(.Player, { guid => p.weigh(guid, side, now_ms, see, shared, mut best) })
+    if side == .Enemy || side == .Friend { see.objects.each(.Unit, { guid => p.weigh(guid, side, now_ms, see, shared, mut best) }) }
+    if best.guid == 0 { .None } else { .Some(best.guid) }
+}
+
+/// The best target so far. A lower `rank` wins, and then a lower `score`.
+@derive(Copy)
+priv struct Best { guid: u64, rank: u32, score: f32 }
+
+priv fn Play.weigh(p: Play, guid: u64, side: Side, now_ms: u64, see: See, shared: Shared, mut best: Best) {
+    if guid == see.me() { return }
+    // The distance is cheap, and leaves few to look at closely.
+    let .Some(at) = see.objects.position(guid) else { return }
+    let far = apart(at, p.stand.pose())
+    if !(far <= SEARCH_YARDS) || !p.fits(side, guid, see, shared) { return }
+    // Fighting us counts for more than any distance.
+    let ours = side == .Enemy || side == .EnemyPlayer
+    let score = far / SEARCH_YARDS - (if ours && see.fights_me(guid) { 3.0f32 } else { 0.0f32 })
+    let rank = if guid == p.targets.now { 2u32 } else if p.targets.passed_over(guid, now_ms) { 1u32 } else { 0u32 }
+    if rank < best.rank || (rank == best.rank && score < best.score) {
+        best.guid = guid
+        best.rank = rank
+        best.score = score
+    }
+}
+
+/// Everyone in view who fights us: who has us as the target in combat, and who swings at us.
+pub fn Play.each_foe(p: Play, see: See, on: u64 -> ()) {
+    see.objects.each(.Unit, { guid => if see.fights_me(guid) && !see.is_dead(guid) { on(guid) } })
+    see.objects.each(.Player, { guid => if see.fights_me(guid) && !see.is_dead(guid) { on(guid) } })
+    for a in p.combat.attackers { if !see.fights_me(a.guid) { on(a.guid) } }
+}
+
+priv fn Targets.passed_over(t: Targets, guid: u64, now_ms: u64) -> bool {
+    for (g, until) in t.recent { if g == guid && now_ms < until { return true } }
+    false
+}
+
+priv fn Play.fits(p: Play, side: Side, guid: u64, see: See, shared: Shared) -> bool {
+    if !see.is_unit(guid) { return false }
+    if side == .EnemyPlayer || side == .FriendPlayer { if !see.is_player(guid) { return false } }
+    if side == .Enemy || side == .EnemyPlayer {
+        if see.looks_dead(guid) || !p.can_attack(guid, see) { return false }
+    } else if see.is_dead(guid) || !p.can_assist(guid, see, shared, false) { return false }
+    // A creature whose template we don't have yet passes.
+    see.is_player(guid) || !(shared.creature(see.entry(guid)) is .Some(c) && see.tables.is_critter(c.kind))
+}
+
+/// Selects the best target that `find_near` finds.
+pub fn Play.target_near(mut p: Play, side: Side, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<u64> {
+    p.targets.recent.retain({ r => now_ms < r.1 })
+    let found = p.find_near(side, now_ms, see, shared)
+    let .Some(guid) = found else { return .None }
+    // Everyone has had a turn: start again.
+    if p.targets.passed_over(guid, now_ms) { p.targets.recent.clear() }
+    p.targets.recent.retain({ r => r.0 != guid })
+    if p.targets.recent.len() < 32 { p.targets.recent.push((guid, later(now_ms, RECENT_MS))) }
+    let _ = p.select(guid, now_ms, see, mut shared, mut notes, mut tx)
+    .Some(guid)
+}
+
+/// After objects changed: a target that left the view or has just died is let go.
+pub fn Play.settle_target(mut p: Play, now_ms: u64, see: See, mut notes: Notes) {
+    let guid = p.targets.now
+    if guid == 0 { return }
+    let stands = stand_of(guid, see)
+    if stands == p.targets.stood { return }
+    let stood = p.targets.stood
+    p.targets.stood = stands
+    // Only what we have seen can leave: a party member far away was never here.
+    if stands == .Unseen { p.leave_target(now_ms, mut notes) }
+    if stands == .Dead && stood == .Alive {
+        p.targets.last = guid
+        p.leave_target(now_ms, mut notes)
+    }
+}
+
+priv fn stand_of(guid: u64, see: See) -> Stood {
+    if !see.known(guid) { .Unseen } else if see.is_dead(guid) { .Dead } else { .Alive }
+}
+
+priv fn Play.leave_target(mut p: Play, now_ms: u64, mut notes: Notes) {
+    let tx = std.bytes.Bytes.new()
+    p.let_go(now_ms, mut notes, mut tx)
+    notes.tx.push_bytes(tx.view_of())
+}
+
+pub fn Play.target_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See, mut notes: Notes) -> bool {
+    let gone = match op {
+        wire.SMSG_CLEAR_TARGET => proto.combat.read_clear_target(body),
+        wire.SMSG_BREAK_TARGET => proto.combat.read_break_target(body),
+        _ => { return false },
+    }
+    let .Some(guid) = gone else { return notes.spoiled() }
+    if guid != 0 && guid == p.targets.now { p.leave_target(now_ms, mut notes) }
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Targets.heap(t: Targets) -> u64 { t.recent.cap() * 16 }

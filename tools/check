@@ -1,0 +1,171 @@
+#!/bin/sh
+# Checks everything: types, tests, lint, a release build, and a short run over real sockets.
+# Run it before you call something done. Independent parts run side by side, each with its own slot
+# of Blood's store, since a slot serves one command at a time.
+#
+#   tools/check            everything
+#   tools/check test run   only these parts, of: check test lint run host cross
+#
+# Tests that need game files and the host part are skipped unless WOW_DATA names a client's Data folder,
+# and the cross part unless FAKEREALM names a program: see there.
+cd "$(dirname "$0")/.." || exit 2
+PATH="$HOME/.blood/bin:$PATH"
+logs=$(mktemp -d) || exit 2
+trap 'kill $(cat "$logs"/*.pid 2>/dev/null) 2>/dev/null; rm -rf "$logs"' EXIT
+trap 'exit 130' INT TERM
+
+part_check() { blood check --slot check; }
+part_test() { blood test --slot check-test; }
+# Only warnings count. The advice left out here is worth a look now and then: blood lint
+# blood-lint.json turns off two rules about tests. They object to tests that skip themselves without
+# game files, and to ones that check through a helper in another file.
+part_lint() {
+    blood lint --slot check-lint >"$logs/lint.all" 2>&1
+    code=$?
+    grep -v ': advice ' "$logs/lint.all" || echo "no warnings"
+    return $code
+}
+
+# Builds the program as $program, and starts its realm with the logon server at $at. NAME keeps the
+# parts that do this at the same time apart.
+start_realm() { # NAME [OPTION ...]
+    name=$1
+    shift
+    program=$logs/$name.program
+    blood build wrathblood.main --slot "check-$name" -o "$program" || return 1
+    "$program" realm --port 0 --world-port 0 "$@" >"$logs/$name.realm" 2>&1 &
+    echo $! >"$logs/$name.pid"
+    tries=0
+    until at=$(sed -n 's/^{"logon":"\([^"]*\)".*/\1/p' "$logs/$name.realm") && [ -n "$at" ]; do
+        tries=$((tries + 1))
+        [ $tries -lt 100 ] || { echo "the realm doesn't start:"; cat "$logs/$name.realm"; return 1; }
+        sleep 0.05
+    done
+}
+
+# Stops that realm and prints its verdict. Fails if it found a fault.
+stop_realm() {
+    kill "$(cat "$logs/$name.pid")"
+    wait "$(cat "$logs/$name.pid")"
+    verdict=$?
+    rm "$logs/$name.pid"
+    cat "$logs/$name.realm"
+    return $verdict
+}
+
+# 500 sessions and then one, against the fake realm in a process of its own. Both sides judge: the
+# clients must all be in the world with no packet misread, and the realm must find no fault.
+part_run() {
+    start_realm run --players 5 || return 1
+    good=0
+    "$program" bench --realm "$at" --sessions 500 --shards 2 --seconds 3 || good=1
+    WRATHBLOOD_PASSWORD=bench "$program" one --server "$at" --account check --seconds 1 || good=1
+    stop_realm || good=1
+    return $good
+}
+
+# How many of the host's sessions are in the world. The token goes to curl by a file, not as an argument.
+in_world() { curl -s -m 5 -K "$logs/host.curl" "http://127.0.0.1:$fleet/sessions" | grep -o '"state":"InWorld"' | wc -l | tr -d ' '; }
+wait_for() { # COUNT
+    tries=0
+    until [ "$(in_world)" = "$1" ]; do
+        tries=$((tries + 1))
+        [ $tries -lt 200 ] || { echo "$(in_world) of $1 sessions in the world:"; cat "$logs/host.log2"; return 1; }
+        sleep 0.1
+    done
+}
+
+# 60 sessions in two processes behind one port. One process is killed: the others' sessions stay, and its
+# own come back. Then one session is ended, and at last all of them.
+part_host() {
+    [ -n "$WOW_DATA" ] || { echo "skipped, because WOW_DATA names no Data folder"; return 0; }
+    start_realm host --players 2 || return 1
+    token=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+    echo "header = \"Authorization: Bearer $token\"" >"$logs/host.curl"
+    { echo '{ "sessions": ['
+      n=0
+      while [ $n -lt 60 ]; do
+          [ $n = 0 ] || echo ,
+          echo "{ \"name\": \"s$n\", \"account\": \"HOST$n\", \"password_env\": \"CHECK_PASSWORD\", \"character\": \"Bench\" }"
+          n=$((n + 1))
+      done
+      echo ' ] }'; } >"$logs/roster.json"
+    WOW_AGENT_TOKEN=$token CHECK_PASSWORD=BENCH "$program" host --port 0 --server "$at" --roster "$logs/roster.json" --per-worker 30 --home "$logs/home" >"$logs/host.log2" 2>&1 &
+    boss=$!
+    echo $boss >"$logs/boss.pid"
+    tries=0
+    until fleet=$(sed -n 's/.*listening on http:..127.0.0.1:\([0-9]*\).*/\1/p' "$logs/host.log2") && [ -n "$fleet" ]; do
+        tries=$((tries + 1))
+        [ $tries -lt 100 ] || { echo "the host doesn't start:"; cat "$logs/host.log2"; return 1; }
+        sleep 0.05
+    done
+    good=0
+    wait_for 60 || return 1
+    kill -9 "$(pgrep -P $boss | head -n 1)"
+    sleep 0.3
+    left=$(in_world)
+    [ "$left" = 30 ] || { echo "$left sessions left after one of two processes ended"; good=1; }
+    wait_for 60 || return 1
+    curl -s -o /dev/null -X DELETE -K "$logs/host.curl" "http://127.0.0.1:$fleet/sessions/s7"
+    wait_for 59 || good=1
+    curl -s -K "$logs/host.curl" --data 'return 6 * 7' "http://127.0.0.1:$fleet/s/s8/lua" | grep -q '"values":\[42\]' || { echo "no answer from Lua"; good=1; }
+    grep -q "$token" "$logs/host.log2" && { echo "the token is in the log"; good=1; }
+    # The realm judges while all are in the world. When many log out at once, one may still pass a
+    # question on to another that is leaving too, and this realm lets nobody ask during a logout.
+    stop_realm || good=1
+    kill $boss
+    wait $boss || { echo "the host ended with $?"; good=1; }
+    rm "$logs/boss.pid"
+    echo "60 sessions, one process killed, all back"
+    return $good
+}
+
+# Our client on another realm and another client on ours. Our own two share the reading and writing of
+# packets, so a mistake in that shows only here. The other side is a small Rust program on WrathPlus's
+# protocol code. It isn't in this repository, and it is called like this:
+#   $FAKEREALM serve PORT UNITS MOVES VALUES    a realm on 127.0.0.1, with so many packets a second
+#   $FAKEREALM bare PORT SESSIONS SECONDS       clients BENCH0 and on; prints in_world= and not_handled=
+part_cross() {
+    [ -n "$FAKEREALM" ] || { echo "skipped, because FAKEREALM names no program"; return 0; }
+    start_realm cross || return 1
+    good=0
+    "$FAKEREALM" bare "${at##*:}" 100 6 >"$logs/bare" 2>&1
+    cat "$logs/bare"
+    grep -q ' in_world=100 .* not_handled=0 ' "$logs/bare" || good=1
+    stop_realm || good=1
+    port=$((20000 + $$ % 20000))
+    "$FAKEREALM" serve $port 30 2 2 &
+    echo $! >"$logs/serve.pid"
+    tries=0
+    until nc -z 127.0.0.1 $port 2>/dev/null; do
+        tries=$((tries + 1))
+        [ $tries -lt 100 ] || { echo "$FAKEREALM serves nobody on port $port"; return 1; }
+        sleep 0.05
+    done
+    "$program" bench --realm "127.0.0.1:$port" --sessions 100 --seconds 3 || good=1
+    # Without this the shell would report its end after everything else.
+    { kill "$(cat "$logs/serve.pid")"; wait "$(cat "$logs/serve.pid")"; } 2>/dev/null
+    rm "$logs/serve.pid"
+    return $good
+}
+
+[ $# -gt 0 ] || set -- check test lint run host cross
+for part; do
+    case $part in check | test | lint | run | host | cross) ;; *) echo "no part called $part" >&2; exit 2 ;; esac
+    (
+        start=$(date +%s)
+        if "part_$part" >"$logs/$part.log" 2>&1; then echo ok; else echo FAILED; fi >"$logs/$part.end"
+        echo $(($(date +%s) - start)) >"$logs/$part.time"
+    ) &
+    echo $! >>"$logs/parts"
+done
+# shellcheck disable=SC2046
+wait $(cat "$logs/parts")
+
+bad=0
+for part; do
+    end=$(cat "$logs/$part.end")
+    echo "$end $part, $(cat "$logs/$part.time") s: $(tail -n 1 "$logs/$part.log")"
+    [ "$end" = ok ] || { bad=1; tail -n 60 "$logs/$part.log"; }
+done
+exit $bad

@@ -1,0 +1,190 @@
+/// The world as it is, as packets that a server might have sent: how a recording begins that somebody
+/// asked for in the middle of a session.
+///
+/// New here; WrathPlus records only from the login on. The layouts are those that `proto.update`,
+/// `proto.monster_move`, `proto.movement` and `proto.auras` read. What `world` and `play` don't keep
+/// can't be written: the speeds of creatures, which way a fall goes, and the state of vehicles.
+namespace record
+
+/// Movement flags that bring more fields with them than the world keeps.
+const NOT_KEPT: u32 = proto.movement.ON_TRANSPORT | proto.movement.FALLING | proto.movement.FALLING_FAR | proto.movement.SPLINE_ELEVATION | proto.movement.SPLINE_ENABLED | 0x8000_0000
+
+/// The most places on a path that are looked at, a quarter of a second or more apart.
+const STOPS: u64 = 480
+
+/// How far, in yards, a path may be from the one it stands for.
+const NEAR: f32 = 0.1
+
+/// Writes down the world around `who` as it is now, in the order in which a login brings it.
+fn Reels.catch_up(mut r: Reels, who: u64, g: game.Game, mut w: world.World, now_ms: u64) {
+    let .Some(i) = r.place(who) else { return }
+    let me = w.objects.me()
+    let .Some(at) = w.objects.position(me) else { return }
+    r.open_state(i, now_ms, me, true)
+    r.put(i, now_ms, wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: g.map, x: at.x, y: at.y, z: at.z, o: at.facing }))
+    if r.hour is .Some((t, then)) { r.put(i, now_ms, wire.SMSG_LOGIN_SETTIMESPEED, wire.time_speed(later(t, now_ms.saturating_sub(then)))) }
+    // Map, zone, area, and no states.
+    let b = std.bytes.Bytes.new()
+    for v in [g.map, g.zone, g.area] { b.push_u32_le(v) }
+    b.push_u16_le(0)
+    r.put(i, now_ms, wire.SMSG_INIT_WORLD_STATES, b)
+    if r.skies.find_index({ s => s.0 == g.zone }) is .Some(k) {
+        let sky = r.skies[k].1.clone()
+        r.put(i, now_ms, wire.SMSG_WEATHER, sky)
+    }
+    for kind in [fields.Kind.Player, fields.Kind.Item, fields.Kind.Container, fields.Kind.Unit, fields.Kind.GameObject, fields.Kind.DynamicObject, fields.Kind.Corpse] {
+        let all: Vec<u64> = []
+        w.objects.each(kind, { x => all.push(x) })
+        for x in all {
+            b.clear()
+            b.push_u32_le(1)
+            put_object(mut b, w.objects, x, kind)
+            r.put(i, now_ms, wire.SMSG_UPDATE_OBJECT, b)
+        }
+        if !(kind is .Player | .Unit) { continue }
+        for x in all {
+            b.clear()
+            if put_way(mut b, mut w, x, now_ms) { r.put(i, now_ms, wire.SMSG_MONSTER_MOVE, b) } else if kind == .Player && x != me && w.objects.moves(x) {
+                put_steps(mut b, w.objects, x, now_ms)
+                r.put(i, now_ms, wire.MSG_MOVE_HEARTBEAT, b)
+            }
+            b.clear()
+            if put_auras(mut b, g.play.auras, x, now_ms) { r.put(i, now_ms, wire.SMSG_AURA_UPDATE_ALL, b) }
+        }
+    }
+}
+
+/// The time of day in the world so many milliseconds later. The date stays, since only the sun is
+/// drawn from it.
+fn later(t: wire.GameTime, ms: u64) -> wire.GameTime {
+    let minutes = (t.packed & 63).to_u64() + ((t.packed >> 6) & 31).to_u64() * 60 + (t.speed.to_f64() * ms.to_f64() / 1000.0).to_u64()
+    let day = minutes % 1440
+    wire.GameTime { packed: (t.packed & ~0x7ff) | (day % 60).to_u32() | ((day / 60).to_u32() << 6), speed: t.speed }
+}
+
+/// Writes a block that creates an object with all its words.
+priv fn put_object(mut b: std.bytes.Bytes, o: world.Objects, g: u64, kind: fields.Kind) {
+    b.push_byte(2u8)
+    wire.put_packed(mut b, g)
+    b.push_byte(kind.wire())
+    let own = g == o.me()
+    let at = o.position(g)
+    if kind is .Player | .Unit {
+        // LIVING, and SELF.
+        b.push_u16_le(if own { 0x21u16 } else { 0x20u16 })
+        let i = proto.movement.Info {}
+        let speeds = motion.SPEEDS
+        if o.gait(g) is .Some(k) {
+            i.flags = k.0 & ~NOT_KEPT
+            speeds = k.1
+        }
+        if at is .Some(p) {
+            i.x = p.x
+            i.y = p.y
+            i.z = p.z
+            i.facing = p.facing
+        }
+        proto.movement.put(mut b, i)
+        for v in speeds { b.push_u32_le(v.to_bits()) }
+    } else if at is .Some(p) {
+        // STATIONARY.
+        b.push_u16_le(0x40)
+        for v in [p.x, p.y, p.z, p.facing] { b.push_u32_le(v.to_bits()) }
+    } else { b.push_u16_le(0) }
+    // A mask of all words that aren't 0, then those words.
+    let words: Vec<u32> = [o.field(g, k) for k in 0u16..kind.words()]
+    let last = words.len()
+    while last > 0 && words[last - 1] == 0 { last -= 1 }
+    let masks = (last + 31) / 32
+    b.push_byte(masks.to_u8())
+    for m in 0u64..masks {
+        let bits = 0u32
+        for k in m * 32..std.num.min(m * 32 + 32, words.len()) { if words[k] != 0 { bits = bits | (1u32 << (k % 32).to_u32()) } }
+        b.push_u32_le(bits)
+    }
+    for v in words { if v != 0 { b.push_u32_le(v) } }
+}
+
+/// Writes the rest of the way that a unit is on. False when it is on none.
+///
+/// Nobody outside of `world` can see the path itself, so this asks where the unit will be at some
+/// moments until it ends.
+priv fn put_way(mut b: std.bytes.Bytes, mut w: world.World, g: u64, now_ms: u64) -> bool {
+    let .Some((ends, id)) = w.objects.arrives(g) else { return false }
+    if ends <= now_ms { return false }
+    let left = ends - now_ms
+    let n = std.num.clamp(left / 250, 1, STOPS)
+    let stops: Vec<[f32; 3]> = []
+    let facing: f32 = 0.0
+    for k in 0u64..n + 1 {
+        w.objects.clock(now_ms + left * k / n)
+        if w.objects.position(g) is .Some(p) {
+            stops.push([p.x, p.y, p.z])
+            facing = p.facing
+        }
+    }
+    w.objects.clock(now_ms)
+    if stops.len() != n + 1 { return false }
+    // Only those where it bends are corners.
+    let corners: Vec<[f32; 3]> = []
+    let last = stops[0]
+    for k in 1u64..n {
+        if beside(stops[k], last, stops[k + 1]) > NEAR {
+            last = stops[k]
+            corners.push(last)
+        }
+    }
+    let (from, to) = (stops[0], stops[n])
+    wire.put_packed(mut b, g)
+    b.push_byte(0u8)
+    for v in from { b.push_u32_le(v.to_bits()) }
+    b.push_u32_le(id)
+    // It ends up facing as it will.
+    b.push_byte(4u8)
+    b.push_u32_le(facing.to_bits())
+    b.push_u32_le(proto.monster_move.FINAL_ANGLE)
+    b.push_u32_le(left.to_u32())
+    b.push_u32_le((corners.len() + 1).to_u32())
+    for v in to { b.push_u32_le(v.to_bits()) }
+    // The others are packed, as offsets from the middle.
+    for c in corners { wire.put_offset(mut b, (from[0] + to[0]) * 0.5 - c[0], (from[1] + to[1]) * 0.5 - c[1], (from[2] + to[2]) * 0.5 - c[2]) }
+    true
+}
+
+/// How far `p` is from the line between `a` and `b`.
+priv fn beside(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (along, off) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [p[0] - a[0], p[1] - a[1], p[2] - a[2]])
+    let long = along[0] * along[0] + along[1] * along[1] + along[2] * along[2]
+    let u = if long > 0.0 { ((off[0] * along[0] + off[1] * along[1] + off[2] * along[2]) / long).clamp(0.0, 1.0) } else { 0.0 }
+    motion.distance(p, motion.lerp(a, b, u))
+}
+
+/// Writes how a player moves who goes his own way.
+priv fn put_steps(mut b: std.bytes.Bytes, o: world.Objects, g: u64, now_ms: u64) {
+    let (Some(p), Some(k)) = (o.position(g), o.gait(g)) else { return }
+    wire.put_packed(mut b, g)
+    proto.movement.put(mut b, proto.movement.Info { flags: k.0 & ~NOT_KEPT, time: now_ms.to_u32(), x: p.x, y: p.y, z: p.z, facing: p.facing })
+}
+
+/// Writes all auras of a unit. False when it has none.
+priv fn put_auras(mut b: std.bytes.Bytes, a: play.Auras, unit: u64, now_ms: u64) -> bool {
+    let all: Vec<play.Aura> = []
+    a.list(unit, now_ms, mut all)
+    if all.is_empty() { return false }
+    wire.put_packed(mut b, unit)
+    for x in all {
+        b.push_byte(x.slot)
+        b.push_u32_le(x.spell)
+        // Without a caster to name, it is the unit itself.
+        let flags = x.flags & ~(proto.auras.SELF_CAST | proto.auras.TIMED)
+        if x.caster == unit { flags = flags | proto.auras.SELF_CAST }
+        if x.full_ms != 0 { flags = flags | proto.auras.TIMED }
+        b.push_bytes([flags, x.level, x.stacks])
+        if x.caster != unit { wire.put_packed(mut b, x.caster) }
+        if x.full_ms != 0 {
+            b.push_u32_le(x.full_ms)
+            b.push_u32_le(x.left_ms)
+        }
+    }
+    true
+}

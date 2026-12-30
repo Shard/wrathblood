@@ -1,0 +1,177 @@
+/// Draws the particles of all models in a picture. They live on in `Smoke` from picture to picture,
+/// and rest while nobody sees their model, as in the client.
+///
+/// From wrathplus-world/src/particles/{render,buffer}.rs.
+namespace scene
+
+/// What tells one model in one place from all others.
+@derive(Copy, Eq, Hash)
+priv struct SmokeKey { a: u64, b: u64 }
+
+struct Smoke {
+    clouds: Map<SmokeKey, u32>
+    all: Vec<Cloud>
+    keys: Vec<SmokeKey>
+    /// For the texture of each source: the model's number and the source's.
+    groups: Map<(u32, u32), gfx.Group>
+    /// The five ways that fog has with them.
+    fogs: Vec<gfx.Buffer>
+    twinkle: [f32; 128]
+    words: Vec<u32>
+    turn: u64
+}
+priv fn no_smoke() -> Smoke { Smoke { clouds: Map.new(), all: [], keys: [], groups: Map.new(), fogs: [], twinkle: twinkles(), words: [], turn: 0 } }
+
+/// Pictures without its model after which a cloud is forgotten.
+priv const SMOKE_REST: u64 = 600
+
+/// How the seven ways to mix of M2 files draw particles.
+priv fn smoke_style(blend: u8, lit: bool) -> Style {
+    let (name, how, mix, solid): (str, str, Option<gfx.Blend>, bool) = match blend {
+        1 => ("effect holes", "BLEND_ALPHAKEY", .None, true),
+        2 => ("effect alpha", "BLEND_ALPHA", .Some(gfx.ALPHA), false),
+        3 | 4 => ("effect add", "BLEND_ADD", .Some(gfx.PREMULTIPLIED), false),
+        5 => ("effect mod", "BLEND_MULTIPLY", .Some(gfx.MULTIPLY), false),
+        6 => ("effect mod2x", "BLEND_MOD2X", .Some(gfx.MOD2X), false),
+        _ => ("effect solid", "BLEND_OPAQUE", .None, true),
+    }
+    Style {
+        name: if lit { "$name lit" } else { move name }, files: ["wow_effect"], defines: if lit { [move how, "EFFECT_LIT"] } else { [move how] }, vertices: gfx.vertices(.Effect), blend: mix,
+        depth: gfx.Depth { write: solid },
+    }
+}
+
+/// Compiles what the particles of a model need and nothing before needed.
+priv fn learn_smoke(mut p: Painter, m: models.Model) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    for q in m.particles {
+        for lit in [false, true] {
+            if lit && !q.is_lit() { continue }
+            let s = smoke_style(q.blend, lit)
+            if !p.styles.contains(s.name) { p.learn([move s])? }
+        }
+    }
+}
+
+/// Begins a picture.
+fn Smoke.start(mut k: Smoke) { k.turn += 1 }
+
+/// Forgets what hasn't been seen for long.
+fn Smoke.end(mut k: Smoke) {
+    if k.turn % 64 != 0 { return }
+    let i = 0u64
+    while i < k.all.len() {
+        if k.all[i].turn + SMOKE_REST >= k.turn { i += 1; continue }
+        let _ = k.clouds.remove(k.keys[i])
+        let last = k.all.len() - 1
+        if i < last { k.clouds.insert(k.keys[last], i.to_u32()); k.all.swap(i, last); k.keys.swap(i, last) }
+        k.all.truncate(last)
+        k.keys.truncate(last)
+    }
+}
+
+/// The model is gone from the card, or all are.
+fn Smoke.forget(mut k: Smoke, model: u32, d: gfx.Device) needs { gfx.Gpu } {
+    for n in 0u32..256 {
+        let .Some(g) = k.groups.lookup((model, n)) else { continue }
+        d.release_group(g)
+        let _ = k.groups.remove((model, n))
+    }
+}
+fn Smoke.clear(mut k: Smoke, d: gfx.Device) needs { gfx.Gpu } {
+    for g in k.groups.values() { d.release_group(g) }
+    for b in k.fogs { d.release_buffer(b) }
+    k.fogs = []
+    k.groups = Map.new()
+    k.clouds = Map.new()
+    k.all = []
+    k.keys = []
+}
+
+/// One model with sources, for one picture.
+priv struct Smoking {
+    key: SmokeKey
+    /// Its number, by which its textures are known.
+    model: u32
+    now: models.Moment
+    alpha: f32
+    far: f32
+    rung: Rung = .World
+    /// The light of its room, or `.None` for that of the sky.
+    light: Option<[f32; 3]> = .None
+}
+
+/// Takes the particles of a model to this moment and draws them. `place` says how each source's bone
+/// takes the model's points to the world, and `textures` has one for each source.
+fn Smoke.add(mut k: Smoke, mut p: Painter, m: models.Model, keys: models.Keys, s: Smoking, places: [models.Mat], textures: [Option<gfx.Texture>]) needs { gfx.Gpu } fails { gfx.Failed } {
+    if m.particles.is_empty() || places.len() < m.particles.len() { return }
+    let slot: u64 = if k.clouds.lookup(s.key) is .Some(i) { i.to_u64() } else {
+        k.clouds.insert(s.key, k.all.len().to_u32())
+        k.keys.push(s.key)
+        k.all.push(Cloud { swarms: [], dice: (s.key.a ^ (s.key.a >> 32) ^ s.key.b).to_u32() | 1, now: p.seconds, turn: k.turn })
+        k.all.len() - 1
+    }
+    if k.all[slot].swarms.len() != m.particles.len() { k.all[slot].swarms = [no_swarm() for _ in m.particles] }
+    let gone: f64 = p.seconds - k.all[slot].now
+    k.all[slot].now = p.seconds
+    k.all[slot].turn = k.turn
+    let left: f32 = if !(gone > 0.0) { 0.0 } else if gone > LONGEST_REST { 1.0 / 60.0 } else { gone.to_f32() }
+    for i in 0u64..m.particles.len() {
+        let q = m.particles[i]
+        // Models instead of squares aren't drawn.
+        if !q.model.is_empty() { continue }
+        let at = places[i]
+        let n = m.particles_now(keys, i, s.now)
+        // Yards from the eye, by which the client thins them out.
+        let away = at.at.sub(vec_of(p.eye.at)).length()
+        let share = (1.0 - (away - 50.0) * 0.02).clamp(0.25, 1.0)
+        let t = left
+        while t > 0.0 {
+            let step = t.min(LONGEST_PUFF)
+            puff(mut k.all[slot].swarms[i], q, n, at, share, step, mut k.all[slot].dice)
+            t -= step
+        }
+        if k.all[slot].swarms[i].grains.is_empty() || !(s.alpha > 0.0) { continue }
+        let lit = q.is_lit()
+        let style = smoke_style(q.blend, lit && s.light is .None)
+        // Another painter learnt it.
+        if !p.styles.contains(style.name) { p.stats.left_out += 1; continue }
+        let look = p.look(style.name)?
+        let group: gfx.Group = if k.groups.lookup((s.model, i.to_u32())) is .Some(g) { g } else {
+            if i >= textures.len() { continue }
+            let .Some(t) = textures[i] else { continue }
+            if k.fogs.is_empty() { for v in 0u32..5 { k.fogs.push(p.dev.buffer_of_floats("effect", [v.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], gfx.UNIFORM)?) } }
+            // Fog takes what adds to black, what multiplies to white, and what doubles to grey.
+            let fog: u64 = if q.flags & 8 != 0 { 0 } else { match q.blend { 3 | 4 => 2, 5 => 3, 6 => 4, _ => 1 } }
+            let g = smoke_group(p, look, t, k.fogs[fog])?
+            k.groups.insert((s.model, i.to_u32()), g)
+            g
+        }
+        k.words.clear()
+        put_swarm(mut k.words, k.all[slot].swarms[i], q, at, p.sight, k.twinkle, s.alpha, if lit { s.light ?? [1.0, 1.0, 1.0] } else { [1.0, 1.0, 1.0] })
+        p.squares(k.words, s.rung, s.far, look, group)
+    }
+}
+
+priv fn smoke_group(p: Painter, look: Look, t: gfx.Texture, fog: gfx.Buffer) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } {
+    let layout = look.things ?? fail gfx.Failed { call: "layout", label: "effect", why: "the shader reads no texture" }
+    p.dev.group("effect", layout, [(0, .Texture(t)), (1, .Sampler(p.sampler(true, true))), (3, .Buffer(fog))])?
+}
+
+/// The light on something small that lies flat, from the rows of `probe`.
+priv fn from_above(r: [f32]) -> [f32; 3] {
+    let out = [1.0f32; 3]
+    if r.len() >= 28 { for c in 0u64..3 { out[c] = (r[c * 4 + 1] + r[c * 4 + 3] - r[24 + c]).clamp(0.0, 1.0) } }
+    out
+}
+
+/// How a model's points come to the world, from the rows of an instance and those of a bone.
+priv fn standing(rows: [f32; 12], bone: [f32]) -> models.Mat {
+    let r = rows
+    if bone.len() >= 12 {
+        for i in 0u64..3 { for c in 0u64..4 {
+            r[i * 4 + c] = rows[i * 4] * bone[c] + rows[i * 4 + 1] * bone[4 + c] + rows[i * 4 + 2] * bone[8 + c] + (if c == 3 { rows[i * 4 + 3] } else { 0.0 })
+        } }
+    }
+    models.Mat { x: column(r, 0), y: column(r, 1), z: column(r, 2), at: column(r, 3) }
+}
+priv fn column(r: [f32; 12], c: u64) -> models.Vec3 { vec_of(from_card([r[c], r[4 + c], r[8 + c]])) }

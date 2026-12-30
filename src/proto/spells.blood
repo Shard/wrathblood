@@ -1,0 +1,499 @@
+/// Spells: the book, casts and how they end, cooldowns, channels and runes.
+///
+/// From wrathplus-protocol/src/{wrath_session,wrath_spell_control,wrath_spell_failure}.rs, which
+/// turn these packets into 1.12-shaped events. Here each keeps its 3.3.5a shape. Left out: spell
+/// visuals, sounds and missile positions, which only a picture needs, and everything about pets
+/// but their failed casts.
+///
+/// As in every file of this kind, a decoder checks the whole packet before it returns, so nothing
+/// is ever handed out from a bad one. Long lists stay in the packet: `each_*` walks them.
+namespace proto.spells
+
+// What a cast names as its target.
+const AT_UNIT: u32 = 0x0000_0002
+const AT_ITEM: u32 = 0x0000_0010
+const AT_SOURCE: u32 = 0x0000_0020
+const AT_DEST: u32 = 0x0000_0040
+const AT_ENEMY_CORPSE: u32 = 0x0000_0200
+const AT_OBJECT: u32 = 0x0000_0800
+const AT_TRADE_ITEM: u32 = 0x0000_1000
+const AT_TEXT: u32 = 0x0000_2000
+const AT_ALLY_CORPSE: u32 = 0x0000_8000
+const AT_COMPANION: u32 = 0x0001_0000
+
+// Cast flags that add bytes after the targets.
+const HAS_AMMO: u32 = 0x0000_0020
+const HAS_POWER: u32 = 0x0000_0800
+const HAS_MISSILE: u32 = 0x0002_0000
+const HAS_RUNES: u32 = 0x0020_0000
+
+/// A reflected spell. One more byte says what it did to its caster.
+pub const MISS_REFLECT: u8 = 11
+
+// --- The book -----------------------------------------------------------------------------------
+
+/// SMSG_INITIAL_SPELLS: all we can cast, and what is still cooling down.
+@derive(Copy)
+pub struct Book { pub spells: u64, priv rows: std.bytes.Reader }
+
+@derive(Copy, Eq, Show)
+pub struct Cooldown {
+    pub spell: u32,
+    /// The entry of the item that cast it, or 0.
+    pub item: u32,
+    pub category: u32,
+    pub ms: u32,
+    /// For every spell of the category.
+    pub category_ms: u32,
+}
+
+pub fn read_book(body: [u8]) -> Option<Book> {
+    let r = std.bytes.Reader.new(body)
+    r.skip(1)?
+    let spells = r.u16_le()?.to_u64()
+    let b = Book { spells, rows: r }
+    r.skip(spells * 6)?
+    .Some(b)
+}
+
+pub fn Book.each_spell(b: Book, on: |u32| -> ()) {
+    let r = b.rows
+    for _i in 0u64..b.spells { if spell_then(mut r, 2) is .Some(spell) { on(spell) } }
+}
+
+/// Servers count cooldowns that they then leave out, so the end of the packet decides.
+pub fn Book.each_cooldown(b: Book, on: |Cooldown| -> ()) {
+    let r = b.rows
+    let _ = r.skip(b.spells * 6)
+    for _i in 0u16..r.u16_le() ?? 0u16 { if cooldown(mut r) is .Some(c) { on(c) } }
+}
+
+priv fn cooldown(mut r: std.bytes.Reader) -> Option<Cooldown> {
+    .Some(Cooldown {
+        spell: r.u32_le()?,
+        item: r.u16_le()?.to_u32(),
+        category: r.u16_le()?.to_u32(),
+        ms: r.u32_le()?,
+        category_ms: r.u32_le()?,
+    })
+}
+
+/// A spell, and `n` bytes that say nothing.
+priv fn spell_then(mut r: std.bytes.Reader, n: u64) -> Option<u32> {
+    let spell = r.u32_le()?
+    r.skip(n)?
+    .Some(spell)
+}
+
+/// SMSG_LEARNED_SPELL and SMSG_REMOVED_SPELL. The first has two more bytes on some servers.
+pub fn read_spell(body: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(body)
+    r.u32_le()
+}
+
+/// SMSG_SUPERCEDED_SPELL: `new` takes the place of `old`.
+@derive(Copy, Eq, Show)
+pub struct Superseded { pub old: u32, pub new: u32 }
+
+pub fn read_superseded(body: [u8]) -> Option<Superseded> {
+    let r = std.bytes.Reader.new(body)
+    .Some(Superseded { old: r.u32_le()?, new: r.u32_le()? })
+}
+
+/// SMSG_SEND_UNLEARN_SPELLS: spells that go when talents do. Usually none.
+@derive(Copy)
+pub struct Unlearned { pub count: u64, priv rows: std.bytes.Reader }
+
+pub fn read_unlearned(body: [u8]) -> Option<Unlearned> {
+    let r = std.bytes.Reader.new(body)
+    let count = r.u32_le()?.to_u64()
+    if r.remaining() != count * 4 { return .None }
+    .Some(Unlearned { count, rows: r })
+}
+
+pub fn Unlearned.each(u: Unlearned, on: |u32| -> ()) {
+    let r = u.rows
+    while r.u32_le() is .Some(spell) { on(spell) }
+}
+
+/// SMSG_SET_FLAT_SPELL_MODIFIER and SMSG_SET_PCT_SPELL_MODIFIER: the new total of what talents add.
+@derive(Copy, Eq, Show)
+pub struct Modifier {
+    /// Which spells: a bit of their family flags, 0 to 95.
+    pub family_bit: u8,
+    /// What changes: damage, duration, cost and so on.
+    pub op: u8,
+    pub value: i32,
+}
+
+pub fn read_modifier(body: [u8]) -> Option<Modifier> {
+    let r = std.bytes.Reader.new(body)
+    let m = Modifier { family_bit: r.u8()?, op: r.u8()?, value: r.i32_le()? }
+    done(r, m)
+}
+
+// --- Casts --------------------------------------------------------------------------------------
+
+/// What a cast is aimed at. A cast names one unit, corpse, companion or object at most.
+@derive(Copy)
+pub struct Aim {
+    pub mask: u32,
+    /// A unit or a corpse.
+    pub unit: Option<u64>,
+    pub object: Option<u64>,
+    pub item: Option<u64>,
+    pub from: Option<[f32; 3]>,
+    pub to: Option<[f32; 3]>,
+}
+
+/// SMSG_SPELL_START: someone began to cast, also when the cast takes no time.
+@derive(Copy)
+pub struct Start {
+    pub caster: u64,
+    /// The item that casts, when one does.
+    pub item: Option<u64>,
+    /// Our own number for this cast, which its other packets repeat.
+    pub count: u8,
+    pub spell: u32,
+    pub flags: u32,
+    pub cast_ms: u32,
+    pub aim: Aim,
+    /// What the caster has left of its power. Servers tell only the caster.
+    pub power: Option<u32>,
+    /// The display id of the arrow or bullet.
+    pub ammo: Option<u32>,
+}
+
+/// SMSG_SPELL_GO: a cast is through. For our own spells this is the only sign that they worked.
+@derive(Copy)
+pub struct Go {
+    pub caster: u64,
+    pub item: Option<u64>,
+    /// 0 for spells that nobody pressed.
+    pub count: u8,
+    pub spell: u32,
+    pub flags: u32,
+    /// The server's clock.
+    pub time_ms: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub aim: Aim,
+    pub power: Option<u32>,
+    pub runes: Option<Spent>,
+    pub ammo: Option<u32>,
+    priv rows: std.bytes.Reader,
+}
+
+/// The runes ready before and after a cast, as bits. For each that went down, `passed` says how
+/// far its cooldown has run already, of 255.
+@derive(Copy, Eq, Show)
+pub struct Spent { pub before: u8, pub after: u8, pub passed: [u8; 6] }
+
+/// Why a spell missed `unit`: 1 miss, 2 resist, 3 dodge, 4 parry, 5 block, 6 evade, 7 and 8
+/// immune, 9 deflect, 10 absorb, 11 reflect.
+@derive(Copy, Eq, Show)
+pub struct Miss { pub unit: u64, pub why: u8 }
+
+pub fn read_start(body: [u8]) -> Option<Start> {
+    let r = std.bytes.Reader.new(body)
+    let (caster, item) = who(mut r)?
+    let s = Start {
+        caster, item,
+        count: r.u8()?, spell: r.u32_le()?, flags: r.u32_le()?, cast_ms: r.u32_le()?,
+        aim: aim(mut r)?,
+        power: .None, ammo: .None,
+    }
+    // A cut or unknown tail costs only itself, never the cast.
+    if (s.flags & HAS_POWER) != 0u32 { s.power = r.u32_le() }
+    if (s.flags & HAS_AMMO) != 0u32 { s.ammo = ammo(mut r) }
+    .Some(s)
+}
+
+pub fn read_go(body: [u8]) -> Option<Go> {
+    let r = std.bytes.Reader.new(body)
+    let (caster, item) = who(mut r)?
+    let (count, spell, flags, time_ms) = (r.u8()?, r.u32_le()?, r.u32_le()?, r.u32_le()?)
+    let rows = r
+    let hits = r.u8()?.to_u64()
+    r.skip(hits * 8)?
+    let misses = r.u8()?.to_u64()
+    for _i in 0u64..misses { let _ = miss(mut r)? }
+    let g = Go { caster, item, count, spell, flags, time_ms, hits, misses, aim: aim(mut r)?, power: .None, runes: .None, ammo: .None, rows }
+    let _ = go_tail(mut r, mut g)
+    .Some(g)
+}
+
+pub fn Go.each_hit(g: Go, on: |u64| -> ()) {
+    let r = g.rows
+    let _ = r.u8()
+    for _i in 0u64..g.hits { if r.u64_le() is .Some(unit) { on(unit) } }
+}
+
+pub fn Go.each_miss(g: Go, on: |Miss| -> ()) {
+    let r = g.rows
+    let _ = r.skip(g.hits * 8 + 2)
+    for _i in 0u64..g.misses { if miss(mut r) is .Some(m) { on(m) } }
+}
+
+/// The caster comes twice. The first is the item instead when one casts, and the second is 0 for
+/// casters that aren't units.
+priv fn who(mut r: std.bytes.Reader) -> Option<(u64, Option<u64>)> {
+    let first = wire.packed(mut r)?
+    let second = wire.packed(mut r)?
+    .Some(if second == 0 || first == second { (first, .None) } else { (second, .Some(first)) })
+}
+
+priv fn miss(mut r: std.bytes.Reader) -> Option<Miss> {
+    let m = Miss { unit: r.u64_le()?, why: r.u8()? }
+    if m.why == MISS_REFLECT { r.skip(1)? }
+    .Some(m)
+}
+
+priv fn aim(mut r: std.bytes.Reader) -> Option<Aim> {
+    let mask = r.u32_le()?
+    let a = Aim { mask, unit: .None, object: .None, item: .None, from: .None, to: .None }
+    if (mask & (AT_UNIT | AT_OBJECT | AT_ENEMY_CORPSE | AT_ALLY_CORPSE | AT_COMPANION)) != 0u32 {
+        let guid = wire.packed(mut r)?
+        if (mask & AT_OBJECT) != 0u32 { a.object = .Some(guid) } else if guid != 0 { a.unit = .Some(guid) }
+    }
+    if (mask & (AT_ITEM | AT_TRADE_ITEM)) != 0u32 { a.item = .Some(wire.packed(mut r)?) }
+    if (mask & AT_SOURCE) != 0u32 { a.from = .Some(spot(mut r)?) }
+    if (mask & AT_DEST) != 0u32 { a.to = .Some(spot(mut r)?) }
+    if (mask & AT_TEXT) != 0u32 { while r.u8()? != 0u8 {} }
+    .Some(a)
+}
+
+/// The transport a place is on, then the place.
+priv fn spot(mut r: std.bytes.Reader) -> Option<[f32; 3]> {
+    let _ = wire.packed(mut r)?
+    .Some([float(mut r)?, float(mut r)?, float(mut r)?])
+}
+
+priv fn go_tail(mut r: std.bytes.Reader, mut g: Go) -> Option<()> {
+    if (g.flags & HAS_POWER) != 0u32 { g.power = .Some(r.u32_le()?) }
+    if (g.flags & HAS_RUNES) != 0u32 {
+        let s = Spent { before: r.u8()?, after: r.u8()?, passed: [0u8; 6] }
+        for i in 0u64..6u64 {
+            if ((s.before & ~s.after) >> i.to_u8()) & 1u8 == 1u8 { s.passed[i] = r.u8()? }
+        }
+        g.runes = .Some(s)
+    }
+    if (g.flags & HAS_MISSILE) != 0u32 { r.skip(8)? }
+    if (g.flags & HAS_AMMO) != 0u32 { g.ammo = ammo(mut r) }
+    .Some(())
+}
+
+/// The display id and inventory type of what a shot uses up.
+priv fn ammo(mut r: std.bytes.Reader) -> Option<u32> {
+    let display = r.u32_le()?
+    let _ = r.u32_le()?
+    if display == 0u32 { .None } else { .Some(display) }
+}
+
+/// SMSG_CAST_FAILED and SMSG_PET_CAST_FAILED: the server refuses our cast. `reason` is one of
+/// 3.3.5a's results, and says what the arguments mean, such as the area we would have to be in.
+@derive(Copy, Eq, Show)
+pub struct Refused { pub count: u8, pub spell: u32, pub reason: u8, pub first: Option<u32>, pub second: Option<u32> }
+
+pub fn read_refused(body: [u8]) -> Option<Refused> {
+    let r = std.bytes.Reader.new(body)
+    let c = Refused { count: r.u8()?, spell: r.u32_le()?, reason: r.u8()?, first: .None, second: .None }
+    if !r.is_empty() { c.first = .Some(r.u32_le()?) }
+    if !r.is_empty() { c.second = .Some(r.u32_le()?) }
+    done(r, c)
+}
+
+/// SMSG_SPELL_FAILURE and SMSG_SPELL_FAILED_OTHER: a cast that had begun came to nothing.
+@derive(Copy, Eq, Show)
+pub struct Broken { pub caster: u64, pub count: u8, pub spell: u32, pub reason: u8 }
+
+pub fn read_broken(body: [u8]) -> Option<Broken> {
+    let r = std.bytes.Reader.new(body)
+    let b = Broken { caster: wire.packed(mut r)?, count: r.u8()?, spell: r.u32_le()?, reason: r.u8()? }
+    done(r, b)
+}
+
+/// SMSG_SPELL_DELAYED: a hit pushed the cast back by `ms`. MSG_CHANNEL_UPDATE: the channel has
+/// `ms` left, and 0 ends it.
+@derive(Copy, Eq, Show)
+pub struct CasterTime { pub caster: u64, pub ms: u32 }
+
+pub fn read_caster_time(body: [u8]) -> Option<CasterTime> {
+    let r = std.bytes.Reader.new(body)
+    let t = CasterTime { caster: wire.packed(mut r)?, ms: r.u32_le()? }
+    done(r, t)
+}
+
+/// MSG_CHANNEL_START, for every caster in view.
+@derive(Copy, Eq, Show)
+pub struct Channel { pub caster: u64, pub spell: u32, pub ms: u32 }
+
+pub fn read_channel(body: [u8]) -> Option<Channel> {
+    let r = std.bytes.Reader.new(body)
+    let c = Channel { caster: wire.packed(mut r)?, spell: r.u32_le()?, ms: r.u32_le()? }
+    done(r, c)
+}
+
+/// SMSG_CANCEL_AUTO_REPEAT: this unit stopped shooting.
+pub fn read_auto_repeat_end(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let unit = wire.packed(mut r)?
+    done(r, unit)
+}
+
+// --- Cooldowns ----------------------------------------------------------------------------------
+
+/// SMSG_SPELL_COOLDOWN: these spells of `unit` cool down from now on.
+@derive(Copy)
+pub struct Cooldowns { pub unit: u64, pub flags: u8, priv rows: std.bytes.Reader }
+
+pub fn read_cooldowns(body: [u8]) -> Option<Cooldowns> {
+    let r = std.bytes.Reader.new(body)
+    let c = Cooldowns { unit: r.u64_le()?, flags: r.u8()?, rows: r }
+    if r.remaining() % 8 == 0 { .Some(c) } else { .None }
+}
+
+/// Each spell and its cooldown in ms. 0 stands for the time in the spell's own data.
+pub fn Cooldowns.each(c: Cooldowns, on: |u32, u32| -> ()) {
+    let r = c.rows
+    while r.u32_le() is .Some(spell) { on(spell, r.u32_le() ?? 0u32) }
+}
+
+/// SMSG_COOLDOWN_EVENT: the spell's cooldown starts now, as when stealth ends. SMSG_CLEAR_COOLDOWN:
+/// it is ready again.
+@derive(Copy, Eq, Show)
+pub struct SpellOf { pub spell: u32, pub unit: u64 }
+
+pub fn read_spell_of(body: [u8]) -> Option<SpellOf> {
+    let r = std.bytes.Reader.new(body)
+    let s = SpellOf { spell: r.u32_le()?, unit: r.u64_le()? }
+    done(r, s)
+}
+
+/// SMSG_MODIFY_COOLDOWN: a running cooldown got longer, or shorter when `ms` is negative.
+@derive(Copy, Eq, Show)
+pub struct Shifted { pub spell: u32, pub unit: u64, pub ms: i32 }
+
+pub fn read_shifted(body: [u8]) -> Option<Shifted> {
+    let r = std.bytes.Reader.new(body)
+    let s = Shifted { spell: r.u32_le()?, unit: r.u64_le()?, ms: r.i32_le()? }
+    done(r, s)
+}
+
+// --- Totems and runes ---------------------------------------------------------------------------
+
+/// SMSG_TOTEM_CREATED: what stands in one of our four slots.
+@derive(Copy, Eq, Show)
+pub struct Totem { pub slot: u8, pub totem: u64, pub ms: u32, pub spell: u32 }
+
+pub fn read_totem(body: [u8]) -> Option<Totem> {
+    let r = std.bytes.Reader.new(body)
+    let t = Totem { slot: r.u8()?, totem: r.u64_le()?, ms: r.u32_le()?, spell: r.u32_le()? }
+    done(r, t)
+}
+
+/// A rune's kind: 0 blood, 1 unholy, 2 frost, 3 death. `value` is its number in SMSG_CONVERT_RUNE,
+/// and how far its cooldown has run, of 255, in SMSG_RESYNC_RUNES.
+@derive(Copy, Eq, Show)
+pub struct Rune { pub kind: u8, pub value: u8 }
+
+/// SMSG_CONVERT_RUNE.
+pub fn read_converted_rune(body: [u8]) -> Option<Rune> {
+    let r = std.bytes.Reader.new(body)
+    let value = r.u8()?
+    let kind = r.u8()?
+    done(r, Rune { kind, value })
+}
+
+/// SMSG_RESYNC_RUNES: every rune in order.
+@derive(Copy)
+pub struct Runes { pub count: u64, priv rows: std.bytes.Reader }
+
+pub fn read_runes(body: [u8]) -> Option<Runes> {
+    let r = std.bytes.Reader.new(body)
+    let count = r.u32_le()?.to_u64()
+    if r.remaining() != count * 2 { return .None }
+    .Some(Runes { count, rows: r })
+}
+
+pub fn Runes.each(s: Runes, on: |Rune| -> ()) {
+    let r = s.rows
+    while r.u8() is .Some(kind) { on(Rune { kind, value: r.u8() ?? 0u8 }) }
+}
+
+/// SMSG_ADD_RUNE_POWER: a bit for each rune that is ready now.
+pub fn read_ready_runes(body: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(body)
+    let mask = r.u32_le()?
+    done(r, mask)
+}
+
+// --- What we send -------------------------------------------------------------------------------
+// Empty bodies: CMSG_CANCEL_AUTO_REPEAT_SPELL, CMSG_CANCEL_MOUNT_AURA, CMSG_CANCEL_GROWTH_AURA.
+
+/// What to cast at.
+@derive(Copy)
+pub enum Target {
+    /// Ourselves, or whatever the spell picks by itself.
+    Implied,
+    Unit(u64),
+    Object(u64),
+    Item(u64),
+    /// A place in the world, not on a transport.
+    Dest([f32; 3]),
+    Source([f32; 3]),
+    /// The corpse of a player we could fight, or of one we could not.
+    EnemyCorpse(u64),
+    AllyCorpse(u64),
+}
+
+/// CMSG_CAST_SPELL. `count` numbers our casts, and 0 is not a number.
+pub fn put_cast(mut b: std.bytes.Bytes, count: u8, spell: u32, at: Target) {
+    b.push_byte(count)
+    b.push_u32_le(spell)
+    b.push_byte(0u8)
+    put_target(mut b, at)
+}
+
+/// The target block, also at the end of CMSG_USE_ITEM.
+pub fn put_target(mut b: std.bytes.Bytes, at: Target) {
+    match at {
+        .Implied => b.push_u32_le(0u32),
+        .Unit(guid) => put_named(mut b, AT_UNIT, guid),
+        .Object(guid) => put_named(mut b, AT_OBJECT, guid),
+        .Item(guid) => put_named(mut b, AT_ITEM, guid),
+        .EnemyCorpse(guid) => put_named(mut b, AT_ENEMY_CORPSE, guid),
+        .AllyCorpse(guid) => put_named(mut b, AT_ALLY_CORPSE, guid),
+        .Dest(p) => put_spot(mut b, AT_DEST, p),
+        .Source(p) => put_spot(mut b, AT_SOURCE, p),
+    }
+}
+
+priv fn put_named(mut b: std.bytes.Bytes, mask: u32, guid: u64) {
+    b.push_u32_le(mask)
+    wire.put_packed(mut b, guid)
+}
+
+priv fn put_spot(mut b: std.bytes.Bytes, mask: u32, p: [f32; 3]) {
+    put_named(mut b, mask, 0)
+    for v in p { b.push_u32_le(v.to_bits()) }
+}
+
+/// CMSG_CANCEL_CAST.
+pub fn put_cancel_cast(mut b: std.bytes.Bytes, count: u8, spell: u32) {
+    b.push_byte(count)
+    b.push_u32_le(spell)
+}
+
+/// CMSG_CANCEL_AURA and CMSG_CANCEL_CHANNELLING.
+pub fn put_spell(mut b: std.bytes.Bytes, spell: u32) { b.push_u32_le(spell) }
+
+/// CMSG_SPELLCLICK: uses a unit that casts on whoever clicks it, such as a vehicle.
+pub fn put_spell_click(mut b: std.bytes.Bytes, unit: u64) { b.push_u64_le(unit) }
+
+/// CMSG_TOTEM_DESTROYED: takes our own totem away.
+pub fn put_totem_gone(mut b: std.bytes.Bytes, slot: u8) { b.push_byte(slot) }
+
+priv fn done<T>(r: std.bytes.Reader, move x: T) -> Option<T> { if r.is_empty() { .Some(x) } else { .None } }
+
+priv fn float(mut r: std.bytes.Reader) -> Option<f32> { .Some(std.f32.from_bits(r.u32_le()?)) }

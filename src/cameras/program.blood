@@ -1,0 +1,278 @@
+/// The thread that draws. It has the card, all cameras, the hosts' sockets and the JSON interface, and it
+/// sleeps while nobody wants a picture.
+namespace cameras
+
+linear struct Program {
+    stage: Stage
+    blit: Blit
+    land: ground.Land
+    hosts: Hosts
+    tapes: Tapes
+    web: Web
+    cameras: Vec<Camera>
+    /// How many numbers the feed has had.
+    made: u64
+    /// The names of all clients, in order.
+    everyone: Vec<str>
+    edition: u64
+    /// Size and aim of the cameras that every client has.
+    base: Spec
+    stream_port: u16
+    pipes: Vec<Opening>
+    /// Its picture became a file, or didn't: then the program ends.
+    file: Option<Result<(), str>>
+    begun_ns: u64
+    /// Windows stay off the screen.
+    hidden: bool
+}
+
+/// A pipe that waits for somebody to read it.
+struct Opening { camera: u64, path: str, plain: feed.Plain, again_ns: u64 }
+
+/// For the feed's thread.
+linear struct Pour { camera: u64, to: std.os.Fd, plain: feed.Plain }
+
+/// The other threads, as this one sees them.
+@derive(Copy)
+struct Lines {
+    asks: view std.sync.Channel<Ask>
+    news: view std.sync.Channel<News>
+    plots: view std.sync.Channel<Plot>
+    loans: view std.sync.Channel<Loan>
+    tapes: view std.sync.Channel<TapeAsk>
+    said: view std.sync.Channel<TapeSaid>
+    pours: view std.sync.Channel<Pour>
+}
+
+/// The bell in the poller.
+const BELL: u64 = 1
+
+/// So long nothing is tried again that was missing, in nanoseconds.
+const NAP: u64 = 25_000_000
+const MS: u64 = 1_000_000
+/// The painter's clock begins here, so that `Stage.warm` can look back.
+const FIRST_SECOND: f64 = 10.0
+
+fn Program.now(p: Program) -> Now needs { std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    Now { seconds: FIRST_SECOND + (ns - p.begun_ns).to_f64() / 1000000000.0, ms: ns / MS, ns }
+}
+
+/// Draws until somebody says stop.
+fn Program.run(mut p: Program, chain: archive.Chain, mut poller: std.sys.Poller, stop: std.sys.SignalWatcher, desk: feed.Desk, x: Lines) needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu, std.os.Libc } fails { gfx.Failed } {
+    let events: Vec<std.sys.PollEvent> = []
+    let asked: Vec<Request> = []
+    let watched: Vec<u64> = []
+    while true {
+        let now = p.now()
+        p.hosts.look(mut poller, now.ms)
+        p.greet(desk)
+        for q in std.mem.take(mut asked) { p.answer(q, mut poller, chain, desk, now)? }
+        p.tickets(now)
+        let more = p.stage.arrive(mut p.land, x.news, x.loans, now.seconds)?
+        while true { match x.said.try_recv() { .Ok(n) => p.tapes.hear(mut p.hosts, move n, now.seconds), .Err(_) => break } }
+
+        let next = desk.wanted(now.ns, mut watched)
+        p.round(watched, chain, now)?
+        p.deliver(mut poller, desk)?
+        if p.file is .Some(_) { return }
+        p.tidy(now)?
+        p.stage.settle(mut p.land, now.seconds)
+        p.stage.post(x.asks, x.plots)
+        p.tapes.send(x.tapes)
+        p.hosts.send(mut poller)
+        p.open_pipes(x.pours, desk, now.ns)
+        if (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_) { return }
+
+        let wait = if more { 0 } else { p.idle(watched, next) }
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(wait))) is .Err(e) { fail gfx.Failed { call: "wait", label: "", why: "${e.kind}" } }
+        let now = p.now()
+        for e in events {
+            if !p.hosts.event(mut poller, e, now.ms, now.ms) { let _ = p.web.event(mut poller, e, now.ms, mut asked) }
+        }
+        p.web.tend(mut poller, now.ms)
+    }
+}
+
+/// How long there is nothing to do, in nanoseconds.
+priv fn Program.idle(p: Program, watched: Vec<u64>, next: Option<u64>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let at = now + 1_000 * MS
+    if next is .Some(t) && t > now { at = std.num.min(at, t) }
+    for c in p.cameras {
+        // The card tells nobody when a picture is back.
+        if c.is_busy() { at = std.num.min(at, now + MS) }
+        if c.pane is .Some(_) { at = std.num.min(at, std.num.min(std.num.max(c.due_ns, c.again_ns), now + 5 * MS)) }
+        if !c.wants.is_empty() || watched.contains(c.number) && !c.is_feeding() { at = std.num.min(at, std.num.max(c.again_ns, now)) }
+    }
+    if !p.pipes.is_empty() { at = std.num.min(at, now + 200 * MS) }
+    at.saturating_sub(now)
+}
+
+/// The size decides the order. That which the painter has now is 0.
+@derive(Copy)
+priv struct Due { size: u64, i: u64, feeds: bool, shows: bool }
+
+/// Draws one picture of every camera that needs one, those of one size after another.
+priv fn Program.round(mut p: Program, watched: Vec<u64>, chain: archive.Chain, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let list: Vec<Due> = []
+    for i in 0u64..p.cameras.len() {
+        p.cameras[i].open_pane(p.stage.dev, p.hidden)?
+        if p.cameras[i].again_ns > now.ns { continue }
+        let feeds = watched.contains(p.cameras[i].number) && !p.cameras[i].is_feeding()
+        let shows = p.cameras[i].pane is .Some(_) && p.cameras[i].due_ns <= now.ns
+        if !(feeds || shows || !p.cameras[i].wants.is_empty()) { continue }
+        let (w, h) = if p.cameras[i].spec.is_wall { let (_, _, w, h) = cell(0, std.num.max(p.cameras[i].shots.len(), 1), p.cameras[i].spec.columns, p.cameras[i].spec.w, p.cameras[i].spec.h); (w, h) } else { (p.cameras[i].spec.w, p.cameras[i].spec.h) }
+        list.push(Due { size: if (w, h) == (p.stage.painter.w, p.stage.painter.h) { 0 } else { (w.to_u64() << 32) | h.to_u64() }, i, feeds, shows })
+    }
+    list.sort_by({ (a: Due, b: Due) -> std.Ordering => a.size.cmp(b.size) })
+    for Due { i, feeds, shows, .. } in list {
+        let before = p.cameras[i].due_ns
+        let c = std.mem.replace(mut p.cameras[i], Camera.new(p.base, 0, true))
+        let ok = c.draw(p.everyone, feeds, shows, mut p.stage, chain, p.blit, mut p.hosts, mut p.tapes, mut p.land, now)?
+        // Also when a single picture isn't whole yet, though this one was drawn.
+        if !ok || !(feeds || shows) && !c.wants.is_empty() { c.again_ns = now.ns + NAP }
+        if shows && ok { let step = (1000000000.0 / c.spec.fps.to_f64()).to_u64(); c.due_ns = if before + 2 * step < now.ns { now.ns + step } else { before + step } }
+        p.cameras[i] = move c
+    }
+}
+
+/// Hands out what came back from the card.
+priv fn Program.deliver(mut p: Program, mut poller: std.sys.Poller, desk: feed.Desk) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, gfx.Gpu } fails { gfx.Failed } {
+    for i in 0u64..p.cameras.len() {
+        while p.cameras[i].harvest()? is .Some((wants, feeds, q)) {
+            for w in wants { p.hand(w, .Ok(q), mut poller) }
+            if feeds { let _ = desk.give(p.cameras[i].number, move q) }
+        }
+    }
+    let now = p.now()
+    for i in 0u64..p.cameras.len() {
+        if p.cameras[i].wants.is_empty() { continue }
+        let why = p.cameras[i].why()
+        let rest: Vec<Wanted> = []
+        for w in std.mem.take(mut p.cameras[i].wants) {
+            // A client that isn't there won't come within seconds.
+            if now.seconds > w.since + WANTED_MOST { p.hand(w, .Err(why.clone()), mut poller) } else { rest.push(w.clone()) }
+        }
+        p.cameras[i].wants = move rest
+    }
+}
+
+/// A single picture, or why there is none, to whoever asked for it.
+priv fn Program.hand(mut p: Program, w: Wanted, r: Result<view feed.Picture, str>, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let made: Result<Vec<u8>, str> = match r { .Ok(q) => feed.still(q, w.how), .Err(why) => .Err(why.clone()) }
+    match w.whom {
+        .Web(t) => match made { .Ok(b) => p.web.answer(mut poller, t, 200, w.how.mime(), "", b), .Err(why) => p.web.refuse(mut poller, t, 503, why) },
+        .Host { host, ticket } => {
+            let s: Option<view.Still> = if move made is .Ok(b) && r is .Ok(q) { let (w2, h2) = w.how.size(q.w, q.h); .Some(view.Still { mime: w.how.mime().clone(), w: w2, h: h2, bytes: move b }) } else { .None }
+            p.hosts.still(host, ticket, s)
+        },
+        .File(path) => p.file = .Some(match move made {
+            .Ok(b) => if (try std.sys.Fs.write(path, b)) is .Ok(_) { .Ok(()) } else { .Err("$path can't be written") },
+            .Err(why) => .Err(move why),
+        }),
+    }
+}
+
+/// What control ports ask for on behalf of their clients. Only a camera that looks at the client will do.
+priv fn Program.tickets(mut p: Program, now: Now) {
+    for (host, ticket, who, query) in std.mem.take(mut p.hosts.asks) {
+        let name = if p.hosts.people.find({ x => x.host == host && x.who == who }) is .Some(x) { x.name.clone() } else { "" }
+        let i = p.cameras.find_index({ c => c.spec.name == name && c.looks_at(name) })
+        if i is .Some(i) { p.cameras[i].wants.push(Wanted { how: feed.Still.of(std.bytes.of_str(query)), whom: .Host { host, ticket }, since: now.seconds }) } else { p.hosts.still(host, ticket, .None) }
+    }
+}
+
+// ---- who may be watched ----
+
+/// Gives every client a camera under its own name, unless there is one, and takes those of clients that have
+/// gone. The feed lets their watchers in with the clients' own tokens.
+priv fn Program.greet(mut p: Program, desk: feed.Desk) needs { gfx.Gpu } {
+    if p.edition == p.hosts.edition { return }
+    p.edition = p.hosts.edition
+    let names: Vec<str> = [x.name.clone() for x in p.hosts.people]
+    names.sort()
+    names.dedup()
+    let i = 0u64
+    while i < p.cameras.len() { if p.cameras[i].implied && !names.contains(p.cameras[i].spec.name) { p.take_away(i, desk) } else { i += 1 } }
+    for n in names {
+        if p.cameras.any({ c => c.spec.name == n }) { continue }
+        let s = p.base.clone()
+        s.name = n.clone()
+        s.views = [View { look: .Session(n.clone()), aim: p.base.aim }]
+        p.made += 1
+        p.cameras.push(Camera.new(s, p.made, true))
+    }
+    p.everyone = move names
+    for i in 0u64..p.cameras.len() { p.let_in(i, desk) }
+}
+
+fn Program.let_in(p: Program, i: u64, desk: feed.Desk) {
+    let name = p.cameras[i].spec.name.clone()
+    let g = feed.Gate { name: name.clone(), token: "", camera: p.cameras[i].number, opened_ms: p.begun_ns / MS }
+    if p.cameras[i].looks_at(name) && p.hosts.people.find({ x => x.name == name }) is .Some(x) { g.token = x.token.clone(); g.contract = x.contract.clone(); g.opened_ms = x.opened_ms }
+    desk.admit(move g)
+}
+
+/// A camera goes, with its streams.
+fn Program.take_away(mut p: Program, i: u64, desk: feed.Desk) needs { gfx.Gpu } {
+    let c = std.mem.replace(mut p.cameras[i], Camera.new(p.base, 0, true))
+    c.close(mut p.stage, mut p.hosts, mut p.tapes)
+    desk.end(c.number)
+    let _ = try p.cameras.swap_remove(i)
+}
+
+/// Cameras that nobody looks at any more let go of their clients, and hosts hear whether anybody wants to
+/// know where everyone is.
+/// A camera whose window somebody closes stays without one.
+priv fn Program.tidy(mut p: Program, now: Now) needs { gfx.Gpu } fails { gfx.Failed } {
+    let surveys = false
+    let i = 0u64
+    while i < p.cameras.len() {
+        if p.cameras[i].pump()? { p.cameras[i].spec.window = false; p.cameras[i].close_pane() }
+        if !p.cameras[i].is_resting() && now.seconds > p.cameras[i].used + RESTS_AFTER && !p.cameras[i].is_busy() { p.cameras[i].rest(mut p.stage, mut p.hosts, mut p.tapes) }
+        if !p.cameras[i].is_resting() && p.cameras[i].surveys() { surveys = true }
+        i += 1
+    }
+    p.hosts.survey(surveys)
+}
+
+// ---- pipes ----
+
+/// A camera whose frames go to a pipe begins as soon as somebody reads it.
+fn Program.pipe(mut p: Program, i: u64) {
+    let s = p.cameras[i].spec.clone()
+    if !s.pipe.is_empty() { p.pipes.push(Opening { camera: p.cameras[i].number, path: if s.pipe == "-" { "/dev/stdout" } else { s.pipe.clone() }, plain: feed.Plain { fps: s.fps.to_f64(), bare: s.bare }, again_ns: 0 }) }
+}
+
+/// Opening a pipe for writing waits for its reader, and nothing here may wait. So it is tried in the way that
+/// fails without one, five times a second.
+priv fn Program.open_pipes(mut p: Program, pours: std.sync.Channel<Pour>, desk: feed.Desk, now_ns: u64) needs { std.sys.Fs, std.os.Libc } {
+    let i = 0u64
+    while i < p.pipes.len() {
+        let o = p.pipes[i].clone()
+        if !p.cameras.any({ c => c.number == o.camera }) { let _ = try p.pipes.swap_remove(i); continue }
+        if o.again_ns > now_ns { i += 1; continue }
+        p.pipes[i].again_ns = now_ns + 200 * MS
+        i += 1
+        let probe: Option<i32> = try std.os.Libc.open(o.path, std.os.O_WRONLY | std.os.O_NONBLOCK, 0)
+        let .Some(raw) = probe else { continue }
+        let to: Option<std.os.Fd> = try std.sys.Fs.open(o.path, .WriteOnly)
+        std.sys.close_raw(raw)
+        let .Some(fd) = move to else { continue }
+        p.pipes[i - 1].camera = 0
+        match pours.try_send(Pour { camera: o.camera, to: move fd, plain: o.plain }) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => { let Pour { to, .. } = move item; std.sys.close_quiet(move to) } }
+        desk.wake()
+    }
+}
+
+/// Everything goes. `shop` has the loaders, back from their thread.
+fn Program.close(move p: Program, move shop: Shop) needs { std.sys.Net, gfx.Gpu } {
+    let Program { stage, blit, land, hosts, tapes, web, cameras, .. } = move p
+    for i in 0u64..cameras.len() { cameras[i].close(mut stage, mut hosts, mut tapes) }
+    hosts.close()
+    web.close()
+    blit.close()
+    ground.Land.close(move land)
+    stage.close(move shop)
+}

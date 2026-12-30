@@ -1,0 +1,411 @@
+/// Whom and what we see: `AgentNearby`, `AgentFindNpc`, `AgentTarget`, `AgentInteract`, `AgentFace`,
+/// `AgentPosition`, `AgentCorpse` and `AgentCinematic`.
+///
+/// From wrathplus-agent/src/world.rs, world_api.rs and npc.rs. There a snapshot of every object is made
+/// four times a second for whoever may ask. Here only who is near is worked out, when somebody asks, and
+/// it is thrown away a quarter of a second later. Everything else is read from the world at that moment.
+/// Left out: cinematics, which `game` ends as soon as they begin.
+namespace agentapi
+
+/// One object of the list, and how far away it was.
+@derive(Copy)
+struct Near { guid: u64, x: f32, y: f32, z: f32, far: f32 }
+
+/// How long the list may be used.
+const NEAR_MS: u64 = 250
+
+/// How often we look for names that are missing although nobody came or went.
+const NAMES_MS: u64 = 2_000
+
+/// What an NPC offers, by the bits of its flags. The order is that of `AgentNearby`'s `npc`.
+const NPC_SERVICES: [(str, u32); 19] = [
+    ("gossip", 0x1), ("questgiver", 0x2), ("vendor", 0xf80), ("repair", 0x1000), ("trainer", 0x70), ("classtrainer", 0x20),
+    ("professiontrainer", 0x40), ("flightmaster", 0x2000), ("innkeeper", 0x1_0000), ("banker", 0x2_0000), ("auctioneer", 0x20_0000),
+    ("stablemaster", 0x40_0000), ("spirithealer", 0x4000), ("spiritguide", 0x8000), ("battlemaster", 0x10_0000),
+    ("tabarddesigner", 0x8_0000), ("petitioner", 0x4_0000), ("guildbanker", 0x80_0000), ("mailbox", 0x400_0000),
+]
+
+/// Quests a player's fields have room for, and the words of each.
+const QUEST_SLOTS: u16 = 25
+const QUEST_WORDS: u16 = 5
+
+/// All in view that has a place, the nearest first, without ourselves.
+priv fn near_list(c: game.Call) -> Vec<Near> {
+    let list: Vec<Near> = []
+    if !c.game.is_here() { return list }
+    let me = c.see.me()
+    let at = c.game.play.stand.pose()
+    for kind in [fields.Kind.Unit, fields.Kind.Player, fields.Kind.GameObject, fields.Kind.DynamicObject, fields.Kind.Corpse] {
+        c.see.objects.each(kind, { guid =>
+            if guid != me && c.see.objects.position(guid) is .Some(p) { list.push(Near { guid, x: p.x, y: p.y, z: p.z, far: play.apart(p, at) }) }
+        })
+    }
+    list.sort_by({ (a: Near, b: Near) -> std.Ordering => if a.far != b.far { a.far.to_bits().cmp(b.far.to_bits()) } else { a.guid.cmp(b.guid) } })
+    list
+}
+
+/// The list, made anew if it is old.
+fn Mind.near(mut m: Mind, c: game.Call) {
+    // Out of the world nobody is near, and that isn't kept.
+    if !is_there(c) {
+        m.agents.near = []
+        m.agents.near_ms = 0
+        return
+    }
+    if m.agents.near_ms != 0 && c.now.saturating_sub(m.agents.near_ms) < NEAR_MS && m.agents.near_map == c.game.map { return }
+    m.agents.near = near_list(c)
+    m.agents.near_ms = c.now
+    m.agents.near_map = c.game.map
+}
+
+/// Forgets a list that is too old to be used.
+fn Mind.near_old(mut m: Mind, now_ms: u64) {
+    if m.agents.near_ms == 0 || now_ms.saturating_sub(m.agents.near_ms) < NEAR_MS { return }
+    m.agents.near = []
+    m.agents.near_ms = 0
+}
+
+/// `AgentNearby`'s words for one object. What isn't known of it yet is asked for.
+priv fn seen(mut c: game.Call, n: Near) -> port.Seen {
+    let g = n.guid
+    let kind = c.see.objects.kind(g) ?? .Item
+    let s = port.Seen { guid: g, kind: near_kind(kind), x: n.x, y: n.y, z: n.z, distance: n.far }
+    let entry = c.see.entry(g)
+    match kind {
+        .Unit | .Player => {
+            s.entry = .Some(entry)
+            let dynamic = c.see.field(g, fields.UNIT_DYNAMIC_FLAGS)
+            s.level = .Some(c.see.level(g))
+            s.health = .Some(if dynamic & 0x20 != 0 { 0 } else { c.see.health(g) })
+            s.health_max = .Some(c.see.field(g, fields.UNIT_MAX_HEALTH))
+            s.dead = c.see.is_dead(g)
+            s.reaction = .Some(near_reaction(c.game.play.reaction(g, c.see.me(), c.see)))
+            s.in_combat = c.see.unit_flags(g) & 0x8_0000 != 0
+            s.lootable = dynamic & 0x1 != 0
+            s.tapped = dynamic & 0x4 != 0
+            s.tapped_by_me = dynamic & 0x8 != 0
+            let target = c.see.guid(g, fields.UNIT_TARGET)
+            if target != 0 { s.target = .Some(target) }
+            let offers = c.see.field(g, fields.UNIT_NPC_FLAGS)
+            for x in NPC_SERVICES { if offers & x.1 != 0 { s.npc.push(x.0.clone()) } }
+            if offers & 0x2000 != 0 { s.taxi = c.game.play.flights.knows(g) }
+            s.quest = near_mark(c.game.play.quests.mark(g))
+            if kind == .Player {
+                for i in 0u16..QUEST_SLOTS {
+                    let at = fields.PLAYER_QUEST_LOG + i * QUEST_WORDS
+                    let id = c.see.field(g, at)
+                    if id != 0 { s.quests.push((id, c.see.field(g, at + 1) == 1)) }
+                }
+            }
+            near_names(mut c, g, mut s)
+        },
+        .GameObject => {
+            s.entry = .Some(entry)
+            s.go_type = .Some(((c.see.field(g, fields.GAMEOBJECT_BYTES1) >> 8) & 0xff).to_i32())
+            s.quest = near_mark(c.game.play.quests.mark(g))
+            if c.ask(.Object, entry.to_u64(), g) && c.kit.shared.object(entry) is .Some(o) && o.known {
+                s.name = .Some(std.text.from_utf8_lossy(o.name))
+                s.lock = near_lock(c, o)
+            }
+        },
+        _ => if entry != 0 { s.entry = .Some(entry) },
+    }
+    s
+}
+
+/// A unit's name, and what its template says.
+priv fn near_names(mut c: game.Call, g: u64, mut s: port.Seen) {
+    if c.see.is_player(g) {
+        if c.ask(.Player, g, g) && c.kit.shared.player(g) is .Some(p) && p.known { s.name = .Some(std.text.from_utf8_lossy(p.name)) }
+        return
+    }
+    let entry = c.see.entry(g)
+    let pet = c.see.field(g, fields.UNIT_PETNUMBER)
+    if entry != 0 && c.ask(.Creature, entry.to_u64(), g) && c.kit.shared.creature(entry) is .Some(t) && t.known {
+        if pet == 0 { s.name = .Some(std.text.from_utf8_lossy(t.name)) }
+        if !t.title.is_empty() { s.title = .Some(std.text.from_utf8_lossy(t.title)) }
+        // A pet has the rank of nobody, whatever it was in the wild.
+        let rank = if pet != 0 { 0 } else { t.rank }
+        s.classification = match rank { 0 => .Some("normal"), 1 => .Some("elite"), 2 => .Some("rareelite"), 3 => .Some("worldboss"), 4 => .Some("rare"), _ => .None }
+        s.critter = t.kind == 8
+        s.creature_type = near_type(t.kind)
+    }
+    if pet != 0 && c.ask(.Pet, pet.to_u64(), g) && c.kit.shared.pet(pet) is .Some(p) { s.name = .Some(std.text.from_utf8_lossy(p.name)) }
+}
+
+priv fn near_kind(k: fields.Kind) -> str {
+    match k { .Unit => "unit", .Player => "player", .GameObject => "gameobject", .DynamicObject => "dynamicobject", .Corpse => "corpse", _ => "other" }
+}
+
+priv fn near_reaction(ring: u32) -> str { if ring < 3 { "hostile" } else if ring == 3 { "neutral" } else { "friendly" } }
+
+/// The mark over its head. Low means that the quest is far below us.
+priv fn near_mark(status: Option<u8>) -> Option<str> {
+    match status ?? 0 {
+        7 | 8 => .Some("available"),
+        2 | 4 => .Some("available_low"),
+        5 => .Some("incomplete"),
+        3 | 6 | 9 | 10 => .Some("reward"),
+        _ => .None,
+    }
+}
+
+priv fn near_type(kind: u32) -> Option<str> {
+    match kind {
+        1 => .Some("Beast"), 2 => .Some("Dragonkin"), 3 => .Some("Demon"), 4 => .Some("Elemental"), 5 => .Some("Giant"), 6 => .Some("Undead"),
+        7 => .Some("Humanoid"), 8 => .Some("Critter"), 9 => .Some("Mechanical"), 11 => .Some("Totem"), _ => .None,
+    }
+}
+
+/// What the cursor over it shows: how its lock opens. Only the first way of a lock counts.
+priv fn near_lock(c: game.Call, o: proto.queries.Object) -> Option<str> {
+    let at: u64 = match o.kind { 0 | 1 => 1, 2 | 3 | 6 | 10 | 12 | 13 | 24 | 26 => 0, 25 => 4, _ => { return .None } }
+    let row = c.see.tables.table(.Locks).find(o.data[at].to_u32())?
+    match row.u32(9) { 1 => .Some("PickLock"), 2 => .Some("GatherHerbs"), 3 => .Some("Mine"), _ => .None }
+}
+
+/// What `AgentNearby` answers and `GET /nearby` too: all within so many yards, the nearest first.
+pub fn nearby(mut c: game.Call, yards: f32) -> Vec<port.Seen> {
+    let out: Vec<port.Seen> = []
+    for n in near_list(c) { if n.far <= yards { out.push(seen(mut c, n)) } }
+    out
+}
+
+/// Asks for the names of all in view. A session that has Lua does so when somebody comes, so that its
+/// first `AgentNearby` has them. Sessions of one shard share the answers.
+fn Mind.learn_names(mut m: Mind, mut c: game.Call) {
+    let count = c.see.objects.count()
+    if (count == m.agents.named && c.now < m.agents.names_ms) || !c.game.is_here() { return }
+    m.agents.named = count
+    m.agents.names_ms = c.now + NAMES_MS
+    let all: Vec<u64> = []
+    for kind in [fields.Kind.Unit, fields.Kind.Player, fields.Kind.GameObject] { c.see.objects.each(kind, { g => all.push(g) }) }
+    for g in all {
+        if c.see.is_player(g) {
+            let _ = c.ask(.Player, g, g)
+            continue
+        }
+        let entry = c.see.entry(g).to_u64()
+        if c.see.objects.kind(g) is .Some(.GameObject) {
+            let _ = c.ask(.Object, entry, g)
+            continue
+        }
+        if entry != 0 { let _ = c.ask(.Creature, entry, g) }
+        let pet = c.see.field(g, fields.UNIT_PETNUMBER)
+        if pet != 0 { let _ = c.ask(.Pet, pet.to_u64(), g) }
+    }
+}
+
+// --- For Lua ------------------------------------------------------------------------------------
+
+/// Pushes one object as a table.
+priv fn push_seen(vm: luavm.Vm, s: port.Seen) needs { luavm.Lua } {
+    vm.push_table(0, 24)
+    agents_guid(vm, "guid", s.guid)
+    field_text(vm, "kind", s.kind)
+    agents_text(vm, "name", s.name)
+    agents_text(vm, "title", s.title)
+    agents_text(vm, "creature_type", s.creature_type)
+    if s.entry is .Some(x) { field_num(vm, "entry", x.to_f64()) }
+    field_num(vm, "x", s.x.to_f64())
+    field_num(vm, "y", s.y.to_f64())
+    field_num(vm, "z", s.z.to_f64())
+    field_num(vm, "distance", tenth(s.distance))
+    if s.level is .Some(x) { field_num(vm, "level", x.to_f64()) }
+    if s.health is .Some(x) { field_num(vm, "health", x.to_f64()) }
+    if s.health_max is .Some(x) { field_num(vm, "health_max", x.to_f64()) }
+    field_bool(vm, "dead", s.dead)
+    agents_text(vm, "reaction", s.reaction)
+    field_bool(vm, "in_combat", s.in_combat)
+    field_bool(vm, "lootable", s.lootable)
+    field_bool(vm, "tapped", s.tapped)
+    field_bool(vm, "tapped_by_me", s.tapped_by_me)
+    if s.target is .Some(x) { agents_guid(vm, "target", x) }
+    if !s.npc.is_empty() {
+        vm.push_table(s.npc.len().to_u32(), 0)
+        for i in 0u64..s.npc.len() {
+            vm.push_text(s.npc[i])
+            let _ = vm.put_at(-2, i.to_u32() + 1)
+        }
+        let _ = vm.put(-2, "npc")
+    }
+    agents_text(vm, "quest", s.quest)
+    agents_text(vm, "classification", s.classification)
+    if s.critter { field_bool(vm, "critter", true) }
+    if s.go_type is .Some(x) { field_num(vm, "go_type", x.to_f64()) }
+    agents_text(vm, "lock", s.lock)
+    if s.taxi is .Some(known) { field_text(vm, "taxi", if known { "known" } else { "unknown" }) }
+    if !s.quests.is_empty() {
+        vm.push_table(s.quests.len().to_u32(), 0)
+        for i in 0u64..s.quests.len() {
+            vm.push_table(0, 2)
+            field_num(vm, "id", s.quests[i].0.to_f64())
+            field_bool(vm, "complete", s.quests[i].1)
+            let _ = vm.put_at(-2, i.to_u32() + 1)
+        }
+        let _ = vm.put(-2, "quests")
+    }
+}
+
+/// `AgentNearby([yards]) -> list`
+fn agent_nearby(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if wrong_num(vm, 1) is .Some(why) { return vm.fail(why) }
+    let most = vm.num(1)
+    m.near(c)
+    vm.push_table(m.agents.near.len().to_u32(), 0)
+    let n: u32 = 0
+    for i in 0u64..m.agents.near.len() {
+        let x = m.agents.near[i]
+        if most is .Some(yards) && !(x.far <= yards.to_f32()) { break }
+        // It may have gone since the list was made.
+        if !c.see.known(x.guid) { continue }
+        push_seen(vm, seen(mut c, x))
+        n += 1
+        let _ = vm.put_at(-2, n)
+    }
+    // WrathPlus says here that a film hides who is near. We have none.
+    vm.push_nil()
+    2
+}
+
+/// `AgentFindNpc(service[, yards]) -> the nearest living one | nil`
+fn agent_find_npc(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(want) = vm.text(1) else { return vm.fail(wrong_text(vm, 1)) }
+    if wrong_num(vm, 2) is .Some(why) { return vm.fail(why) }
+    let bits: u32 = 0
+    for x in NPC_SERVICES { if x.0 == want { bits = x.1 } }
+    if bits == 0 {
+        let known: Vec<str> = [x.0.clone() for x in NPC_SERVICES]
+        return vm.fail("AgentFindNpc: no service \"$want\"; one of ${std.text.join(known, ", ")}")
+    }
+    let most = vm.num(2)
+    m.near(c)
+    for i in 0u64..m.agents.near.len() {
+        let x = m.agents.near[i]
+        if most is .Some(yards) && !(x.far <= yards.to_f32()) { break }
+        if !c.see.is_unit(x.guid) || c.see.is_dead(x.guid) || c.see.field(x.guid, fields.UNIT_NPC_FLAGS) & bits == 0 { continue }
+        push_seen(vm, seen(mut c, x))
+        return 1
+    }
+    vm.push_nil()
+    1
+}
+
+/// `AgentTarget(guid) -> true`. One that isn't in view changes nothing.
+fn agent_target(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(t) = vm.text(1) else { return vm.fail(wrong_text(vm, 1)) }
+    let .Some(g) = guid_in(t) else { return vm.fail("AgentTarget: expected a \"0x…\" guid, got \"$t\"") }
+    if c.see.is_unit(g) { let _ = c.game.play.select(g, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) }
+    vm.push_bool(true)
+    1
+}
+
+/// `AgentInteract(guid) -> true`. Walks there first if it is farther than 3 yards.
+fn agent_interact(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(t) = vm.text(1) else { return vm.fail(wrong_text(vm, 1)) }
+    let .Some(g) = guid_in(t) else { return vm.fail("AgentInteract: expected a \"0x…\" guid, got \"$t\"") }
+    if c.see.known(g) { let _ = c.interact(g) }
+    vm.push_bool(true)
+    1
+}
+
+/// `AgentFace(guid) -> whether it is in view`
+fn agent_face(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(t) = vm.text(1) else { return vm.fail(wrong_text(vm, 1)) }
+    let g = guid_in(t) ?? 0
+    vm.push_bool(g != 0 && g != c.see.me() && c.face(g) is .None)
+    1
+}
+
+/// `AgentPosition() -> { x, y, z, facing, map } | nil`
+fn agent_position(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !c.game.is_here() {
+        vm.push_nil()
+        return 1
+    }
+    let at = c.game.play.stand
+    vm.push_table(0, 5)
+    field_num(vm, "x", at.x.to_f64())
+    field_num(vm, "y", at.y.to_f64())
+    field_num(vm, "z", at.z.to_f64())
+    field_num(vm, "facing", motion.facing(at.facing).to_f64())
+    field_num(vm, "map", c.game.map.to_f64())
+    1
+}
+
+/// `AgentCorpse() -> { x, y, z, map[, distance] } | nil`. In an instance it is at the entrance. The
+/// distance is over the ground, and only there when the corpse is on our map.
+fn agent_corpse(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(x) = c.game.play.death.corpse else {
+        vm.push_nil()
+        return 1
+    }
+    vm.push_table(0, 5)
+    field_num(vm, "x", x.x.to_f64())
+    field_num(vm, "y", x.y.to_f64())
+    field_num(vm, "z", x.z.to_f64())
+    field_num(vm, "map", x.map.to_f64())
+    if c.game.is_here() && x.map == c.game.map.to_i32() { field_num(vm, "distance", tenth((c.game.play.stand.x - x.x).hypot(c.game.play.stand.y - x.y))) }
+    1
+}
+
+/// `AgentCinematic() -> nil`: none ever holds us.
+fn agent_cinematic(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_nil()
+    1
+}
+
+// --- What the functions of this family share ----------------------------------------------------
+
+/// Reads a GUID as WrathPlus does: `0x`, then up to 16 digits, with blanks around it.
+fn guid_in(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() < 3 || t.len() > 18 { return .None }
+    let g = guid_of(t)
+    if g != 0 { return .Some(g) }
+    // 0 is a GUID too, though nobody has it.
+    for i in 0u64..t.len() { if !(std.bytes.of_str(t)[i] == '0' || (i == 1 && (std.bytes.of_str(t)[i] | 0x20u8) == 'x')) { return .None } }
+    .Some(0)
+}
+
+/// Rounded to a tenth of a yard, in single precision as WrathPlus has it.
+fn tenth(yards: f32) -> f64 { ((yards * 10.0).round() / 10.0).to_f64() }
+
+fn agents_text(vm: luavm.Vm, key: str, x: Option<str>) needs { luavm.Lua } { if x is .Some(t) { field_text(vm, key, t) } }
+
+fn agents_guid(vm: luavm.Vm, key: str, guid: u64) needs { luavm.Lua } {
+    push_guid(vm, guid)
+    let _ = vm.put(-2, key)
+}
+
+/// Puts a place into the table at the top, as a list of three.
+fn agents_point(vm: luavm.Vm, key: str, p: [f32; 3]) needs { luavm.Lua } {
+    push_point(vm, p)
+    let _ = vm.put(-2, key)
+}
+
+fn push_point(vm: luavm.Vm, p: [f32; 3]) needs { luavm.Lua } {
+    vm.push_table(3, 0)
+    for i in 0u32..3u32 {
+        vm.push(p[i.to_u64()].to_f64())
+        let _ = vm.put_at(-2, i + 1)
+    }
+}
+
+/// Lua's name for what is at a place of the stack.
+fn kind_name(vm: luavm.Vm, at: i32) -> str needs { luavm.Lua } {
+    if at > vm.count() { return "nil" }
+    match vm.kind(at) {
+        .None | .Nil => "nil", .Bool => "boolean", .Num => "number", .Text => "string", .Table => "table", .Function => "function", .Thread => "thread",
+        .Userdata => "userdata",
+    }
+}
+
+/// What to say when a text is missing.
+fn wrong_text(vm: luavm.Vm, at: i32) -> str needs { luavm.Lua } { "bad argument #$at: expected a string, got ${kind_name(vm, at)}" }
+
+/// What to say about an argument that may be a number or missing, and is something else.
+fn wrong_num(vm: luavm.Vm, at: i32) -> Option<str> needs { luavm.Lua } {
+    if at > vm.count() || vm.num(at) is .Some(_) || vm.kind(at) is .Nil { return .None }
+    .Some("bad argument #$at: expected a number, got ${kind_name(vm, at)}")
+}

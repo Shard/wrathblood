@@ -1,0 +1,259 @@
+/// BLP textures: a palette, S3TC blocks (BC1 to BC3) or plain pixels, each with its smaller levels.
+/// From crates/wrathplus-blp/src/lib.rs, `decode_native` and `decode`. Colours stay as the artist
+/// stored them, in gamma space.
+namespace models
+
+/// What the bytes of an image are.
+@derive(Copy, Eq, Show)
+pub enum Texels {
+    /// Red, green, blue and alpha, one byte each.
+    Rgba8,
+    /// 8 bytes for 4 by 4 pixels, alpha on or off.
+    Bc1,
+    /// 16 bytes for 4 by 4 pixels, 4 bits of alpha.
+    Bc2,
+    /// 16 bytes for 4 by 4 pixels, alpha in ramps.
+    Bc3,
+}
+
+/// How many bytes a picture of this size takes. Blocks at the edge count as whole ones.
+pub fn Texels.bytes(t: Texels, width: u32, height: u32) -> u64 {
+    let blocks: u64 = ((width.to_u64() + 3) / 4) * ((height.to_u64() + 3) / 4)
+    match t { .Rgba8 => width.to_u64() * height.to_u64() * 4, .Bc1 => blocks * 8, .Bc2 | .Bc3 => blocks * 16 }
+}
+
+/// One size of a picture: where in `Image.bytes` it lies.
+@derive(Copy, Eq, Show)
+pub struct Level { pub width: u32, pub height: u32, pub at: u64, pub len: u64 }
+
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub texels: Texels,
+    /// The largest first, never empty. The artist's own levels, so never make new ones: the last,
+    /// one by one pixel, is usually left out, as the client never asks for it.
+    pub levels: Vec<Level>,
+    /// For blocks this is the file itself, so nothing is copied.
+    pub bytes: Vec<u8>,
+}
+
+priv const HEADER: u64 = 148
+priv const PALETTE: u64 = 1024
+/// The game stops at 1024 by 1024. This keeps a damaged header from asking for gigabytes.
+priv const MAX_SIDE: u32 = 8192
+
+/// Reads a texture and keeps its blocks as they are.
+pub fn Image.read(move file: Vec<u8>) -> Image fails { Fault } {
+    let head = Head.read(file)?
+    let texels: Texels = if head.packing != 2 { .Rgba8 } else {
+        // Some particle textures without alpha have a stray 2 here. They are BC1.
+        match head.alpha_kind { 1 => Texels.Bc2, 7 => Texels.Bc3, _ => Texels.Bc1 }
+    }
+    let levels: Vec<Level> = []
+    if texels is .Rgba8 {
+        let out: Vec<u8> = []
+        for n in 0u64..head.levels {
+            let (w, h) = head.size(n)
+            let .Some(part) = head.level(file, n)? else { break }
+            let at: u64 = out.len()
+            if head.packing == 1 { unpalette(file[HEADER..HEADER + PALETTE], part, w, h, head.alpha_bits, mut out)? } else { swap_red_and_blue(part, w, h, mut out)? }
+            levels.push(Level { width: w, height: h, at, len: out.len() - at })
+        }
+        return Image { width: head.width, height: head.height, texels, levels: move levels, bytes: move out }
+    }
+    for n in 0u64..head.levels {
+        let (w, h) = head.size(n)
+        let .Some(_) = head.level(file, n)? else { break }
+        // The encoder counts blocks wrongly for levels thinner than one block, and the client reads
+        // on into the next level. So does this.
+        let at: u64 = word(file, 20 + n * 4).to_u64()
+        levels.push(Level { width: w, height: h, at, len: texels.bytes(w, h) })
+    }
+    // Only the last levels can reach past the end. Zeros are black there, and never seen.
+    let end = file.len()
+    for l in levels { end = std.num.max(end, l.at + l.len) }
+    zeros(mut file, end - file.len())
+    Image { width: head.width, height: head.height, texels, levels: move levels, bytes: move file }
+}
+
+@derive(Copy)
+priv struct Head { packing: u8, alpha_bits: u8, alpha_kind: u8, width: u32, height: u32, levels: u64 }
+
+priv fn Head.read(b: [u8]) -> Head fails { Fault } {
+    if b.len() < HEADER || word(b, 0) != 0x3250_4C42 { fail .NotThis }
+    let width = word(b, 12)
+    let height = word(b, 16)
+    if width > MAX_SIDE || height > MAX_SIDE { fail .TooLarge { width, height } }
+    // It is there even when nothing uses it.
+    if b.len() < HEADER + PALETTE { fail .Short { part: .Palette } }
+    let packing = b[8]
+    if packing < 1 || packing > 3 { fail .Unknown { number: packing.to_u32() } }
+    // The client counts one level less than the halvings give, but always the first.
+    let count: u64 = if b[11] == 0 { 0 } else { std.num.max(halvings(width), halvings(height)) }
+    Head { packing, alpha_bits: b[9], alpha_kind: b[10], width, height, levels: std.num.clamp(count, 1, 16) }
+}
+
+/// How often a side can be halved before it is 1.
+priv fn halvings(side: u32) -> u64 {
+    let n = 0u64
+    let left: u32 = side / 2
+    while left > 0 { n += 1; left /= 2 }
+    n
+}
+
+priv fn Head.size(h: Head, n: u64) -> (u32, u32) {
+    if n == 0 { return (h.width, h.height) }
+    (std.num.max(h.width >> n.to_u32(), 1), std.num.max(h.height >> n.to_u32(), 1))
+}
+
+/// The stored bytes of a level, or `.None` where the file has fewer levels than its size allows.
+priv fn Head.level(h: Head, b: [u8], n: u64) -> Option<[u8]> fails { Fault } {
+    let at: u64 = word(b, 20 + n * 4).to_u64()
+    let len: u64 = word(b, 84 + n * 4).to_u64()
+    if n > 0 && (at == 0 || len == 0) { return .None }
+    if at > b.len() || len > b.len() - at { fail .Short { part: .Level } }
+    .Some(b[at..at + len])
+}
+
+priv fn unpalette(palette: [u8], part: [u8], w: u32, h: u32, alpha_bits: u8, mut out: Vec<u8>) fails { Fault } {
+    let n: u64 = w.to_u64() * h.to_u64()
+    if part.len() < n { fail .Short { part: .Level } }
+    let alpha: [u8] = part[n..]
+    out.reserve(n * 4)
+    for i in 0u64..n {
+        let c: u64 = part[i].to_u64() * 4
+        let a: u8 = match alpha_bits {
+            1 => if ((byte(alpha, i / 8) >> (i % 8).to_u8()) & 1) == 1 { 255 } else { 0 },
+            4 => {
+                let two = byte(alpha, i / 2)
+                let four: u8 = if i % 2 == 0 { two & 15 } else { two >> 4 }
+                (four << 4) | four
+            },
+            8 => if i < alpha.len() { alpha[i] } else { 255 },
+            _ => 255,
+        }
+        out.push(palette[c + 2])
+        out.push(palette[c + 1])
+        out.push(palette[c])
+        out.push(a)
+    }
+}
+
+priv fn swap_red_and_blue(part: [u8], w: u32, h: u32, mut out: Vec<u8>) fails { Fault } {
+    let n: u64 = w.to_u64() * h.to_u64() * 4
+    if part.len() < n { fail .Short { part: .Level } }
+    let at: u64 = out.len()
+    out.push_bytes(part[0..n])
+    let i: u64 = at
+    while i < at + n {
+        out[i] = part[i - at + 2]
+        out[i + 2] = part[i - at]
+        i += 4
+    }
+}
+
+priv const NOTHING: [u8; 4096] = [0u8; 4096]
+
+priv fn zeros(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left > 0 {
+        let now = std.num.min(left, NOTHING.len())
+        out.push_bytes(NOTHING[0..now])
+        left -= now
+    }
+}
+
+/// One level as red, green, blue and alpha, added to `out`: for a graphics card without BC textures
+/// and for pictures that are put together in memory. False when there is no such level.
+pub fn Image.pixels(m: Image, level: u64, mut out: Vec<u8>) -> bool {
+    if level >= m.levels.len() { return false }
+    let l = m.levels[level]
+    let part: [u8] = m.bytes[l.at..l.at + l.len]
+    if m.texels is .Rgba8 {
+        out.push_bytes(part)
+        return true
+    }
+    let w: u64 = l.width.to_u64()
+    let h: u64 = l.height.to_u64()
+    let start: u64 = out.len()
+    zeros(mut out, w * h * 4)
+    let size: u64 = if m.texels is .Bc1 { 8 } else { 16 }
+    let at = 0u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let block: [u8] = part[at..at + size]
+            let colours = colour_ramp(block[size - 8..size], m.texels is .Bc1)
+            let picks: u32 = std.bytes.load_u32_le(block, size - 4)
+            let alphas: [u8; 16] = match m.texels {
+                .Bc2 => alpha_steps(block),
+                .Bc3 => alpha_ramp(block),
+                _ => [0u8; 16],
+            }
+            for j in 0u64..std.num.min(h - y, 4) {
+                for i in 0u64..std.num.min(w - x, 4) {
+                    let k: u64 = j * 4 + i
+                    let c = colours[((picks >> (k * 2).to_u32()) & 3).to_u64()]
+                    let c: u32 = if size == 8 { c } else { (c & 0xFF_FFFF) | (alphas[k].to_u32() << 24) }
+                    out.put_u32_le(start + ((y + j) * w + x + i) * 4, c)
+                }
+            }
+            at += size
+            x += 4
+        }
+        y += 4
+    }
+    true
+}
+
+/// The four colours of a block, red in the lowest byte. BC1 has a ramp of three with a clear fourth
+/// when its ends are the other way round.
+priv fn colour_ramp(b: [u8], bc1: bool) -> [u32; 4] {
+    let one = std.bytes.load_u16_le(b, 0)
+    let two = std.bytes.load_u16_le(b, 2)
+    let p = spread(one)
+    let q = spread(two)
+    let three = bc1 && one <= two
+    let r: u32 = 0
+    let s: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let c: u32 = (p >> shift) & 255
+        let d: u32 = (q >> shift) & 255
+        if three { r |= ((c + d) / 2) << shift } else {
+            r |= ((2 * c + d) / 3) << shift
+            s |= ((c + 2 * d) / 3) << shift
+        }
+    }
+    [p | 0xFF00_0000, q | 0xFF00_0000, r | 0xFF00_0000, if three { 0 } else { s | 0xFF00_0000 }]
+}
+
+/// 5, 6 and 5 bits as bytes, the high bits repeated below.
+@inline
+priv fn spread(c: u16) -> u32 {
+    let r: u32 = (c >> 11).to_u32()
+    let g: u32 = ((c >> 5) & 63).to_u32()
+    let b: u32 = (c & 31).to_u32()
+    ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8) | (((b << 3) | (b >> 2)) << 16)
+}
+
+priv fn alpha_steps(b: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..8 {
+        out[i * 2] = (b[i] & 15) * 17
+        out[i * 2 + 1] = (b[i] >> 4) * 17
+    }
+    out
+}
+
+priv fn alpha_ramp(b: [u8]) -> [u8; 16] {
+    let p: u32 = b[0].to_u32()
+    let q: u32 = b[1].to_u32()
+    let ramp: [u8; 8] = [b[0], b[1], 0, 0, 0, 0, 0, 255]
+    let steps: u32 = if p > q { 7 } else { 5 }
+    for i in 1u32..steps { ramp[(i + 1).to_u64()] = (((steps - i) * p + i * q) / steps).to_u8() }
+    let picks: u64 = std.bytes.load_u64_le(b, 0) >> 16
+    let out: [u8; 16] = [0u8; 16]
+    for k in 0u64..16 { out[k] = ramp[(picks >> (k * 3)) & 7] }
+    out
+}

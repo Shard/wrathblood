@@ -1,0 +1,277 @@
+/// Clouds: a tile of noise that rolls on, thick where it exceeds what the zone's weather lets
+/// through, and lit by the sun or the moon behind it. The dome one sees and the glare of the sun
+/// read the same tile, so the cloud before the sun is the one that dims it.
+///
+/// From wrathplus-world/src/clouds/{kernel,mod}.rs, which port the client's functions step by step,
+/// with its order of sums and its roundings: one of them changed moves bytes of the picture. Its
+/// addresses are left there. Left out: the finer tiles of a setting no client turns on.
+namespace scene
+
+/// Texels to a side of the tile.
+pub const CLOUD_SIDE: u64 = 128
+/// A quarter of the tile is made anew ten times a second.
+priv const CLOUD_ROWS: u64 = 32
+priv const CLOUD_PERIOD: f32 = 0.1
+priv const WAVES: u64 = 4
+/// How many cells each wave has along the tile, times two.
+priv const WAVE_STEPS: [u32; 4] = [16, 32, 64, 128]
+
+/// What colours the clouds.
+@derive(Copy, Eq)
+pub struct CloudLight {
+    /// Near the sun or moon, where they are thick, and everywhere.
+    pub near: [f32; 3]
+    pub thick: [f32; 3]
+    pub base: [f32; 3]
+    /// 0 clear to 1 storm: the light spreads out and gets weaker.
+    pub storm: f32
+    /// Towards the sun or the moon, in the shaders' axes.
+    pub way: [f32; 3]
+    /// How brightly it shines at this hour.
+    pub strength: f32
+}
+
+pub struct Clouds {
+    /// How thick each cell is, rows of `CLOUD_SIDE`.
+    pub thick: Vec<u8>
+    /// The same coloured, four bytes a cell, thickness last.
+    pub texels: Vec<u8>
+    priv sums: Vec<f32>
+    /// How the noise leans in each cell, along and across.
+    priv lean: Vec<f32>
+    priv above: Vec<f32>
+    /// The next row to make, and the noise's own time, one more with each full tile.
+    priv row: u64
+    priv time: u32
+    priv wait: f32
+    priv slopes: [f32; 256]
+    priv ease: [f32; 256]
+}
+
+pub fn Clouds.new() -> Clouds {
+    let cells = CLOUD_SIDE * CLOUD_SIDE
+    // White, as the client's: a row that begins without cloud keeps this colour, and it shows at the
+    // edges of the next cloud. It is clear, so that nothing flashes before the first tile.
+    let texels = Vec.filled<u8>(cells * 4, 255)
+    for i in 0u64..cells { texels[i * 4 + 3] = 0 }
+    Clouds {
+        thick: Vec.filled<u8>(cells, 0), texels: move texels, sums: Vec.filled<f32>(cells, 0.0), lean: Vec.filled<f32>(cells * 2, 0.0),
+        above: Vec.filled<f32>(CLOUD_SIDE, 0.0), row: 0, time: 0, wait: 0.0, slopes: cloud_slopes(), ease: cloud_ease(),
+    }
+}
+
+/// Lets time pass. True when some texels changed. `cover` is from 0, no clouds, to 1.
+pub fn Clouds.pass(mut c: Clouds, seconds: f32, cover: f32, light: CloudLight) -> bool {
+    c.wait -= seconds
+    if c.wait > 0.0 { return false }
+    c.wait = CLOUD_PERIOD
+    c.make(cover, CLOUD_ROWS, light)
+    true
+}
+
+/// The whole tile at once: at the start, and when one comes up out of water.
+pub fn Clouds.renew(mut c: Clouds, cover: f32, light: CloudLight) {
+    c.row = 0
+    c.make(cover, CLOUD_SIDE, light)
+    c.wait = CLOUD_PERIOD
+}
+
+@inline
+priv fn shuffled(i: u32) -> u32 { SHUFFLED[(i & 255).to_u64()].to_u32() }
+
+/// One of the four waves that add up to the noise, on its walk along a row.
+@derive(Copy)
+priv struct Wave {
+    steps: u32
+    /// Where it is: the cell in the high byte, the way through it in the low one.
+    down: u32
+    along: u32
+    size: f32
+    /// Seeds of the cell's corners in this row: now and at the next moment.
+    a0: u32
+    a1: u32
+    b0: u32
+    b1: u32
+    /// The slopes at them, each with the step to the next cell.
+    s: [f32; 8]
+    cell: u32
+}
+
+@overflow(wrap)
+priv fn Clouds.make(mut c: Clouds, cover: f32, rows: u64, light: CloudLight) {
+    let limit = ((1.0 - cover.clamp(0.0, 1.0)) * 255.0).to_i32()
+    let now = shuffled(c.time >> 8)
+    let next = shuffled((c.time >> 8) + 1)
+    let way: f64 = c.ease[(c.time & 255).to_u64()].to_f64()
+    let first = c.row
+    let last: u64 = std.num.min(first + rows, CLOUD_SIDE)
+
+    let nothing = Wave { steps: 0, down: 0, along: 0, size: 1.0, a0: 0, a1: 0, b0: 0, b1: 0, s: [0.0; 8], cell: std.u32.MAX }
+    let waves = [nothing; 4]
+    for w in 0u64..WAVES {
+        waves[w].steps = WAVE_STEPS[w]
+        waves[w].down = first.to_u32() * WAVE_STEPS[w] & 0xFFFF
+        waves[w].size = 1.0 / (1u32 << w.to_u32()).to_f32()
+    }
+    for row in first..last {
+        for w in 0u64..WAVES {
+            let v = waves[w].down >> 8
+            waves[w].a0 = shuffled(now + v)
+            waves[w].a1 = shuffled(now + v + 1)
+            waves[w].b0 = shuffled(next + v)
+            waves[w].b1 = shuffled(next + v + 1)
+            waves[w].along = c.time
+            waves[w].cell = std.u32.MAX
+        }
+        // The sum of three waves in the cell to the left.
+        let left = 0.0f32
+        for col in 0u64..CLOUD_SIDE {
+            let sum = 0.0f32
+            for w in 0u64..WAVES {
+                let cell = waves[w].along >> 8
+                if cell != waves[w].cell {
+                    waves[w].cell = cell
+                    let seeds = [waves[w].a0, waves[w].a1, waves[w].b0, waves[w].b1]
+                    for k in 0u64..4 {
+                        let s = c.slopes[shuffled(seeds[k] + cell).to_u64()]
+                        waves[w].s[k * 2] = s
+                        waves[w].s[k * 2 + 1] = c.slopes[shuffled(seeds[k] + cell + 1).to_u64()] - s
+                    }
+                }
+                let s = waves[w].s
+                let x: f64 = c.ease[(waves[w].along & 255).to_u64()].to_f64()
+                let y: f64 = c.ease[(waves[w].down & 255).to_u64()].to_f64()
+                let a: f64 = x * s[1].to_f64() + s[0].to_f64()
+                // The client keeps this one, and only this one, in 32 bits.
+                let b: f64 = (x * s[5].to_f64() + s[4].to_f64()).to_f32().to_f64()
+                let a2: f64 = (x * s[3].to_f64() + s[2].to_f64() - a) * y + a
+                let b2: f64 = (x * s[7].to_f64() + s[6].to_f64() - b) * y + b
+                waves[w].along = (waves[w].along + waves[w].steps) & 0xFFFF
+                sum = (((b2 - a2) * way + a2) * waves[w].size.to_f64() + sum.to_f64()).to_f32()
+                if w == 2 {
+                    c.lean[(row * CLOUD_SIDE + col) * 2] = (left.to_f64() - sum.to_f64()).to_f32()
+                    c.lean[(row * CLOUD_SIDE + col) * 2 + 1] = (c.above[col].to_f64() - sum.to_f64()).to_f32()
+                    left = sum
+                    c.above[col] = sum
+                }
+            }
+            c.sums[row * CLOUD_SIDE + col] = sum
+        }
+        for w in 0u64..WAVES { waves[w].down = (waves[w].down + waves[w].steps) & 0xFFFF }
+    }
+    for i in first * CLOUD_SIDE..last * CLOUD_SIDE {
+        // The client turns a number into a byte by the bits of a float between 512 and 1024.
+        let q = (c.sums[i].to_f64() * 64.0 + 128.0 + 512.0).to_f32().to_bits()
+        let over = ((q >> 14) & 255).to_i32() - limit
+        c.thick[i] = if over >= 0 { THICKNESS[over.to_u64()] } else { 0 }
+    }
+    colour_clouds(mut c, first, last, light)
+    c.row = last
+    if c.row >= CLOUD_SIDE {
+        c.row = 0
+        c.time = (c.time + 1) & 0xFFFF
+    }
+}
+
+/// Colours rows of the tile. Where there is no cloud the colour of the cell to the left stays, and
+/// only the thickness is 0, so that edges don't darken when the card blends them.
+@overflow(wrap)
+priv fn colour_clouds(mut c: Clouds, first: u64, last: u64, light: CloudLight) {
+    let deep = (light.storm.to_f64() * 192.0 + 64.0).to_f32()
+    let strength = (light.strength.to_f64() * (1.0 - light.storm.to_f64() * 0.75)).to_f32()
+    let body = shining_cell(light.way)
+    let one = 0.003921569f32.to_f64()
+    for row in first..last {
+        for col in 0u64..CLOUD_SIDE {
+            let i = row * CLOUD_SIDE + col
+            let t = c.thick[i]
+            if t == 0 {
+                if col != 0 {
+                    for k in 0u64..3 { c.texels[i * 4 + k] = c.texels[i * 4 - 4 + k] }
+                    c.texels[i * 4 + 3] = 0
+                }
+                continue
+            }
+            let p: f64 = one * (((255 - t.to_u32()) >> 1) + 64).to_f64()
+            let shade = [0.0f32; 3]
+            for k in 0u64..3 { shade[k] = (light.thick[k].to_f64() * p + light.base[k].to_f64()).to_f32() }
+            if body is .Some((u, v)) {
+                let x: f64 = (u.to_f64() - col.to_f64()).to_f32().to_f64()
+                let y: f64 = (v.to_f64() - row.to_f64()).to_f32().to_f64()
+                let z: f64 = deep.to_f64()
+                let (lx, ly) = (c.lean[i * 2].to_f64(), c.lean[i * 2 + 1].to_f64())
+                let far = ((z * z + y * y) + x * x).to_f32()
+                let steep = ((lx * lx + ly * ly) + 1.0).to_f32()
+                let facing: f64 = (x * lx + y * ly + z) * (rough_root(far).to_f64() * rough_root(steep).to_f64())
+                if facing > 0.0 {
+                    let m: f64 = facing * strength.to_f64()
+                    for k in 0u64..3 { shade[k] = (light.near[k].to_f64() * m + shade[k].to_f64()).to_f32() }
+                }
+            }
+            for k in 0u64..3 { c.texels[i * 4 + k] = cloud_byte(shade[k].to_f64()) }
+            c.texels[i * 4 + 3] = t
+        }
+    }
+}
+
+/// How much cloud lies towards a place, from 0 to 1, measured from the eye in the shaders' axes. How
+/// long the way is counts a little: the client asks at 12 yards.
+pub fn Clouds.cover(c: Clouds, way: [f32; 3]) -> f32 {
+    let half = CLOUD_SIDE / 2
+    let .Some((u, v)) = cloud_cell(way) else { return c.thick[half * CLOUD_SIDE + half].to_f32() / 255.0 }
+    let cell = ((v.to_i32() & 127) * 128 + (u.to_i32() & 127)).to_u64()
+    c.thick[cell].to_f32() / 255.0
+}
+
+/// Which cell of the tile lies in a direction. Straight up is the middle, and the rim of the dome
+/// its edge, where everything lower ends up too.
+priv fn cloud_cell(d: [f32; 3]) -> Option<(f32, f32)> {
+    let long: f64 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().to_f64()
+    if !(long >= 0.000001) || !long.is_finite() { return .None }
+    let quarter: f64 = EIGHTH.to_f64()
+    let up: f64 = d[1].to_f64() + EIGHTH.cos().to_f64()
+    let from_top: f64 = (up / long).clamp(-1.0, 1.0).acos()
+    let out: f64 = from_top.min(quarter) / quarter * 0.5
+    let flat: f64 = (d[0].to_f64() * d[0].to_f64() + d[2].to_f64() * d[2].to_f64()).sqrt()
+    let (x, z) = if flat > 0.00001 {
+        let k: f64 = (1.0 / flat).to_f32().to_f64()
+        (k * d[0].to_f64(), k * d[2].to_f64())
+    } else { (0.0f64, 0.0f64) }
+    .Some((((x * out + 0.5) * 128.0).to_f32(), ((z * out + 0.5) * 128.0).to_f32()))
+}
+
+/// The cell before the sun or moon: where the way to it leaves the dome, which is a ball whose
+/// middle lies below the eye.
+priv fn shining_cell(d: [f32; 3]) -> Option<(f32, f32)> {
+    let k: f64 = -(0.25f64 * 3.1415927f32.to_f64()).cos()
+    let a = (d[0].to_f64() * d[0].to_f64() + d[1].to_f64() * d[1].to_f64() + d[2].to_f64() * d[2].to_f64()).to_f32()
+    let half: f64 = -k * d[1].to_f64()
+    let .Some(t) = larger_root(a, (half + half).to_f32(), (k * k - 1.0).to_f32()) else { return .None }
+    let t2 = t.to_f64()
+    cloud_cell([(t2 * d[0].to_f64()).to_f32(), (t2 * d[1].to_f64()).to_f32(), (t2 * d[2].to_f64()).to_f32()])
+}
+
+/// Of `a·t² + b·t + c = 0`, rounded where the client rounds.
+priv fn larger_root(a: f32, b: f32, c: f32) -> Option<f32> {
+    let g: f64 = a.to_f64() * c.to_f64() * 4.0
+    let h: f64 = b.to_f64() * b.to_f64()
+    if !(h > g) { return .None }
+    let q: f64 = (h - g).sqrt()
+    let s: f64 = (if b > 0.0 { b.to_f64() + q } else { b.to_f64() - q }) * -0.5
+    let k: f64 = 1.0 / (a.to_f64() * s)
+    let one = (k * s * s).to_f32()
+    let other = (k.to_f32().to_f64() * a.to_f64() * c.to_f64()).to_f32()
+    .Some(if one >= other { one } else { other })
+}
+
+/// The client's quick `1/√x`, whose error is part of how clouds glow.
+@overflow(wrap)
+priv fn rough_root(x: f32) -> f32 { std.f32.from_bits(0x5f39_97bb - ((x.to_bits() >> 1) & 0x3fff_ffff)) }
+
+@inline
+priv fn cloud_byte(v: f64) -> u8 { ((((if v < 1.0 { v } else { 1.0 }) * 255.0 + 512.0).to_f32().to_bits() >> 14) & 255).to_u8() }
+
+/// How much of the sun's glare gets through a cover, and of the moon's, whose ring shows best
+/// through thin cloud and not at all in a clear sky.
+pub fn sun_through(cover: f32) -> f32 { 1.0 - cover }
+pub fn moon_through(cover: f32) -> f32 { 1.0 - (2.0 * (cover - 0.5)).abs() }

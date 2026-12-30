@@ -1,0 +1,591 @@
+/// Who a unit is and how it is: names, health, power, level, class, reactions and flags.
+///
+/// From wrathplus-ui/src/script/unit/{bindings,wrath_queries,wrath_verbs,mod}.rs, wrath_power.rs,
+/// wrath_raid_units.rs, wrath_char_state.rs, wrath_player_names.rs, inspect.rs, and what feeds them in
+/// wrathplus-app-ui/src/{ui_unit,ui_party}. There a frame copies every unit into Lua's side. Here
+/// each question reads the unit itself.
+///
+/// Left out: the vehicle's own power bar (`UnitPowerType` with an index past 1), and
+/// everything about mouseover.
+///
+/// A unit is in view, or is one of our group or its pet, of whom the server tells us now and then. Such
+/// a one exists, has a name, health and power, and little else.
+namespace agentapi
+
+// --- Who counts as what -------------------------------------------------------------------------
+
+/// Us, our pet, a member of our group or a pet of one.
+fn is_ours(c: game.Call, guid: u64) -> bool {
+    if guid == 0 { return false }
+    let me = c.see.me()
+    if guid == me || guid == my_pet_of(c, me) || c.game.play.party.has(guid) { return true }
+    c.game.play.party.members.any({ x => my_pet_of(c, x.who) == guid })
+}
+
+/// In our party, or a pet of one who is. In a raid our own subgroup is the party.
+priv fn is_party(c: game.Call, guid: u64) -> bool {
+    let me = c.see.me()
+    if guid == 0 { return false }
+    if guid == me || guid == my_pet_of(c, me) || c.game.play.in_party(guid) { return true }
+    let party = c.game.play.party
+    party.members.any({ x => x.subgroup == party.subgroup && my_pet_of(c, x.who) == guid })
+}
+
+/// Whether there is such a unit for the game: one in view, or one of ours wherever it is.
+fn exists(c: game.Call, guid: u64) -> bool { guid != 0 && (c.see.is_unit(guid) || is_ours(c, guid)) }
+
+/// Pretends to be dead. We see through it with our own group.
+fn feigns(c: game.Call, guid: u64) -> bool { c.see.is_unit(guid) && c.see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 0x20 != 0 && !is_ours(c, guid) }
+
+/// A member of our group whom we can't see.
+priv fn far(c: game.Call, guid: u64) -> Option<play.PartyLook> {
+    if guid == 0 || c.see.is_unit(guid) || guid == c.see.me() { .None } else { c.game.play.party.look(guid) }
+}
+
+/// Health and its most, and power, its most and its kind, of a member's pet that we can't see.
+@derive(Copy)
+priv struct FarPet { health: u32, max_health: u32, power: u32, max_power: u32, kind: u32 }
+
+priv fn far_pet(c: game.Call, guid: u64) -> Option<FarPet> {
+    if guid == 0 || c.see.is_unit(guid) { return .None }
+    let owner = c.game.play.party.pet_owner(guid)?
+    let r = c.game.play.party.record(owner)?
+    if r.pet.is_empty() { return .None }
+    .Some(FarPet {
+        health: r.pet[0].health, max_health: r.pet[0].max_health, kind: r.pet[0].power_kind.to_u32(),
+        power: shown_power(r.pet[0].power_kind.to_u32(), r.pet[0].power.to_u32()), max_power: shown_power(r.pet[0].power_kind.to_u32(), r.pet[0].max_power.to_u32()),
+    })
+}
+
+/// How a unit feels about another: 1 hated to 8 exalted, 5 friendly. 0 when one of them is nobody.
+/// Members of our group whom we can't see count as friends.
+fn reaction(c: game.Call, from: u64, to: u64) -> u32 {
+    if from == 0 || to == 0 { return 0 }
+    if from == to { return 5 }
+    if c.see.is_unit(from) && c.see.is_unit(to) { return c.game.play.reaction(from, to, c.see) + 1 }
+    if exists(c, from) && exists(c, to) { 5 } else { 0 }
+}
+
+/// Whether two names mean us: `player` itself in any letters.
+priv fn says_player(vm: luavm.Vm, at: i32) -> bool needs { luavm.Lua } {
+    if vm.bytes(at) is .Some(b) { same_text(b, std.bytes.of_str("player")) } else { false }
+}
+
+/// Which of a question's two units is the other one: the first unless it is `player`.
+priv fn other_of(c: game.Call, m: Mind, vm: luavm.Vm) -> Option<u64> needs { luavm.Lua } {
+    let (a, b) = (who_at(c, m, vm, 1)?, who_at(c, m, vm, 2)?)
+    .Some(if says_player(vm, 1) { b } else { a })
+}
+
+/// The creature's template flag of a boss, whose level nobody is told.
+const KIND_BOSS: u32 = 0x4
+
+// --- Questions with 1 or nil --------------------------------------------------------------------
+
+/// What `unit_is` can be asked.
+@derive(Copy, Eq)
+enum UnitAsk {
+    Exists, Visible, Player, Controlled, Dead, Ghost, DeadOrGhost, Feigning, Connected, Tapped, TappedByMe, TappedByAll,
+    Fighting, Pvp, FreeForAll, Sanctuary, Plus, Charmed, Possessed, Away, Busy, OnTaxi, Trivial, Linked, InRaid, InParty,
+    PartyPet, RaidPet, Officer, Relic, InRange,
+}
+
+fn unit_is(mut c: game.Call, guid: u64, ask: UnitAsk) -> bool {
+    if guid == 0 { return false }
+    let held = c.see.is_unit(guid)
+    let flags = c.see.unit_flags(guid)
+    let dynamic = c.see.field(guid, fields.UNIT_DYNAMIC_FLAGS)
+    let me = c.see.me()
+    match ask {
+        .Exists => exists(c, guid),
+        .Visible => held,
+        .Player => c.see.is_player(guid) || (!held && c.game.play.party.has(guid)),
+        .Controlled => flags & 0x8 != 0,
+        .Dead => if held { c.see.health(guid) == 0 || feigns(c, guid) } else { far(c, guid) is .Some(x) && x.dead },
+        .Ghost => if held { c.see.is_ghost(guid) } else { far(c, guid) is .Some(x) && x.ghost },
+        .DeadOrGhost => unit_is(mut c, guid, .Dead) || unit_is(mut c, guid, .Ghost),
+        .Feigning => dynamic & 0x20 != 0 && is_ours(c, guid),
+        .Connected => held || (if far(c, guid) is .Some(x) { x.online } else { far_pet(c, guid) is .Some(_) }),
+        .Tapped => dynamic & 0x4 != 0,
+        .TappedByMe => dynamic & 0x8 != 0,
+        .TappedByAll => dynamic & 0x80 != 0,
+        .Fighting => flags & 0x0008_0000 != 0,
+        .Pvp => if held { c.see.field(guid, fields.UNIT_BYTES2) & 0x0100 != 0 } else { far_status(c, guid) & 2 != 0 },
+        .FreeForAll => if held { c.see.field(guid, fields.UNIT_BYTES2) & 0x0400 != 0 } else { far_status(c, guid) & 16 != 0 },
+        .Sanctuary => c.see.field(guid, fields.UNIT_BYTES2) & 0x0800 != 0,
+        .Plus => flags & 0x40 != 0,
+        .Charmed => c.see.guid(guid, fields.UNIT_CHARMEDBY) != 0,
+        .Possessed => flags & 0x0100_0000 != 0,
+        .Away => c.see.is_player(guid) && c.see.field(guid, fields.PLAYER_FLAGS) & 0x2 != 0 && !c.game.play.can_attack(guid, c.see),
+        .Busy => if held { c.see.is_player(guid) && c.see.field(guid, fields.PLAYER_FLAGS) & 0x4 != 0 } else { far_status(c, guid) & 0x80 != 0 },
+        .OnTaxi => flags & 0x0010_0000 != 0,
+        .Trivial => held && !c.see.is_player(guid) && is_grey(c.see.level(me), c.see.level(guid)),
+        .Linked => dynamic & 0x40 != 0,
+        .InRaid => raid_row(c, guid) is .Some(_),
+        .InParty => guid == me || c.game.play.in_party(guid),
+        .PartyPet => guid != me && guid != my_pet_of(c, me) && is_party(c, guid),
+        .RaidPet => c.game.play.party.is_raid() && is_ours(c, guid),
+        .Officer => c.game.play.party.is_raid() && (guid == me || c.game.play.party.has(guid)) && c.game.play.party.rank(me, guid) > 0u8,
+        .Relic => c.see.is_player(guid) && c.see.tables.data.class(c.see.class(guid)) is .Some(k) && k.has_relic_slot(),
+        .InRange => c.game.play.party.has(guid) && distance_to(c, guid) is .Some(d) && d <= 40.0,
+    }
+}
+
+/// What the server last said of a member's state, as bits: 1 online, 2 PvP, 4 dead, 8 ghost, 16 free
+/// for all, 128 busy.
+priv fn far_status(c: game.Call, guid: u64) -> u32 {
+    if c.game.play.party.record(guid) is .Some(r) { return r.status.to_u32() }
+    for x in c.game.play.party.members { if x.who == guid { return x.status.to_u32() } }
+    0
+}
+
+/// `UnitIsX(unit) -> 1 | nil`. Those with a `how` raise without a unit, and the others answer nil.
+fn unit_question(mut c: game.Call, m: Mind, vm: luavm.Vm, ask: UnitAsk, how: str) -> i32 needs { luavm.Lua } {
+    // Reading a number as a text makes it one.
+    let text = vm.kind(1) is .Text
+    let who = who_at(c, m, vm, 1)
+    if (who is .None && how != "") || (ask == .InRange && !text) { return usage(vm, how) }
+    flag(vm, unit_is(mut c, who ?? 0, ask))
+}
+
+/// `UnitIsSameServer(unit, other) -> 1`: there is one realm.
+fn unit_is_same_server(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if who_at(c, m, vm, 1) is .None || who_at(c, m, vm, 2) is .None { return usage(vm, "UnitIsSameServer(\"unit\", \"otherUnit\")") }
+    flag(vm, true)
+}
+
+/// How far one may be above another before he finds him trivial.
+fn grey_band(level: u32) -> u32 { if level < 10 { 4 } else if level < 20 { 5 } else if level < 30 { 6 } else if level < 40 { 7 } else { 8 } }
+fn is_grey(mine: u32, other: u32) -> bool { mine > other && mine - other > grey_band(mine) }
+
+/// How far a unit in view is from us, in yards.
+fn distance_to(c: game.Call, guid: u64) -> Option<f32> {
+    if guid == c.see.me() { return if c.game.is_here() { .Some(0.0) } else { .None } }
+    let p = c.see.objects.position(guid)?
+    if !c.game.is_here() { return .None }
+    .Some(play.apart(p, c.game.play.stand.pose()))
+}
+
+/// Its row in the raid from 0, us included.
+fn raid_row(c: game.Call, guid: u64) -> Option<u64> {
+    if guid == 0 || !c.game.play.party.is_raid() { return .None }
+    let me = c.see.me()
+    for i in 0u64..41u64 { if c.game.play.party.raid_slot(me, i) is .Some(g) && g == guid { return .Some(i) } }
+    .None
+}
+
+// --- Names and kinds ----------------------------------------------------------------------------
+
+/// `UnitName(unit) -> name, realm`. "Unknown" until the server has told it.
+fn unit_name(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitName(\"unit\")") }
+    push_unit_name(mut c, vm, who)
+    vm.push_nil()
+    2
+}
+
+/// Pushes the name of a unit, "Unknown" until it is known, or nil when there is no such unit.
+fn push_unit_name(mut c: game.Call, vm: luavm.Vm, who: u64) needs { luavm.Lua } {
+    if !exists(c, who) {
+        vm.push_nil()
+        return
+    }
+    push_name(mut c, vm, who)
+    if vm.kind(-1) is .Nil {
+        vm.pop()
+        vm.push_text("Unknown")
+    }
+}
+
+/// `UnitGUID(unit) -> "0x..." | nil`
+fn unit_guid(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let Some(b) = vm.bytes(1) else { return usage(vm, "UnitGUID(\"unit\")") }
+    let guid = resolve(c, m, b).guid
+    if guid == 0 || guid == NOBODY { vm.push_nil() } else { push_guid(vm, guid) }
+    1
+}
+
+/// `UnitIsUnit(unit, other) -> 1 | nil`
+fn unit_is_unit(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (.Some(a), .Some(b)) = (vm.bytes(1), vm.bytes(2)) else { return usage(vm, "UnitIsUnit(\"unit\", \"otherUnit\")") }
+    if same_text(a, b) { return flag(vm, true) }
+    let (x, y) = (resolve(c, m, a).guid, resolve(c, m, b).guid)
+    flag(vm, x != 0 && x != NOBODY && x == y)
+}
+
+/// A unit's race, class and sex: of one in view its own, of a member the answer to the question for his name.
+priv fn traits(mut c: game.Call, guid: u64) -> Option<(u32, u32, u32)> {
+    if guid == 0 { return .None }
+    if c.see.is_unit(guid) || guid == c.see.me() { return .Some((c.see.race(guid), c.see.class(guid), (c.see.field(guid, fields.UNIT_BYTES0) >> 16) & 0xff)) }
+    if !c.game.play.party.has(guid) || !c.ask(.Player, guid, guid) { return .None }
+    if c.kit.shared.player(guid) is .Some(p) { .Some((p.race.to_u32(), p.class.to_u32(), p.gender.to_u32())) } else { .None }
+}
+
+/// `UnitClass(unit) -> name, "MAGE"`
+fn unit_class(mut c: game.Call, m: Mind, vm: luavm.Vm, how: str) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, how) }
+    let id = if traits(mut c, who) is .Some(t) { t.1 } else { 0u32 }
+    push_class(c, vm, id)
+    2
+}
+
+priv fn push_class(c: game.Call, vm: luavm.Vm, id: u32) needs { luavm.Lua } {
+    if c.see.tables.data.class(id) is .Some(k) {
+        vm.push_bytes(k.name())
+        vm.push_bytes(k.file_name())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+}
+
+/// `UnitRace(unit) -> name, "NightElf"`
+fn unit_race(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitRace(\"unit\")") }
+    let id = if traits(mut c, who) is .Some(t) { t.0 } else { 0u32 }
+    push_race(c, vm, id)
+    2
+}
+
+priv fn push_race(c: game.Call, vm: luavm.Vm, id: u32) needs { luavm.Lua } {
+    if c.see.tables.data.race(id) is .Some(k) {
+        vm.push_bytes(k.name())
+        vm.push_bytes(k.file_name())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+}
+
+/// 2 for a man, 3 for a woman, 1 for anything else.
+priv fn sex_of(gender: u32) -> f64 { if gender == 0 { 2.0 } else if gender == 1 { 3.0 } else { 1.0 } }
+
+fn unit_sex(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitSex(\"unit\")") }
+    number(vm, if traits(mut c, who) is .Some(t) { sex_of(t.2) } else { 1.0 })
+}
+
+/// `GetPlayerInfoByGUID("0x..") -> class, "MAGE", race, "NightElf", sex, name, realm`, nothing until it is known.
+fn player_info_by_guid(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let how = "GetPlayerInfoByGUID(\"playerGUID\")"
+    let Some(t) = vm.text(1) else { return usage(vm, how) }
+    let guid = guid_of(t)
+    if guid == 0 { return usage(vm, how) }
+    if !(wire.kind_of(guid) is .Some(.Player)) || !c.ask(.Player, guid, guid) { return 0 }
+    let .Some(p) = c.kit.shared.player(guid) else { return 0 }
+    push_class(c, vm, p.class.to_u32())
+    push_race(c, vm, p.race.to_u32())
+    vm.push(sex_of(p.gender.to_u32()))
+    vm.push_bytes(p.name)
+    vm.push_text("")
+    7
+}
+
+/// `UnitFactionGroup(unit) -> "Alliance", name`. Ours by our race, everybody else's by the faction now.
+fn unit_faction_group(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitFactionGroup(\"unit\")") }
+    let me = c.see.me()
+    let side: u32 = 0
+    if says_player(vm, 1) || (who != me && !c.see.is_unit(who) && c.game.play.party.has(who)) {
+        // The side of a member far away is ours.
+        if c.see.tables.data.race(c.see.race(me)) is .Some(r) && c.see.tables.data.faction_template(r.faction_template()) is .Some(t) { side = t.group_mask() }
+    } else if c.see.is_unit(who) && c.see.tables.data.faction_template(c.see.field(who, fields.UNIT_FACTION_TEMPLATE)) is .Some(t) { side = t.group_mask() }
+    let name = if side & 2 != 0 { "Alliance" } else if side & 4 != 0 { "Horde" } else { "" }
+    for _ in 0u64..2u64 { if name == "" { vm.push_nil() } else { vm.push_text(name) } }
+    2
+}
+
+/// `UnitCreatureType(unit) -> "Beast" | nil`
+fn unit_creature_type(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitCreatureType(\"unit\")") }
+    let kind = if c.see.is_unit(who) { c.see.creature_kind(who, c.kit.shared) } else { 0u32 }
+    if kind != 0 && c.see.tables.table(.CreatureTypes).find(kind) is .Some(r) { vm.push_bytes(r.local(1)) } else { vm.push_nil() }
+    1
+}
+
+/// `UnitCreatureFamily(unit) -> "Wolf" | nil`
+fn unit_creature_family(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitCreatureFamily(\"unit\")") }
+    let family: u32 = 0
+    if c.see.is_unit(who) && !c.see.is_player(who) {
+        if c.kit.shared.creature(c.see.entry(who)) is .Some(k) { family = k.family }
+        if family == 0 && who == c.game.play.pets.guid() { family = play.pet_family(who, c.see, c.kit.shared) }
+    }
+    if family != 0 && c.see.tables.table(.CreatureFamilies).find(family) is .Some(r) { vm.push_bytes(r.local(10)) } else { vm.push_nil() }
+    1
+}
+
+/// `UnitClassification(unit) -> "normal" | "elite" | "rareelite" | "worldboss" | "rare"`, "normal" for nobody.
+fn unit_classification(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = who_at(c, m, vm, 1) ?? 0
+    let rank: u32 = 0
+    // A pet, or one whom somebody charmed, has lost his rank.
+    if c.see.is_unit(who) && !c.see.is_player(who) && c.see.field(who, fields.UNIT_PETNUMBER) == 0 && c.kit.shared.creature(c.see.entry(who)) is .Some(k) { rank = k.rank }
+    vm.push_text(match rank { 1 => "elite", 2 => "rareelite", 3 => "worldboss", 4 => "rare", _ => "normal" })
+    1
+}
+
+/// `UnitLevel(unit) -> level`. -1 for a boss and for a foe ten levels or more above us, 0 for nobody.
+fn unit_level(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitLevel(\"unit\")") }
+    if far(c, who) is .Some(x) { return number(vm, x.level.to_f64()) }
+    if !c.see.is_unit(who) { return number(vm, 0.0) }
+    let me = c.see.me()
+    let (mine, level) = (c.see.level(me).to_i32(), c.see.level(who).to_i32())
+    let feels = if who == me { 0u32 } else { reaction(c, who, me) }
+    let boss = !c.see.is_player(who) && c.kit.shared.creature(c.see.entry(who)) is .Some(k) && k.flags & KIND_BOSS != 0
+    number(vm, if boss || (feels != 0 && feels <= 2 && mine > 0 && mine <= level - 10) { -1.0 } else { level.to_f64() })
+}
+
+// --- Health and power ---------------------------------------------------------------------------
+
+/// `UnitHealth(unit)` and `UnitHealthMax(unit)`
+fn unit_health(mut c: game.Call, m: Mind, vm: luavm.Vm, most: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, if most { "UnitHealthMax(\"unit\")" } else { "UnitHealth(\"unit\")" }) }
+    if far(c, who) is .Some(x) { return number(vm, if most { x.max_health.to_f64() } else { x.health.to_f64() }) }
+    if far_pet(c, who) is .Some(x) { return number(vm, if most { x.max_health.to_f64() } else { x.health.to_f64() }) }
+    if !c.see.is_unit(who) || (!most && feigns(c, who)) { return number(vm, 0.0) }
+    number(vm, c.see.field(who, if most { fields.UNIT_MAX_HEALTH } else { fields.UNIT_HEALTH }).to_f64())
+}
+
+/// Rage and runic power are kept as tenths, happiness as thousandths.
+fn shown_power(kind: u32, x: u32) -> u32 { match kind { 1 | 6 => x / 10, 4 => x / 1000, _ => x } }
+
+/// `UnitPower(unit[, kind])` and `UnitPowerMax(unit[, kind])`. Without a kind the one it uses. Of others
+/// we know only that one.
+fn unit_power(mut c: game.Call, m: Mind, vm: luavm.Vm, most: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, if most { "UnitPowerMax(\"unit\"[, type])" } else { "UnitPower(\"unit\"[, type])" }) }
+    let kind = nearest_whole(vm.num(2)) ?? 7
+    if kind < 0 || kind > 7 { return number(vm, 0.0) }
+    let asked = kind.to_u32()
+    if far(c, who) is .Some(x) {
+        let own = if c.game.play.party.record(who) is .Some(r) { r.power_kind.to_u32() } else { 0u32 }
+        if asked != 7 && asked != own { return number(vm, 0.0) }
+        return number(vm, if most { x.max_power.to_f64() } else { x.power.to_f64() })
+    }
+    if far_pet(c, who) is .Some(x) {
+        if asked != 7 && asked != x.kind { return number(vm, 0.0) }
+        return number(vm, if most { x.max_power.to_f64() } else { x.power.to_f64() })
+    }
+    if !c.see.is_unit(who) { return number(vm, 0.0) }
+    let own = c.see.power_type(who)
+    let at = if asked == 7 { own } else { asked }
+    if at > 6 || (!most && ((at != own && who != c.see.me()) || feigns(c, who))) { return number(vm, 0.0) }
+    number(vm, shown_power(at, c.see.field(who, (if most { fields.UNIT_MAX_POWER } else { fields.UNIT_POWER }) + at.to_u16())).to_f64())
+}
+
+/// A number rounded to a whole one, a half to the even one, as `lua_tointeger` does it.
+fn nearest_whole(x: Option<f64>) -> Option<i64> {
+    let n = x?
+    if n.is_nan() || n >= 2147483648.0 || n < -2147483648.0 { return .Some(-2147483648) }
+    let low = n.floor()
+    let rest = n - low
+    let i = low.to_i64()
+    .Some(if rest > 0.5 || (rest == 0.5 && i % 2 != 0) { i + 1 } else { i })
+}
+
+/// `UnitPowerType(unit) -> kind, "MANA"`
+fn unit_power_type(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitPowerType(\"unit\"[, index])") }
+    let kind: Option<u32> = .None
+    if (nearest_whole(vm.num(2)) ?? 1) == 1 && exists(c, who) {
+        kind = .Some(if c.see.is_unit(who) { c.see.power_type(who) } else if far_pet(c, who) is .Some(x) { x.kind } else if c.game.play.party.record(who) is .Some(r) { r.power_kind.to_u32() } else { 0u32 })
+    }
+    vm.push((kind ?? 0).to_f64())
+    vm.push_text(match kind ?? 99 { 0 => "MANA", 1 => "RAGE", 2 => "FOCUS", 3 => "ENERGY", 4 => "HAPPINESS", 5 => "RUNES", 6 => "RUNIC_POWER", _ => "" })
+    2
+}
+
+/// `UnitXP(unit)` and `UnitXPMax(unit)`, 0 for everybody but us.
+fn unit_xp(mut c: game.Call, m: Mind, vm: luavm.Vm, most: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, if most { "UnitXPMax(\"unit\")" } else { "UnitXP(\"unit\")" }) }
+    if who == 0 || who != c.see.me() { return number(vm, 0.0) }
+    number(vm, c.see.field(who, if most { fields.PLAYER_NEXT_LEVEL_XP } else { fields.PLAYER_XP }).to_f64())
+}
+
+/// `GetXPExhaustion() -> xp | nil`: how much of the next experience counts double.
+fn xp_exhaustion(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if rest_state(c) == 1 { vm.push(c.see.field(c.see.me(), fields.PLAYER_REST_STATE_EXPERIENCE).to_f64() * 2.0) } else { vm.push_nil() }
+    1
+}
+
+priv fn rest_state(c: game.Call) -> u32 { c.see.field(c.see.me(), fields.PLAYER_BYTES2) >> 24 }
+
+/// `GetRestState() -> 1, "Rested", 2`, or `2, "Normal", 1`. The rows are those of Exhaustion.dbc.
+fn get_rest_state(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let state = rest_state(c)
+    let row: (str, f64) = match state { 1 => ("Rested", 2.0), 2 => ("Normal", 1.0), 3 => ("Tired", 1.0), 4 => ("Fatigued", 0.5), 5 => ("Exhausted", 0.25), _ => ("", 0.0) }
+    if row.0 == "" {
+        for _ in 0u64..3u64 { vm.push_nil() }
+        return 3
+    }
+    vm.push(state.to_f64())
+    vm.push_text(row.0)
+    vm.push(row.1)
+    3
+}
+
+// --- Between two units --------------------------------------------------------------------------
+
+/// `UnitReaction(unit, other) -> 1 hated .. 8 exalted | nil`
+fn unit_reaction(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (.Some(a), .Some(b)) = (who_at(c, m, vm, 1), who_at(c, m, vm, 2)) else { return usage(vm, "UnitReaction(\"unit\", \"otherUnit\")") }
+    let r = reaction(c, a, b)
+    if r == 0 { vm.push_nil() } else { vm.push(r.to_f64()) }
+    1
+}
+
+/// `UnitIsEnemy`, `UnitIsFriend`: how the one that isn't us feels about us.
+fn unit_side(mut c: game.Call, m: Mind, vm: luavm.Vm, friend: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = other_of(c, m, vm) else { return usage(vm, if friend { "UnitIsFriend(\"unit\", \"otherUnit\")" } else { "UnitIsEnemy(\"unit\", \"otherUnit\")" }) }
+    let r = reaction(c, who, c.see.me())
+    flag(vm, if friend { r >= 5 } else { r == 1 || r == 2 })
+}
+
+/// `UnitCanAttack(unit, other) -> 1 | nil`. One of the two is always us.
+fn unit_can_attack(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = other_of(c, m, vm) else { return usage(vm, "UnitCanAttack(\"unit\", \"otherUnit\")") }
+    flag(vm, c.game.play.can_attack(who, c.see))
+}
+
+/// `UnitCanAssist(unit, other) -> 1 | nil`
+fn unit_can_assist(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !(vm.kind(1) is .Text) || !(vm.kind(2) is .Text) { return usage(vm, "UnitCanAssist(\"unit\", \"otherUnit\")") }
+    let who = other_of(c, m, vm) ?? 0
+    let b = who_at(c, m, vm, 2) ?? 0
+    flag(vm, reaction(c, who, c.see.me()) >= 5 && !c.game.play.can_attack(b, c.see))
+}
+
+/// `UnitCanCooperate(unit, other) -> 1 | nil`: a friendly player.
+fn unit_can_cooperate(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = other_of(c, m, vm) else { return usage(vm, "UnitCanCooperate(\"unit\", \"otherUnit\")") }
+    flag(vm, unit_is(mut c, who, .Player) && reaction(c, who, c.see.me()) >= 5)
+}
+
+/// `UnitIsPartyLeader(unit) -> 1 | nil`. Without a group nobody leads, so what names nobody is right then.
+fn unit_is_party_leader(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let guid = if vm.bytes(1) is .Some(b) { resolve(c, m, b).guid } else { 0 }
+    let leads = c.see.is_player(guid) && c.see.field(guid, fields.PLAYER_FLAGS) & 1 != 0
+    flag(vm, leads || guid == c.game.play.party.leader)
+}
+
+/// `UnitInRaid(unit) -> row | nil`, the first row being 0.
+fn unit_in_raid(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if raid_row(c, who_at(c, m, vm, 1) ?? 0) is .Some(i) { vm.push(i.to_f64()) } else { vm.push_nil() }
+    1
+}
+
+/// `GetRaidTargetIndex(unit) -> 1 star .. 8 skull | nil`
+fn raid_target_index(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "GetRaidTargetIndex(unit)") }
+    let mark = if exists(c, who) { c.game.play.party.mark_of(who) } else { 0u8 }
+    if mark == 0u8 { vm.push_nil() } else { vm.push(mark.to_f64()) }
+    1
+}
+
+/// `UnitSelectionColor(unit) -> r, g, b, a`
+fn unit_selection_color(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitSelectionColor(\"unit\")") }
+    let feels = if who == c.see.me() { 0u32 } else { reaction(c, who, c.see.me()) }
+    let (red, yellow, blue): ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) = ((1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    let by_feeling: (f64, f64, f64) = match feels { 0 | 4 => yellow, 1 | 2 => red, 3 => (1.0, 128.0 / 255.0, 0.0), _ => (0.0, 1.0, 0.0) }
+    let k = if !exists(c, who) { blue } else if unit_is(mut c, who, .Controlled) {
+        if c.game.play.can_attack(who, c.see) { red } else if unit_is(mut c, who, .Pvp) && feels != 0 { by_feeling } else { blue }
+    } else { by_feeling }
+    vm.push(k.0)
+    vm.push(k.1)
+    vm.push(k.2)
+    vm.push(1.0)
+    4
+}
+
+/// Squared yards for `CheckInteractDistance`: 1 inspect, 2 trade, 3 duel, 4 follow.
+const TALK_REACH: [f32; 4] = [100.0, 123.45678, 100.0, 900.0]
+
+/// `CheckInteractDistance(unit, 1 .. 4) -> 1 | nil`
+fn check_interact_distance(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (.Some(who), Some(kind)) = (who_at(c, m, vm, 1), whole(vm.num(2))) else { return usage(vm, "CheckInteractDistance(\"unit\", distIndex)") }
+    if kind < 1 || kind > 4 { return flag(vm, false) }
+    flag(vm, distance_to(c, who) is .Some(d) && d * d < TALK_REACH[kind.to_u64() - 1])
+}
+
+// --- Ours ---------------------------------------------------------------------------------------
+
+/// `GetComboPoints(unit[, target]) -> 0 .. 5`
+fn get_combo_points(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return vm.fail("Usage: GetComboPoints(\"unit\"[, \"target\"]") }
+    let class = c.see.class(c.see.me())
+    if who == 0 || who != c.see.me() || (class != 0 && class != 4 && class != 11) { return number(vm, 0.0) }
+    let on = who_at(c, m, vm, 2) ?? 0
+    if on == 0 { on = c.game.play.targets.now }
+    number(vm, if on == c.game.play.combat.combo_target { c.game.play.combat.combo_points.to_f64() } else { 0.0 })
+}
+
+/// `GetUnitSpeed(unit) -> yards a second`, 0 for one that stands.
+fn get_unit_speed(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "GetUnitSpeed(\"unit\")") }
+    if on_a_path(c, who) && c.see.objects.moves(who) { return vm.fail("GetUnitSpeed: wrathblood doesn't know yet how fast a unit walks that the server leads along a path") }
+    number(vm, speed_of(c, who).to_f64())
+}
+
+priv fn speed_of(c: game.Call, who: u64) -> f32 {
+    if who == 0 { return 0.0 }
+    if who == c.see.me() { return if c.game.play.stand.flags & 0xf != 0 { c.game.play.stand.speed } else { 0.0 } }
+    if !c.see.objects.moves(who) { return 0.0 }
+    if c.see.objects.gait(who) is .Some(g) { return if g.0 & 0xf != 0 { motion.speed(g.0, g.1) } else { 0.0 } }
+    0.0
+}
+
+priv fn on_a_path(c: game.Call, who: u64) -> bool { who != c.see.me() && c.see.objects.arrives(who) is .Some(_) }
+
+/// The stats that say how much power comes back in a second, out of combat and in it.
+fn get_power_regen(mut c: game.Call, vm: luavm.Vm, mana_only: bool) -> i32 needs { luavm.Lua } {
+    let me = c.see.me()
+    let kind = c.see.power_type(me)
+    if !c.see.known(me) || (mana_only && kind != 0) {
+        vm.push(0.0)
+        vm.push(0.0)
+        return 2
+    }
+    let base: (f64, f64) = match kind { 1 | 6 => (-12.5, 0.0), 2 => (5.0, 5.0), 3 => (10.0, 10.0), _ => (0.0, 0.0) }
+    let at = std.num.min(kind, 6).to_u16()
+    let flat = std.f32.from_bits(c.see.field(me, fields.UNIT_POWER_REGEN_FLAT_MODIFIER + at)).to_f64()
+    let busy = std.f32.from_bits(c.see.field(me, fields.UNIT_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER + at)).to_f64()
+    let bit = 0.001f32.to_f64()
+    vm.push(base.0 + flat + bit)
+    vm.push(base.1 + busy + bit)
+    2
+}
+
+/// `GetAvailableRoles() -> tank, healer, damage`, by our class.
+fn get_available_roles(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let roles: u32 = match c.see.class(c.see.me()) { 1 | 6 => 0x0b, 2 | 11 => 0x0f, 5 | 7 => 0x0d, 3 | 4 | 8 | 9 => 0x09, _ => 0u32 }
+    vm.push_bool(roles & 2 != 0)
+    vm.push_bool(roles & 4 != 0)
+    vm.push_bool(roles & 8 != 0)
+    3
+}
+
+/// `FillLocalizedClassList(table[, female]) -> table`: `table.MAGE = "Mage"` for every class.
+fn fill_class_list(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !(vm.kind(1) is .Table) { return usage(vm, "FillLocalizedClassList(classTable[, isFemale])") }
+    let female = switch(vm, 2, false)
+    for id in 1u32..12u32 {
+        if c.see.tables.data.class(id) is .Some(k) {
+            let name = if female { k.female_name() } else { k.male_name() }
+            vm.push_bytes(if name.is_empty() { k.name() } else { name })
+            let _ = vm.put(1, std.text.from_utf8_lossy(k.file_name()))
+        }
+    }
+    vm.push_copy(1)
+    1
+}
+
+/// A switch in our own flags: `IsResting`, `PartialPlayTime`, `NoPlayTime` and their like.
+fn my_flag(c: game.Call, bit: u32) -> bool { c.see.field(c.see.me(), fields.PLAYER_FLAGS) & bit != 0 }
+
+/// The end of a debuff of ours, as `GetTime` counts, or nothing.
+fn my_aura_end(mut c: game.Call, vm: luavm.Vm, spell: u32) -> i32 needs { luavm.Lua } {
+    let .Some(a) = c.game.play.auras.find(c.see.me(), spell, c.now) else { return 0 }
+    number(vm, if a.full_ms == 0 { 0.0 } else { (c.now + a.left_ms.to_u64()).to_f64() / 1000.0 })
+}

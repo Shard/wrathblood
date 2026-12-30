@@ -1,0 +1,214 @@
+/// The session as a client: contract and signals, logging out, keys, following, settings.
+///
+/// From wrathplus-agent/src/{lib,contract}.rs and wrathplus-ui/src/script/{session,input_verbs,
+/// wrath_input_verbs,follow,net_stats,client,cvars}.rs.
+///
+/// Left out, and each says so when called: held movement keys (a walk has a goal here), screenshots,
+/// frames per second, and settings that no program without a window has.
+namespace agentapi
+
+/// A setting that was changed or registered.
+struct CVar { name: str, value: str }
+
+/// The settings that mean something here, and what they are until somebody sets them.
+const CVARS: [(str, str); 3] = [("autoLootDefault", "0"), ("autoSelfCast", "0"), ("autoDismount", "1")]
+
+/// Raises, for what isn't built. `instead` says what to do.
+fn not_here(vm: luavm.Vm, name: str, instead: str) -> i32 needs { luavm.Lua } { vm.fail("$name isn't built in wrathblood: $instead") }
+
+/// The rules' name, or nil.
+fn agent_contract(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.setting.contract is .Some(k) { vm.push_text(k.name()) } else { vm.push_nil() }
+    1
+}
+
+/// A copy of bytes that belong to Lua, which may move them at its next step.
+fn agents_copy(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for x in b { out.push(x) }
+    out
+}
+
+/// A Lua value for the log. Tables come along, down to the depth that the port writes.
+priv fn lua_value(vm: luavm.Vm, at: i32, depth: u64) -> port.Value needs { luavm.Lua } {
+    match vm.kind(at) {
+        .None | .Nil => .Nil,
+        .Bool => .Bool(vm.truth(at)),
+        .Num => .Num(vm.num(at) ?? 0.0),
+        .Text => .Text(if vm.bytes(at) is .Some(b) { agents_copy(b) } else { [] }),
+        .Function => .Function,
+        .Userdata => .Userdata,
+        .Thread => .Thread,
+        .Table => {
+            let pairs: Vec<port.Pair> = []
+            // Each step pushes a key and its value, so the table needs its place from below.
+            let t = if at < 0 { vm.count() + 1 + at } else { at }
+            let len = vm.len(t)
+            let cursor: u64 = 0
+            while depth < port.MAX_DEPTH && pairs.len() <= port.MAX_ENTRIES {
+                cursor = vm.each(t, cursor)
+                if cursor == 0 { break }
+                let key = lua_value(vm, -2, port.MAX_DEPTH)
+                let value = lua_value(vm, -1, depth + 1)
+                pairs.push(port.Pair { key: move key, value: move value })
+                vm.pop(2)
+            }
+            .Table { len, pairs: move pairs }
+        },
+    }
+}
+
+/// `AgentSignal(name, ...)`: the event `AGENT_<NAME>` in the log, for whoever watches from outside.
+fn agent_signal(c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(name) = vm.bytes(1) else { return vm.fail(wrong_text(vm, 1)) }
+    let .Some(event) = port.signal_name(name) else { return vm.fail(port.BAD_SIGNAL) }
+    m.events.add_quiet(event, c.now)
+    for i in 2i32..vm.count() + 1 { m.events.value(lua_value(vm, i, 0)) }
+    0
+}
+
+// --- The session --------------------------------------------------------------------------------
+
+/// `GetRealmName()`: as the host has it, or empty.
+fn get_realm_name(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_text(m.realm)
+    1
+}
+
+fn is_logged_in(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if is_there(c) { vm.push(1.0) } else { vm.push_nil() }
+    1
+}
+
+fn get_net_stats(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(0.0)
+    vm.push(0.0)
+    vm.push(c.session.stats().latency_ms.to_f64())
+    3
+}
+
+/// Back to the character screen, or out for good. It takes twenty seconds outside of an inn.
+fn log_out(mut c: game.Call, move how: session.Wish) -> i32 {
+    c.wants.push(move how)
+    0
+}
+
+/// Whether a logout is under way, for its events. ui_logout.rs has them from two packets.
+fn Mind.look_at_logout(mut m: Mind, c: game.Call) {
+    let leaving = c.session.stage() is .LoggingOut
+    if leaving == m.agents.camping { return }
+    m.agents.camping = leaving
+    if leaving { m.events.add("PLAYER_CAMPING", c.now) } else if c.session.stage() is .InWorld { m.events.add("LOGOUT_CANCEL", c.now) }
+}
+
+// --- Keys ---------------------------------------------------------------------------------------
+
+/// `JumpOrAscendStart()` and `Jump()`. A jump that isn't possible is silent, as with the key.
+fn jump_key(mut c: game.Call) -> i32 {
+    if is_there(c) { let _ = c.jump() }
+    0
+}
+
+/// Sits down, or stands up.
+fn sit_or_stand(mut c: game.Call) -> i32 {
+    if !is_there(c) { return 0 }
+    let me = c.see.me()
+    if c.see.field(me, fields.UNIT_BYTES1) & 0xff != 0 {
+        play.stand_up(c.see, mut c.kit.tx)
+        return 0
+    }
+    if c.game.body.is_moving() { c.stop() }
+    let b = std.bytes.Bytes.new()
+    proto.combat.put_stance(mut b, .Sit)
+    c.send(wire.CMSG_STANDSTATECHANGE, b.view_of())
+    0
+}
+
+fn toggle_run(mut c: game.Call, mut m: Mind) -> i32 {
+    if !is_there(c) { return 0 }
+    m.agents.ambles = !m.agents.ambles
+    c.game.amble(m.agents.ambles, c.now)
+    0
+}
+
+/// `FollowUnit([unit or name])` and `FollowByName(name[, exact])`. Without a word it is the target.
+/// target/by_name_follow.rs: only players, and none whom we could fight.
+fn follow_unit(mut c: game.Call, mut m: Mind, vm: luavm.Vm, by_name: bool) -> i32 needs { luavm.Lua } {
+    let said = if vm.text(1) is .Some(t) { t.clone() } else { "" }
+    if by_name && vm.text(1) is .None { return vm.fail(wrong_text(vm, 1)) }
+    let whom = if said.is_empty() { c.game.play.targets.now } else if by_name { 0 } else { unit(c, m, said) }
+    if whom == 0 && !said.is_empty() { whom = unit_called(c, said, by_name && vm.truth(2)) }
+    let no = if whom == 0 { "ERR_UNIT_NOT_FOUND" } else if !c.see.is_player(whom) || whom == c.see.me() || c.game.play.can_attack(whom, c.see) { "ERR_INVALID_FOLLOW_TARGET" }
+        else if c.follow(whom) is .Some(_) { "ERR_AUTOFOLLOW_TOO_FAR" } else { "" }
+    if !no.is_empty() {
+        m.line(no, [], c.now)
+        return 0
+    }
+    m.events.add("AUTOFOLLOW_BEGIN", c.now)
+    m.events.str(if name_for(whom, true, mut c) is .Some(n) { n } else { "" })
+    0
+}
+
+/// The nearest in view of this name, or whose name begins so. Living players come first.
+priv fn unit_called(c: game.Call, name: str, exact: bool) -> u64 {
+    let want = name.lower()
+    let here = c.game.play.stand
+    let (best, far) = (0u64, 0.0f32)
+    for kind in [fields.Kind.Player, fields.Kind.Unit] {
+        c.see.objects.each(kind, { g =>
+            let his = agents_name(c, g).lower()
+            if g != c.see.me() && !his.is_empty() && (his == want || !exact && his.starts_with(want)) && c.see.objects.position(g) is .Some(p) {
+                let d = (p.x - here.x).hypot(p.y - here.y) + if c.see.is_dead(g) { 100_000.0f32 } else { 0.0f32 }
+                if best == 0 || d < far {
+                    best = g
+                    far = d
+                }
+            }
+        })
+        if best != 0 { return best }
+    }
+    0
+}
+
+// --- Settings -----------------------------------------------------------------------------------
+
+/// The value of a setting, or `.None` for one that isn't here.
+fn cvar_of(m: Mind, name: str) -> Option<str> {
+    let want = name.lower()
+    for v in m.agents.cvars { if v.name.lower() == want { return .Some(v.value.clone()) } }
+    for v in CVARS { if v.0.lower() == want { return .Some(v.1.clone()) } }
+    .None
+}
+
+priv fn no_cvar(vm: luavm.Vm, func: str, name: str) -> i32 needs { luavm.Lua } {
+    vm.fail("$func: Couldn't find CVar named '$name' (wrathblood has autoLootDefault, autoSelfCast, autoDismount and those that RegisterCVar made)")
+}
+
+fn get_cvar(m: Mind, vm: luavm.Vm, as_flag: bool) -> i32 needs { luavm.Lua } {
+    let func = if as_flag { "GetCVarBool" } else { "GetCVar" }
+    let .Some(name) = vm.text(1) else { return vm.fail("Usage: $func(\"cvar\")") }
+    let .Some(value) = cvar_of(m, name) else { return no_cvar(vm, func, name) }
+    if !as_flag { vm.push_text(value) } else if value == "0" || value.is_empty() { vm.push_nil() } else { vm.push(1.0) }
+    1
+}
+
+/// `SetCVar(name, value)` and `RegisterCVar(name[, value])`.
+fn set_cvar(c: game.Call, mut m: Mind, vm: luavm.Vm, register: bool) -> i32 needs { luavm.Lua } {
+    let func = if register { "RegisterCVar" } else { "SetCVar" }
+    let .Some(name) = vm.text(1) else { return vm.fail("Usage: $func(\"cvar\", value)") }
+    let value = if vm.text(2) is .Some(t) { t.clone() } else if vm.kind(2) is .Bool { if vm.truth(2) { "1" } else { "0" } } else { "0" }
+    let old = cvar_of(m, name)
+    if old is .None && !register { return no_cvar(vm, func, name) }
+    if old is .Some(_) && register { return 0 }
+    if old is .Some(o) && o == value { return 0 }
+    let want = name.lower()
+    if m.agents.cvars.find_index({ v => v.name.lower() == want }) is .Some(i) { m.agents.cvars[i].value = value.clone() } else {
+        if m.agents.cvars.len() >= 256 { return vm.fail("$func: there are 256 settings already") }
+        m.agents.cvars.push(CVar { name: name.clone(), value: value.clone() })
+    }
+    if register { return 0 }
+    m.events.add("CVAR_UPDATE", c.now)
+    m.events.str(name)
+    m.events.str(value)
+    0
+}

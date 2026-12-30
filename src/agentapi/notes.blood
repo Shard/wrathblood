@@ -1,0 +1,855 @@
+/// From what a game tells to events. Family (c) owns this file and the other `notes_*.blood`.
+///
+/// One `game.News` can make several events, or none. The names and arguments are those of the stock
+/// client, as FrameXML expects them, and the `AGENT_*` events of wrathplus-agent.
+///
+/// From wrathplus-app-ui: ui_*.rs and ui_*/feed.rs, which compare what they fed the interface last with
+/// what is there now, and combat_log/. Here most events come from a note of `play` that says what
+/// changed. What no note says (health, power, stats, bags) is compared in notes_units.blood.
+///
+/// - Here: walks, places, spells, casts, loot, quests, whoever we deal with, and our own body.
+/// - notes_people.blood: chat, friends, parties, guilds, battles and dungeons.
+/// - notes_lines.blood: where the client shows a line, and how it words a refused cast.
+///
+/// - units_log.blood of family (a): the combat log.
+///
+/// Left out, since nobody asks for them without an interface: COMBAT_TEXT_UPDATE, the
+/// tutorial, the calendar, the barber, sockets and GM tickets.
+namespace agentapi
+
+/// A note that waits for a name which the server was asked for.
+@derive(Copy)
+struct HeldNote { note: play.Note, until: u64 }
+
+/// How long a line waits for a name. WrathPlus gives up after 120 frames.
+const HELD_MS: u64 = 4_000
+const MOST_HELD: u64 = 64
+
+/// Adds the events for one piece of news to `m.events`.
+fn tell(news: game.News, mut c: game.Call, mut m: Mind) {
+    let at = c.now
+    match news {
+        .WalkDone { state } => m.walk_over(state, mut c),
+        .Route { ticket } => m.take_path(mut c, ticket),
+        .Play(n) => m.hear_note(n, mut c),
+        .Blow(b) => m.struck(b, mut c),
+        .Entered { login, .. } => {
+            m.agents.entering = true
+            m.agents.zone = 0
+            // After a change of map we know ourselves still, but the units are new.
+            m.agents.watched.clear()
+            if login { m.agents.mine = MyLook {} }
+        },
+        .Leaving { .. } => {
+            m.events.add("PLAYER_LEAVING_WORLD", at)
+            m.left_map(at)
+        },
+        .Left => m.left_map(at),
+        .Zone { zone, .. } => {
+            m.events.add(if zone != m.agents.zone { "ZONE_CHANGED_NEW_AREA" } else { "ZONE_CHANGED" }, at)
+            m.agents.zone = zone
+        },
+        .Control { ours } => m.events.add(if ours { "PLAYER_CONTROL_GAINED" } else { "PLAYER_CONTROL_LOST" }, at),
+        .SwingTrouble(t) => m.line(match t {
+            .NotInRange => "ERR_BADATTACKPOS",
+            .BadFacing => "ERR_BADATTACKFACING",
+            .DeadTarget => "ERR_ATTACK_DEAD",
+            .CantAttack => "ERR_INVALID_ATTACK_TARGET",
+        }, [], at),
+        // A film is over before it began, and the client says nothing of the rest.
+        .Cinematic { .. } | .Moving { .. } | .Jumped | .Landed | .Displaced | .Trigger { .. } => (),
+    }
+}
+
+priv fn Mind.left_map(mut m: Mind, at: u64) {
+    m.drop_paths(at)
+    m.agents.near_ms = 0
+    m.agents.near.clear()
+    m.agents.held.clear()
+}
+
+/// How a walk ended, as `AgentWalk().status` says it. nav/walker.rs: one that was stopped on purpose, or
+/// followed somebody, says nothing. One that the world stopped has failed.
+priv fn Mind.walk_over(mut m: Mind, state: game.WalkState, mut c: game.Call) {
+    if c.game.walk.follows {
+        m.events.add("AUTOFOLLOW_END", c.now)
+        return
+    }
+    let how = state
+    if state == .Stopped {
+        if c.game.walk.note == "stopped" { return }
+        c.game.walk.state = .Failed
+        how = .Failed
+    }
+    m.events.add("AGENT_WALK_DONE", c.now)
+    m.events.str(how.text())
+}
+
+/// Tells a note now, or keeps it until the names in it are known.
+priv fn Mind.hear_note(mut m: Mind, n: play.Note, mut c: game.Call) {
+    if n is .Answered { what, key, known } {
+        m.answered(what, key, known, mut c)
+        return
+    }
+    if m.tell_play(n, false, mut c) { return }
+    // The oldest has waited longest.
+    if m.agents.held.len() >= MOST_HELD {
+        let old = m.agents.held[0].note
+        let _ = try m.agents.held.remove(0)
+        let _ = m.tell_play(old, true, mut c)
+    }
+    m.agents.held.push(HeldNote { note: n, until: c.now.saturating_add(HELD_MS) })
+}
+
+/// Tries again to tell what waits for names.
+fn Mind.tell_held(mut m: Mind, mut c: game.Call) {
+    let i: u64 = 0
+    while i < m.agents.held.len() {
+        let h = m.agents.held[i]
+        if m.tell_play(h.note, c.now >= h.until, mut c) { let _ = try m.agents.held.remove(i) } else { i += 1 }
+    }
+}
+
+/// A name or a template came.
+priv fn Mind.answered(mut m: Mind, what: play.What, key: u64, known: bool, mut c: game.Call) {
+    let at = c.now
+    m.tell_held(mut c)
+    match what {
+        .Player | .Creature | .Pet => if known { m.unit_named(key, what, c) },
+        .Quest => m.events.add("QUEST_LOG_UPDATE", at),
+        _ => (),
+    }
+}
+
+/// The name of a unit for a line. `.None` while it is awaited; with `last` it is "Unknown" then.
+fn name_for(guid: u64, last: bool, mut c: game.Call) -> Option<str> {
+    if guid == 0 { return .Some("") }
+    let known = match wire.kind_of(guid) {
+        .Some(.Player) => c.ask(.Player, guid, guid),
+        .Some(.Pet) => c.ask(.Pet, (wire.pet_number(guid) ?? 0).to_u64(), guid),
+        .Some(.Unit) | .Some(.Vehicle) => c.see.entry(guid) != 0 && c.ask(.Creature, c.see.entry(guid).to_u64(), guid),
+        .Some(.GameObject) => c.see.entry(guid) != 0 && c.ask(.Object, c.see.entry(guid).to_u64(), guid),
+        _ => true,
+    }
+    let name = agents_name(c, guid)
+    if name.is_empty() && !last && !known { return .None }
+    .Some(if name.is_empty() { "Unknown" } else { move name })
+}
+
+/// Names of whoever we deal with, for GOSSIP_SHOW and its kin: WrathPlus sends it along.
+priv fn Mind.with_npc(mut m: Mind, event: str, npc: u64, last: bool, mut c: game.Call) -> bool {
+    let .Some(name) = name_for(npc, last, mut c) else { return false }
+    m.events.add(event, c.now)
+    m.events.str(name)
+    true
+}
+
+/// The news of `play`, whose notes name what changed. The new state is in `c.game.play` by now. False
+/// when it lacks a name; with `last` it tells without.
+priv fn Mind.tell_play(mut m: Mind, n: play.Note, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Answered { .. } => (),
+        .Spells(x) => return m.tell_spells(x, mut c),
+        .Casting(x) => m.tell_casting(x, mut c),
+        .Cooldowns(.Changed) => {
+            for e in ["ACTIONBAR_UPDATE_COOLDOWN", "UPDATE_SHAPESHIFT_COOLDOWN", "SPELL_UPDATE_COOLDOWN", "BAG_UPDATE_COOLDOWN"] { m.events.add(e, at) }
+        },
+        .Auras(.Changed { unit }) => {
+            m.for_tokens("UNIT_AURA", unit, c)
+            if unit == c.see.me() { m.events.add("PLAYER_AURAS_CHANGED", at) }
+        },
+        .Bags(x) => return m.tell_bags(x, last, mut c),
+        .Loot(x) => return m.tell_loot(x, last, mut c),
+        .Combat(x) => m.tell_combat(x, c),
+        .Death(x) => return m.tell_death(x, last, mut c),
+        .Targets(.Changed { .. }) => {
+            // The client looks at the new target first.
+            m.look_at_units(c)
+            m.events.add("PLAYER_TARGET_CHANGED", at)
+        },
+        .Progress(x) => return m.tell_progress(x, last, mut c),
+        .Actions(x) => m.tell_actions(x, at),
+        .Pets(x) => m.tell_pets(x, c),
+        .Stable(x) => match x {
+            .Shown { .. } => {
+                m.events.add("PET_STABLE_SHOW", at)
+                m.events.add("PET_STABLE_UPDATE", at)
+            },
+            .Closed => m.events.add("PET_STABLE_CLOSED", at),
+            .TooPoor => m.line("ERR_NOT_ENOUGH_MONEY", [], at),
+            .TooExotic => m.line("PETTAME_CANTCONTROLEXOTIC", [], at),
+            .Refused { .. } => (),
+        },
+        .Totems(.Changed { slot }) => {
+            m.events.add("PLAYER_TOTEM_UPDATE", at)
+            m.events.int(slot.to_i64() + 1)
+        },
+        .Vehicles(x) => m.tell_vehicles(x, c),
+        .Condition(x) => return m.tell_condition(x, last, mut c),
+        .Outfits(x) => match x {
+            .Changed => m.events.add("EQUIPMENT_SETS_CHANGED", at),
+            .Worn { place, done } => {
+                m.events.add("EQUIPMENT_SWAP_FINISHED", at)
+                m.events.bool(done)
+                if c.game.play.bags.outfit_at(place.to_u32()) is .Some(o) { m.events.bytes(o.name) } else { m.events.nil() }
+            },
+        },
+        .Talk(x) => return m.tell_talk(x, last, mut c),
+        .Quests(x) => return m.tell_quests(x, last, mut c),
+        .QuestLog(x) => return m.tell_quest_log(x, last, mut c),
+        .Shop(x) => match x {
+            .Says(s) => m.line(s.key(), [], at),
+            .Opened => {
+                if !m.with_npc("MERCHANT_SHOW", c.game.play.shop.vendor, last, mut c) { return false }
+                return m.with_npc("MERCHANT_UPDATE", c.game.play.shop.vendor, true, mut c)
+            },
+            .Changed => return m.with_npc("MERCHANT_UPDATE", c.game.play.shop.vendor, last, mut c),
+            .Closed => m.events.add("MERCHANT_CLOSED", at),
+        },
+        .Training(x) => match x {
+            .Opened => return m.with_npc("TRAINER_SHOW", c.game.play.training.trainer, last, mut c),
+            .Changed => return m.with_npc("TRAINER_UPDATE", c.game.play.training.trainer, last, mut c),
+            .Closed => m.events.add("TRAINER_CLOSED", at),
+            .Learned { .. } | .Refused { .. } => (),
+        },
+        .Flights(x) => match x {
+            .Says(s) => m.line(s.key(), [], at),
+            .Opened => {
+                m.learn_flights(c)
+                m.events.add("TAXIMAP_OPENED", at)
+            },
+            .Closed => m.events.add("TAXIMAP_CLOSED", at),
+            .Master { master, known } => if known { m.learn_flight(master, c) },
+        },
+        .Places(x) => return m.tell_places(x, last, mut c),
+        .Letters(x) => m.tell_letters(x, at),
+        _ => return m.tell_people(n, last, mut c),
+    }
+    true
+}
+
+priv fn Mind.tell_spells(mut m: Mind, n: play.SpellNote, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Book => {
+            for e in ["SPELLS_CHANGED", "UPDATE_SHAPESHIFT_FORMS"] { m.events.add(e, at) }
+        },
+        .Learned { spell, say } => {
+            m.events.add("SPELLS_CHANGED", at)
+            m.say_learned(spell, say, c)
+        },
+        .Replaced { new, say, .. } => {
+            m.events.add("SPELLS_CHANGED", at)
+            m.say_learned(new, say, c)
+        },
+        .Removed { spell } => {
+            m.events.add("SPELLS_CHANGED", at)
+            if c.see.spell(spell) is .Some(s) && s.attributes(0) & 0x80 == 0 { m.line("ERR_SPELL_UNLEARNED_S", [.Text(spell_link(s).view_of())], at) }
+        },
+        .Modifiers => for e in ["ACTIONBAR_UPDATE_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, at) },
+    }
+    true
+}
+
+/// `|cff71d5ff|Hspell:78|h[Heroic Strike]|h|r`
+fn spell_link(s: gamedata.Spell) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("|cff71d5ff|Hspell:${s.id()}|h[")
+    b.push_bytes(s.name())
+    b.push_str("]|h|r")
+    b
+}
+
+priv fn Mind.say_learned(mut m: Mind, spell: u32, say: play.Learn, c: game.Call) {
+    let key = match say {
+        .Silent => return,
+        .Recipe => "ERR_LEARN_RECIPE_S",
+        .Ability => "ERR_LEARN_ABILITY_S",
+        .Spell => "ERR_LEARN_SPELL_S",
+    }
+    if c.see.spell(spell) is .Some(s) { m.line(key, [.Text(spell_link(s).view_of())], c.now) }
+}
+
+/// Whether the client shows a cast of `unit`. unit_cast.rs, `shown`.
+fn cast_shows(s: gamedata.Spell, ours: bool, channel: bool) -> bool {
+    if s.attributes(4) & 0x0800_0000 != 0 { return true }
+    if s.attributes(0) & 0x2 != 0 { return false }
+    if ours { return true }
+    s.attributes(0) & 0x180 == 0 && s.attributes(4) & 0x1 == 0 && !(channel && s.attributes(3) & 0x2000 != 0)
+}
+
+/// One event of a cast for each token of the unit: `(token, spell, rank, count)`.
+priv fn Mind.cast_event(mut m: Mind, event: str, unit: u64, spell: u32, channel: bool, c: game.Call) {
+    let .Some(s) = c.see.spell(spell) else { return }
+    if !cast_shows(s, unit == c.see.me(), channel) { return }
+    for token in tokens_of(c, m, unit) {
+        m.events.add(event, c.now)
+        m.events.str(token)
+        m.events.bytes(s.name())
+        m.events.bytes(s.rank())
+        m.events.int(0)
+    }
+}
+
+/// The event for a cast without effect.
+fn failed_event(reason: u8) -> str {
+    match reason {
+        0x18 | 0x1b | 0x69 => "UNIT_SPELLCAST_FAILED_QUIET",
+        0x28 | 0x29 => "UNIT_SPELLCAST_INTERRUPTED",
+        _ => "UNIT_SPELLCAST_FAILED",
+    }
+}
+
+priv fn Mind.tell_casting(mut m: Mind, n: play.CastNote, mut c: game.Call) {
+    let at = c.now
+    match n {
+        .Started { unit, spell, channel } => m.cast_event(if channel { "UNIT_SPELLCAST_CHANNEL_START" } else { "UNIT_SPELLCAST_START" }, unit, spell, channel, c),
+        .Moved { unit } => if c.game.play.casting.bar(unit, at) is .Some(b) {
+            m.cast_event(if b.channel { "UNIT_SPELLCAST_CHANNEL_UPDATE" } else { "UNIT_SPELLCAST_DELAYED" }, unit, b.spell, b.channel, c)
+        },
+        .Done { unit, spell, bar } => {
+            m.cast_event("UNIT_SPELLCAST_SUCCEEDED", unit, spell, false, c)
+            if bar { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c) }
+        },
+        .Failed { unit, spell, reason, bar } => {
+            m.cast_event(failed_event(reason), unit, spell, false, c)
+            if bar { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c) }
+        },
+        .Stopped { unit, spell } => m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c),
+        .ChannelEnd { unit } => for token in tokens_of(c, m, unit) {
+            m.events.add("UNIT_SPELLCAST_CHANNEL_STOP", at)
+            m.events.str(token)
+        },
+        .Refused { spell, reason, first } => {
+            m.cast_event(failed_event(reason), c.see.me(), spell, false, c)
+            m.cast_refused(spell, reason, first, mut c)
+        },
+        .Totem { slot, .. } => {
+            m.events.add("PLAYER_TOTEM_UPDATE", at)
+            m.events.int(slot.to_i64() + 1)
+        },
+        .Runes => for i in 0u64..6 {
+            let ready = c.game.play.casting.rune_wait(i, at) == 0
+            let bit = 1u8 << i.to_u8()
+            if ready != (m.agents.runes & bit == 0) {
+                m.agents.runes = m.agents.runes ^ bit
+                m.events.add("RUNE_POWER_UPDATE", at)
+                m.events.int(i.to_i64() + 1)
+                m.events.bool(ready)
+            }
+        },
+    }
+}
+
+/// ui_items/equip_error.rs: the line for an InventoryResult.
+fn bag_error(reason: u8) -> str {
+    match reason {
+        1 => "ERR_CANT_EQUIP_LEVEL_I", 2 => "ERR_CANT_EQUIP_SKILL", 3 => "ERR_WRONG_SLOT", 5 => "ERR_BAG_IN_BAG", 6 => "ERR_TRADE_EQUIPPED_BAG",
+        7 => "ERR_AMMO_ONLY", 8 => "ERR_PROFICIENCY_NEEDED", 9 | 12 | 18 => "ERR_NO_SLOT_AVAILABLE", 10 | 11 => "ERR_CANT_EQUIP_EVER",
+        13 => "ERR_2HANDED_EQUIPPED", 14 => "ERR_2HSKILLNOTFOUND", 15 | 16 => "ERR_WRONG_BAG_TYPE", 17 => "ERR_ITEM_MAX_COUNT",
+        19 | 55 => "ERR_CANT_STACK", 20 => "ERR_NOT_EQUIPPABLE", 21 => "ERR_CANT_SWAP", 22 => "ERR_SLOT_EMPTY", 23 | 54 => "ERR_ITEM_NOT_FOUND",
+        24 => "ERR_DROP_BOUND_ITEM", 25 => "ERR_OUT_OF_RANGE", 26 => "ERR_TOO_FEW_TO_SPLIT", 27 => "ERR_SPLIT_FAILED",
+        28 => "ERR_SPELL_FAILED_REAGENTS_GENERIC", 29 => "ERR_NOT_ENOUGH_MONEY", 30 => "ERR_NOT_A_BAG", 31 => "ERR_DESTROY_NONEMPTY_BAG",
+        32 => "ERR_NOT_OWNER", 33 => "ERR_ONLY_ONE_QUIVER", 34 => "ERR_NO_BANK_SLOT", 35 => "ERR_NO_BANK_HERE", 36 => "ERR_ITEM_LOCKED",
+        37 => "ERR_GENERIC_STUNNED", 38 => "ERR_PLAYER_DEAD", 39 => "ERR_CLIENT_LOCKED_OUT", 40 | 73 => "ERR_INTERNAL_BAG_ERROR",
+        41 => "ERR_ONLY_ONE_BOLT", 42 => "ERR_ONLY_ONE_AMMO", 43 => "ERR_CANT_WRAP_STACKABLE", 44 => "ERR_CANT_WRAP_EQUIPPED",
+        45 => "ERR_CANT_WRAP_WRAPPED", 46 => "ERR_CANT_WRAP_BOUND", 47 => "ERR_CANT_WRAP_UNIQUE", 48 => "ERR_CANT_WRAP_BAGS",
+        49 => "ERR_LOOT_GONE", 50 => "ERR_INV_FULL", 51 => "ERR_BANK_FULL", 52 | 57 => "ERR_VENDOR_SOLD_OUT", 58 => "ERR_OBJECT_IS_BUSY",
+        // This one only unlocks. The client has no text for it, so nothing is shown.
+        59 => "ERR_CANT_BE_DISENCHANTED",
+        60 => "ERR_NOT_IN_COMBAT", 61 => "ERR_NOT_WHILE_DISARMED", 63 => "ERR_CANT_EQUIP_RANK", 64 => "ERR_CANT_EQUIP_REPUTATION",
+        65 => "ERR_TOO_MANY_SPECIAL_BAGS", 66 => "ERR_LOOT_CANT_LOOT_THAT_NOW", 67 => "ERR_ITEM_UNIQUE_EQUIPPABLE", 68 => "ERR_VENDOR_MISSING_TURNINS",
+        69 => "ERR_NOT_ENOUGH_HONOR_POINTS", 70 => "ERR_NOT_ENOUGH_ARENA_POINTS", 71 => "ERR_ITEM_MAX_COUNT_SOCKETED", 72 => "ERR_MAIL_BOUND_ITEM",
+        75 => "ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED", 76 => "ERR_ITEM_UNIQUE_EQUIPPABLE_SOCKETED", 77 => "ERR_TOO_MUCH_GOLD",
+        78 => "ERR_NOT_DURING_ARENA_MATCH", 79 => "ERR_TRADE_BOUND_ITEM", 80 => "ERR_CANT_EQUIP_RATING", 82 => "ERR_NOT_SAME_ACCOUNT",
+        84 => "ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS", 85 => "ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED_IS",
+        86 => "ERR_SCALING_STAT_ITEM_LEVEL_EXCEEDED", 87 => "ERR_PURCHASE_LEVEL_TOO_LOW", 88 => "ERR_CANT_EQUIP_NEED_TALENT",
+        89 => "ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED_IS", 90 => "ERR_SHAPESHIFT_FORM_CANNOT_EQUIP", 91 => "ERR_ITEM_INVENTORY_FULL_SATCHEL",
+        _ => "ERR_BAG_FULL",
+    }
+}
+
+/// A line of its own kind, whose text is made here. `kind` is what follows CHAT_MSG_.
+fn Mind.chat_words(mut m: Mind, kind: str, text: [u8], at: u64) {
+    m.events.add("CHAT_MSG_$kind", at)
+    m.events.bytes(text)
+    m.chat_tail()
+}
+
+/// The eleven arguments behind the text of a line that nobody said.
+fn Mind.chat_tail(mut m: Mind) {
+    for _ in 0..5 { m.events.str("") }
+    m.events.int(0)
+    m.events.int(0)
+    m.events.str("")
+    m.events.int(0)
+    m.events.int(0)
+    m.events.str("")
+}
+
+priv fn Mind.tell_bags(mut m: Mind, n: play.BagNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Unlocked(where) => lock_told(mut m, where, at),
+        .Got { item, count, made, shown, .. } => {
+            if !shown { return true }
+            let link = link_to(mut c, item, 0, 0)
+            if link is .None && !last { return false }
+            let b = std.bytes.Bytes.new()
+            b.push_str(if made { "You create: " } else { "You receive loot: " })
+            if link is .Some(l) { b.push_bytes(l.view_of()) } else { b.push_str("item $item") }
+            if count > 1 { b.push_str("x$count") }
+            b.push_str(".")
+            m.chat_words("LOOT", b.view_of(), at)
+        },
+        .Refused { reason, item, .. } => {
+            // Only the level is filled in.
+            let need = if reason == 1u8 && template_of(c, c.see.entry(item)) is .Some(t) { t.level.to_i64() } else { 0i64 }
+            m.line(bag_error(reason), [.Num(need)], at)
+        },
+        .Read { .. } => (),
+        .Bank { .. } => m.events.add("BANKFRAME_OPENED", at),
+        .OutfitWorn { error } => if error != 0u8 { m.line(bag_error(error), [.Num(0)], at) },
+        .Outfits => m.events.add("EQUIPMENT_SETS_CHANGED", at),
+    }
+    true
+}
+
+/// `1 Gold, 2 Silver, 3 Copper`, as lines of money say it.
+fn coin_words(copper: u32) -> str {
+    let out: Vec<str> = []
+    if copper >= 10_000 { out.push("${copper / 10_000} Gold") }
+    if copper / 100 % 100 > 0 { out.push("${copper / 100 % 100} Silver") }
+    if copper % 100 > 0 { out.push("${copper % 100} Copper") }
+    std.text.join(out, ", ")
+}
+
+/// The number of a roll, as Lua knows it, or 0. It is made of what the server knows it by.
+fn roll_number(from: u64, slot: u32) -> i64 { ((from & 0xff_ffff) << 5 | (slot & 0x1f).to_u64()).to_i64() }
+
+priv fn Mind.tell_loot(mut m: Mind, n: play.LootNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    // A window shows the coins as its first row.
+    let coins = if m.agents.loot_coins { 1i64 } else { 0i64 }
+    match n {
+        .Opened { .. } => {
+            m.agents.loot_coins = c.game.play.loot.copper > 0
+            m.events.add("LOOT_OPENED", at)
+            m.events.int(0)
+        },
+        .Refused { why, .. } => m.line(match why {
+            4 => "ERR_LOOT_TOO_FAR", 5 => "ERR_LOOT_BAD_FACING", 6 => "ERR_LOOT_LOCKED", 8 => "ERR_LOOT_NOTSTANDING", 9 => "ERR_LOOT_STUNNED",
+            10 => "ERR_LOOT_PLAYER_NOT_FOUND", 11 => "ERR_PLAY_TIME_EXCEEDED", 12 => "ERR_LOOT_MASTER_INV_FULL",
+            13 => "ERR_LOOT_MASTER_UNIQUE_ITEM", 14 => "ERR_LOOT_MASTER_OTHER", 16 => "ERR_NOT_WHILE_SHAPESHIFTED", _ => "ERR_LOOT_DIDNT_KILL",
+        }, [], at),
+        .Taken { slot, .. } => {
+            let row = c.game.play.loot.rows.find_index({ r => r.slot == slot }) ?? 0
+            m.events.add("LOOT_SLOT_CLEARED", at)
+            m.events.int(row.to_i64() + 1 + coins)
+        },
+        .MoneyGone => {
+            m.events.add("LOOT_SLOT_CLEARED", at)
+            m.events.int(1)
+        },
+        .Money { copper, alone } => if copper > 0 {
+            m.chat_line("MONEY", if alone { "YOU_LOOT_MONEY" } else { "LOOT_MONEY_SPLIT" }, [.Text(std.bytes.of_str(coin_words(copper)))], at)
+        },
+        .Closed { .. } => m.events.add("LOOT_CLOSED", at),
+        .Roll { from, slot, .. } => {
+            let i = c.game.play.loot.rolls.find_index({ r => r.from == from && r.slot == slot })
+            m.events.add("START_LOOT_ROLL", at)
+            m.events.int(roll_number(from, slot))
+            m.events.int(if i is .Some(k) { c.game.play.loot.rolls[k].until.saturating_sub(at).to_i64() } else { 60_000i64 })
+        },
+        .Vote { item, player, number, kind, .. } => {
+            let .Some(link) = link_to(mut c, item, 0, 0) else { return last }
+            let me = player == c.see.me()
+            let .Some(name) = name_for(player, last, mut c) else { return false }
+            // number is 1 to 100 for a roll, and else somebody chose or passed.
+            let word = match kind { 1 => "NEED", 2 => "GREED", 3 => "DISENCHANT", _ => "" }
+            let who = std.bytes.of_str(name)
+            if number >= 1u8 && number <= 100u8 && !word.is_empty() {
+                m.chat_line("LOOT", "LOOT_ROLL_ROLLED_${if kind == 3u8 { "DE" } else { word }}", [.Num(number.to_i64()), .Text(link.view_of()), .Text(who)], at)
+            } else {
+                let key = if number == 0u8 && kind == 0u8 { "LOOT_ROLL_NEED" } else if word.is_empty() { "LOOT_ROLL_PASSED" } else { "LOOT_ROLL_$word" }
+                if me { m.chat_line("LOOT", "${key}_SELF", [.Text(link.view_of())], at) } else { m.chat_line("LOOT", key, [.Text(who), .Text(link.view_of())], at) }
+            }
+        },
+        .Won { from, slot, item, player, .. } => {
+            let .Some(link) = link_to(mut c, item, 0, 0) else { return last }
+            let .Some(name) = name_for(player, last, mut c) else { return false }
+            m.events.add("CANCEL_LOOT_ROLL", at)
+            m.events.int(roll_number(from, slot))
+            if player == c.see.me() { m.chat_line("LOOT", "LOOT_ROLL_YOU_WON", [.Text(link.view_of())], at) }
+            else { m.chat_line("LOOT", "LOOT_ROLL_WON", [.Text(std.bytes.of_str(name)), .Text(link.view_of())], at) }
+        },
+        .AllPassed { from, slot, item } => {
+            let .Some(link) = link_to(mut c, item, 0, 0) else { return last }
+            m.events.add("CANCEL_LOOT_ROLL", at)
+            m.events.int(roll_number(from, slot))
+            m.chat_line("LOOT", "LOOT_ROLL_ALL_PASSED", [.Text(link.view_of())], at)
+        },
+        .Candidates => m.events.add("UPDATE_MASTER_LOOT_LIST", at),
+        .NoFish { escaped } => m.line(if escaped { "ERR_FISH_ESCAPED" } else { "ERR_FISH_NOT_HOOKED" }, [], at),
+        // A bobber that bites plays a sound, and whose corpse it is shows as a sparkle.
+        .Bite { .. } | .Owners { .. } => (),
+    }
+    true
+}
+
+priv fn Mind.tell_combat(mut m: Mind, n: play.CombatNote, c: game.Call) {
+    let at = c.now
+    match n {
+        .Attacking { victim } => m.events.add(if victim != 0 { "PLAYER_ENTER_COMBAT" } else { "PLAYER_LEAVE_COMBAT" }, at),
+        .Swing { victim, damage, hit, .. } => {
+            let crit = hit & proto.combat.HIT_CRITICAL != 0u32
+            let flags = if crit { "CRITICAL" } else if hit & proto.combat.HIT_CRUSHING != 0u32 { "CRUSHING" }
+                else if hit & proto.combat.HIT_GLANCING != 0u32 { "GLANCING" } else { "" }
+            for token in tokens_of(c, m, victim) {
+                if !(token == "player" || token == "pet" || token.starts_with("party") || token.starts_with("raid")) { continue }
+                m.events.add("UNIT_COMBAT", at)
+                m.events.str(token)
+                m.events.str(if hit & proto.combat.HIT_MISS != 0u32 { "MISS" } else { "WOUND" })
+                m.events.str(flags)
+                m.events.int(damage.to_i64())
+                m.events.int(0)
+            }
+        },
+        .Combo { .. } => {
+            m.events.add("UNIT_COMBO_POINTS", at)
+            m.events.str("player")
+        },
+        .Threat { .. } => {
+            m.events.add("UNIT_THREAT_SITUATION_UPDATE", at)
+            m.events.add("UNIT_THREAT_LIST_UPDATE", at)
+        },
+        // The combat log says it: `Mind.struck`.
+        .Killed { .. } => (),
+        .Trouble(_) | .AttackedBy { .. } | .LeftAlone { .. } => (),
+    }
+}
+
+priv fn Mind.tell_death(mut m: Mind, n: play.DeathNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Died => m.events.add("PLAYER_DEAD", at),
+        .Released => {
+            m.agents.ghost = true
+            m.events.add("PLAYER_ALIVE", at)
+        },
+        .Back => {
+            m.events.add(if m.agents.ghost { "PLAYER_UNGHOST" } else { "PLAYER_ALIVE" }, at)
+            m.agents.ghost = false
+        },
+        .Offer { by } => return m.with_npc("RESURRECT_REQUEST", by, last, mut c),
+        .Healer { .. } => {
+            m.events.add("CONFIRM_XP_LOSS", at)
+            m.events.int((c.see.field(c.see.me(), fields.PLAYER_NEXT_LEVEL_XP).to_u64() * 5 / 100).to_i64())
+        },
+        .GearWorn => m.chat_line("COMBAT_MISC_INFO", "DURABILITYDAMAGE_DEATH", [], at),
+        .Summon { .. } => m.events.add("CONFIRM_SUMMON", at),
+        .Corpse { .. } | .Reclaim { .. } => (),
+    }
+    true
+}
+
+priv fn Mind.tell_progress(mut m: Mind, n: play.ProgressNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Gained { victim, total, base } => {
+            let .Some(name) = name_for(victim, last, mut c) else { return false }
+            let more = total.saturating_sub(base)
+            let who = std.bytes.of_str(name)
+            if victim == 0 { m.chat_line("COMBAT_XP_GAIN", "COMBATLOG_XPGAIN_FIRSTPERSON_UNNAMED", [.Num(total.to_i64())], at) }
+            else if more > 0 {
+                m.chat_line("COMBAT_XP_GAIN", "COMBATLOG_XPGAIN_EXHAUSTION1", [.Text(who), .Num(total.to_i64()), .Text(std.bytes.of_str("+$more")), .Text(b"Rested")], at)
+            } else { m.chat_line("COMBAT_XP_GAIN", "COMBATLOG_XPGAIN_FIRSTPERSON", [.Text(who), .Num(total.to_i64())], at) }
+        },
+        // PLAYER_LEVEL_UP comes with the field, in notes_units.blood.
+        .Level { level, health } => {
+            m.agents.gained_level = level
+            m.agents.gained_health = health
+        },
+        .Found { area, xp } => if c.see.tables.data.area(area) is .Some(a) {
+            m.info_line("ERR_ZONE_EXPLORED", [.Text(a.name())], at)
+            if xp > 0 { m.chat_line("SYSTEM", "ERR_ZONE_EXPLORED_XP", [.Text(a.name()), .Num(xp.to_i64())], at) }
+        },
+        .Played { total, level } => {
+            m.events.add("TIME_PLAYED_MSG", at)
+            m.events.int(total.to_i64())
+            m.events.int(level.to_i64())
+        },
+        .Factions | .Met { .. } | .Forced => m.events.add("UPDATE_FACTION", at),
+        .Standing { place, by, .. } => {
+            m.events.add("UPDATE_FACTION", at)
+            if by != 0 && faction_at(c, place) is .Some(f) {
+                m.chat_line("COMBAT_FACTION_CHANGE", if by > 0 { "FACTION_STANDING_INCREASED" } else { "FACTION_STANDING_DECREASED" },
+                    [.Text(f.name()), .Num(by.to_i64().abs())], at)
+            }
+        },
+        .Talents { pet } => m.events.add(if pet { "PET_TALENT_UPDATE" } else { "PLAYER_TALENT_UPDATE" }, at),
+        .TalentsLost { pet } => {
+            m.events.add("TALENTS_INVOLUNTARILY_RESET", at)
+            m.events.bool(pet)
+        },
+        .Criterion { .. } => m.events.add("CRITERIA_UPDATE", at),
+        .Proficiency { .. } => (),
+    }
+    true
+}
+
+/// The faction at a place of the reputation list.
+priv fn faction_at(c: game.Call, place: u32) -> Option<gamedata.Faction> {
+    let t = c.see.tables.data.table(.Faction)
+    for i in 0u64..t.len() {
+        if t.at(i) is .Some(row) && row.i32(1) == place.to_i32() { return c.see.tables.data.faction(row.id()) }
+    }
+    .None
+}
+
+priv fn Mind.tell_actions(mut m: Mind, n: play.ActionNote, at: u64) {
+    match n {
+        // The client says each button that isn't empty; whoever listens reads all of them anyway.
+        .Bars | .Cleared => {
+            m.events.add("ACTIONBAR_SLOT_CHANGED", at)
+            m.events.int(0)
+        },
+        .Button { place } => {
+            m.events.add("ACTIONBAR_SLOT_CHANGED", at)
+            m.events.int(place.to_i64() + 1)
+        },
+    }
+}
+
+priv fn Mind.tell_pets(mut m: Mind, n: play.PetNote, c: game.Call) {
+    let at = c.now
+    match n {
+        .Bar { new, .. } => {
+            if new {
+                m.events.add("UNIT_PET", at)
+                m.events.str("player")
+            }
+            m.events.add("PET_BAR_UPDATE", at)
+        },
+        .Changed | .Learned { .. } | .Unlearned { .. } => m.events.add("PET_BAR_UPDATE", at),
+        .Cooldowns => m.events.add("PET_BAR_UPDATE_COOLDOWN", at),
+        .Fights { on } => m.events.add(if on { "PET_ATTACK_START" } else { "PET_ATTACK_STOP" }, at),
+        .Renamed => m.events.add("LOCALPLAYER_PET_RENAMED", at),
+        .Happiness { .. } => {
+            m.events.add("UNIT_HAPPINESS", at)
+            m.events.str("pet")
+        },
+        .Experience { .. } => {
+            m.events.add("UNIT_PET_EXPERIENCE", at)
+            m.events.str("pet")
+        },
+        .Refused { reason } => if play.pet_refusal_key(reason) is .Some(k) { m.line(k, [], at) },
+        .CastFailed { spell, reason } => m.pet_cast_refused(spell, reason, c),
+        .TameFailed { reason } => m.line(play.tame_failure_key(reason), [], at),
+        .BadName { reason } => m.line(play.bad_name_key(reason), [], at),
+        .RanAway => m.line("ERR_PET_BROKEN", [], at),
+        .Combo { .. } => m.events.add("PET_BAR_UPDATE_USABLE", at),
+        .Barks { .. } | .Leaves { .. } => (),
+    }
+}
+
+priv fn Mind.tell_vehicles(mut m: Mind, n: play.VehicleNote, c: game.Call) {
+    let at = c.now
+    match n {
+        .Seated { vehicle, .. } => {
+            m.events.add(if vehicle != 0 { "UNIT_ENTERED_VEHICLE" } else { "UNIT_EXITED_VEHICLE" }, at)
+            m.events.str("player")
+        },
+        .Passengers => m.events.add("VEHICLE_PASSENGERS_CHANGED", at),
+        .NoSeat => m.line("ERR_VEHICLE_SEAT_FULL", [], at),
+        .Steers { .. } => (),
+    }
+}
+
+priv fn timer_word(kind: u8) -> str { match kind { 0 => "EXHAUSTION", 1 => "BREATH", _ => "FEIGNDEATH" } }
+
+priv fn Mind.tell_condition(mut m: Mind, n: play.ConditionNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .TimerStarted { kind } => if c.game.play.condition.timer(kind.to_u64()) is .Some(t) {
+            m.events.add("MIRROR_TIMER_START", at)
+            m.events.str(timer_word(kind))
+            m.events.int(t.left(at).to_i64())
+            m.events.int(t.full_ms.to_i64())
+            m.events.int(t.rate.to_i64())
+            m.events.int(if t.paused { 1i64 } else { 0i64 })
+            let named = c.see.spell(t.spell)
+            if named is .Some(s) && !s.name().is_empty() { m.events.bytes(s.name()) } else {
+                match kind { 0 => m.events.str("Fatigue"), 1 => m.events.str("Breath"), _ => m.events.str("") }
+            }
+        },
+        .TimerPaused { kind, paused } => {
+            m.events.add("MIRROR_TIMER_PAUSE", at)
+            m.events.str(timer_word(kind))
+            m.events.int(if paused { 1i64 } else { 0i64 })
+        },
+        .TimerStopped { kind } => {
+            m.events.add("MIRROR_TIMER_STOP", at)
+            m.events.str(timer_word(kind))
+        },
+        // The client only turns its head.
+        .Stance { .. } | .Noticed { .. } | .Unlearn { .. } => (),
+    }
+    true
+}
+
+priv fn Mind.tell_talk(mut m: Mind, n: play.TalkNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Says(s) => m.line(s.key(), [], at),
+        .SaysOf { line, quest } => {
+            let .Some(title) = quest_name(quest, last, mut c) else { return false }
+            m.line(line.key(), [.Text(std.bytes.of_str(title))], at)
+        },
+        .Done { .. } => (),
+        .Gained { line, amount } => {
+            // Experience is a number, and money is words.
+            if line.key().ends_with("_S") { m.line(line.key(), [.Text(std.bytes.of_str(coin_words(amount)))], at) }
+            else { m.line(line.key(), [.Num(amount.to_i64())], at) }
+        },
+        .GainedItem { item } => {
+            let .Some(link) = link_to(mut c, item, 0, 0) else { return last }
+            m.line("ERR_QUEST_REWARD_ITEM_S", [.Text(link.view_of())], at)
+        },
+        .MenuOpened => return m.with_npc("GOSSIP_SHOW", c.game.play.talk.npc, last, mut c),
+        .MenuClosed => m.events.add("GOSSIP_CLOSED", at),
+        .Quest(p) => m.events.add(match p {
+            .Offers => "QUEST_GREETING", .Details => "QUEST_DETAIL", .Progress => "QUEST_PROGRESS", .Reward => "QUEST_COMPLETE", .Closed => "QUEST_FINISHED",
+        }, at),
+        .QuestClosed => m.events.add("QUEST_FINISHED", at),
+    }
+    true
+}
+
+/// A quest's title, or `.None` while it is awaited.
+priv fn quest_name(quest: u32, last: bool, mut c: game.Call) -> Option<str> {
+    if !c.ask(.Quest, quest.to_u64(), 0) && !last { return .None }
+    .Some(if c.kit.shared.quest(quest) is .Some(t) { std.text.from_utf8_lossy(t.title) } else { "Unknown" })
+}
+
+priv fn Mind.tell_quests(mut m: Mind, n: play.QuestNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Shared { line, who } => {
+            let .Some(name) = name_for(who, last, mut c) else { return false }
+            m.line(line.key(), [.Text(std.bytes.of_str(name))], at)
+        },
+        .JoinAsked { who, .. } => {
+            let .Some(name) = name_for(who, last, mut c) else { return false }
+            m.events.add("QUEST_ACCEPT_CONFIRM", at)
+            m.events.str(name)
+            if c.game.play.quests.joint is .Some(j) { m.events.str(j.title) } else { m.events.str("") }
+        },
+        .Finished => m.events.add("QUEST_QUERY_COMPLETE", at),
+        .Mark { .. } => (),
+    }
+    true
+}
+
+priv fn Mind.tell_quest_log(mut m: Mind, n: play.QuestLogNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Accepted { quest } => {
+            let .Some(title) = quest_name(quest, last, mut c) else { return false }
+            m.line("ERR_QUEST_ACCEPTED_S", [.Text(std.bytes.of_str(title))], at)
+            m.events.add("QUEST_ACCEPTED", at)
+            m.events.int(row_of_quest(c, quest).to_i64())
+        },
+        .Progress { quest, line } => {
+            m.progress_line(quest, line, last, mut c)
+            m.events.add("QUEST_WATCH_UPDATE", at)
+            m.events.int(row_of_quest(c, quest).to_i64())
+        },
+        .Completed { quest } => {
+            let .Some(title) = quest_name(quest, last, mut c) else { return false }
+            m.line("ERR_QUEST_OBJECTIVE_COMPLETE_S", [.Text(std.bytes.of_str(title))], at)
+        },
+        .Changed => m.events.add("QUEST_LOG_UPDATE", at),
+        .Places => m.events.add("QUEST_POI_UPDATE", at),
+    }
+    true
+}
+
+/// "Kobold Vermin slain: 3/10".
+priv fn Mind.progress_line(mut m: Mind, quest: u32, line: u32, last: bool, mut c: game.Call) {
+    let all = quest_lines(c, quest)
+    if line.to_u64() >= all.len() { return }
+    let o = all[line.to_u64()]
+    let (have, need) = (o.have.to_i64(), o.need.to_i64())
+    if o.want == .Players {
+        m.line("ERR_QUEST_ADD_PLAYER_KILL_SII", [.Num(have), .Num(need)], c.now)
+        return
+    }
+    let what = goal_name(o, quest, mut c)
+    let key = if o.want == .Creature && !what.1 { "ERR_QUEST_ADD_KILL_SII" } else { "ERR_QUEST_ADD_FOUND_SII" }
+    m.line(key, [.Text(std.bytes.of_str(what.0)), .Num(have), .Num(need)], c.now)
+}
+
+/// What a goal is called, and whether the quest has words of its own for it.
+priv fn goal_name(o: play.Objective, quest: u32, mut c: game.Call) -> (str, bool) {
+    if o.want == .Creature || o.want == .Object {
+        if c.kit.shared.quest(quest) is .Some(t) && o.goal < 4u8 && !t.goals[o.goal.to_u64()].text.is_empty() {
+            return (std.text.from_utf8_lossy(t.goals[o.goal.to_u64()].text), true)
+        }
+    }
+    let what: play.What = match o.want { .Item => .Item, .Object => .Object, _ => .Creature }
+    let _ = c.ask(what, o.entry.to_u64(), 0)
+    let name = match o.want {
+        .Item => if c.kit.shared.item(o.entry) is .Some(t) { std.text.from_utf8_lossy(t.name) } else { "" },
+        .Object => if c.kit.shared.object(o.entry) is .Some(t) { std.text.from_utf8_lossy(t.name) } else { "" },
+        _ => if c.kit.shared.creature(o.entry) is .Some(t) { std.text.from_utf8_lossy(t.name) } else { "" },
+    }
+    (move name, false)
+}
+
+priv fn Mind.tell_places(mut m: Mind, n: play.PlaceNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .HomeAsked { innkeeper } => return m.with_npc("CONFIRM_BINDER", innkeeper, last, mut c),
+        .HomeIs { area } => if c.see.tables.data.area(area) is .Some(a) { m.line("ERR_DEATHBIND_SUCCESS_S", [.Text(a.name())], at) },
+        .HomeMoved | .PointedOut => (),
+        .ReadBegins => m.events.add("ITEM_TEXT_BEGIN", at),
+        .ReadReady => m.events.add("ITEM_TEXT_READY", at),
+        .ReadClosed => m.events.add("ITEM_TEXT_CLOSED", at),
+    }
+    true
+}
+
+priv fn Mind.tell_letters(mut m: Mind, n: play.LetterNote, at: u64) {
+    match n {
+        .Says(s) => m.line(s.key(), [], at),
+        .BagsRefuse { why } => m.line(bag_error(std.num.min(why, 255u32).to_u8()), [.Num(0)], at),
+        .Opened => m.events.add("MAIL_SHOW", at),
+        .Closed => m.events.add("MAIL_CLOSED", at),
+        .LetterDone { letter } => {
+            m.events.add("CLOSE_INBOX_ITEM", at)
+            m.events.int(letter.to_i64())
+        },
+        .Changed => m.events.add("MAIL_INBOX_UPDATE", at),
+        .Answered { good, sent } => {
+            m.events.add(if good { "MAIL_SUCCESS" } else { "MAIL_FAILED" }, at)
+            if good && sent { m.events.add("MAIL_SEND_SUCCESS", at) }
+        },
+        .Waiting => m.events.add("UPDATE_PENDING_MAIL", at),
+    }
+}
+
+/// What anything with a GUID is called, or empty.
+fn agents_name(c: game.Call, guid: u64) -> str {
+    let s: view play.Shared = c.kit.shared
+    let entry = c.see.entry(guid)
+    let name: [u8] = match wire.kind_of(guid) {
+        .Some(.Player) => if s.player(guid) is .Some(x) { x.name } else { b"" },
+        .Some(.Pet) => if s.pet(wire.pet_number(guid) ?? 0) is .Some(x) { x.name } else { b"" },
+        .Some(.Unit) | .Some(.Vehicle) => if s.creature(entry) is .Some(x) { x.name } else { b"" },
+        .Some(.GameObject) => if s.object(entry) is .Some(x) { x.name } else { b"" },
+        _ => b"",
+    }
+    std.text.from_utf8_lossy(name)
+}

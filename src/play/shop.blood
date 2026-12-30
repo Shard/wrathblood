@@ -1,0 +1,280 @@
+/// Vendors, repair and buying back.
+///
+/// From WrathPlus's ui_merchant/{mod,net,repair}.rs, target/price_discount.rs and formats'
+/// durability.rs. Rows count from 0 here; Lua's count from 1. Left out: icons and links, and what a
+/// ware costs beside money (ItemExtendedCost.dbc: `Ware.extra_cost` names the row).
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum ShopNote {
+    Says(Say),
+    /// MERCHANT_SHOW, MERCHANT_UPDATE and MERCHANT_CLOSED. Another vendor closes the first.
+    Opened, Changed, Closed,
+}
+
+pub struct Shop {
+    /// Whose window is open, or 0.
+    pub vendor: u64,
+    pub wares: Vec<proto.vendor.Ware>,
+}
+
+pub fn Shop.new() -> Shop { Shop { vendor: 0, wares: [] } }
+
+pub fn Shop.packet(mut s: Shop, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_LIST_INVENTORY => {
+            let .Some(stock) = proto.vendor.stock(body) else { return notes.spoiled() }
+            let before = s.vendor
+            if before != 0 && before != stock.vendor { notes.add(.Shop(.Closed)) }
+            let same = before == stock.vendor && s.wares.len() == stock.wares.len()
+            let wares: Vec<proto.vendor.Ware> = Vec.with_capacity(stock.wares.len())
+            let rows = stock.wares
+            while rows.next() is .Some(w) {
+                same = same && s.wares[wares.len()] == w
+                wares.push(w)
+                let _ = shared.ask(.Item, w.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            }
+            s.vendor = stock.vendor
+            s.wares = move wares
+            if before != stock.vendor { notes.add(.Shop(.Opened)) } else if !same { notes.add(.Shop(.Changed)) }
+        },
+        wire.SMSG_BUY_ITEM => {
+            let .Some(b) = proto.vendor.bought(body) else { return notes.spoiled() }
+            if b.vendor != s.vendor { return true }
+            for i in 0u64..s.wares.len() {
+                if s.wares[i].slot == b.slot && s.wares[i].left != b.left {
+                    s.wares[i].left = b.left
+                    notes.add(.Shop(.Changed))
+                }
+            }
+        },
+        wire.SMSG_BUY_FAILED => {
+            let .Some(r) = proto.vendor.not_bought(body) else { return notes.spoiled() }
+            if r.reason == proto.vendor.BUY_ALREADY_SOLD && r.vendor == s.vendor {
+                let any = false
+                for i in 0u64..s.wares.len() {
+                    if s.wares[i].item.to_u64() == r.item && s.wares[i].left != 0u32 {
+                        s.wares[i].left = 0
+                        any = true
+                    }
+                }
+                if any { notes.add(.Shop(.Changed)) }
+            }
+            if buy_line(r.reason) is .Some(say) { notes.add(.Shop(.Says(say))) }
+        },
+        wire.SMSG_SELL_ITEM => {
+            let .Some(r) = proto.vendor.not_sold(body) else { return notes.spoiled() }
+            if sell_line(r.reason) is .Some(say) { notes.add(.Shop(.Says(say))) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// What a refused purchase says. Only 6 says nothing.
+pub fn buy_line(reason: u8) -> Option<Say> {
+    match reason {
+        proto.vendor.BUY_ALREADY_SOLD | proto.vendor.BUY_SOLD_OUT => .Some(.SoldOut),
+        proto.vendor.BUY_NO_MONEY => .Some(.NoMoney),
+        proto.vendor.BUY_DISLIKED => .Some(.VendorHatesYou),
+        proto.vendor.BUY_TOO_FAR => .Some(.VendorTooFar),
+        6 => .None,
+        proto.vendor.BUY_BAGS_FULL => .Some(.ItemMaxCount),
+        proto.vendor.BUY_NEEDS_RANK => .Some(.RankTooLow),
+        proto.vendor.BUY_NEEDS_REPUTATION => .Some(.ReputationTooLow),
+        _ => .Some(.ItemNotFound),
+    }
+}
+
+pub fn sell_line(reason: u8) -> Option<Say> {
+    match reason {
+        proto.vendor.SELL_NO_ITEM => .Some(.ItemNotFound),
+        proto.vendor.SELL_UNWANTED => .Some(.VendorNotInterested),
+        proto.vendor.SELL_NO_VENDOR => .Some(.VendorHatesYou),
+        proto.vendor.SELL_NOT_OWNED => .Some(.NotOwner),
+        proto.vendor.SELL_BAG_NOT_EMPTY => .Some(.BagNotEmpty),
+        _ => .None,
+    }
+}
+
+/// Closing sends nothing. The server keeps no window.
+pub fn Shop.close(mut s: Shop, mut notes: Notes) {
+    if s.vendor == 0 { return }
+    s = Shop.new()
+    notes.add(.Shop(.Closed))
+}
+
+/// Buys from a row. More than 255 at once is cut to 255.
+pub fn Shop.buy(s: Shop, row: u64, count: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if s.vendor == 0 { return .Some(.NotOpen) }
+    if row >= s.wares.len() { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_BUY_ITEM)
+    proto.vendor.put_buy(mut tx, s.vendor, s.wares[row].item, s.wares[row].slot, std.num.clamp(count, 1u32, 255u32))
+    end(mut tx, at)
+    .None
+}
+
+/// Buys one into a place. `bag` is a bag's GUID, or our own for the backpack, whose places are 23
+/// to 38.
+pub fn Shop.buy_into(s: Shop, row: u64, bag: u64, slot: u8, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if s.vendor == 0 { return .Some(.NotOpen) }
+    if row >= s.wares.len() || bag == 0 { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_BUY_ITEM_IN_SLOT)
+    proto.vendor.put_buy_into(mut tx, s.vendor, s.wares[row].item, s.wares[row].slot, bag, slot, 1)
+    end(mut tx, at)
+    .None
+}
+
+/// Sells an item. A count of 0 is the whole stack.
+pub fn Shop.sell(s: Shop, item: u64, count: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if s.vendor == 0 { return .Some(.NotOpen) }
+    if item == 0 { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_SELL_ITEM)
+    proto.vendor.put_sell(mut tx, s.vendor, item, count)
+    end(mut tx, at)
+    .None
+}
+
+// --- Buying back --------------------------------------------------------------------------------
+
+/// Something we sold and can have back.
+@derive(Copy, Eq, Show)
+pub struct Sold { pub place: u32, pub item: u64, pub price: u32, pub when: u32 }
+
+/// What can be bought back, the longest sold first.
+pub fn sold_items(see: See) -> Vec<Sold> {
+    let me = see.me()
+    let all: Vec<Sold> = []
+    for i in 0u16..12u16 {
+        let item = see.guid(me, fields.PLAYER_VENDORBUYBACK_SLOT1 + i * 2)
+        let price = see.field(me, fields.PLAYER_BUYBACK_PRICE1 + i)
+        if item == 0 || price == 0u32 { continue }
+        all.push(Sold { place: i.to_u32(), item, price, when: see.field(me, fields.PLAYER_BUYBACK_TIMESTAMP1 + i) })
+    }
+    all.sort_by({ a, b => if a.when == b.when { a.place.cmp(b.place) } else { a.when.cmp(b.when) } })
+    all
+}
+
+/// Buys back a row of `sold_items`.
+pub fn Shop.buy_back(s: Shop, row: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if s.vendor == 0 { return .Some(.NotOpen) }
+    let all = sold_items(see)
+    if row >= all.len() { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_BUYBACK_ITEM)
+    proto.vendor.put_buy_back(mut tx, s.vendor, 74u32 + all[row].place)
+    end(mut tx, at)
+    .None
+}
+
+// --- Repair -------------------------------------------------------------------------------------
+
+/// The two tables behind the price of a repair: DurabilityCosts (30 columns) and DurabilityQuality
+/// (2 columns).
+@derive(Copy)
+pub struct RepairTables { pub costs: gamedata.Table, pub qualities: gamedata.Table }
+
+/// What it costs to mend `lost` points of an item. 0 for what can't be mended. DurabilityQuality has
+/// two rows for each quality, and the price is made with the second. WrathPlus reads the first, which
+/// asks a third too much for white things; a real server's prices showed it.
+pub fn RepairTables.cost(t: RepairTables, lost: u32, level: u32, quality: u32, class: u32, subclass: u32, discount: f64) -> u32 {
+    if lost == 0u32 || quality > 100u32 { return 0 }
+    let column = if class == 2u32 && subclass < 21u32 { 1u32 + subclass } else if class == 4u32 && subclass < 8u32 { 22u32 + subclass } else { return 0 }
+    let .Some(row) = t.costs.find(level) else { return 0 }
+    let .Some(grade) = t.qualities.find(2u32 * quality + 2u32) else { return 0 }
+    let base = lost.to_f64() * grade.f32(1).to_f64() * row.u32(column.to_u64()).to_f64()
+    let whole = std.num.max((base + 0.5).floor(), 1.0)
+    // The client keeps the factor and the product in 32 bits, which decides some halves.
+    let factor = (1.0 - discount).to_f32()
+    to_even((whole * factor.to_f64()).to_f32())
+}
+
+/// The nearest whole number, and of two the even one.
+pub fn to_even(x: f32) -> u32 {
+    let v = x.to_f64()
+    if !(v > 0.0) { return 0 }
+    if v >= 4294967295.0 { return 0xffff_ffffu32 }
+    let low = v.floor()
+    let n = low.to_u32()
+    if v - low > 0.5 || (v - low == 0.5 && n % 2u32 == 1u32) { n + 1u32 } else { n }
+}
+
+/// What a vendor or a flight master takes off, by how they feel about us: 5% for each rank above
+/// neutral.
+pub fn Play.discount(p: Play, of: u64, see: See) -> f64 {
+    if of == 0 || !see.known(of) { return 0.0 }
+    p.reaction(of, see.me(), see).saturating_sub(3u32).to_f64() * 0.05
+}
+
+/// What mending one item costs. `.None` when it isn't damaged, 0 while its template isn't known.
+pub fn repair_price(item: u64, t: RepairTables, see: See, shared: Shared, discount: f64) -> Option<u32> {
+    let (now, most) = (see.field(item, fields.ITEM_DURABILITY), see.field(item, fields.ITEM_MAXDURABILITY))
+    // 0x8 is an item wrapped as a gift.
+    if item == 0 || most == 0u32 || now >= most || (see.field(item, fields.ITEM_FLAGS) & 8u32) != 0u32 { return .None }
+    let .Some(i) = shared.item(see.entry(item)) else { return .Some(0) }
+    if !i.known { return .Some(0) }
+    .Some(t.cost(most - now, i.item_level, i.quality, i.class, i.subclass, discount))
+}
+
+/// What mending everything we wear and carry costs, and whether anything is damaged. Both only at a
+/// vendor who mends. GetRepairAllCost. An item without a template counts as 0 and is asked for: the
+/// sum is right once `Note.Answered` has come for it.
+pub fn Play.repair_all_price(p: Play, t: RepairTables, now_ms: u64, see: See, mut shared: Shared, mut tx: std.bytes.Bytes) -> (u32, bool) {
+    if !p.shop.repairs(see) { return (0, false) }
+    let me = see.me()
+    let less = p.discount(p.shop.vendor, see)
+    let (sum, any) = (0u64, false)
+    // Worn 0 to 18, the four bags, and the backpack from 23.
+    for i in 0u16..39u16 {
+        let item = see.guid(me, fields.PLAYER_INV_SLOT_HEAD + i * 2)
+        if i < 19u16 || i > 22u16 {
+            add_price(item, t, now_ms, see, mut shared, mut tx, less, mut sum, mut any)
+        } else if item != 0 {
+            let places = std.num.min(see.field(item, fields.CONTAINER_NUM_SLOTS), 36u32).to_u16()
+            for n in 0u16..places { add_price(see.guid(item, fields.CONTAINER_SLOT1 + n * 2), t, now_ms, see, mut shared, mut tx, less, mut sum, mut any) }
+        }
+    }
+    (std.num.min(sum, 0xffff_ffffu64).to_u32(), any)
+}
+
+priv fn add_price(item: u64, t: RepairTables, now_ms: u64, see: See, mut shared: Shared, mut tx: std.bytes.Bytes, less: f64, mut sum: u64, mut any: bool) {
+    if repair_price(item, t, see, shared, less) is .Some(c) {
+        if c == 0 { let _ = shared.ask(.Item, see.entry(item).to_u64(), item, see.who, now_ms, mut tx) }
+        sum += c.to_u64()
+        any = true
+    }
+}
+
+/// Whether the open vendor mends things.
+pub fn Shop.repairs(s: Shop, see: See) -> bool { s.vendor != 0 && (see.field(s.vendor, fields.UNIT_NPC_FLAGS) & 0x1000u32) != 0u32 }
+
+/// Mends one item. Refused when our money doesn't reach.
+pub fn Play.repair(p: Play, item: u64, t: RepairTables, see: See, shared: Shared, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if p.shop.vendor == 0 { return .Some(.NotOpen) }
+    if item == 0 { return .Some(.NoSuch) }
+    let cost = repair_price(item, t, see, shared, p.discount(p.shop.vendor, see)).unwrap_or(0)
+    if cost > see.field(see.me(), fields.PLAYER_COINAGE) { return .Some(.Says(.NoMoney)) }
+    p.shop.mend(item, false, mut tx)
+}
+
+/// Mends everything, on the guild's account if `guild`. As in the game, only what we wear counts
+/// when our money is looked at.
+pub fn Play.repair_all(p: Play, guild: bool, t: RepairTables, see: See, shared: Shared, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if p.shop.vendor == 0 { return .Some(.NotOpen) }
+    if !p.shop.repairs(see) { return .Some(.NoSuch) }
+    let me = see.me()
+    let less = p.discount(p.shop.vendor, see)
+    let cost = 0u64
+    for i in 0u16..19u16 { cost += repair_price(see.guid(me, fields.PLAYER_INV_SLOT_HEAD + i * 2), t, see, shared, less).unwrap_or(0).to_u64() }
+    if !guild && cost > see.field(me, fields.PLAYER_COINAGE).to_u64() { return .Some(.Says(.NoMoney)) }
+    p.shop.mend(0, guild, mut tx)
+}
+
+priv fn Shop.mend(s: Shop, item: u64, guild: bool, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let at = begin(mut tx, wire.CMSG_REPAIR_ITEM)
+    proto.vendor.put_repair(mut tx, s.vendor, item, guild)
+    end(mut tx, at)
+    .None
+}
+
+/// Bytes on the heap.
+pub fn Shop.heap(s: Shop) -> u64 { s.wares.cap() * std.mem.size_of<proto.vendor.Ware>() }

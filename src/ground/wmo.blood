@@ -1,0 +1,214 @@
+/// WMO files, buildings: one root file and a file for each group of rooms.
+/// From crates/wrathplus-wmo/src/lib.rs, crates/wrathplus-formats/src/models/wmo/{root,group}.rs.
+/// Not here: materials, lights, fogs, colours and everything else that is only seen.
+namespace ground
+
+@derive(Copy)
+pub struct WmoRoot {
+    pub flags: u32
+    /// The building's number in WMOAreaTable.dbc.
+    pub id: u32
+    pub groups: u64
+    priv infos: [u8]
+    priv corners: [u8]
+    priv portals: [u8]
+    priv refs: [u8]
+    priv sets: [u8]
+    priv names: [u8]
+    priv doodads: [u8]
+}
+
+/// No building of build 12340 has more than 306 groups; a file's number that is far beyond is wrong.
+priv const MAX_GROUPS: u64 = 4096
+
+pub fn WmoRoot.read(b: [u8]) -> WmoRoot fails { Damage } {
+    let none: [u8] = b[0..0]
+    let r = WmoRoot { flags: 0, id: 0, groups: 0, infos: none, corners: none, portals: none, refs: none, sets: none, names: none, doodads: none }
+    let found = false
+    let at = 0u64
+    while next_part(b, mut at) is .Some(p) {
+        if p.name == MOHD {
+            if p.body.len() < 0x40 { fail .CutShort }
+            found = true
+            r.groups = word(p.body, 4).to_u64()
+            r.id = word(p.body, 0x20)
+            r.flags = word(p.body, 0x3C)
+        } else if p.name == MOGI { r.infos = p.body
+        } else if p.name == MOPV { r.corners = p.body
+        } else if p.name == MOPT { r.portals = p.body
+        } else if p.name == MOPR { r.refs = p.body
+        } else if p.name == MODS { r.sets = p.body
+        } else if p.name == MODN { r.names = p.body
+        } else if p.name == MODD { r.doodads = p.body }
+    }
+    if !found { fail .WrongFile }
+    if r.groups > MAX_GROUPS { fail .CutShort }
+    r
+}
+
+/// The file of group `i`, from the root's name.
+pub fn group_file(root: str, i: u64) -> str {
+    let stem = std.text.ascii_lower_str(root)
+    let digits = "00$i"
+    "${stem.strip_suffix(".wmo") ?? stem}_${digits[std.num.min(digits.len() - 3, 2)..digits.len()]}.wmo"
+}
+
+/// The box round a group as the root has it, in the building's own axes.
+pub fn WmoRoot.group_box(r: WmoRoot, i: u64) -> Option<([f32; 3], [f32; 3])> {
+    let .Some(g) = whole(r.infos, i * 32, 32) else { return .None }
+    .Some((arr(point(g, 4)), arr(point(g, 16))))
+}
+
+/// Doodads of a building stand in sets. Set 0 is always there, and a placement may add another.
+@derive(Copy, Eq, Show)
+pub struct DoodadSet { pub first: u64, pub count: u64 }
+pub fn WmoRoot.set_count(r: WmoRoot) -> u64 { r.sets.len() / 32 }
+pub fn WmoRoot.set(r: WmoRoot, i: u64) -> Option<DoodadSet> {
+    let .Some(s) = whole(r.sets, std.num.min(i, 0xFFFF_FFFF) * 32, 32) else { return .None }
+    .Some(DoodadSet { first: word(s, 20).to_u64(), count: word(s, 24).to_u64() })
+}
+
+/// An M2 that stands in a building, in the building's own axes.
+@derive(Copy)
+pub struct WmoDoodad {
+    pub name: [u8]
+    pub at: [f32; 3]
+    /// x, y, z, w
+    pub turn: [f32; 4]
+    pub scale: f32
+    /// Blue, green, red, alpha.
+    pub colour: u32
+}
+pub fn WmoRoot.doodad_count(r: WmoRoot) -> u64 { r.doodads.len() / 40 }
+pub fn WmoRoot.doodad(r: WmoRoot, i: u64) -> Option<WmoDoodad> {
+    let .Some(d) = whole(r.doodads, std.num.min(i, 0xFFFF_FFFF) * 40, 40) else { return .None }
+    .Some(WmoDoodad {
+        name: text_at(r.names, (word(d, 0) & 0xFF_FFFF).to_u64()), at: arr(point(d, 4)),
+        turn: [real(d, 16), real(d, 20), real(d, 24), real(d, 28)], scale: real(d, 32), colour: word(d, 36),
+    })
+}
+
+/// Portals join groups: a flat polygon, and a reference to it from the groups on both sides.
+@derive(Copy)
+priv struct Portal { corners: [u8], normal: V, d: f32 }
+priv fn portal_of(r: WmoRoot, i: u64) -> Option<Portal> {
+    let .Some(p) = whole(r.portals, i * 20, 20) else { return .None }
+    let n = half(p, 2).to_u64()
+    let .Some(corners) = whole(r.corners, half(p, 0).to_u64() * 12, n * 12) else { return .None }
+    .Some(Portal { corners, normal: point(p, 4), d: real(p, 16) })
+}
+
+/// One group's file.
+@derive(Copy)
+pub struct WmoGroup {
+    /// 0x8: outdoors. 0x40: lit as if outdoors. 0x1000: it has liquid.
+    pub flags: u32
+    /// Its number in WMOAreaTable.dbc.
+    pub area: u32
+    priv first_ref: u64
+    priv refs: u64
+    /// What the header says of its liquid; `liquid_of` makes sense of it.
+    priv liquid: u32
+    priv faces: [u8]
+    priv order: [u8]
+    priv points: [u8]
+    priv pool: [u8]
+    /// Its parts can be walked to the pool.
+    priv pool_is_sound: bool
+}
+
+priv const GROUP_HEAD: u64 = 0x44
+
+pub fn WmoGroup.read(b: [u8]) -> WmoGroup fails { Damage } {
+    let .Some(m) = part(b, MOGP) else { fail .WrongFile }
+    if m.len() < GROUP_HEAD { fail .CutShort }
+    let none: [u8] = b[0..0]
+    let g = WmoGroup {
+        flags: word(m, 8), area: word(m, 0x38), first_ref: half(m, 0x24).to_u64(), refs: half(m, 0x26).to_u64(),
+        liquid: word(m, 0x34), faces: none, order: none, points: none, pool: none, pool_is_sound: false,
+    }
+    let rest: [u8] = m[GROUP_HEAD..m.len()]
+    let at = 0u64
+    let sound = true
+    while at < rest.len() {
+        let promised: u64 = word(rest, at + 4).to_u64()
+        let .Some(p) = next_part(rest, mut at) else { break }
+        if p.body.len() < promised { sound = false }
+        // The first of each. No group of build 12340 has two of these.
+        if p.name == MOPY && g.faces.is_empty() { g.faces = p.body
+        } else if p.name == MOVI && g.order.is_empty() { g.order = p.body
+        } else if p.name == MOVT && g.points.is_empty() { g.points = p.body
+        } else if p.name == MLIQ && g.pool.is_empty() {
+            g.pool = p.body
+            g.pool_is_sound = sound
+        }
+    }
+    g
+}
+
+/// A triangle of a group: its flags, its material and its corners, or `.None` past the last and for
+/// one with a corner that isn't there.
+pub fn WmoGroup.face_count(g: WmoGroup) -> u64 { std.num.min(g.faces.len() / 2, g.order.len() / 6) }
+@derive(Copy)
+priv struct Face { flags: u8, material: u8, a: u32, b: u32, c: u32 }
+@inline
+priv fn face_of(g: WmoGroup, i: u64) -> Option<Face> {
+    let f = Face {
+        flags: octet(g.faces, i * 2), material: octet(g.faces, i * 2 + 1), a: half(g.order, i * 6).to_u32(),
+        b: half(g.order, i * 6 + 2).to_u32(), c: half(g.order, i * 6 + 4).to_u32(),
+    }
+    let n = (g.points.len() / 12).to_u32()
+    if f.a < n && f.b < n && f.c < n { .Some(f) } else { .None }
+}
+
+/// Nothing the body bumps into, such as a fence's upper part.
+priv const DETAIL: u8 = 0x04
+/// The camera, and sight, pass through.
+priv const NO_CAMERA: u8 = 0x02
+
+/// Which liquid a group has, as a row of LiquidType.dbc: 0 for none. The client's 0x7D7310.
+priv fn liquid_of(root_flags: u32, flags: u32, raw: u32) -> u32 {
+    liquid_class(flags, if root_flags & 4 != 0 { raw } else if raw == 15 { 0 } else if raw == 0xFFFF_FFFF { 0 } else { raw + 1 })
+}
+priv fn liquid_class(flags: u32, n: u32) -> u32 {
+    if n == 0 || n > 20 { return n }
+    match (n - 1) & 3 {
+        0 => if flags & 0x80000 != 0 { 14 } else { 13 }
+        1 => 14
+        2 => 19
+        _ => 20
+    }
+}
+
+/// What a group's liquid comes to.
+@derive(Copy)
+priv enum Pool {
+    Dry,
+    /// The whole group is under the surface.
+    Flood(u32),
+    Grid(PoolGrid),
+}
+@derive(Copy)
+priv struct PoolGrid { kind: u32, wide: u64, deep: u64, at: V, points: [u8], cells: [u8] }
+
+/// Yards between two points of a pool's surface.
+priv const POOL_STEP: f32 = 4.1666665
+
+priv fn pool_of(g: WmoGroup, root_flags: u32) -> Pool {
+    let kind = liquid_of(root_flags, g.flags, g.liquid)
+    if g.flags & 0x1000 == 0 { return if kind == 0 { .Dry } else { .Flood(kind) } }
+    // A group that says it has a pool and doesn't: the client would refuse the file.
+    if !g.pool_is_sound || g.pool.len() < 30 { return .Dry }
+    let (xv, yv) = (word(g.pool, 0).to_u64(), word(g.pool, 4).to_u64())
+    let (wide, deep) = (word(g.pool, 8).to_u64(), word(g.pool, 12).to_u64())
+    if xv > 0xFFFF || yv > 0xFFFF || wide > 0xFFFF || deep > 0xFFFF { return .Dry }
+    let .Some(points) = whole(g.pool, 30, xv * yv * 8) else { return .Dry }
+    let .Some(cells) = whole(g.pool, 30 + xv * yv * 8, wide * deep) else { return .Dry }
+    if kind == 0 {
+        for c in cells { if c & 15 != 15 { kind = liquid_class(g.flags, (c & 15).to_u32() + 1); break } }
+    }
+    if kind == 0 { return .Dry }
+    if wide == 0 || deep == 0 { return .Flood(kind) }
+    if wide + 1 != xv || deep + 1 != yv { return .Dry }
+    .Grid(PoolGrid { kind, wide, deep, at: point(g.pool, 16), points, cells })
+}

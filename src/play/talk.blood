@@ -1,0 +1,386 @@
+/// Gossip and quest windows, as one conversation with whom it is held.
+///
+/// From WrathPlus's ui_gossip/{mod,net,select}.rs and ui_quest/{mod,net,lines}.rs. A window is kept
+/// as the packet that opened it and read again when asked, so an open one costs its own bytes and a
+/// closed one nothing. Differences: the greeting is picked with a number made from the time and the
+/// NPC, and lines about a quest name it by its id. Left out: the macros in texts ($N, $B, $G),
+/// icons, and the material behind a text.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TalkNote {
+    Says(Say),
+    /// The game says this about a quest. An `_S` in it is the quest's title. ERR_QUEST_COMPLETE_S
+    /// (`QuestDone`) isn't said when the quest's template names a next quest.
+    SaysOf { line: Say, quest: u32 },
+    /// A quest was handed in: a fanfare. The experience and money it gave are lines of their own
+    /// when they aren't 0.
+    Done { quest: u32 },
+    Gained { line: Say, amount: u32 },
+    GainedItem { item: u32 },
+    /// GOSSIP_SHOW and GOSSIP_CLOSED.
+    MenuOpened, MenuClosed,
+    /// QUEST_GREETING, QUEST_DETAIL, QUEST_PROGRESS and QUEST_COMPLETE.
+    Quest(Panel),
+    /// QUEST_FINISHED: the quest window closed.
+    QuestClosed,
+}
+
+/// What the quest window shows.
+@derive(Copy, Eq, Show)
+pub enum Panel {
+    Closed,
+    /// Several quests to pick from.
+    Offers,
+    /// A quest to take or not.
+    Details,
+    /// What the giver still wants.
+    Progress,
+    /// What we get.
+    Reward,
+}
+
+pub struct Talk {
+    /// Whose menu we have, or 0.
+    pub npc: u64,
+    priv menu: Vec<u8>,
+    /// The menu waits for its greeting. The game shows it only then, and refuses every choice.
+    pub waiting: bool,
+    /// Picks the greeting.
+    priv roll: f32,
+    /// Whose menu is on the screen, or 0. While the next one waits, the last one stays.
+    priv shown: u64,
+
+    /// Who gives, wants or shares the quest: an NPC, an object, an item or a player. 0 for nobody.
+    pub giver: u64,
+    pub panel: Panel,
+    priv body: Vec<u8>,
+    /// We answered this panel. Nothing more goes out before the next.
+    pub answered: bool,
+    /// Turning a quest down ends the conversation instead of going back to the giver's list.
+    priv ends: bool,
+    /// The reward we picked, for its line.
+    priv picked: u32,
+}
+
+pub fn Talk.new() -> Talk {
+    Talk { npc: 0, menu: [], waiting: false, roll: 0.0, shown: 0, giver: 0, panel: .Closed, body: [], answered: false, ends: false, picked: 0 }
+}
+
+pub fn Talk.packet(mut t: Talk, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_GOSSIP_MESSAGE => {
+            let .Some(m) = proto.npc.menu(body) else { return notes.spoiled() }
+            t.npc = m.npc
+            t.menu = body.to_vec()
+            t.waiting = true
+            t.roll = (blend(blend(m.npc, (now_ms & 0xffff_ffff).to_u32()), m.text) % 4096).to_f32() / 4096.0f32
+            t.go_on(now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_GOSSIP_COMPLETE => {
+            if !body.is_empty() { return notes.spoiled() }
+            t.end(mut notes)
+        },
+        wire.SMSG_QUESTGIVER_QUEST_LIST => {
+            let .Some(q) = proto.quest.offers(body) else { return notes.spoiled() }
+            t.open(q.npc, .Offers, body, mut notes)
+        },
+        wire.SMSG_QUESTGIVER_QUEST_DETAILS => {
+            let .Some(q) = proto.quest.details(body) else { return notes.spoiled() }
+            if wire.kind_of(q.npc) is .Some(k) && k == .Player && t.giver != 0 {
+                answer_sharer(mut notes.tx, q.npc, q.quest, proto.quest.SHARE_BUSY)
+                return true
+            }
+            t.ends = q.from_menu
+            t.open(q.npc, .Details, body, mut notes)
+        },
+        wire.SMSG_QUESTGIVER_REQUEST_ITEMS => {
+            let .Some(q) = proto.quest.progress(body) else { return notes.spoiled() }
+            t.ends = q.closes
+            t.open(q.npc, .Progress, body, mut notes)
+        },
+        wire.SMSG_QUESTGIVER_OFFER_REWARD => {
+            let .Some(q) = proto.quest.reward(body) else { return notes.spoiled() }
+            t.ends = q.leads_on
+            t.open(q.npc, .Reward, body, mut notes)
+        },
+        wire.SMSG_QUESTGIVER_QUEST_COMPLETE => {
+            let .Some(q) = proto.quest.done(body) else { return notes.spoiled() }
+            notes.add(.Talk(.Done { quest: q.quest }))
+            let _ = shared.ask(.Quest, q.quest.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Talk(.SaysOf { line: .QuestDone, quest: q.quest }))
+            if q.xp != 0u32 { notes.add(.Talk(.Gained { line: .QuestXp, amount: q.xp })) }
+            if q.money != 0u32 && q.money < 0x8000_0000u32 { notes.add(.Talk(.Gained { line: .QuestMoney, amount: q.money })) }
+            if t.picked != 0u32 {
+                let _ = shared.ask(.Item, t.picked.to_u64(), 0, see.who, now_ms, mut notes.tx)
+                notes.add(.Talk(.GainedItem { item: t.picked }))
+                t.picked = 0
+            }
+            t.shut(mut notes)
+            // Every mark over a head may change now, and the log.
+            return false
+        },
+        wire.SMSG_QUESTGIVER_QUEST_INVALID => {
+            let .Some(why) = proto.npc.only_u32(body) else { return notes.spoiled() }
+            notes.add(.Talk(.Says(match why {
+                1 => .QuestLowLevel, 6 => .QuestWrongRace, 12 => .QuestOneTimed, 13 => .QuestAlreadyOn,
+                20 => .QuestMissingItems, 22 => .QuestNoMoney, _ => .QuestNeedsOthers,
+            })))
+            t.shut(mut notes)
+        },
+        wire.SMSG_QUESTGIVER_QUEST_FAILED => {
+            let .Some(q) = proto.quest.refused(body) else { return notes.spoiled() }
+            let full = q.reason == 4u32 || q.reason == 50u32
+            let _ = shared.ask(.Quest, q.quest.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Talk(.SaysOf { line: if full { .QuestBagFull } else if q.reason == 17u32 { .QuestMaxCount } else { .QuestFailed }, quest: q.quest }))
+            if full { notes.add(.Talk(.Says(.BagsFull))) }
+            t.shut(mut notes)
+        },
+        wire.SMSG_QUESTUPDATE_FAILED | wire.SMSG_QUESTUPDATE_FAILEDTIMER => {
+            // The marks over heads change too, so `Quests` reads it as well.
+            let .Some(quest) = proto.npc.only_u32(body) else { return false }
+            let _ = shared.ask(.Quest, quest.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Talk(.SaysOf { line: .QuestFailed, quest }))
+            return false
+        },
+        wire.SMSG_QUESTLOG_FULL => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Talk(.Says(.QuestLogFull)))
+        },
+        // A window of a service ends the menu that led to it. Its own part reads the packet.
+        wire.SMSG_LIST_INVENTORY | wire.SMSG_TRAINER_LIST | wire.SMSG_SHOWTAXINODES | wire.MSG_LIST_STABLED_PETS | wire.MSG_AUCTION_HELLO => {
+            if t.npc != 0 { t.end(mut notes) }
+            return false
+        },
+        wire.SMSG_LOGIN_VERIFY_WORLD | wire.SMSG_NEW_WORLD => {
+            t.ends = false
+            t.picked = 0
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Goes on with a menu whose greeting was missing. Call it after a note `Answered` about an NPC's
+/// text.
+pub fn Talk.go_on(mut t: Talk, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    if t.npc == 0 || !t.waiting { return }
+    let .Some(m) = proto.npc.menu(t.menu) else { return }
+    // Without a text the menu waits for ever, as in the game.
+    if m.text == 0u32 || !shared.ask(.NpcText, m.text.to_u64(), t.npc, see.who, now_ms, mut notes.tx) { return }
+    if t.greeting(see, shared) is .None {
+        // An NPC with nothing to say ends the conversation.
+        t.close_menu(mut notes)
+        return
+    }
+    t.waiting = false
+    if t.shown != 0 && t.shown != t.npc { notes.add(.Talk(.MenuClosed)) }
+    t.shown = t.npc
+    notes.add(.Talk(.MenuOpened))
+}
+
+/// What the NPC says above its menu.
+pub fn Talk.greeting(t: Talk, see: See, shared: Shared) -> Option<[u8]> {
+    let m = proto.npc.menu(t.menu)?
+    let all = shared.answer(.NpcText, m.text.to_u64())?
+    // Gender 1 is female. Those without one speak as males do.
+    proto.npc.pick_greeting(all, (see.field(t.npc, fields.UNIT_BYTES0) >> 16) & 0xffu32 == 1u32, t.roll)
+}
+
+/// The open menu: its choices and the quests of the NPC. `.None` while it waits.
+pub fn Talk.menu(t: Talk) -> Option<proto.npc.Menu> { if t.npc == 0 || t.waiting { .None } else { proto.npc.menu(t.menu) } }
+
+/// What the quest window shows, by `Talk.panel`.
+pub fn Talk.offers(t: Talk) -> Option<proto.quest.Offers> { if t.panel == .Offers { proto.quest.offers(t.body) } else { .None } }
+pub fn Talk.details(t: Talk) -> Option<proto.quest.Details> { if t.panel == .Details { proto.quest.details(t.body) } else { .None } }
+pub fn Talk.progress(t: Talk) -> Option<proto.quest.Progress> { if t.panel == .Progress { proto.quest.progress(t.body) } else { .None } }
+pub fn Talk.reward(t: Talk) -> Option<proto.quest.Reward> { if t.panel == .Reward { proto.quest.reward(t.body) } else { .None } }
+
+/// The quest on the open panel.
+pub fn Talk.quest(t: Talk) -> Option<u32> {
+    match t.panel {
+        .Details => if t.details() is .Some(q) { .Some(q.quest) } else { .None },
+        .Progress => if t.progress() is .Some(q) { .Some(q.quest) } else { .None },
+        .Reward => if t.reward() is .Some(q) { .Some(q.quest) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A quest of a list that we have already: its icon is 3 or 4.
+pub fn is_active(q: proto.quest.Offer) -> bool { q.mark == 3u32 || q.mark == 4u32 }
+
+/// The names of a choice's icon that the client knows, by `Choice.icon`.
+pub fn icon_name(icon: u8) -> str {
+    match icon {
+        1 => "vendor", 2 => "taxi", 3 => "trainer", 4 => "healer", 5 => "binder", 6 => "banker", 7 => "petition",
+        8 => "tabard", 9 => "battlemaster", 10 => "auctioneer", _ => "gossip",
+    }
+}
+
+priv fn Talk.open(mut t: Talk, giver: u64, panel: Panel, body: [u8], mut notes: Notes) {
+    t.giver = giver
+    t.panel = panel
+    t.body = body.to_vec()
+    t.answered = false
+    t.picked = 0
+    notes.add(.Talk(.Quest(panel)))
+}
+
+/// Closes the quest window without a word to anyone.
+priv fn Talk.shut(mut t: Talk, mut notes: Notes) {
+    if t.giver == 0 { return }
+    t.giver = 0
+    t.panel = .Closed
+    t.body = []
+    t.answered = false
+    notes.add(.Talk(.QuestClosed))
+}
+
+/// Closes the menu. The server isn't told.
+pub fn Talk.close_menu(mut t: Talk, mut notes: Notes) {
+    let shown = t.shown != 0
+    t.npc = 0
+    t.shown = 0
+    t.waiting = false
+    t.menu = []
+    if shown { notes.add(.Talk(.MenuClosed)) }
+}
+
+priv fn Talk.end(mut t: Talk, mut notes: Notes) {
+    t.close_menu(mut notes)
+    t.shut(mut notes)
+}
+
+// --- Answers ------------------------------------------------------------------------------------
+
+/// Picks a line of the menu, counted from 0. `code` is for a line that asks for one; it is left out
+/// for others. A line with a `question` or a `price` is confirmed first by whoever calls this.
+pub fn Talk.choose(t: Talk, row: u64, code: Option<[u8]>, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if t.npc == 0 { return .Some(.NotOpen) }
+    let .Some(m) = t.menu() else { return .Some(.Waiting) }
+    let rows = m.choices
+    let i: u64 = 0
+    while rows.next() is .Some(c) {
+        if i == row {
+            let at = begin(mut tx, wire.CMSG_GOSSIP_SELECT_OPTION)
+            proto.npc.put_choose(mut tx, t.npc, m.menu, c.id, if c.coded { code } else { .None })
+            end(mut tx, at)
+            return .None
+        }
+        i += 1
+    }
+    .Some(.NoSuch)
+}
+
+/// Picks a quest of the menu, or of the quest window's list, by its id.
+pub fn Talk.pick_quest(t: Talk, quest: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if t.offers() is .Some(o) { return pick(t.giver, o.quests, quest, mut tx) }
+    if t.npc == 0 { return .Some(.NotOpen) }
+    let .Some(m) = t.menu() else { return .Some(.Waiting) }
+    pick(t.npc, m.quests, quest, mut tx)
+}
+
+priv fn pick(npc: u64, quests: proto.npc.Rows<proto.quest.Offer>, quest: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let rows = quests
+    while rows.next() is .Some(q) {
+        if q.quest != quest { continue }
+        // One that we have is handed in, and so is one that is done with a single click: icon 0.
+        if is_active(q) || q.mark == 0u32 {
+            let at = begin(mut tx, wire.CMSG_QUESTGIVER_COMPLETE_QUEST)
+            proto.quest.put_hand_in(mut tx, npc, quest)
+            end(mut tx, at)
+        } else {
+            let at = begin(mut tx, wire.CMSG_QUESTGIVER_QUERY_QUEST)
+            proto.quest.put_ask(mut tx, npc, quest)
+            end(mut tx, at)
+        }
+        return .None
+    }
+    .Some(.NoSuch)
+}
+
+/// Takes the quest on the open panel. The window closes at once and not with the server's answer.
+pub fn Talk.accept(mut t: Talk, mut notes: Notes) -> Option<Refusal> {
+    let .Some(q) = t.details() else { return .Some(.NotOpen) }
+    if t.answered { return .Some(.Waiting) }
+    // The server gives these by itself when it shows them.
+    if (q.flags & proto.quest.FLAG_AUTO_ACCEPT) == 0u32 {
+        let at = begin(mut notes.tx, wire.CMSG_QUESTGIVER_ACCEPT_QUEST)
+        proto.quest.put_accept(mut notes.tx, t.giver, q.quest)
+        end(mut notes.tx, at)
+    }
+    t.shut(mut notes)
+    .None
+}
+
+/// From what the giver wants on to what we get. The server answers only when we have it all.
+pub fn Talk.hand_in(mut t: Talk, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(quest) = t.quest() else { return .Some(.NotOpen) }
+    if t.answered { return .Some(.Waiting) }
+    t.answered = true
+    let at = begin(mut tx, wire.CMSG_QUESTGIVER_REQUEST_REWARD)
+    proto.quest.put_hand_in(mut tx, t.giver, quest)
+    end(mut tx, at)
+    .None
+}
+
+/// Takes the reward. `choice` counts from 0, and doesn't matter when there is nothing to choose.
+pub fn Talk.take_reward(mut t: Talk, choice: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(q) = t.reward() else { return .Some(.NotOpen) }
+    if t.answered { return .Some(.Waiting) }
+    let (giver, quest) = (t.giver, q.quest)
+    let picked: u32 = 0
+    let rows = q.choices
+    if rows.len() > 0 {
+        let i: u32 = 0
+        while rows.next() is .Some(x) {
+            if i == choice { picked = x.item }
+            i += 1
+        }
+        if choice >= i { return .Some(.NoSuch) }
+    }
+    t.picked = picked
+    t.answered = true
+    let at = begin(mut tx, wire.CMSG_QUESTGIVER_CHOOSE_REWARD)
+    proto.quest.put_choose(mut tx, giver, quest, choice)
+    end(mut tx, at)
+    .None
+}
+
+/// Closes the quest window. Only a player who shared the quest is told.
+pub fn Talk.close_quest(mut t: Talk, mut notes: Notes) {
+    if wire.kind_of(t.giver) is .Some(k) && k == .Player { answer_sharer(mut notes.tx, t.giver, t.quest().unwrap_or(0), proto.quest.SHARE_DECLINED) }
+    t.shut(mut notes)
+}
+
+/// Turns the quest down, which goes back to what else the giver has: the window stays open for that
+/// answer.
+pub fn Talk.decline(mut t: Talk, see: See, mut notes: Notes) -> Option<Refusal> {
+    if t.giver == 0 { return .Some(.NotOpen) }
+    if t.answered { return .Some(.Waiting) }
+    let kind = wire.kind_of(t.giver)
+    if kind is .Some(k) && (k == .Player || k == .Item) {
+        t.close_quest(mut notes)
+        return .None
+    }
+    if !see.known(t.giver) { return .Some(.NoSuch) }
+    let creature = wire.is_creature(t.giver)
+    if creature && (see.field(t.giver, fields.UNIT_NPC_FLAGS) & NPC_GOSSIP) != 0u32 {
+        send_guid(mut notes.tx, wire.CMSG_GOSSIP_HELLO, t.giver)
+    } else if t.ends || !creature {
+        t.close_quest(mut notes)
+        return .None
+    } else { send_guid(mut notes.tx, wire.CMSG_QUESTGIVER_HELLO, t.giver) }
+    t.answered = true
+    .None
+}
+
+priv fn answer_sharer(mut tx: std.bytes.Bytes, sharer: u64, quest: u32, answer: u8) {
+    let at = begin(mut tx, wire.MSG_QUEST_PUSH_RESULT.to_u32())
+    proto.quest.put_answer(mut tx, sharer, quest, answer)
+    end(mut tx, at)
+}
+
+/// Bytes on the heap.
+pub fn Talk.heap(t: Talk) -> u64 { t.menu.cap() + t.body.cap() }

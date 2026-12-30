@@ -1,0 +1,265 @@
+/// What the server orders of a unit we move, and our answers. The server waits for each answer, and
+/// throws out a client that leaves one out or gets one wrong.
+///
+/// From wrathplus-protocol/src/wrath_authority.rs and wrath_movement_misc.rs, and send_root_ack and
+/// send_mover_ack in wrathplus-app-net/src/net/io/wrath.rs. An order comes with a counter, and its
+/// answer repeats the counter, says where we are, and what of it now holds. Differences:
+/// - All orders are one type with one `answer`. A mode is named by its movement flag.
+/// - `answer` also returns the movement as the server now knows it, which is what the next answer
+///   must repeat. There the session keeps that apart, without ROOT and without a knockback's arc.
+/// - Vertical and pitch keys go when their medium does. There they make the answer fail.
+namespace proto.authority
+
+@derive(Copy, Eq, Show)
+pub enum What {
+    Speed { kind: proto.speeds.Kind, speed: f32 },
+    /// ROOT, WATER_WALKING, FEATHER_FALL, HOVER, CAN_FLY or NO_GRAVITY of `proto.movement`.
+    Mode { flag: u32, on: bool },
+    /// Thrown through the air along this arc.
+    Knock { arc: proto.movement.Arc },
+    /// The height of the body, in yards.
+    Height { height: f32 },
+    /// Moved within the map. Only the place, and the deck if there is one, are to be used.
+    Teleport { to: proto.movement.Info },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Order { pub guid: u64, pub counter: u32, pub what: What }
+
+priv fn speed_of(op: u16) -> Option<proto.speeds.Kind> {
+    match op {
+        wire.SMSG_FORCE_WALK_SPEED_CHANGE => .Some(.Walk),
+        wire.SMSG_FORCE_RUN_SPEED_CHANGE => .Some(.Run),
+        wire.SMSG_FORCE_RUN_BACK_SPEED_CHANGE => .Some(.RunBack),
+        wire.SMSG_FORCE_SWIM_SPEED_CHANGE => .Some(.Swim),
+        wire.SMSG_FORCE_SWIM_BACK_SPEED_CHANGE => .Some(.SwimBack),
+        wire.SMSG_FORCE_FLIGHT_SPEED_CHANGE => .Some(.Fly),
+        wire.SMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE => .Some(.FlyBack),
+        wire.SMSG_FORCE_TURN_RATE_CHANGE => .Some(.Turn),
+        wire.SMSG_FORCE_PITCH_RATE_CHANGE => .Some(.Pitch),
+        _ => .None,
+    }
+}
+
+priv fn mode_of(op: u16) -> Option<(u32, bool)> {
+    match op {
+        wire.SMSG_FORCE_MOVE_ROOT => .Some((proto.movement.ROOT, true)),
+        wire.SMSG_FORCE_MOVE_UNROOT => .Some((proto.movement.ROOT, false)),
+        wire.SMSG_MOVE_WATER_WALK => .Some((proto.movement.WATER_WALKING, true)),
+        wire.SMSG_MOVE_LAND_WALK => .Some((proto.movement.WATER_WALKING, false)),
+        wire.SMSG_MOVE_FEATHER_FALL => .Some((proto.movement.FEATHER_FALL, true)),
+        wire.SMSG_MOVE_NORMAL_FALL => .Some((proto.movement.FEATHER_FALL, false)),
+        wire.SMSG_MOVE_SET_HOVER => .Some((proto.movement.HOVER, true)),
+        wire.SMSG_MOVE_UNSET_HOVER => .Some((proto.movement.HOVER, false)),
+        wire.SMSG_MOVE_SET_CAN_FLY => .Some((proto.movement.CAN_FLY, true)),
+        wire.SMSG_MOVE_UNSET_CAN_FLY => .Some((proto.movement.CAN_FLY, false)),
+        wire.SMSG_MOVE_GRAVITY_DISABLE => .Some((proto.movement.NO_GRAVITY, true)),
+        wire.SMSG_MOVE_GRAVITY_ENABLE => .Some((proto.movement.NO_GRAVITY, false)),
+        _ => .None,
+    }
+}
+
+pub fn is_order(op: u16) -> bool {
+    speed_of(op) is .Some(_) || mode_of(op) is .Some(_)
+        || op == wire.SMSG_MOVE_KNOCK_BACK || op == wire.SMSG_MOVE_SET_COLLISION_HGT || op == wire.MSG_MOVE_TELEPORT_ACK
+}
+
+/// Reads an order. `op` must be one that `is_order` knows.
+pub fn read(op: u16, body: [u8]) -> Option<Order> {
+    let r = std.bytes.Reader.new(body)
+    let guid = wire.packed(mut r)?
+    let counter = r.u32_le()?
+    let what = if speed_of(op) is .Some(kind) {
+        // Only the run speed has a byte of no known use before it.
+        if kind == .Run { r.skip(1)? }
+        What.Speed { kind, speed: proto.movement.number(mut r)? }
+    } else if mode_of(op) is .Some(m) {
+        What.Mode { flag: m.0, on: m.1 }
+    } else {
+        match op {
+            wire.SMSG_MOVE_KNOCK_BACK => {
+                let cos = proto.movement.number(mut r)?
+                let sin = proto.movement.number(mut r)?
+                let speed = proto.movement.number(mut r)?
+                // Here down is positive. In a movement block up is.
+                What.Knock { arc: proto.movement.Arc { up: -proto.movement.number(mut r)?, sin, cos, speed } }
+            },
+            wire.SMSG_MOVE_SET_COLLISION_HGT => What.Height { height: proto.movement.number(mut r)? },
+            wire.MSG_MOVE_TELEPORT_ACK => {
+                let to = proto.movement.read(mut r)?
+                if to.has(proto.movement.ON_TRANSPORT) && to.deck.guid == 0 { return .None }
+                What.Teleport { to }
+            },
+            _ => return .None,
+        }
+    }
+    if r.is_empty() { .Some(Order { guid, counter, what }) } else { .None }
+}
+
+/// Whether an order is no newer than the last one. Counters wrap. The stream is broken when one
+/// comes twice or goes back, and the session ends.
+@overflow(wrap)
+pub fn stale(last: u32, counter: u32) -> bool { counter - last == 0u32 || counter - last >= 0x8000_0000u32 }
+
+/// The opcode of the answer.
+pub fn Order.answer_op(o: Order) -> u32 {
+    match o.what {
+        .Speed { kind, .. } => match kind {
+            .Walk => wire.CMSG_FORCE_WALK_SPEED_CHANGE_ACK,
+            .Run => wire.CMSG_FORCE_RUN_SPEED_CHANGE_ACK,
+            .RunBack => wire.CMSG_FORCE_RUN_BACK_SPEED_CHANGE_ACK,
+            .Swim => wire.CMSG_FORCE_SWIM_SPEED_CHANGE_ACK,
+            .SwimBack => wire.CMSG_FORCE_SWIM_BACK_SPEED_CHANGE_ACK,
+            .Fly => wire.CMSG_FORCE_FLIGHT_SPEED_CHANGE_ACK,
+            .FlyBack => wire.CMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE_ACK,
+            .Turn => wire.CMSG_FORCE_TURN_RATE_CHANGE_ACK,
+            .Pitch => wire.CMSG_FORCE_PITCH_RATE_CHANGE_ACK,
+        },
+        .Mode { flag, on } => match flag {
+            proto.movement.ROOT => if on { wire.CMSG_FORCE_MOVE_ROOT_ACK } else { wire.CMSG_FORCE_MOVE_UNROOT_ACK },
+            proto.movement.WATER_WALKING => wire.CMSG_MOVE_WATER_WALK_ACK,
+            proto.movement.FEATHER_FALL => wire.CMSG_MOVE_FEATHER_FALL_ACK,
+            proto.movement.HOVER => wire.CMSG_MOVE_HOVER_ACK,
+            proto.movement.CAN_FLY => wire.CMSG_MOVE_SET_CAN_FLY_ACK,
+            _ => if on { wire.CMSG_MOVE_GRAVITY_DISABLE_ACK } else { wire.CMSG_MOVE_GRAVITY_ENABLE_ACK },
+        },
+        .Knock { .. } => wire.CMSG_MOVE_KNOCK_BACK_ACK,
+        .Height { .. } => wire.CMSG_MOVE_SET_COLLISION_HGT_ACK,
+        .Teleport { .. } => wire.MSG_MOVE_TELEPORT_ACK.to_u32(),
+    }
+}
+
+/// What a mover keeps when it stops dead: its medium and its lasting modes.
+const LASTING: u32 = 0x3320_0a00
+
+/// Modes an answer confirms but later movement doesn't repeat, as in WrathPlus.
+const UNSAID: u32 = 0x4000_0400
+
+/// The same place without any motion.
+pub fn halted(i: proto.movement.Info) -> proto.movement.Info {
+    let h = i
+    h.flags = i.flags & LASTING
+    h.arc = proto.movement.Arc {}
+    h
+}
+
+/// The same movement after a flier drops out of the air.
+pub fn landed(i: proto.movement.Info) -> proto.movement.Info {
+    if !i.has(proto.movement.FLYING) { return i }
+    let l = i
+    l.flags = i.flags & ~(proto.movement.FLYING | proto.movement.VERTICAL | proto.movement.PITCH)
+    l.pitch = 0.0
+    l
+}
+
+/// The same movement at the moment it is thrown along an arc.
+pub fn thrown(i: proto.movement.Info, arc: proto.movement.Arc) -> proto.movement.Info {
+    let t = i
+    t.flags = (i.flags & ~(proto.movement.FALLING_FAR | proto.movement.AFLOAT | proto.movement.ROOT | proto.movement.VERTICAL | proto.movement.PITCH)) | proto.movement.FALLING
+    t.pitch = 0.0
+    t.fall_ms = 0
+    t.arc = arc
+    t
+}
+
+/// Whether we must halt, and say so with MSG_MOVE_STOP, before this order can be answered: a rooted
+/// mover may not be in motion.
+pub fn Order.halts(o: Order, i: proto.movement.Info) -> bool {
+    o.what is .Mode { flag: proto.movement.ROOT, on: true } && halted(i).flags != i.flags
+}
+
+/// Writes the body of the answer. `was` is the last movement the server had from us, and `time` our
+/// clock. Returns the movement as the server knows it afterwards, or writes nothing and returns
+/// `.None` when `was` may not be sent. Answer a teleport only once we are there.
+pub fn Order.answer(o: Order, mut b: std.bytes.Bytes, was: proto.movement.Info, time: u32) -> Option<proto.movement.Info> {
+    if o.what is .Teleport { to } {
+        wire.put_packed(mut b, o.guid)
+        b.push_u32_le(o.counter)
+        b.push_u32_le(time)
+        return .Some(proto.movement.Info {
+            flags: to.flags & proto.movement.ON_TRANSPORT, time, x: to.x, y: to.y, z: to.z, facing: to.facing, deck: to.deck,
+        })
+    }
+    if !proto.movement.sendable(0, was) || o.halts(was) { return .None }
+    let i = was
+    i.time = time
+    match o.what {
+        .Mode { flag, on } => {
+            if flag == proto.movement.CAN_FLY && !on { i = landed(i) }
+            i.flags = if on { i.flags | flag } else { i.flags & ~flag }
+        },
+        .Knock { arc } => { i = thrown(i, arc) },
+        _ => (),
+    }
+    wire.put_packed(mut b, o.guid)
+    b.push_u32_le(o.counter)
+    proto.movement.put(mut b, i)
+    match o.what {
+        .Speed { speed, .. } => b.push_u32_le(speed.to_bits()),
+        .Height { height } => b.push_u32_le(height.to_bits()),
+        // Roots and gravity have an opcode for each way instead of this word.
+        .Mode { flag, on } => if flag != proto.movement.ROOT && flag != proto.movement.NO_GRAVITY { b.push_u32_le(if on { 1u32 } else { 0u32 }) },
+        _ => (),
+    }
+    i.flags = i.flags & ~UNSAID
+    .Some(i)
+}
+
+/// Splits SMSG_MULTIPLE_MOVES into the packets it holds, and calls `on` with the opcode and body of
+/// each. At login it brings the orders for the modes we came in with. False means the packet is bad,
+/// and then `on` was not called.
+pub fn bundle(body: [u8], on: |u16, [u8]| -> ()) -> bool {
+    if !whole(body) { return false }
+    let r = std.bytes.Reader.new(body)
+    let _ = r.skip(4)
+    while r.u8() is .Some(size) {
+        let op = r.u16_le() ?? 0u16
+        if r.take(size.to_u64() - 2) is .Some(inner) { on(op, inner) }
+    }
+    true
+}
+
+/// Whether every size in the bundle is right. Each counts its opcode and body.
+priv fn whole(body: [u8]) -> bool {
+    let r = std.bytes.Reader.new(body)
+    if (r.u32_le() ?? 0u32).to_u64() != r.remaining() || body.len() < 4 { return false }
+    while r.u8() is .Some(size) { if size < 2u8 || r.skip(size.to_u64()) is .None { return false } }
+    true
+}
+
+/// Reads SMSG_CLIENT_CONTROL_UPDATE: a unit, and whether we may move it.
+pub fn control(body: [u8]) -> Option<(u64, bool)> {
+    let r = std.bytes.Reader.new(body)
+    let guid = wire.packed(mut r)?
+    let ours = r.u8()? != 0u8
+    if r.is_empty() { .Some((guid, ours)) } else { .None }
+}
+
+/// The body of CMSG_SET_ACTIVE_MOVER: the unit we move from now on. The server ignores movement
+/// until it has come. CMSG_PLAYER_VEHICLE_ENTER and CMSG_CONTROLLER_EJECT_PASSENGER look the same.
+pub fn active_mover(guid: u64) -> [u8; 8] { wire.whole_guid(guid) }
+
+/// Writes the body of CMSG_MOVE_NOT_ACTIVE_MOVER and CMSG_DISMISS_CONTROLLED_VEHICLE: a unit we no
+/// longer move, and where we left it.
+pub fn put_let_go(mut b: std.bytes.Bytes, guid: u64, i: proto.movement.Info) -> bool {
+    proto.movement.put_move(mut b, wire.MSG_MOVE_HEARTBEAT.to_u32(), guid, i)
+}
+
+/// Writes CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE: where our vehicle is, and which seat of it, or of
+/// `accessory`, we want.
+pub fn put_change_seat(mut b: std.bytes.Bytes, vehicle: u64, i: proto.movement.Info, accessory: u64, seat: i8) -> bool {
+    if !put_let_go(mut b, vehicle, i) { return false }
+    wire.put_packed(mut b, accessory)
+    b.push_byte(seat.to_u8())
+    true
+}
+
+/// Writes CMSG_REQUEST_VEHICLE_SWITCH_SEAT.
+pub fn put_switch_seat(mut b: std.bytes.Bytes, vehicle: u64, seat: u8) {
+    wire.put_packed(mut b, vehicle)
+    b.push_byte(seat)
+}
+
+/// Reads SMSG_PLAYER_VEHICLE_DATA: a player, and the vehicle it now is, or 0. It has the layout of
+/// a time skip.
+pub fn vehicle(body: [u8]) -> Option<(u64, u32)> { proto.movement.time_skipped(body) }

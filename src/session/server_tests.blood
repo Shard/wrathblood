@@ -1,0 +1,328 @@
+// A tiny logon and world server, and a player that ties a session to it in virtual time. The server
+// writes with wire's realm half and does real SRP, so a wrong proof, key or addon list fails here.
+namespace session
+
+const ME: u64 = 0x0000_0000_0000_0107
+const OTHER: u64 = 0x0000_0000_0000_0108
+const UNIT: u64 = 0xf130_0001_0000_0008
+
+/// How a server differs from a good one with one realm and two characters.
+struct Script {
+    pub password: str = "SECRET",
+    /// Refuses the hello with this code.
+    pub refuse_hello: u8 = 0,
+    /// Can't prove that it knows the password.
+    pub impostor: bool = false,
+    pub realms: Vec<(str, u8)> = one_realm(),
+    /// Places in the queue before we are let in. The test sends later ones.
+    pub queue: u32 = 0,
+    /// Refuses the world login with this code.
+    pub refuse_world: u8 = 0,
+    pub characters: Vec<(str, u64)> = two_characters(),
+    /// Client packets it reads and never answers.
+    pub mute: Vec<u32> = [],
+    /// Every dial fails.
+    pub down: bool = false,
+}
+
+priv fn one_realm() -> Vec<(str, u8)> { [("Frostmourne", 0u8)] }
+priv fn two_characters() -> Vec<(str, u64)> { [("Arthas", ME), ("Jaina", OTHER)] }
+
+struct Got { pub op: u32, pub body: Vec<u8>, pub at: u64 }
+
+struct Server {
+    script: Script,
+    mont: srp.Mont,
+    logon: srp.Server,
+    key: [u8; 40],
+    inbox: Vec<u8>,
+    frames: wire.ServerFrames,
+    /// Whether the open connection is one to the world server.
+    world: bool,
+    pub got: Vec<Got>,
+}
+
+const SALT: [u8; 32] = [9u8; 32]
+const SERVER_SEED: u32 = 0xaabbccdd
+
+fn Server.new(move script: Script) -> Server {
+    let m = srp.prime()
+    let v = srp.verifier(m, b"ALICE", script.password, SALT)
+    Server {
+        script: move script, mont: m, logon: srp.Server.new(m, b"ALICE", v, SALT, std.crypto.sha256(b"server")),
+        key: [0u8; 40], inbox: [], frames: wire.ServerFrames.new(), world: false, got: [],
+    }
+}
+
+/// A new connection. The world server has its own port.
+fn Server.open(mut s: Server, port: u16, mut to: std.bytes.Bytes) {
+    s.inbox = []
+    s.frames = wire.ServerFrames.new()
+    s.world = port != wire.LOGON_PORT
+    if s.world { s.say(wire.SMSG_AUTH_CHALLENGE, wire.auth_challenge(SERVER_SEED, [3u8; 32]), mut to) }
+}
+
+fn Server.say(mut s: Server, op: u16, body: [u8], mut to: std.bytes.Bytes) { assert s.frames.seal(mut to, op, body) }
+
+fn Server.hears(mut s: Server, data: [u8], now: u64, mut to: std.bytes.Bytes) {
+    if !s.world { return s.logon_hears(data, mut to) }
+    let at: u64 = 0
+    while true {
+        let (op, body) = match s.frames.next(data, mut at) {
+            .Err(_) => { assert false; return },
+            .Ok(.More) => return,
+            .Ok(.Here { op, from, to: end }) => (op, data[from..end].to_vec()),
+            .Ok(.Kept { op }) => (op, s.frames.take()),
+        }
+        s.answer(op, body, mut to)
+        s.got.push(Got { op, body, at: now })
+    }
+}
+
+fn Server.logon_hears(mut s: Server, data: [u8], mut to: std.bytes.Bytes) {
+    s.inbox.push_bytes(data)
+    if s.inbox.is_empty() { return }
+    let r = std.bytes.Reader.new(s.inbox)
+    match s.inbox[0] {
+        0u8 => {
+            let .Ok(.Some(h)) = wire.read_hello(mut r) else { return }
+            assert h.account == "ALICE" && h.build == wire.BUILD && h.system == "OSX"
+            if s.script.refuse_hello != 0u8 { wire.put_challenge_refusal(mut to, s.script.refuse_hello) } else {
+                wire.put_challenge(mut to, s.logon.public(), SALT, [0u8; 16])
+            }
+        },
+        1u8 => {
+            let .Ok(.Some(p)) = wire.read_proof(mut r) else { return }
+            assert p.version_ok()
+            if s.logon.accept(s.mont, p.a, p.m1) is .Some(yes) {
+                s.key = yes.key
+                wire.put_proof_reply(mut to, if s.script.impostor { [1u8; 20] } else { yes.m2 })
+            } else { wire.put_proof_refusal(mut to, 5u8) }
+        },
+        _ => {
+            let .Ok(.Some(_)) = wire.read_realms_ask(mut r) else { return }
+            let list: Vec<wire.Realm> = []
+            for x in s.script.realms {
+                let i = list.len()
+                list.push(wire.Realm {
+                    icon: 0, locked: false, flags: x.1, name: x.0.clone(), address: "10.0.0.7:${8085 + i}", population: 0.5,
+                    characters: 2, timezone: 1, id: (i + 1).to_u8(), build: .None,
+                })
+            }
+            assert wire.put_realms(mut to, list)
+        },
+    }
+    // Clients wait for each answer, so nothing else can be left.
+    assert r.is_empty()
+    s.inbox = []
+}
+
+fn Server.answer(mut s: Server, op: u32, body: [u8], mut to: std.bytes.Bytes) {
+    if op == wire.CMSG_AUTH_SESSION {
+        let .Some(a) = wire.read_auth_session(body) else { assert false; return }
+        assert a.account == "ALICE" && a.build == 12340 && a.addons == 23 && a.realm > 0 && a.proof_ok(SERVER_SEED, s.key)
+        s.frames.encrypt(srp.client_in(s.key), srp.client_out(s.key))
+    }
+    if s.script.mute.any({ m => m == op }) { return }
+    match op {
+        wire.CMSG_AUTH_SESSION => {
+            if s.script.refuse_world != 0u8 { return s.say(wire.SMSG_AUTH_RESPONSE, [s.script.refuse_world], mut to) }
+            if s.script.queue > 0 { return s.say(wire.SMSG_AUTH_RESPONSE, wire.auth_queue(s.script.queue, 2), mut to) }
+            s.say(wire.SMSG_AUTH_RESPONSE, wire.auth_ok(2), mut to)
+            let b = std.bytes.Bytes.new()
+            wire.put_addon_info(mut b)
+            s.say(wire.SMSG_ADDON_INFO, b, mut to)
+        },
+        wire.CMSG_CHAR_ENUM => {
+            let list: Vec<wire.Character> = [character(c.0, c.1) for c in s.script.characters]
+            let b = std.bytes.Bytes.new()
+            assert wire.put_characters(mut b, list)
+            s.say(wire.SMSG_CHAR_ENUM, b, mut to)
+        },
+        wire.CMSG_PLAYER_LOGIN => {
+            let .Some(guid) = wire.read_whole_guid(body) else { assert false; return }
+            s.say(wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: 571, x: 1.0, y: 2.0, z: 3.0, o: 4.0 }), mut to)
+            s.say(wire.SMSG_TUTORIAL_FLAGS, [0u8; 32], mut to)
+            s.say(wire.SMSG_LOGIN_SETTIMESPEED, wire.time_speed(wire.GameTime { packed: 1, speed: 0.0166 }), mut to)
+            s.say(wire.SMSG_UPDATE_OBJECT, creates([guid], guid), mut to)
+        },
+        wire.CMSG_PING => {
+            let .Some(p) = wire.read_ping(body) else { assert false; return }
+            s.say(wire.SMSG_PONG, wire.pong(p.sequence), mut to)
+        },
+        wire.CMSG_LOGOUT_REQUEST => s.say(wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 0, instant: false }), mut to),
+        0xdcu32 => s.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME), mut to),
+        _ => (),
+    }
+}
+
+priv fn character(name: str, guid: u64) -> wire.Character {
+    wire.Character {
+        guid, name: name.clone(), race: 1, class: 1, gender: 0, skin: 0, face: 0, hair: 0, hair_color: 0, beard: 0, level: 80,
+        zone: 12, map: 0, x: 0.0, y: 0.0, z: 0.0, guild: 0, flags: 0, customise: 0, first_login: false,
+        pet_display: 0, pet_level: 0, pet_family: 0, gear: [wire.Gear { display: 0, slot: 0, glow: 0 }; 23],
+    }
+}
+
+/// An update that brings these objects into view: `own` as our character, players as others, and
+/// everything else as units with 100 health.
+priv fn creates(guids: [u64], own: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_u32_le(guids.len().to_u32())
+    for g in guids {
+        b.push_byte(3u8)
+        wire.put_packed(mut b, g)
+        b.push_byte(if wire.kind_of(g) is .Some(.Player) { 4u8 } else { 3u8 })
+        // Living, and for our own character SELF.
+        b.push_u16_le(if g == own { 0x21u16 } else { 0x20u16 })
+        // Movement flags, then a clock.
+        b.push_u32_le(0u32)
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+        for v in [1.0f32, 2.0f32, 3.0f32, 4.0f32] { b.push_u32_le(v.to_bits()) }
+        // Fall time, then nine speeds.
+        b.push_u32_le(0u32)
+        for _i in 0u32..9u32 { b.push_u32_le((7.0f32).to_bits()) }
+        // One mask, with only the health.
+        b.push_byte(1u8)
+        b.push_u32_le(1u32 << fields.UNIT_HEALTH.to_u32())
+        b.push_u32_le(100u32)
+    }
+    b
+}
+
+/// An update that sets one word.
+priv fn health(guid: u64, value: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u32_le(1u32)
+    b.push_byte(0u8)
+    wire.put_packed(mut b, guid)
+    b.push_byte(1u8)
+    b.push_u32_le(1u32 << fields.UNIT_HEALTH.to_u32())
+    b.push_u32_le(value)
+    b
+}
+
+@derive(Copy)
+struct Dice { pub s: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+    d.s = d.s + 0x9e3779b97f4a7c15
+    let z = d.s
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+/// A session and its server.
+struct Play {
+    pub s: Session,
+    pub out: Out,
+    pub server: Server,
+    pub now: u64,
+    /// On its way to the session.
+    pub back: std.bytes.Bytes,
+    pub dials: Vec<(str, u16, u64)>,
+    pub ends: Vec<(Why, u64)>,
+    /// Reads are 1 to this many bytes long.
+    pub piece: u64,
+    pub dice: Dice,
+    /// Bytes the server can still send. Then its line goes dead, or closes when `hangs_up`.
+    pub credit: u64,
+    pub hangs_up: bool,
+    /// One byte in this many arrives changed. 0 for none.
+    pub noise: u64,
+    /// All bytes the session was given.
+    pub given: u64,
+    open: bool,
+}
+
+priv fn login(seed: u64) -> Login {
+    Login { account: "Alice", password: "secret", realm: "Frostmourne", character: "Arthas", seed: drawn([7u8; 32], seed.to_u32()) }
+}
+
+priv fn play(move l: Login, move script: Script) -> Play {
+    Play {
+        s: Session.new(move l), out: Out.new(), server: Server.new(move script), now: 1_000_000, back: std.bytes.Bytes.new(), dials: [], ends: [],
+        piece: 65536, dice: Dice { s: 1 }, credit: std.u64.MAX, hangs_up: false, noise: 0, given: 0, open: false,
+    }
+}
+
+/// Carries bytes both ways until everyone waits, as a shard would.
+fn Play.run(mut p: Play) {
+    while true {
+        if p.open { p.server.hears(p.out.tx, p.now, mut p.back) }
+        p.out.tx.clear()
+        match std.mem.replace(mut p.out.want, .Nothing) {
+            .Dial { host, port } => {
+                p.back.clear()
+                p.open = !p.server.script.down
+                p.dials.push((host, port, p.now))
+                if p.open {
+                    p.server.open(port, mut p.back)
+                    p.s.connected(p.now, mut p.out)
+                } else { p.s.lost(p.now, mut p.out) }
+                continue
+            },
+            .Close { why } => {
+                p.back.clear()
+                p.open = false
+                p.ends.push((why, p.now))
+                continue
+            },
+            .Nothing => (),
+        }
+        if p.back.is_empty() { return }
+        let n = std.num.min(std.num.min(1 + p.dice.below(p.piece), p.back.len()), p.credit)
+        if n == 0 {
+            p.back.clear()
+            if !p.hangs_up { return }
+            p.open = false
+            p.s.lost(p.now, mut p.out)
+            continue
+        }
+        let d = p.back.view_range(0, n).to_vec()
+        p.back.consume(n)
+        if p.noise > 0 { for i in 0u64..n { if p.dice.below(p.noise) == 0 { d[i] = p.dice.next().to_u8() } } }
+        p.credit = p.credit - n
+        p.given = p.given + n
+        p.s.bytes(d, p.now, mut p.out)
+    }
+}
+
+/// Lets time pass, waking the session exactly when it asks.
+fn Play.wait(mut p: Play, ms: u64) {
+    let end = std.u64.saturating_add(p.now, ms)
+    while p.s.due() is .Some(at) && at <= end {
+        p.now = std.num.max(p.now, at)
+        p.s.timer(p.now, mut p.out)
+        p.run()
+    }
+    p.now = end
+}
+
+/// Sends one packet to the session.
+fn Play.say(mut p: Play, op: u16, body: [u8]) {
+    p.server.say(op, body, mut p.back)
+    p.run()
+}
+
+/// What the server got with this opcode.
+fn Play.count(p: Play, op: u32) -> u64 {
+    let n: u64 = 0
+    for g in p.server.got { if g.op == op { n = n + 1 } }
+    n
+}
+
+fn Play.last(p: Play) -> Option<Why> { if p.ends.is_empty() { .None } else { .Some(p.ends[p.ends.len() - 1].0) } }
+
+/// A session that is in the world of a server with this script.
+priv fn entered(move l: Login, move script: Script) -> Play {
+    let p = play(move l, move script)
+    p.wait(0)
+    assert p.s.stage() == .InWorld
+    p
+}

@@ -1,0 +1,624 @@
+/// Draws the game's own interface: the list that `ui` makes, with the pictures from the player's
+/// files and the letters of his fonts, over a picture of the world.
+///
+/// - A `Kit` has what is there once for the process: shaders, pictures, letters.
+/// - A `Page` is one interface on the screen, or in a picture that is recorded.
+///
+/// ```blood
+/// let kit = Kit.open(dev)?                                    // once
+/// let page = Page.open(kit, w, h)?                            // for each session that has an interface
+/// // for each picture:
+/// page.turn(mut kit, mut u, stock, frame)?                    // lays and draws what is new, if anything is
+/// for path in kit.wanted() { let _ = kit.give(path, read(path))? }     // or later, from another thread
+/// page.cover(mut kit, frame, Cover { world: .Some(picture), to: window.whole() })?
+/// ```
+///
+/// **What it costs.** The interface is drawn into a layer of its own and stays there. While nothing
+/// in it changes, a picture costs one compare and one call that lays the layer over the world. When
+/// something changes, only its entries are made anew, and only the part of the layer they cover is
+/// drawn again. A thousand clients without an interface have none of this.
+///
+/// The files: quads (from entries to quads), glyphs and sheet (letters), pictures (files), shaders,
+/// and this one.
+///
+/// Ported from WrathPlus's crates/wrathplus-app-ui/src/{ui_pass,ui_gamma}.rs. There every quad with
+/// another picture or another way to draw begins a new call, and all of them are drawn over the
+/// world on each picture. Colours are worked out as there: bytes as the game has them, and turned
+/// into light once, at the end.
+namespace paint
+
+pub struct Kit {
+    dev: gfx.Device,
+    bc: bool,
+    quads: gfx.Program,
+    over: gfx.Pipeline,
+    wipe: gfx.Pipeline,
+    mask: gfx.Pipeline,
+    covers: gfx.Program,
+    /// By the format they draw into.
+    cover_ways: Vec<(gfx.Format, gfx.Pipeline)>,
+    soft: gfx.Sampler,
+    corners: gfx.Buffer,
+    white: gfx.Texture,
+    wheel: gfx.Texture,
+    strip: gfx.Texture,
+    white_group: gfx.Group,
+    pictures: Pictures,
+    sheet: Sheet,
+    pages: u64,
+}
+
+/// The layer's format. Its colours are bytes that were multiplied by their alpha.
+const LAYER: gfx.Format = .Bgra8
+
+priv fn quad_pipe(label: str, blend: gfx.Blend) -> gfx.PipelineDesc {
+    let attrs: Vec<gfx.Attr> = []
+    for i in 0u32..4 { attrs.push(gfx.Attr { location: i, format: .F32x4, offset: i * 16 }) }
+    for i in 0u32..4 { attrs.push(gfx.Attr { location: 4 + i, format: .Unorm8x4, offset: 64 + i * 4 }) }
+    attrs.push(gfx.Attr { location: 8, format: .F32x4, offset: 80 })
+    attrs.push(gfx.Attr { location: 9, format: .U32, offset: 96 })
+    gfx.PipelineDesc { label: label.clone(), vertices: [gfx.Vertices { stride: QUAD_BYTES, attrs: move attrs, instanced: true }], targets: [gfx.Target { format: LAYER, blend: .Some(blend) }] }
+}
+
+pub fn Kit.open(dev: gfx.Device) -> Kit needs { gfx.Gpu } fails { gfx.Failed } {
+    let quads = dev.program("interface", gfx.prepare([("quad", QUAD_WGSL)], "", [])?, [])?
+    let covers = dev.program("cover", gfx.prepare([("cover", COVER_WGSL)], "", [])?, [])?
+    let over = dev.pipeline(quads, quad_pipe("interface", gfx.PREMULTIPLIED))?
+    // For clearing a part of the layer.
+    let wipe = dev.pipeline(quads, quad_pipe("wipe", gfx.Blend { src: .One, dst: .Zero, src_alpha: .One, dst_alpha: .Zero }))?
+    // Keeps the share of what is there that the quad's alpha says.
+    let mask = dev.pipeline(quads, quad_pipe("mask", gfx.Blend { src: .Zero, dst: .SrcAlpha, src_alpha: .Zero, dst_alpha: .SrcAlpha }))?
+    let white = dev.texture(gfx.TextureDesc { label: "white", w: 1, h: 1, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN })?
+    dev.upload(white, .{}, [255, 255, 255, 255])?
+    let wheel = dev.texture(gfx.TextureDesc { label: "wheel", w: WHEEL_SIDE, h: WHEEL_SIDE, format: .Rgba8Srgb, usage: gfx.SAMPLED | gfx.COPY_IN })?
+    dev.upload(wheel, .{}, wheel_pixels())?
+    let strip = dev.texture(gfx.TextureDesc { label: "strip", w: 1, h: STRIP_SIDE, format: .Rgba8Srgb, usage: gfx.SAMPLED | gfx.COPY_IN })?
+    dev.upload(strip, .{}, strip_pixels())?
+    let k = Kit {
+        wheel, strip, dev, bc: dev.info().bc, over, wipe, mask, cover_ways: [],
+        soft: dev.sampler("interface", gfx.SamplerDesc { mip_linear: false })?,
+        corners: dev.buffer_of_words("corners", [0x0002_0000, 0x0000_0003, 0x0001_0003], gfx.INDICES)?,
+        white, white_group: dev.group("white", quads.layouts[1], [(0, .Texture(white))])?,
+        pictures: Pictures { all: [], known: Map.new(), wanted: [], news: 0, held: 0, turn: 0, idle: IDLE_BYTES },
+        sheet: Sheet.open(dev, SHEET_FIRST, 0)?, quads: move quads, covers: move covers, pages: 0,
+    }
+    k.lend(WHEEL, wheel, WHEEL_SIDE, WHEEL_SIDE, false, false)?
+    k.lend(STRIP, strip, 1, STRIP_SIDE, false, false)?
+    k
+}
+
+/// The pages are closed before it.
+pub fn Kit.close(move k: Kit) needs { gfx.Gpu } {
+    let d = k.dev
+    for p in k.pictures.all { if p.group is .Some(g) { d.release_group(g) }; if p.tex is .Some(t) && !p.lent { d.release_texture(t) } }
+    d.release_group(k.white_group)
+    for t in [k.white, k.wheel, k.strip, k.sheet.tex] { d.release_texture(t) }
+    d.release_buffer(k.corners)
+}
+
+// Names that no file can have.
+const WHEEL: str = "*wheel"
+const STRIP: str = "*strip"
+/// What a page lends (`Page.lend`): the portrait of a unit, with its token, such as "face player".
+pub const FACE: str = "face "
+/// A model's pane, with the number of its widget.
+pub const PANE: str = "pane "
+/// The map in the corner, which `Chart` lends by itself.
+pub const MAP: str = "map"
+
+/// What the kit holds: pictures on the card with their bytes, and letters.
+@derive(Copy, Eq, Show)
+pub struct Held { pub pictures: u32, pub bytes: u64, pub letters: u32, pub sheet: u32 }
+
+pub fn Kit.held(k: Kit) -> Held {
+    let n: u32 = 0
+    for p in k.pictures.all { if p.size > 0 { n += 1 } }
+    Held { pictures: n, bytes: k.pictures.held, letters: k.sheet.spots.len().to_u32(), sheet: k.sheet.side }
+}
+
+// ---- one interface ----
+
+/// What was made of one entry of the list.
+@derive(Copy)
+struct Entry {
+    first: u32,
+    count: u32,
+    box: Box,
+    /// A picture of it isn't there yet.
+    waits: bool,
+    letters: bool,
+}
+
+/// What one call draws: neighbours with the same picture, or with none.
+@derive(Copy)
+struct Run { pic: u32, first: u32, count: u32, box: Box }
+
+pub struct Page {
+    dev: gfx.Device,
+    /// Its number: what it lends is its own.
+    id: u64,
+    pub w: u32,
+    pub h: u32,
+    layer: gfx.Texture,
+    view: gfx.Buffer,
+    /// The page's size and the sheet.
+    group: gfx.Group,
+    begun: u64,
+    heap: Heap,
+    /// The list as it was drawn, and what was made of each of its entries.
+    list: Vec<ui.Quad>,
+    entries: Vec<Entry>,
+    runs: Vec<Run>,
+    room: gfx.Buffer,
+    space: u64,
+    edition: u64,
+    shape: u64,
+    pixels: f32,
+    news: u64,
+    /// By the session's number of a path.
+    names: Map<u32, u32>,
+    /// The pictures of the last runs, each once.
+    shows: Vec<u32>,
+    print: Vec<ui.Letter>,
+    /// What has to be drawn again.
+    torn: Box,
+    /// Nothing is in the layer yet.
+    bare: bool,
+    how: gfx.Buffer,
+    pub stats: Stats,
+}
+
+/// The last `turn`, and all together.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Entries of the list, those that were made anew, and quads.
+    pub entries: u32 = 0
+    pub made: u32 = 0
+    pub quads: u32 = 0
+    /// Calls for the card, and how much of the page they drew again, 0 to 1.
+    pub calls: u32 = 0
+    pub torn: f32 = 0.0
+    /// How many turns there were, and how many of them had something to draw.
+    pub turns: u64 = 0
+    pub drawn: u64 = 0
+}
+
+pub fn Page.open(mut k: Kit, w: u32, h: u32) -> Page needs { gfx.Gpu } fails { gfx.Failed } {
+    let dev = k.dev
+    let view = dev.buffer("page", 16, gfx.UNIFORM)?
+    k.pages += 1
+    let p = Page {
+        dev, id: k.pages, w, h, layer: layer_of(dev, w, h)?, view, group: dev.group("page", k.quads.layouts[0], [(0, .Buffer(view)), (1, .Texture(k.sheet.tex)), (2, .Sampler(k.soft))])?,
+        begun: k.sheet.begun, heap: Heap.new(), list: [], entries: [], runs: [], room: dev.buffer("quads", 512 * QUAD_BYTES.to_u64(), gfx.VERTICES)?, space: 512, edition: 0, shape: 0, pixels: 0.0,
+        news: 0, names: Map.new(), shows: [], print: [], torn: EMPTY, bare: true, how: dev.buffer("cover", 32, gfx.UNIFORM)?, stats: Stats {},
+    }
+    dev.write_floats(view, 0, [2.0 / w.to_f32(), 2.0 / h.to_f32(), 0.0, 0.0])?
+    p
+}
+
+priv fn layer_of(dev: gfx.Device, w: u32, h: u32) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    dev.texture(gfx.TextureDesc { label: "layer", w, h, format: LAYER, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })?
+}
+
+/// Another size. Tell the interface too: `ui.Ui.resize`.
+pub fn Page.resize(mut p: Page, w: u32, h: u32) needs { gfx.Gpu } fails { gfx.Failed } {
+    if w == p.w && h == p.h { return }
+    let next = layer_of(p.dev, w, h)?
+    p.dev.release_texture(p.layer)
+    p.layer = next
+    p.w = w
+    p.h = h
+    p.bare = true
+    p.edition = 0
+    p.dev.write_floats(p.view, 0, [2.0 / w.to_f32(), 2.0 / h.to_f32(), 0.0, 0.0])?
+}
+
+pub fn Page.close(move p: Page, mut k: Kit) needs { gfx.Gpu } {
+    k.unshow(p.shows)
+    let own = p.own_name("")
+    for key in k.pictures.known.keys_view() { if key.starts_with(own) { if k.pictures.known.get_view(key) is .Some(n) { k.drop_picture(n) } } }
+    let d = p.dev
+    d.release_group(p.group)
+    for b in [p.view, p.room, p.how] { d.release_buffer(b) }
+    d.release_texture(p.layer)
+}
+
+priv fn Kit.unshow(mut k: Kit, all: [u32]) {
+    k.pictures.turn += 1
+    for n in all { let p = k.pictures.all[n.to_u64()].shown; k.pictures.all[n.to_u64()].shown = p - 1; k.pictures.all[n.to_u64()].left = k.pictures.turn }
+}
+
+/// Brings the layer up to date with the list. Says whether it had to draw. Call it once for each
+/// picture that is made, before `cover`.
+pub fn Page.turn(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, frame: gfx.Frame) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    // The list is lent by `u`, which the letters are asked of too, so it is taken out for the while.
+    let _ = u.quads(stock).len()
+    let list = std.mem.take(mut u.drawn.quads)
+    let places = std.mem.take(mut u.drawn.fresh)
+    let edition = u.drawn.edition
+    let few = u.drawn.shape == p.shape && edition == p.edition.wrapping_add(1) && p.edition != 0
+    p.shape = u.drawn.shape
+    let drew = try p.turn_list(mut k, mut u, stock, list, edition, if few { .Some(places) } else { .None }, frame)
+    u.drawn.quads = move list
+    u.drawn.fresh = move places
+    drew?
+}
+
+/// The same with a list of one's own, in the order of its keys. `edition` is another number than
+/// before when the list is another one. `few`: only the entries in these places differ from the
+/// edition before it, if that is known.
+pub fn Page.turn_list(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, list: [ui.Quad], edition: u64, few: Option<[u32]>, frame: gfx.Frame) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    p.stats.turns += 1
+    let same = p.news == k.pictures.news && p.begun == k.sheet.begun && p.pixels == u.pixels
+    if edition != p.edition || !same {
+        p.stats.made = 0
+        if !(same && few is .Some(places) && p.lay_few(mut k, mut u, stock, list, edition, places)?) {
+            // A sheet that fills up while letters are laid begins anew, and then all of them are laid again.
+            for _ in 0..3 { p.lay(mut k, mut u, stock, list, edition)?; if p.begun == k.sheet.begun { break } }
+        }
+    }
+    if p.torn.none() && !p.bare { return false }
+    p.draw(k, frame)?
+    true
+}
+
+/// A texture that the program draws itself: `name` is `FACE` and a unit's token, `PANE` and the
+/// number of a widget. `bytes`: it isn't sRGB. `done`: its colours were multiplied by its alpha, as
+/// everything has that was drawn over nothing. Call it again when the texture is another one. It
+/// stays the program's, which takes it back with `unlend` before releasing it.
+pub fn Page.lend(mut p: Page, mut k: Kit, name: str, tex: gfx.Texture, w: u32, h: u32, bytes: bool, done: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    k.lend(p.own_name(name), tex, w, h, bytes, done)?
+    p.stir(k, name)
+}
+
+pub fn Page.unlend(mut p: Page, mut k: Kit, name: str) needs { gfx.Gpu } {
+    let .Some(n) = k.pictures.known.get_view(p.own_name(name)) else { return }
+    p.stir(k, name)
+    k.drop_picture(n)
+    k.pictures.news += 1
+}
+
+/// The pixels of a lent picture are new: what shows it is drawn again.
+pub fn Page.stir(mut p: Page, k: Kit, name: str) {
+    let .Some(n) = k.pictures.known.get_view(p.own_name(name)) else { return }
+    for i in 0u64..p.heap.pics.len() { if p.heap.pics[i] == n { p.torn = p.torn.with(p.heap.bounds(i, i + 1)) } }
+}
+
+fn Page.own_name(p: Page, name: str) -> str { "*${p.id} $name" }
+
+/// A place in the list for a picture that the program draws itself: the name to lend it under, and how
+/// large it is in pixels.
+pub struct Slot { pub name: str, pub wide: f32, pub tall: f32, pub widget: ui.Id }
+
+/// What shows portraits, models and maps in the list now. What isn't here nobody needs to draw. Where
+/// two show the same, it's the larger.
+pub fn Page.slots(p: Page, u: ui.Ui) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for q in p.list {
+        let name = match q.look { .Face(who) => "$FACE${u.words.text(who)}", .Pane(_) => "$PANE${q.widget.raw}", .Map { .. } => MAP.clone(), _ => continue }
+        let (wide, tall) = ((q.rect.right - q.rect.left) * p.pixels, (q.rect.top - q.rect.bottom) * p.pixels)
+        let known = false
+        for o in mut out { if o.name == name { o.wide = std.f32.max(o.wide, wide); o.tall = std.f32.max(o.tall, tall); known = true } }
+        if !known { out.push(Slot { name, wide, tall, widget: q.widget }) }
+    }
+    out
+}
+
+/// How many pixels wide the map is, if one is shown.
+pub fn Page.map_slot(p: Page) -> Option<f32> {
+    for q in p.list { if q.look is .Map { .. } { return .Some(std.f32.min(q.rect.right - q.rect.left, q.rect.top - q.rect.bottom) * p.pixels) } }
+    .None
+}
+
+/// Makes only a few entries anew, in their places. False when one of them needs more room or another
+/// picture than before: then all of the list has to be walked.
+priv fn Page.lay_few(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, list: [ui.Quad], edition: u64, places: [u32]) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    if places.len() > 64 || list.len() != p.list.len() { return false }
+    let sight = p.sight(u)
+    let each = QUAD_BYTES.to_u64()
+    let whole = std.mem.replace(mut p.heap, move Heap.new())
+    let same = true
+    for at in places {
+        let i = at.to_u64()
+        if i >= list.len() || list[i].key != p.list[i].key { same = false; break }
+        let was = p.entries[i]
+        let e = Entry { first: was.first, count: 0, box: EMPTY, waits: false, letters: false }
+        p.heap.clear()
+        p.press(mut k, mut u, stock, list[i], sight, mut e)?
+        e.count = p.heap.pics.len().to_u32()
+        let first = e.first.to_u64()
+        if e.count != was.count || p.heap.pics != whole.pics[first..first + e.count.to_u64()] || k.sheet.begun != p.begun { same = false; break }
+        e.box = p.heap.bounds(0, p.heap.pics.len())
+        for n in 0u64..p.heap.bytes.len() { whole.bytes[first * each + n] = p.heap.bytes[n] }
+        if e.count > 0 { p.dev.write(p.room, first * each, p.heap.bytes)? }
+        for r in mut p.runs { if r.first < e.first + e.count && e.first < r.first + r.count { r.box = r.box.with(e.box) } }
+        p.torn = p.torn.with(was.box).with(e.box)
+        p.entries[i] = e
+        p.list[i] = list[i]
+        p.stats.made += 1
+    }
+    p.heap = move whole
+    if same { p.edition = edition }
+    same
+}
+
+priv fn Page.sight(p: Page, u: ui.Ui) -> Sight { Sight { pixels: u.pixels, top: p.h.to_f32() / u.pixels, dense: std.num.max(std.f32.round(u.dense).to_u32(), 1) } }
+
+/// Walks the new list and the old side by side. What is as it was is copied, the rest is made.
+priv fn Page.lay(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, list: [ui.Quad], edition: u64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let old = std.mem.take(mut p.entries)
+    let before = std.mem.take(mut p.list)
+    let was = std.mem.replace(mut p.heap, move Heap.new())
+    let sight = p.sight(u)
+    let whole = p.pixels != u.pixels || p.edition == 0
+    let sheet = p.begun == k.sheet.begun
+    let news = p.news != k.pictures.news
+    let begun = k.sheet.begun
+    let came = k.pictures.news
+    let each = QUAD_BYTES.to_u64()
+    p.heap.bytes.reserve(was.bytes.len())
+    p.heap.pics.reserve(was.pics.len())
+    p.entries.reserve(list.len())
+    if whole { p.torn = Box { l: 0.0, t: 0.0, r: p.w.to_f32(), b: p.h.to_f32() } }
+    let j = 0u64
+    for q in list {
+        // What lay before it in the old list and isn't in the new one is gone.
+        while j < old.len() && before[j].key < q.key { p.torn = p.torn.with(old[j].box); j += 1 }
+        let at = j
+        while at < old.len() && before[at].key == q.key && before[at].widget != q.widget { at += 1 }
+        let had: Option<Entry> = if at < old.len() && before[at].key == q.key { .Some(old[at]) } else { .None }
+        if had is .Some(_) { while j < at { p.torn = p.torn.with(old[j].box); j += 1 }; j += 1 }
+        let first = p.heap.pics.len()
+        if had is .Some(e) && !whole && !(e.waits && news) && !(e.letters && !sheet) && before[at] == q {
+            let a = e.first.to_u64()
+            let c = e.count.to_u64()
+            p.heap.bytes.push_bytes(was.bytes[a * each..(a + c) * each])
+            for x in was.pics[a..a + c] { p.heap.pics.push(x) }
+            p.entries.push(Entry { first: first.to_u32(), ..e })
+            continue
+        }
+        let e = Entry { first: first.to_u32(), count: 0, box: EMPTY, waits: false, letters: false }
+        p.press(mut k, mut u, stock, q, sight, mut e)?
+        e.count = (p.heap.pics.len() - first).to_u32()
+        e.box = p.heap.bounds(first, p.heap.pics.len())
+        p.stats.made += 1
+        p.torn = p.torn.with(e.box)
+        if had is .Some(o) { p.torn = p.torn.with(o.box) }
+        p.entries.push(e)
+    }
+    while j < old.len() { p.torn = p.torn.with(old[j].box); j += 1 }
+    p.stats.entries = list.len().to_u32()
+    p.stats.quads = p.heap.pics.len().to_u32()
+    p.list = list.to_vec()
+    p.edition = edition
+    p.pixels = u.pixels
+    p.news = came
+    if p.begun != begun || k.sheet.begun != begun {
+        p.dev.release_group(p.group)
+        p.group = p.dev.group("page", k.quads.layouts[0], [(0, .Buffer(p.view)), (1, .Texture(k.sheet.tex)), (2, .Sampler(k.soft))])?
+    }
+    p.begun = begun
+    p.join()
+    // The pictures of these runs may not go while the page shows them.
+    let shows: Vec<u32> = []
+    for r in p.runs { if r.pic != NONE && !shows.contains(r.pic) { shows.push(r.pic); k.pictures.all[r.pic.to_u64()].shown = k.pictures.all[r.pic.to_u64()].shown + 1 } }
+    let hidden = std.mem.replace(mut p.shows, move shows)
+    k.unshow(hidden)
+    p.send(was.bytes)?
+}
+
+/// Neighbours that look alike go into one run. One without a picture goes with any.
+priv fn Page.join(mut p: Page) {
+    p.runs.clear()
+    let now = Run { pic: NONE, first: 0, count: 0, box: EMPTY }
+    for i in 0u64..p.heap.pics.len() {
+        let pic = p.heap.pics[i]
+        if pic != NONE && now.pic != NONE && pic != now.pic {
+            p.runs.push(now)
+            now = Run { pic: NONE, first: i.to_u32(), count: 0, box: EMPTY }
+        }
+        if pic != NONE { now.pic = pic }
+        now.count += 1
+        now.box = now.box.with(p.heap.bounds(i, i + 1))
+    }
+    if now.count > 0 { p.runs.push(now) }
+}
+
+/// Brings the quads to the card, as far as they differ from the last ones.
+priv fn Page.send(mut p: Page, was: [u8]) needs { gfx.Gpu } fails { gfx.Failed } {
+    let now = p.heap.bytes.view_of()
+    let n = p.heap.pics.len()
+    if n + 1 > p.space {
+        let space = p.space
+        while space < n + 1 { space *= 2 }
+        let room = p.dev.buffer("quads", space * QUAD_BYTES.to_u64(), gfx.VERTICES)?
+        p.dev.release_buffer(p.room)
+        p.room = room
+        p.space = space
+        p.dev.write(room, 0, now)?
+        return
+    }
+    // Whole quads, from the first that differs to the last.
+    let each = QUAD_BYTES.to_u64()
+    let least = std.num.min(now.len(), was.len())
+    let lo = 0u64
+    while lo < least && now[lo..lo + each] == was[lo..lo + each] { lo += each }
+    let hi = now.len()
+    if now.len() == was.len() { while hi > lo && now[hi - each..hi] == was[hi - each..hi] { hi -= each } }
+    if hi > lo { p.dev.write(p.room, lo, now[lo..hi])? }
+}
+
+/// Makes the quads of one entry.
+priv fn Page.press(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, q: ui.Quad, sight: Sight, mut e: Entry) needs { gfx.Gpu } fails { gfx.Failed } {
+    let pose = pose_of(q, sight)
+    match q.look {
+        .Art(a) => {
+            if a.file == ui.NO_WORD {
+                if a.fill is .None && a.gradient is .None { return }
+                p.heap.art(q, pose, a, .None)
+                return
+            }
+            if p.named(mut k, u, a.file, mut e) is .Some(i) { p.heap.art(q, pose, a, .Some(i)) }
+        }
+        .Backdrop(b) => {
+            let back = if b.file == ui.NO_WORD { Option<Pic>.None } else { p.named(mut k, u, b.file, mut e) }
+            let edge = if b.edge == ui.NO_WORD { Option<Pic>.None } else { p.named(mut k, u, b.edge, mut e) }
+            p.heap.backdrop(q, pose, b, back, edge)
+        }
+        .Text(_) => p.write(mut k, mut u, stock, q, pose, mut e)?,
+        .Sweep { left, reverse } => p.heap.sweep(q, pose, left, reverse),
+        .Face(who) => if k.at_hand(p.own_name("$FACE${u.words.text(who)}"), mut e) is .Some(i) { p.heap.live(q, pose, WHOLE_UV, i, true) },
+        .Map { .. } => if k.at_hand(p.own_name(MAP), mut e) is .Some(i) {
+            // Its picture is larger than its place, and square.
+            let r = q.rect
+            let far = std.f32.min(r.right - r.left, r.top - r.bottom) * 0.5 * ROOMY
+            let x = (r.left + r.right) * 0.5
+            let y = (r.top + r.bottom) * 0.5
+            p.heap.live(ui.Quad { rect: ui.Rect { left: x - far, right: x + far, bottom: y - far, top: y + far }, ..q }, pose, WHOLE_UV, i, false)
+        },
+        .Pane(_) => if k.at_hand(p.own_name("$PANE${q.widget.raw}"), mut e) is .Some(i) { p.heap.live(q, pose, WHOLE_UV, i, false) },
+        .Wheel => if k.at_hand(WHEEL, mut e) is .Some(i) { p.heap.live(q, pose, WHOLE_UV, i, false) },
+        .Strip { hue, full } => if k.at_hand(STRIP, mut e) is .Some(i) {
+            let c = from_hsv(hue, full, 1.0)
+            p.heap.square(pose, sight.see(q.rect), WHOLE_UV, all([c[0], c[1], c[2], q.alpha]), window_of(WHOLE_UV, i.w, i.h), i.flags, i.n)
+        },
+    }
+}
+
+/// A picture by the session's number of its path. `.None` when it isn't there, or not yet.
+priv fn Page.named(mut p: Page, mut k: Kit, u: ui.Ui, w: ui.Word, mut e: Entry) -> Option<Pic> {
+    let n: u32 = if p.names.get_view(w.raw) is .Some(n) { n } else {
+        let n = k.picture(u.words.text(w))
+        p.names.insert(w.raw, n)
+        n
+    }
+    if k.pictures.all[n.to_u64()].gone { let _ = k.picture(u.words.text(w)) }
+    k.pic(n, mut e)
+}
+
+priv fn Kit.at_hand(mut k: Kit, name: str, mut e: Entry) -> Option<Pic> {
+    if k.pictures.known.get_view(key_of(name)) is .Some(n) { return k.pic(n, mut e) }
+    // Nobody reads a file for these: whoever draws them lends them.
+    let n = k.picture(name)
+    let _ = k.pictures.wanted.pop() ?? ""
+    k.pic(n, mut e)
+}
+
+priv fn Kit.pic(k: Kit, n: u32, mut e: Entry) -> Option<Pic> {
+    let i = n.to_u64()
+    if k.pictures.all[i].tex is .None { e.waits = true; return .None }
+    .Some(Pic { n, w: k.pictures.all[i].w, h: k.pictures.all[i].h, flags: k.pictures.all[i].flags })
+}
+
+/// A text: its shadow, and over it the letters.
+priv fn Page.write(mut p: Page, mut k: Kit, mut u: ui.Ui, stock: ui.Stock, q: ui.Quad, pose: Pose, mut e: Entry) needs { gfx.Gpu } fails { gfx.Failed } {
+    e.letters = true
+    let print = std.mem.take(mut p.print)
+    let hand = u.letters(stock, q, mut print)
+    hand.ring = hand.ring * pose.sight.dense
+    if hand.shadow is .Some((by, c)) {
+        for l in print {
+            let s = k.letter(stock.faces, hand, l.glyph)?
+            if s.w > 0 { p.heap.letter(pose, s, l.x + by[0], l.y + by[1], [c[0], c[1], c[2], c[3] * l.color[3] * q.alpha]) }
+        }
+    }
+    for l in print {
+        let s = k.letter(stock.faces, hand, l.glyph)?
+        if s.w > 0 { p.heap.letter(pose, s, l.x, l.y, faded(l.color, q.alpha)) }
+    }
+    p.print = move print
+}
+
+/// Draws what is torn, or all of it the first time.
+priv fn Page.draw(mut p: Page, k: Kit, frame: gfx.Frame) needs { gfx.Gpu } fails { gfx.Failed } {
+    let page = Box { l: 0.0, t: 0.0, r: p.w.to_f32(), b: p.h.to_f32() }
+    let t = if p.bare { page } else { Box { l: std.f32.floor(p.torn.l), t: std.f32.floor(p.torn.t), r: std.f32.ceil(p.torn.r), b: std.f32.ceil(p.torn.b) }.cut(page) }
+    p.torn = EMPTY
+    p.stats.calls = 0
+    p.stats.torn = 0.0
+    if t.none() { return }
+    let all = t == page
+    let pass = frame.pass("interface", [gfx.Colour { to: p.layer.whole(), clear: if all { .Some([0.0, 0.0, 0.0, 0.0]) } else { .None } }], .None)?
+    pass.bind(0, p.group)
+    pass.bind(1, k.white_group)
+    pass.vertices(0, p.room, 0)
+    pass.indices(k.corners, false, 0)
+    pass.scissor(t.l.to_u32(), t.t.to_u32(), (t.r - t.l).to_u32(), (t.b - t.t).to_u32())
+    if !all {
+        // One quad after all others, clear, that takes the place of what was there.
+        let h = Heap.new()
+        h.put([t.l, t.t, t.l, t.b, t.r, t.t, t.r, t.b], WHOLE_UV, [0, 0, 0, 0], OPEN, PLAIN, NONE)
+        p.dev.write(p.room, (p.space - 1) * QUAD_BYTES.to_u64(), h.bytes)?
+        pass.pipeline(k.wipe)
+        pass.draw_indexed(.{ count: 6, instance: (p.space - 1).to_u32() })
+    }
+    pass.pipeline(k.over)
+    for r in p.runs {
+        if r.box.cut(t).none() { continue }
+        if r.pic != NONE && k.pictures.all[r.pic.to_u64()].group is .Some(g) { pass.bind(1, g) }
+        pass.draw_indexed(.{ count: 6, instance: r.first, instances: r.count })
+        p.stats.calls += 1
+    }
+    pass.end()
+    p.bare = false
+    p.stats.drawn += 1
+    p.stats.torn = (t.r - t.l) * (t.b - t.t) / (page.r * page.b)
+}
+
+// ---- the finished picture ----
+
+/// What `cover` puts together.
+@derive(Copy)
+pub struct Cover {
+    pub to: gfx.View,
+    pub format: gfx.Format = .Bgra8Srgb,
+    /// The picture of the world, as large as the page and in light, as `scene` draws it. Without one
+    /// the page keeps its alpha, for whoever lays it over something else.
+    pub world: Option<gfx.Texture> = .None,
+    /// The mouse pointer or what it carries: a lent or read picture, and where its upper left corner
+    /// is, in pixels, and its size.
+    pub pointer: Option<Pointer> = .None,
+    /// The game's own setting, 1 by default.
+    pub gamma: f32 = 1.0,
+}
+
+/// A pointer isn't part of the layer, so moving it draws nothing anew.
+@derive(Copy)
+pub struct Pointer {
+    pub picture: u32, pub x: f32, pub y: f32, pub size: f32,
+    /// Without its alpha, as things are that one carries.
+    pub solid: bool = false,
+}
+
+/// The number of a picture for `Pointer`. Its file is asked for like any other.
+pub fn Kit.pointer(mut k: Kit, path: str) -> u32 { k.picture(path) }
+
+/// Lays the page over the world.
+pub fn Page.cover(p: Page, mut k: Kit, frame: gfx.Frame, c: Cover) needs { gfx.Gpu } fails { gfx.Failed } {
+    let way: Option<gfx.Pipeline> = .None
+    for w in k.cover_ways { if w.0 == c.format { way = .Some(w.1) } }
+    let pipe = if way is .Some(x) { x } else {
+        let x = p.dev.pipeline(k.covers, gfx.PipelineDesc { label: "cover", targets: [gfx.Target { format: c.format }] })?
+        k.cover_ways.push((c.format, x))
+        x
+    }
+    let box: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let hand = k.white
+    let solid: f32 = 0.0
+    if c.pointer is .Some(m) && m.picture.to_u64() < k.pictures.all.len() && k.pictures.all[m.picture.to_u64()].tex is .Some(t) {
+        hand = t
+        box = [m.x, m.y, m.x + m.size, m.y + m.size]
+        if m.solid { solid = 1.0 }
+    }
+    p.dev.write_floats(p.how, 0, [box[0], box[1], box[2], box[3], c.gamma, if c.world is .Some(_) { 1.0 } else { 0.0 }, if c.format is .Bgra8 | .Rgba8 { 1.0 } else { 0.0 }, solid])?
+    let group = p.dev.group("cover", k.covers.layouts[0], [(0, .Texture(p.layer)), (1, .Texture(c.world ?? k.white)), (2, .Texture(hand)), (3, .Sampler(k.soft)), (4, .Buffer(p.how))])?
+    defer p.dev.release_group(group)
+    let pass = frame.pass("cover", [gfx.Colour { to: c.to, clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+    pass.pipeline(pipe)
+    pass.bind(0, group)
+    pass.draw(0, 3)
+    pass.end()
+}
+
+/// The layer itself, blue first, for tests: colours that were multiplied by their alpha.
+pub fn Page.read(p: Page) -> Vec<u8> needs { gfx.Gpu } fails { gfx.Failed } { p.dev.read(p.layer, p.w, p.h, LAYER)? }

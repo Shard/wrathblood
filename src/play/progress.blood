@@ -1,0 +1,288 @@
+/// Experience, levels, reputation, proficiencies, talents and glyphs.
+///
+/// From WrathPlus: wrathplus-app-net/src/net/{reputation,wrath_faction_capture}.rs,
+/// wrathplus-app-ui/src/{ui_reputation,ui_talent,ui_glyphs,experience_ui}.rs. Left out: the lists of
+/// the user interface, and achievements, whose criteria are only passed on as notes.
+///
+/// Experience, talent points, skills and glyphs are fields of our character and stay there.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum ProgressNote {
+    /// `victim` is 0 unless it was for a kill.
+    Gained { victim: u64, total: u32, base: u32 },
+    Level { level: u32, health: i32 },
+    Found { area: u32, xp: u32 },
+    Played { total: u32, level: u32 },
+    Proficiency { class: u8, subclasses: u32 },
+    /// The whole list of reputations came.
+    Factions,
+    /// A standing changed. `by` is 0 when it was sent without a change.
+    Standing { place: u32, standing: i32, by: i32 },
+    /// A faction shows up in the list.
+    Met { place: u32 },
+    Forced,
+    Talents { pet: bool },
+    /// Learned talents were taken back.
+    TalentsLost { pet: bool },
+    Criterion { id: u32, counter: u64 },
+}
+
+pub struct Progress {
+    /// By reputation index: what we have on top of the start value of our race and class.
+    standings: Vec<i32>,
+    /// By reputation index: 1 shown, 2 at war, 4 hidden, 8 never shown, 16 peace is forced,
+    /// 32 inactive.
+    faction_flags: Vec<u8>,
+    /// Factions that feel a certain way about us whatever we do: the faction and a rank 0 to 7.
+    forced: Vec<(u32, u8)>,
+    /// `SMSG_TALENTS_INFO` as it came, for us and for our pet. 200 bytes at most, and rarely read.
+    talents: Vec<u8>,
+    pet_talents: Vec<u8>,
+    /// What we can use: subclass bits by item class 2 (weapons) and 4 (armor).
+    pub weapons: u32,
+    pub armor: u32,
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { standings: [], faction_flags: [], forced: [], talents: [], pet_talents: [], weapons: 0, armor: 0 }
+}
+
+pub const AT_WAR: u8 = 0x02
+pub const INACTIVE: u8 = 0x20
+
+// --- Reputation ---------------------------------------------------------------------------------
+
+/// By a faction's reputation index: its flags and what we have on top of the start value.
+pub fn Progress.standing(p: Progress, place: i32) -> (u8, i32) {
+    if place < 0 || place.to_u64() >= p.standings.len() { return (0, 0) }
+    (p.faction_flags[place.to_u64()], p.standings[place.to_u64()])
+}
+
+/// The whole standing with a faction and its flags. `.None` for one without a reputation.
+pub fn Progress.reputation(p: Progress, faction: u32, see: See) -> Option<(u8, i32)> {
+    let f = see.tables.data.faction(faction)?
+    if f.reputation_index() < 0 { return .None }
+    let (flags, extra) = p.standing(f.reputation_index())
+    let me = see.me()
+    .Some((flags, f.base_reputation(see.race(me), see.class(me)).saturating_add(extra)))
+}
+
+/// The rank a faction is made to have with us, if any.
+pub fn Progress.forced_rank(p: Progress, faction: u32) -> Option<u32> {
+    for (f, rank) in p.forced { if f == faction { return .Some(rank.to_u32()) } }
+    .None
+}
+
+/// More places than the client has.
+const FACTIONS: u64 = 128
+
+priv fn Progress.at(mut p: Progress, place: u32) -> bool {
+    if place.to_u64() >= FACTIONS { return false }
+    while p.standings.len() <= place.to_u64() {
+        p.standings.push(0)
+        p.faction_flags.push(0u8)
+    }
+    true
+}
+
+// --- Talents ------------------------------------------------------------------------------------
+
+/// Our talents or our pet's, once the server has sent them.
+pub fn Progress.talent_list(p: Progress, pet: bool) -> Option<proto.progress.Talents> {
+    let raw: [u8] = if pet { p.pet_talents } else { p.talents }
+    if raw.is_empty() { .None } else { proto.progress.read_talents(raw) }
+}
+
+/// How many points are in a talent of the active group. 0 when it isn't learned.
+pub fn Progress.points_in(p: Progress, talent: u32) -> u32 {
+    let points = 0u32
+    if p.talent_list(false) is .Some(t) {
+        t.each(t.active, { id, rank => if id == talent { points = rank.to_u32() + 1 } })
+    }
+    points
+}
+
+/// Talent points not spent yet. The server sends the list again after a level, but the field also
+/// has them on a realm that doesn't.
+pub fn Progress.free_points(p: Progress, see: See) -> u32 {
+    let field = see.field(see.me(), fields.PLAYER_CHARACTER_POINTS1)
+    if p.talent_list(false) is .Some(t) { std.num.max(t.unspent, field) } else { field }
+}
+
+/// Why a talent can't be learned.
+@derive(Copy, Eq, Show)
+pub enum TalentRefusal { Unknown, NoPoints, Full, TierClosed, NeedsAnother }
+
+/// Puts one point into a talent. The client's own frame greys out what this refuses.
+pub fn Progress.learn_talent(p: Progress, talent: u32, see: See, mut tx: std.bytes.Bytes) -> Option<TalentRefusal> {
+    let .Some(t) = see.tables.talent(talent) else { return .Some(.Unknown) }
+    let .Some(list) = p.talent_list(false) else { return .Some(.Unknown) }
+    if p.free_points(see) == 0 { return .Some(.NoPoints) }
+    let have = p.points_in(talent)
+    if have >= t.ranks() { return .Some(.Full) }
+    let in_tab = 0u32
+    list.each(list.active, { id, rank =>
+        if see.tables.talent(id) is .Some(other) && other.tab() == t.tab() { in_tab += rank.to_u32() + 1 }
+    })
+    if in_tab < t.tier() * 5 { return .Some(.TierClosed) }
+    let (first, first_rank) = t.needs()
+    if first != 0 && p.points_in(first) < first_rank + 1 { return .Some(.NeedsAnother) }
+    let at = begin(mut tx, wire.CMSG_LEARN_TALENT)
+    proto.progress.put_talent(mut tx, talent, have)
+    end(mut tx, at)
+    .None
+}
+
+/// Learns a whole plan at once, as the preview does: talents and their ranks counted from 0.
+pub fn learn_plan(list: [(u32, u32)], mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_LEARN_PREVIEW_TALENTS)
+    proto.progress.put_talents(mut tx, list)
+    end(mut tx, at)
+}
+
+/// Takes a glyph out. Sockets count from 0. False when the socket is empty.
+pub fn remove_glyph(socket: u32, see: See, mut tx: std.bytes.Bytes) -> bool {
+    if socket >= 6 || glyph_in(socket, see) == 0 { return false }
+    let at = begin(mut tx, wire.CMSG_REMOVE_GLYPH)
+    proto.progress.put_remove_glyph(mut tx, socket)
+    end(mut tx, at)
+    true
+}
+
+/// The `GlyphProperties.dbc` id in a socket, or 0.
+pub fn glyph_in(socket: u32, see: See) -> u32 {
+    if socket < 6 { see.field(see.me(), fields.PLAYER_GLYPHS1 + socket.to_u16()) } else { 0 }
+}
+
+/// Whether our level has opened the socket.
+pub fn socket_open(socket: u32, see: See) -> bool {
+    socket < 6 && see.field(see.me(), fields.PLAYER_GLYPHS_ENABLED) & (1u32 << socket) != 0
+}
+
+// --- Orders about factions ----------------------------------------------------------------------
+
+/// Declares war or makes peace. Refused, as in the client, while peace is forced.
+pub fn Progress.set_war(mut p: Progress, place: u32, on: bool, mut tx: std.bytes.Bytes) -> bool {
+    if place.to_u64() >= p.faction_flags.len() || p.faction_flags[place.to_u64()] & 0x10 != 0 { return false }
+    p.flag(place, AT_WAR, on)
+    faction_order(mut tx, wire.CMSG_SET_FACTION_ATWAR, place, on)
+    true
+}
+
+pub fn Progress.set_inactive(mut p: Progress, place: u32, on: bool, mut tx: std.bytes.Bytes) -> bool {
+    if place.to_u64() >= p.faction_flags.len() { return false }
+    p.flag(place, INACTIVE, on)
+    faction_order(mut tx, wire.CMSG_SET_FACTION_INACTIVE, place, on)
+    true
+}
+
+/// Which faction the experience bar shows, -1 for none.
+pub fn watch_faction(place: i32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_SET_WATCHED_FACTION)
+    proto.progress.put_watched(mut tx, place)
+    end(mut tx, at)
+}
+
+priv fn Progress.flag(mut p: Progress, place: u32, bit: u8, on: bool) {
+    let old = p.faction_flags[place.to_u64()]
+    p.faction_flags[place.to_u64()] = if on { old | bit } else { old & ~bit }
+}
+
+priv fn faction_order(mut tx: std.bytes.Bytes, op: u32, place: u32, on: bool) {
+    let at = begin(mut tx, op)
+    proto.progress.put_faction(mut tx, place, on)
+    end(mut tx, at)
+}
+
+pub fn ask_played(mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_PLAYED_TIME)
+    proto.progress.put_ask_played(mut tx)
+    end(mut tx, at)
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+pub fn Progress.packet(mut p: Progress, op: u16, body: [u8], mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_LOG_XPGAIN => {
+            let .Some(g) = proto.progress.read_gain(body) else { return notes.spoiled() }
+            notes.add(.Progress(.Gained { victim: if g.kill { g.victim } else { 0 }, total: g.total, base: g.base }))
+        },
+        wire.SMSG_LEVELUP_INFO => {
+            let .Some(l) = proto.progress.read_level_up(body) else { return notes.spoiled() }
+            notes.add(.Progress(.Level { level: l.level, health: l.health }))
+        },
+        wire.SMSG_EXPLORATION_EXPERIENCE => {
+            let .Some(f) = proto.progress.read_found(body) else { return notes.spoiled() }
+            notes.add(.Progress(.Found { area: f.area, xp: f.xp }))
+        },
+        wire.SMSG_PLAYED_TIME => {
+            let .Some(t) = proto.progress.read_played(body) else { return notes.spoiled() }
+            notes.add(.Progress(.Played { total: t.total, level: t.level }))
+        },
+        wire.SMSG_SET_PROFICIENCY => {
+            let .Some(x) = proto.progress.read_proficiency(body) else { return notes.spoiled() }
+            if x.class == 2 { p.weapons = x.subclasses }
+            if x.class == 4 { p.armor = x.subclasses }
+            notes.add(.Progress(.Proficiency { class: x.class, subclasses: x.subclasses }))
+        },
+        wire.SMSG_INITIALIZE_FACTIONS => {
+            let .Some(list) = proto.progress.read_factions(body) else { return notes.spoiled() }
+            p.standings = Vec.with_capacity(FACTIONS)
+            p.faction_flags = Vec.with_capacity(FACTIONS)
+            list.each({ f =>
+                if p.at(f.place) {
+                    p.standings[f.place.to_u64()] = f.standing
+                    p.faction_flags[f.place.to_u64()] = f.flags
+                }
+            })
+            notes.add(.Progress(.Factions))
+        },
+        wire.SMSG_SET_FACTION_STANDING => {
+            let .Some(list) = proto.progress.read_standings(body) else { return notes.spoiled() }
+            list.each({ place, standing =>
+                if p.at(place) {
+                    let by = standing.saturating_sub(p.standings[place.to_u64()])
+                    p.standings[place.to_u64()] = standing
+                    // A faction we now have a standing with is one we have met.
+                    p.flag(place, 1u8, true)
+                    notes.add(.Progress(.Standing { place, standing, by }))
+                }
+            })
+        },
+        wire.SMSG_SET_FACTION_VISIBLE => {
+            let .Some(place) = proto.progress.read_met(body) else { return notes.spoiled() }
+            if p.at(place) {
+                p.flag(place, 1u8, true)
+                notes.add(.Progress(.Met { place }))
+            }
+        },
+        wire.SMSG_SET_FORCED_REACTIONS => {
+            let .Some(list) = proto.progress.read_forced(body) else { return notes.spoiled() }
+            p.forced = []
+            list.each({ faction, rank => if p.forced.len() < FACTIONS { p.forced.push((faction, std.num.min(rank, 7u32).to_u8())) } })
+            notes.add(.Progress(.Forced))
+        },
+        wire.SMSG_TALENTS_INFO => {
+            let .Some(t) = proto.progress.read_talents(body) else { return notes.spoiled() }
+            let kept: Vec<u8> = Vec.with_capacity(body.len())
+            for x in body { kept.push(x) }
+            if t.pet { p.pet_talents = move kept } else { p.talents = move kept }
+            notes.add(.Progress(.Talents { pet: t.pet }))
+        },
+        wire.SMSG_TALENTS_INVOLUNTARILY_RESET => {
+            let .Some(pet) = proto.progress.read_talents_lost(body) else { return notes.spoiled() }
+            notes.add(.Progress(.TalentsLost { pet }))
+        },
+        wire.SMSG_CRITERIA_UPDATE => {
+            let .Some(c) = proto.progress.read_criterion(body) else { return notes.spoiled() }
+            notes.add(.Progress(.Criterion { id: c.id, counter: c.counter }))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Progress.heap(p: Progress) -> u64 { p.standings.cap() * 4 + p.faction_flags.cap() + p.forced.cap() * 8 + p.talents.cap() + p.pet_talents.cap() }

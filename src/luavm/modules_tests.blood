@@ -1,0 +1,201 @@
+/// `require` and its friends, with the vectors of crates/wrathplus-agent/src/env_tests.rs, and that
+/// library itself when WRATHPLUS_WP names its folder, crates/wrathplus-agent/lua/wp.
+namespace luavm
+
+priv struct Files { all: Map<str, str>, asked: u32 = 0 }
+
+/// What a host does for the agent's own modules.
+priv fn Files.answer(mut f: Files, vm: Vm, id: u32) -> i32 needs { Lua } {
+    match id {
+        MODULE_SOURCE => {
+            f.asked += 1
+            let s = f.all.get(vm.text(1) ?? "") ?? "none"
+            if s == "none" { vm.push_nil(); vm.push_text("no such file"); return 2 }
+            vm.push_text(s)
+            1
+        }
+        MODULE_LIST => {
+            vm.push_table()
+            let n = 0u32
+            for name in f.all.keys() { n += 1; vm.push_text(name); let _ = vm.put_at(-2, n) }
+            1
+        }
+        _ => vm.fail("no native $id"),
+    }
+}
+
+priv fn from(mut f: Files, vm: Vm, code: str) -> str needs { Lua } {
+    let _ = vm.run(.Eval, code, PLENTY, { v, id => f.answer(v, id) })
+    let r = std.text.from_utf8_lossy(vm.reply())
+    let head = r#"{"ok":true,"output":[],"values":"#
+    if r.starts_with(head) { r[head.len()..r.len() - 1].clone() } else { r }
+}
+
+priv const LOOP: str = "loads = (loads or 0) + 1 stops = stops or 0 local id = loads return { id = id, stop = function() stops = stops + 1 last_stopped = id end }"
+
+test "modules load once, reload on request and stop first" {
+    for share in [true, false] {
+        provide { Lua } {
+            let library = [
+                Module { name: "wp.base", source: "return { name = ... }" },
+                Module { name: "wp.top", preload: "Top", source: "local b = require('wp.base') return { base = b, port_call = function(on) CALLS = (CALLS or '') .. tostring(on) end }" },
+                Module { name: "wp.agent", preload: "Agent", source: "return Top" },
+            ]
+            let assert .Ok(image) = Image.new([], library, share)
+            let assert .Some(vm) = Vm.new(image, ROOM, 1)
+            let f = Files { all: Map.new() }
+            assert values(vm, "require, Top") == "[null,null]"
+            assert vm.run(.Modules, "", PLENTY, { v, id => f.answer(v, id) }) == .Ok
+            assert from(mut f, vm, "Top.base.name, require('wp.top') == Top, require('wp.base') == Top.base") == r#"["wp.base",true,true]"#
+            // Both calls of the chunk before, and the first of this one.
+            assert from(mut f, vm, "CALLS") == r#"["truefalsetrue"]"#
+            let _ = vm.run(.Read, "return 1", PLENTY, { v, id => f.answer(v, id) })
+            assert std.text.from_utf8_lossy(vm.reply()) == r#"{"ok":true,"values":[1]}"#
+            assert from(mut f, vm, "CALLS") == r#"["truefalsetruefalsetrue"]"#
+
+            f.all.insert("grind.loop", LOOP.clone())
+            assert from(mut f, vm, "require('grind.loop').id, require('grind.loop').id, stops") == "[1,1,0]" && f.asked == 1
+            assert from(mut f, vm, "AgentReload('grind.loop').id, stops, last_stopped") == "[2,1,1]" && f.asked == 2
+            assert from(mut f, vm, "AgentModules()") == r#"[["grind.loop"]]"#
+            assert from(mut f, vm, "local a, b = AgentUnload('grind.loop'), AgentUnload('grind.loop') return a, b, stops, last_stopped, __wp_loaded['grind.loop'] ~= nil") == "[true,false,2,2,false]"
+            for bad in ["../x", "a..b", "a/b", "", ".a", "a.", "a b", "\u{e9}"] { assert from(mut f, vm, "require([==[$bad]==])").contains("require: bad module name") }
+            assert from(mut f, vm, "require('missing')").contains("require: module missing not found (no such file)")
+
+            // A stop() that raises never keeps a module from going, and the caller hears of it.
+            f.all.insert("broken", "return { stop = function() error('stop boom') end }")
+            assert from(mut f, vm, "require('broken') local m, err = AgentReload('broken') return m ~= nil, err:find('^runtime error: agent/broken.lua:1: stop boom') ~= nil") == "[true,true]"
+            assert from(mut f, vm, "local was, err = AgentUnload('broken') return was, err:find('stop boom') ~= nil") == "[true,true]"
+            assert from(mut f, vm, "require('broken') return 1") == "[1]"
+            f.all.insert("broken", "return (")
+            let both = from(mut f, vm, "AgentReload('broken')")
+            assert both.contains("agent/broken.lua:1: unexpected symbol") && both.contains("(previous instance's stop() also failed: ") && both.contains("stop boom")
+            f.all.insert("quiet", "X = (X or 0) + 1")
+            assert from(mut f, vm, "require('quiet'), require('quiet'), X") == "[true,true,1]"
+            f.all.insert("binary", "\u{1b}Lua")
+            assert from(mut f, vm, "require('binary')").contains("binary chunk")
+            vm.close()
+            image.free()
+        }
+    }
+}
+
+test "an image refuses a module that doesn't compile" {
+    provide { Lua } {
+        let cut = LOOP
+        for n in 0u64..cut.len() {
+            match Image.new([], [Module { name: "x", preload: "X", source: cut[..n].clone() }]) {
+                .Ok(image) => {
+                    let assert .Some(vm) = Vm.new(image, ROOM, 1)
+                    let _ = vm.run(.Modules, "", PLENTY, { v, id => nobody(v, id) })
+                    assert values(vm, "1") == "[1]"
+                    vm.close()
+                    image.free()
+                }
+                .Err(why) => { assert why.starts_with("agent/x.lua:1: ") }
+            }
+        }
+        assert Image.new([], [Module { name: "x", source: "\u{1b}Lua" }]) is .Err(_)
+    }
+}
+
+/// The 18 modules in the order env.rs loads them.
+pub const WP: [(str, str); 18] = [
+    ("engine", ""), ("values", ""), ("agent", "Agent"), ("revive", "Revive"), ("upkeep", "Upkeep"), ("survive", "Survive"),
+    ("rotation", "Rotation"), ("combat", "Combat"), ("move", "Move"), ("quest", "Quests"), ("avoid", "Avoid"), ("goals", "Goals"),
+    ("notice", "Notice"), ("services", "Services"), ("taxi", "Taxi"), ("hunt", "Hunt"), ("professions", "Professions"), ("character", "Character"),
+]
+
+/// Every global those modules call that is neither Lua's nor their own.
+priv const WANTED: [str; 21] = [
+    "AcceptQuest AcceptResurrect AcceptXPLoss AgentAvoid AgentCinematic AgentContract AgentCorpse AgentFace AgentFindNpc AgentGraveyards AgentInteract",
+    "AgentMoveTo AgentNavSource AgentNearby AgentPath AgentPosition AgentQuestPOI AgentServices AgentSignal AgentStop AgentTarget AgentTaxiNodes AgentWalk",
+    "AgentZones BuyMerchantItem BuyTrainerService CanMerchantRepair CastSpellByName CheckInteractDistance CloseGossip CloseLoot CloseMerchant CloseTaxiMap",
+    "CloseTradeSkill CloseTrainer CompleteQuest ConfirmAcceptQuest ConfirmLootRoll ConfirmLootSlot CreateCharacter DoEmote DoTradeSkill EnterWorld",
+    "EquipCursorItem ExpandSkillHeader ExpandTradeSkillSubClass GetActiveTitle GetAvailableClasses GetAvailableRaces GetCharacterInfo GetComboPoints",
+    "GetContainerItemCooldown GetContainerItemID GetContainerItemInfo GetContainerItemLink GetContainerItemQuestInfo GetContainerNumFreeSlots",
+    "GetContainerNumSlots GetCorpseRecoveryDelay GetFactionForRace GetGossipActiveQuests GetGossipOptions GetInventoryItemDurability GetInventoryItemLink",
+    "GetItemFamily GetItemInfo GetItemSpell GetLootRollItemInfo GetLootRollItemLink GetMerchantItemInfo GetMerchantItemLink GetMerchantNumItems GetMoney",
+    "GetNumActiveQuests GetNumAvailableQuests GetNumCharacters GetNumGossipAvailableQuests GetNumGossipOptions GetNumLootItems GetNumPartyMembers",
+    "GetNumQuestChoices GetNumQuestLeaderBoards GetNumQuestLogEntries GetNumRaidMembers GetNumSkillLines GetNumTradeSkills GetNumTrainerServices",
+    "GetPartyLeaderIndex GetPlayerFacing GetPlayerMapPosition GetQuestItemLink GetQuestLogLeaderBoard GetQuestLogQuestText GetQuestLogSelection",
+    "GetQuestLogTitle GetQuestReward GetRealZoneText GetRepairAllCost GetSelectedClass GetSelectedRace GetSelectedSex GetSkillLineInfo GetSpellCooldown",
+    "GetSpellInfo GetSpellName GetSubZoneText GetTitleText GetTradeSkillInfo GetTradeSkillItemLink GetTradeSkillLine GetTradeSkillNumReagents",
+    "GetTradeSkillReagentInfo GetTradeSkillTools GetTrainerServiceCost GetTrainerServiceInfo GetTrainerServiceLevelReq GetTrainerServiceSkillReq",
+    "IsAutoRepeatSpell IsCurrentSpell IsEquippableItem IsQuestCompletable IsRaceClassValid IsSpellInRange IsTradeskillTrainer IsUsableItem IsUsableSpell",
+    "LootSlot NumTaxiNodes PetAttack PickupContainerItem RepairAllItems RepopMe RetrieveCorpse RollOnLoot SelectActiveQuest SelectAvailableQuest",
+    "SelectCharacter SelectGossipActiveQuest SelectGossipAvailableQuest SelectGossipOption SelectQuestLogEntry SendChatMessage SetSelectedClass",
+    "SetSelectedRace SetSelectedSex StartAttack StopAttack TakeTaxiNode TaxiNodeCost TaxiNodeGetType TaxiNodeName UnitAffectingCombat UnitAura UnitBuff",
+    "UnitCanAttack UnitCastingInfo UnitChannelInfo UnitClass UnitDebuff UnitDetailedThreatSituation UnitExists UnitFactionGroup UnitGUID UnitHealth",
+    "UnitHealthMax UnitInParty UnitInRaid UnitIsConnected UnitIsDead UnitIsDeadOrGhost UnitIsGhost UnitIsPlayer UnitLevel UnitName UnitOnTaxi UnitPower",
+    "UnitPowerMax UnitPowerType UseContainerItem",
+]
+
+/// The natives of a level 5 warrior in Northshire with nobody about. What isn't here answers nothing.
+priv fn World.answer(mut w: World, vm: Vm, id: u32) -> i32 needs { Lua } {
+    w.calls += 1
+    if id.to_u64() >= w.names.len() { return 0 }
+    let me = vm.is(1, "player")
+    let number = match w.names[id] {
+        "UnitLevel" => 5.0f64,
+        "UnitHealth" | "UnitHealthMax" | "UnitPowerMax" => 100.0f64,
+        "UnitExists" | "UnitIsConnected" | "UnitIsPlayer" | "UnitGUID" => if me { 1.0f64 } else { return 0 },
+        "UnitPower" | "UnitPowerType" | "GetNumPartyMembers" | "GetNumRaidMembers" | "GetComboPoints" | "GetNumQuestLogEntries" => 0.0f64,
+        "GetNumSkillLines" | "GetNumGossipOptions" | "GetNumLootItems" | "GetNumTradeSkills" | "GetNumTrainerServices" | "GetMoney" => 0.0f64,
+        "GetContainerNumSlots" => if vm.num(1) == .Some(0.0) { 16.0f64 } else { 0.0f64 },
+        "GetContainerNumFreeSlots" => 12.0f64,
+        "UnitName" => { if !me { return 0 }; vm.push_text("Tester"); return 1 }
+        "UnitClass" => { vm.push_text("Warrior"); vm.push_text("WARRIOR"); vm.push(1.0); return 3 }
+        "UnitFactionGroup" => { vm.push_text("Alliance"); vm.push_text("Alliance"); return 2 }
+        "GetRealZoneText" => { vm.push_text("Elwynn Forest"); return 1 }
+        "GetSubZoneText" => { vm.push_text("Northshire Valley"); return 1 }
+        "AgentPosition" => {
+            vm.push_table(0, 5)
+            for (key, v) in [("map", 0.0f64), ("x", -8913.0), ("y", -137.0), ("z", 81.0), ("facing", 1.0)] { vm.push(v); let _ = vm.put(-2, key) }
+            return 1
+        }
+        "AgentWalk" => { vm.push_table(0, 1); vm.push_text("idle"); let _ = vm.put(-2, "status"); return 1 }
+        "AgentNearby" | "AgentZones" | "AgentServices" | "AgentTaxiNodes" => { vm.push_table(); return 1 }
+        "AgentSignal" => { w.signals.push(vm.text(1) ?? "?"); return 0 }
+        _ => { return 0 }
+    }
+    vm.push(number)
+    1
+}
+
+priv struct World { names: Vec<str>, calls: u64 = 0, signals: Vec<str> = [] }
+
+test "the library of WrathPlus loads and ticks" {
+    let library: Vec<Module> = []
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("WRATHPLUS_WP") ?? ""
+        if dir == "" { std.sys.Stdio.eprintln("skipped, WRATHPLUS_WP is not set: the library of WrathPlus loads and ticks"); return }
+        for (name, preload) in WP { library.push(Module { name: "wp.$name", preload: preload.clone(), source: std.sys.Fs.read_text("$dir/$name.lua")? }) }
+    }
+    let names: Vec<str> = []
+    for line in WANTED { for n in line.split(" ") { names.push(n.clone()) } }
+    for share in [true, false] {
+        provide { Lua } {
+            let assert .Ok(image) = Image.new(names, library, share)
+            let assert .Some(vm) = Vm.new(image, ROOM, 1)
+            let w = World { names: names.clone() }
+            assert vm.run(.Modules, "", PLENTY, { v, id => w.answer(v, id) }) == .Ok
+            for on in [false, true] {
+                if on {
+                    assert vm.run(.Eval, "Goals.on = true Goals.push{ name = 'level_up', done = 'UnitLevel(\"player\") >= 6' } Quests.on, Upkeep.on, Notice.on = true, true, true", PLENTY, { v, id => w.answer(v, id) }) == .Ok
+                }
+                for event in ["PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED", "QUEST_LOG_UPDATE", "BAG_UPDATE", "SKILL_LINES_CHANGED", "UI_ERROR_MESSAGE"] {
+                    vm.push(1.0)
+                    assert vm.run(.Event, event, PLENTY, { v, id => w.answer(v, id) }) == .Ok
+                }
+                let before = w.calls
+                for n in 0u32..600 { assert vm.tick(0.1, 1_700_000_000 + (n / 10).to_i64(), PLENTY, { v, id => w.answer(v, id) }) == .Ok }
+                assert w.calls > before
+                assert vm.errors() == ([], 0)
+            }
+            let _ = vm.run(.Eval, "local n = 0 require('wp.engine') require('wp.values') for _ in pairs(__wp_loaded) do n = n + 1 end return n, GetTime() > 119.9, Goals.on, Goals.goals.level_up.status", PLENTY, { v, id => w.answer(v, id) })
+            assert std.text.from_utf8_lossy(vm.reply()) == r#"{"ok":true,"output":[],"values":[18,true,true,"blocked"]}"#
+            vm.close()
+            image.free()
+        }
+    }
+}

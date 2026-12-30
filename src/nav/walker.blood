@@ -1,0 +1,283 @@
+/// The walker: turns a route into one walk after the other, and knows what to do when a corner is
+/// not reached. It is pure: it is told where we stand and what time it is, and says what to do.
+///
+/// Ported from `step` in WrathPlus's nav/walker.rs, which ran once per frame. This one runs when a
+/// walk ends, when a route arrives, when what it was told about us changes, and at `Walker.due`.
+/// Two rules there counted frames or needed a body, and are different here:
+/// - a new walk's first step may be refused for a second, where it was 30 frames;
+/// - before the second try at a corner it held forward and jumped. Nothing here stops a walk at a
+///   low wall, so there is nothing to hop over.
+namespace nav
+
+/// What the session sees of itself.
+@derive(Copy)
+pub struct Seen {
+    pub at: [f32; 3]
+    /// The last walk it was told to do is still under way.
+    pub moving: bool
+    pub rooted: bool = false
+    /// Something else holds the character, such as a cinematic. The walk waits for it.
+    pub held: bool = false
+    /// Alive and in control of itself.
+    pub able: bool = true
+}
+
+@derive(Copy)
+pub enum Step {
+    /// Nothing to do before `Walker.due`.
+    Wait
+    /// Walk to this corner, in place of any walk under way. `Walker.leg` has the ground until there.
+    Walk { to: [f32; 3] }
+    /// Stand still, put `Walker.query` to the nav thread, and its answer to `Walker.take` or
+    /// `Walker.refuse`.
+    Ask
+    /// Said once. A walk still under way ends too.
+    Done { end: End }
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    Arrived
+    /// As far as the mesh reaches, but that isn't the goal. WrathPlus calls it arrived, with a note.
+    Short
+    Stopped
+    /// There is no route.
+    Failed { why: Refused }
+    /// Dead, or not in control.
+    Refused
+    /// A corner was not reached, and fresh routes round the spot didn't help.
+    Stuck
+}
+
+@derive(Copy)
+priv enum State { Asking, Waiting, Walking, Over }
+
+pub struct Walker {
+    priv state: State
+    /// Where the walk goes: the point asked for until a route is there, then the route's end.
+    priv goal: [f32; 3]
+    priv any_height: bool
+    priv route: Route
+    /// The next corner to walk to, and the one a walk went to last.
+    priv next: u64
+    priv corner: Option<u64>
+    /// This is the second try at the corner.
+    priv retried: bool
+    /// How often the walk was routed again from where it was stuck.
+    priv replans: u32
+    /// The answer on its way replaces a route the walk already had.
+    priv rerouting: bool
+    /// What it ran into: every fresh route goes round.
+    priv bumps: Vec<Circle>
+    /// The last leg of a long walk began here.
+    priv leg_from: Option<[f32; 3]>
+    /// Where it last gained ground, and when.
+    priv gained: Option<([f32; 3], u64)>
+    /// Until when the first step may be refused.
+    priv settle: Option<u64>
+    /// The next step is a route's first, over whatever is under way.
+    priv fresh: bool
+    priv stop: bool
+}
+
+/// How close, on the ground, a corner counts as reached.
+pub const REACHED: f32 = 2.0
+/// How often a stuck walk is routed again before it gives up.
+pub const REPLANS: u32 = 2
+/// A leg of a long walk must end this far from where the last one did, or it gets nowhere.
+priv const LEG_PROGRESS: f32 = 15.0
+/// A walk that gains less than this in that time has fallen short as surely as one that stopped.
+priv const STALL_YARDS: f32 = 1.5
+priv const STALL_MS: u64 = 3000
+/// WrathPlus's 30 frames.
+priv const SETTLE_MS: u64 = 1000
+/// Where a bump is marked: this far ahead toward the corner, and how wide.
+pub const BUMP_AHEAD: f32 = 1.5
+pub const BUMP_RADIUS: f32 = 3.0
+
+/// The circle marking what stopped a walk at `at` on its way to `corner`: just ahead, or the corner
+/// itself when that is nearer.
+pub fn bump(at: [f32; 3], corner: [f32; 3]) -> Circle {
+    let far = level(at, corner)
+    let k = if far > 0.000001 { std.num.min(far, BUMP_AHEAD) / far } else { 0.0f32 }
+    Circle { x: at[0] + (corner[0] - at[0]) * k, y: at[1] + (corner[1] - at[1]) * k, r: BUMP_RADIUS }
+}
+
+/// A walk to `goal`. With `any_height` the goal's z is a guess.
+pub fn Walker.new(goal: [f32; 3], any_height: bool) -> Walker {
+    Walker {
+        state: .Asking,
+        goal,
+        any_height,
+        route: Route { points: [], ground: [], marks: [], complete: false, steep: false, cut: false },
+        next: 0,
+        corner: .None,
+        retried: false,
+        replans: 0,
+        rerouting: false,
+        bumps: [],
+        leg_from: .None,
+        gained: .None,
+        settle: .None,
+        fresh: true,
+        stop: false,
+    }
+}
+
+/// The question that `Step.Ask` stands for. `avoid` is what the agent wants to keep out of. The
+/// walk's own bumps come first, since a search looks at a limited number.
+pub fn Walker.query(w: Walker, map: u32, from: [f32; 3], avoid: [Circle]) -> Query {
+    let all = w.bumps.clone()
+    for c in avoid { all.push(c) }
+    Query { map, from, to: w.goal, any_height: w.any_height, avoid: move all }
+}
+
+/// The answer to `Step.Ask`. An answer nobody waits for any more is dropped.
+pub fn Walker.take(mut w: Walker, move r: Route) {
+    if !(w.state is .Waiting) { return }
+    w.state = .Walking
+    // The first corner is where we stand.
+    w.next = 1
+    w.corner = .None
+    w.retried = false
+    w.fresh = true
+    // Until its last leg a long walk keeps the goal it was given.
+    if !r.cut && !r.points.is_empty() {
+        w.goal = r.points[r.points.len() - 1]
+        w.any_height = false
+    }
+    w.route = move r
+}
+
+/// The other answer to `Step.Ask`: there is no route.
+pub fn Walker.refuse(mut w: Walker, why: Refused) -> Step {
+    if !(w.state is .Waiting) { return .Wait }
+    w.over(if w.rerouting { End.Stuck } else { End.Failed { why } })
+}
+
+/// Ends the walk at the next step.
+pub fn Walker.stop(mut w: Walker) { w.stop = true }
+
+pub fn Walker.is_over(w: Walker) -> bool { w.state is .Over }
+
+pub fn Walker.is_routing(w: Walker) -> bool { w.state is .Asking | .Waiting }
+
+/// Where the walk goes.
+pub fn Walker.goal(w: Walker) -> [f32; 3] { w.goal }
+
+/// The route it is on: whether it is whole, or steep.
+pub fn Walker.route(w: Walker) -> view Route { w.route }
+
+/// The corners still ahead, the one being walked to first.
+pub fn Walker.ahead(w: Walker) -> [[f32; 3]] {
+    let all = w.route.points.len()
+    let from = if w.corner is .Some(c) { c } else { w.next }
+    w.route.points.view_of()[if w.state is .Walking { std.num.min(from, all) } else { all }..]
+}
+
+/// When to call `step` again even if nothing happened.
+pub fn Walker.due(w: Walker) -> Option<u64> {
+    if !(w.state is .Walking) { return .None }
+    if w.gained is .Some(g) { return .Some(g.1 + STALL_MS) }
+    w.settle
+}
+
+/// The ground from `at` to the corner being walked to: a line of points that ends at the corner. A
+/// walk that begins off the route's line goes straight to the corner.
+pub fn Walker.leg(w: Walker, at: [f32; 3]) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    let .Some(c) = w.corner else { return out }
+    if c == 0 || c >= w.route.marks.len() { return out }
+    let from = w.route.marks[c - 1].to_u64()
+    let to = w.route.marks[c].to_u64()
+    if from >= to || to >= w.route.ground.len() { return out }
+    let a = w.route.ground[from]
+    let b = w.route.ground[to]
+    let far = level(a, b)
+    if far > 0.01 {
+        let (ux, uy) = ((b[0] - a[0]) / far, (b[1] - a[1]) / far)
+        let (dx, dy) = (at[0] - a[0], at[1] - a[1])
+        if (dx * uy - dy * ux).abs() < REACHED {
+            let done = dx * ux + dy * uy
+            for i in from + 1..to {
+                if level(a, w.route.ground[i]) > done + 0.1 { out.push(w.route.ground[i]) }
+            }
+        }
+    }
+    out.push(b)
+    out
+}
+
+priv fn Walker.over(mut w: Walker, end: End) -> Step {
+    w.state = .Over
+    w.corner = .None
+    .Done { end }
+}
+
+priv fn Walker.ask(mut w: Walker) -> Step {
+    w.state = .Waiting
+    w.corner = .None
+    w.gained = .None
+    .Ask
+}
+
+/// Whether a walk under way gains no ground; notes the ground it gained.
+priv fn Walker.stalled(mut w: Walker, at: [f32; 3], now_ms: u64) -> bool {
+    if w.gained is .Some(g) { if level(g.0, at) < STALL_YARDS { return now_ms >= g.1 + STALL_MS } }
+    w.gained = .Some((at, now_ms))
+    false
+}
+
+/// What to do now. A corner that was not reached is tried once more, then the walk is routed round
+/// the spot, twice at most, and then it ends as stuck.
+pub fn Walker.step(mut w: Walker, s: Seen, now_ms: u64) -> Step {
+    if w.state is .Over { return .Wait }
+    if w.stop { return w.over(.Stopped) }
+    if w.state is .Asking { return w.ask() }
+    if w.state is .Waiting { return .Wait }
+    // Held or rooted it waits, and the count of time without progress starts over.
+    if s.held || (s.moving && s.rooted) { w.gained = .None; return .Wait }
+    if s.moving && !w.fresh && !w.stalled(s.at, now_ms) { return .Wait }
+    w.gained = .None
+    if w.corner is .Some(c) {
+        let corner = w.route.points[c]
+        if level(corner, s.at) <= REACHED {
+            w.retried = false
+        } else if !w.retried {
+            w.retried = true
+            w.next = c
+        } else if w.replans < REPLANS {
+            // As a player clicks again after bumping a doorframe: a fresh route from here.
+            w.replans += 1
+            w.rerouting = true
+            w.bumps.push(bump(s.at, corner))
+            return w.ask()
+        } else {
+            return w.over(.Stuck)
+        }
+    }
+    if w.next < w.route.points.len() {
+        if !s.able {
+            // Only a route's first step may wait for control to come.
+            if !w.fresh { return w.over(.Refused) }
+            if w.settle is .Some(t) { if now_ms >= t { return w.over(.Refused) } } else { w.settle = .Some(now_ms + SETTLE_MS) }
+            return .Wait
+        }
+        let to = w.route.points[w.next]
+        w.corner = .Some(w.next)
+        w.next += 1
+        w.fresh = false
+        w.settle = .None
+        w.gained = .Some((s.at, now_ms))
+        return .Walk { to }
+    }
+    if w.route.cut {
+        // The end of a leg: on toward the goal, as long as legs get nearer.
+        let moved = if w.leg_from is .Some(p) { level(p, s.at) > LEG_PROGRESS } else { true }
+        w.leg_from = .Some(s.at)
+        if !moved { return w.over(.Stuck) }
+        w.rerouting = true
+        return w.ask()
+    }
+    w.over(if w.route.complete { End.Arrived } else { End.Short })
+}

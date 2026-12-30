@@ -1,0 +1,239 @@
+/// A building as a mover knows it: its faces, its rooms and the portals between them, its pools and
+/// the hulls of what stands in it. All of it in the building's own axes, so that every place where
+/// the building stands shares one.
+///
+/// The laws of rooms are WrathPlus's, from crates/wrathplus-world/src/wmo_portal/{seed,interior}.rs,
+/// and those of pools from its liquid/query.rs and crates/wrathplus-assets/src/wmo.rs. Not here:
+/// what can be seen from where, lights and fog.
+namespace ground
+
+/// A group of a building: a room, a stairway, or the outside of it.
+@derive(Copy)
+priv struct Room { flags: u32, area: u32, box: Box, first_ref: u32, refs: u32, flood: Option<Liquid> }
+
+@derive(Copy)
+priv struct Gate { normal: V, d: f32, first: u32, count: u32 }
+@derive(Copy)
+priv struct GateRef { gate: u16, room: u16, side: i16 }
+
+/// The surface of a pool: `wide` by `deep` cells of 4.17 yards from `at`. Level ones, which most
+/// are, have one height.
+@derive(Copy)
+priv struct Puddle { room: u32, kind: Liquid, wide: u32, deep: u32, at: V, level: bool, first_height: u32, first_wet: u32 }
+
+/// A model that stands in a building or in a tile. `hull` counts among those of its building or tile,
+/// and `id` is its placement's, 0 in buildings.
+@derive(Copy)
+priv struct Prop { frame: Frame, hull: u32, id: u32 }
+
+priv struct PropSet { first: u32, tree: Tree }
+
+pub struct Building {
+    /// Its number in WMOAreaTable.dbc.
+    pub id: u32
+    priv solid: Solid
+    priv rooms: Vec<Room>
+    priv gates: Vec<Gate>
+    priv gate_corners: Vec<V>
+    priv refs: Vec<GateRef>
+    priv puddles: Vec<Puddle>
+    priv heights: Vec<f32>
+    /// One bit for each cell of the pools.
+    priv wet: Vec<u8>
+    priv props: Vec<Prop>
+    priv sets: Vec<PropSet>
+    /// Round everything above.
+    priv box: Box
+}
+
+/// A room with either of these isn't indoors.
+priv const OUTDOORS: u32 = 0x8
+priv const LIT_AS_OUTDOORS: u32 = 0x40
+priv const INDOORS: u32 = 0x2000
+
+/// Names of the liquids by row of LiquidType.dbc.
+pub struct Liquids { priv kinds: Vec<Option<Liquid>> }
+
+/// From LiquidType.dbc, whose fourth column says what a liquid is.
+/// From crates/wrathplus-formats/src/wrath_liquid.rs.
+pub fn Liquids.read(dbc: [u8]) -> Liquids fails { gamedata.TableError } {
+    let ix = gamedata.Index.of(dbc, 45)?
+    let t = gamedata.Table.of(dbc, ix, 0)
+    let l = Liquids { kinds: [] }
+    for i in 0u64..t.len() {
+        let .Some(r) = t.at(i) else { continue }
+        // Ids go to 181. One far beyond would only make the list long.
+        if r.id() > 4095 { continue }
+        while l.kinds.len() <= r.id().to_u64() { l.kinds.push(.None) }
+        l.kinds[r.id().to_u64()] = match r.u32(3) {
+            0 => .Some(.Water),
+            1 => .Some(.Ocean),
+            2 => .Some(.Magma),
+            3 => .Some(.Slime),
+            _ => .None,
+        }
+    }
+    l
+}
+/// Without the table: only the kinds that every map uses.
+pub fn Liquids.stock() -> Liquids {
+    let l = Liquids { kinds: Vec.filled<Option<Liquid>>(21, .None) }
+    for (id, kind) in [(1u64, Liquid.Water), (2, .Ocean), (3, .Magma), (4, .Slime), (5, .Water), (6, .Ocean), (7, .Magma), (8, .Slime), (13, .Water), (14, .Ocean), (17, .Water), (19, .Magma), (20, .Slime)] {
+        l.kinds[id] = .Some(kind)
+    }
+    l
+}
+pub fn Liquids.of(l: Liquids, id: u32) -> Option<Liquid> { if id.to_u64() < l.kinds.len() { l.kinds[id.to_u64()] } else { .None } }
+
+/// Puts a building together from its files.
+priv struct BuildingPile {
+    pile: Pile
+    rooms: Vec<Room>
+    puddles: Vec<Puddle>
+    heights: Vec<f32>
+    /// Bytes while there are groups to come: 0 dry, 1 wet, 2 wet and shared with a neighbour.
+    wet: Vec<u8>
+}
+
+priv fn start_building() -> BuildingPile {
+    BuildingPile { pile: new_pile(), rooms: [], puddles: [], heights: [], wet: [] }
+}
+
+/// Adds the next group. One whose file is missing or broken stays as an empty room, for the others
+/// are known by their numbers.
+priv fn add_group(mut m: BuildingPile, root: WmoRoot, file: Option<WmoGroup>, liquids: Liquids) {
+    next_group(mut m.pile)
+    let n: u64 = m.rooms.len()
+    let box = if root.group_box(n) is .Some((lo, hi)) { Box { lo: vec(lo), hi: vec(hi) } } else { NOWHERE }
+    let room = Room { flags: 0, area: 0, box, first_ref: 0, refs: 0, flood: .None }
+    if file is .Some(g) {
+        room.flags = g.flags
+        room.area = g.area
+        room.first_ref = g.first_ref.to_u32()
+        room.refs = g.refs.to_u32()
+        for i in 0u64..g.face_count() {
+            let .Some(f) = face_of(g, i) else { continue }
+            if f.flags & DETAIL != 0 && f.flags & NO_CAMERA != 0 { continue }
+            put(mut m.pile, point(g.points, f.a.to_u64() * 12), point(g.points, f.b.to_u64() * 12), point(g.points, f.c.to_u64() * 12), f.flags & (DETAIL | NO_CAMERA), f.material)
+        }
+        match pool_of(g, root.flags) {
+            .Dry => {}
+            .Flood(kind) => room.flood = liquids.of(kind)
+            .Grid(p) => if liquids.of(p.kind) is .Some(kind) { add_puddle(mut m, n.to_u32(), kind, p) }
+        }
+    }
+    m.rooms.push(room)
+}
+
+priv fn add_puddle(mut m: BuildingPile, room: u32, kind: Liquid, p: PoolGrid) {
+    let (first_height, first_wet) = (m.heights.len(), m.wet.len())
+    let any = false
+    for c in p.cells {
+        if c & 15 != 15 { any = true }
+        m.wet.push(if c & 15 == 15 { 0 } else if c & 0x80 != 0 { 2 } else { 1 })
+    }
+    if !any || !finite(p.at) { m.wet.truncate(first_wet); return }
+    for i in 0u64..(p.wide + 1) * (p.deep + 1) { m.heights.push(real(p.points, i * 8 + 4)) }
+    m.puddles.push(Puddle {
+        room, kind, wide: p.wide.to_u32(), deep: p.deep.to_u32(), at: p.at, level: false,
+        first_height: first_height.to_u32(), first_wet: first_wet.to_u32(),
+    })
+}
+
+/// Where two groups both have a cell of water, the first keeps it.
+priv fn part_shared_cells(mut m: BuildingPile) {
+    let owners: Map<(i32, i32), u32> = Map.new()
+    for pass in 0u32..2 {
+        for p in m.puddles {
+            for i in 0u64..(p.wide * p.deep).to_u64() {
+                if m.wet[p.first_wet.to_u64() + i] != 2 { continue }
+                let (col, row) = ((i % p.wide.to_u64()).to_f32(), (i / p.wide.to_u64()).to_f32())
+                let key = (((p.at.x + (col + 0.5) * POOL_STEP) * 100.0).round().to_i32(), ((p.at.y + (row + 0.5) * POOL_STEP) * 100.0).round().to_i32())
+                if pass == 0 {
+                    if !owners.contains(key) { owners.insert(key, p.room) }
+                } else if (owners.get(key) ?? p.room) != p.room { m.wet[p.first_wet.to_u64() + i] = 0 }
+            }
+        }
+    }
+}
+
+/// `hull_of` has the hull of each doodad of the root file: its number and its box.
+priv fn finish_building(move m: BuildingPile, root: WmoRoot, hull_of: [Option<(u32, Box)>]) -> Building {
+    part_shared_cells(mut m)
+    let BuildingPile { pile, rooms, puddles, heights, wet } = move m
+    let b = Building {
+        id: root.id, solid: solid_of(move pile), rooms: move rooms, gates: [], gate_corners: [], refs: [], puddles: [], heights: [],
+        wet: [], props: [], sets: [], box: NOWHERE,
+    }
+    for i in 0u64..root.portals.len() / 20 {
+        // A portal that makes no sense is kept as one without corners, for references count them.
+        let first = b.gate_corners.len().to_u32()
+        let g = Gate { normal: ZERO, d: 0.0, first, count: 0 }
+        if portal_of(root, i) is .Some(p) {
+            g.normal = p.normal
+            g.d = p.d
+            for k in 0u64..p.corners.len() / 12 { b.gate_corners.push(point(p.corners, k * 12)); g.count += 1 }
+        }
+        b.gates.push(g)
+    }
+    for i in 0u64..root.refs.len() / 8 {
+        b.refs.push(GateRef { gate: half(root.refs, i * 8), room: half(root.refs, i * 8 + 2), side: half(root.refs, i * 8 + 4).to_i16() })
+    }
+    // Level pools keep one height, and wet cells one bit.
+    for p in puddles {
+        let q = p
+        let (from, n) = (p.first_height.to_u64(), ((p.wide + 1) * (p.deep + 1)).to_u64())
+        let first: Option<f32> = .None
+        let level = true
+        for i in 0u64..(p.wide * p.deep).to_u64() {
+            if wet[p.first_wet.to_u64() + i] == 0 { continue }
+            let c = from + i / p.wide.to_u64() * (p.wide + 1).to_u64() + i % p.wide.to_u64()
+            for k in [c, c + 1, c + (p.wide + 1).to_u64(), c + (p.wide + 2).to_u64()] {
+                if first is .Some(z) { if heights[k] != z { level = false } } else { first = .Some(heights[k]) }
+            }
+        }
+        let .Some(z) = first else { continue }
+        q.level = level
+        q.first_height = b.heights.len().to_u32()
+        if level { b.heights.push(z) } else { for i in from..from + n { b.heights.push(heights[i]) } }
+        q.first_wet = (b.wet.len() * 8).to_u32()
+        for _ in 0u64..((p.wide * p.deep).to_u64() + 7) / 8 { b.wet.push(0) }
+        for i in 0u64..(p.wide * p.deep).to_u64() {
+            if wet[p.first_wet.to_u64() + i] != 0 { b.wet[q.first_wet.to_u64() / 8 + i / 8] |= 1 << (i % 8).to_u8() }
+        }
+        b.puddles.push(q)
+    }
+    let order: Vec<u32> = []
+    for i in 0u64..root.set_count() {
+        let .Some(s) = root.set(i) else { break }
+        let mine: Vec<Prop> = []
+        let boxes: Vec<Box> = []
+        for k in s.first..std.num.min(s.first + s.count, root.doodad_count()) {
+            let .Some((hull, box)) = hull_of[k] else { continue }
+            let .Some(d) = root.doodad(k) else { continue }
+            let frame = doodad_frame(d)
+            if !is_sound(frame) { continue }
+            mine.push(Prop { frame, hull, id: 0 })
+            boxes.push(turned_box(frame, box))
+        }
+        let tree = tree_of(boxes, mut order)
+        b.sets.push(PropSet { first: b.props.len().to_u32(), tree: move tree })
+        for k in order { b.props.push(mine[k.to_u64()]); b.box = join(b.box, boxes[k.to_u64()]) }
+    }
+    b.box = join(b.box, b.solid.box)
+    for r in b.rooms { if r.box.lo.x <= r.box.hi.x { b.box = join(b.box, r.box) } }
+    for p in b.gate_corners { b.box = holding(b.box, p) }
+    for p in b.puddles {
+        b.box = holding(b.box, p.at)
+        b.box = holding(b.box, V { x: p.at.x + p.wide.to_f32() * POOL_STEP, y: p.at.y + p.deep.to_f32() * POOL_STEP, z: p.at.z })
+    }
+    move b
+}
+
+pub fn Building.bytes(b: Building) -> u64 {
+    let n: u64 = solid_bytes(b.solid) + b.rooms.len() * 48 + b.gates.len() * 24 + b.gate_corners.len() * 12 + b.refs.len() * 6
+    n += b.puddles.len() * 44 + b.heights.len() * 4 + b.wet.len() + b.props.len() * 60 + 400
+    for s in b.sets { n += tree_bytes(s.tree) + 48 }
+    n
+}
+pub fn Building.triangles(b: Building) -> u64 { b.solid.tris.len() }

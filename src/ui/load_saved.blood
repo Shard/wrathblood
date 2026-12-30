@@ -1,0 +1,187 @@
+/// Saved variables: what addons keep from one session to the next.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/saved.rs. The text is the game's own: `NAME = value`
+/// in each line, tables with tabs before what is in them, first the row from 1 on as `value, -- [1]`
+/// and then the rest as `["key"] = value,`, sorted. It is read back as a Lua file.
+///
+/// Different from WrathPlus: a file has a limit, `MAX_SAVED`, because tables that hold each other many
+/// times over are written each time.
+namespace ui
+
+/// Bytes of one file, and how many entries of tables may be looked at for it.
+const MAX_SAVED: u64 = 64_000_000
+const MAX_LOOKS: u64 = 20_000_000
+/// Tables in tables.
+const MAX_DEEP: u64 = 32
+
+/// Pushes a file of saved variables to be run, if there is one. `.Ran` comes after it.
+fn Ui.run_saved(mut u: Ui, stock: Stock, vm: luavm.Vm, addon: u32, character: bool) -> i32 needs { luavm.Lua } {
+    let folder = stock.library.folder(addon)
+    let at = u.loading.addons.saved.len()
+    for i in 0u64..u.loading.addons.saved.len() {
+        let s = u.loading.addons.saved.view_of()[i]
+        if s.character == character && same_letters(s.folder, folder) { at = i }
+    }
+    // It is needed only once.
+    let .Ok(file) = (try u.loading.addons.saved.swap_remove(at)) else { return 0 }
+    let code = std.bytes.Bytes.with_capacity(file.bytes.len() + 16)
+    code.push_bytes(lua_source(file.bytes))
+    code.push_str("\nreturn 1")
+    let name = if addon == UNMADE { "@SavedVariables.lua" } else { "@Interface\\AddOns\\$folder\\$folder.lua" }
+    u.then(.Load(.Addon(.Ran { addon, character })))
+    if !vm.compile(name, code) {
+        u.trouble(vm.text(vm.count()) ?? "not enough memory")
+        vm.pop()
+        vm.push_nil()
+        return 0
+    }
+    vm.call_how(luavm.CALL_PLAIN | luavm.CALL_RESULT)
+    1
+}
+
+/// The files to write when the session is over, after `PLAYER_LOGOUT`: those of all addons that are
+/// loaded and say what they save, and under "" what the game's own windows have asked to save. A file
+/// that could not be read stays as it is, and so isn't here.
+pub fn Ui.saved(mut u: Ui, stock: Stock, vm: luavm.Vm) -> Vec<Saved> needs { luavm.Lua } {
+    let out: Vec<Saved> = []
+    for character in [false, true] {
+        let names: Vec<std.bytes.Bytes> = []
+        for w in if character { u.loading.addons.own_names.clone() } else { u.loading.addons.names.clone() } { let b = std.bytes.Bytes.new(); b.push_bytes(u.words.bytes(w)); names.push(move b) }
+        if !names.is_empty() { u.save(vm, "", character, names, mut out) }
+    }
+    for i in 0u32..stock.library.addons.len().to_u32() {
+        if !u.addon_is(i, LOADED) { continue }
+        for character in [false, true] {
+            let names: Vec<std.bytes.Bytes> = []
+            for n in stock.library.addons[i.to_u64()].toc.saves(character) { let b = std.bytes.Bytes.new(); b.push_str(n); names.push(move b) }
+            if !names.is_empty() { u.save(vm, stock.library.folder(i), character, names, mut out) }
+        }
+    }
+    out
+}
+
+priv fn Ui.save(mut u: Ui, vm: luavm.Vm, folder: str, character: bool, names: [std.bytes.Bytes], mut out: Vec<Saved>) needs { luavm.Lua } {
+    for (f, c) in u.loading.addons.broken { if c == character && f == folder { return } }
+    let s = Saver { out: std.bytes.Bytes.new() }
+    for name in names {
+        let from = s.out.len()
+        s.out.push_bytes(name)
+        s.out.push_str(" = ")
+        vm.push_function(name)
+        if !s.value(vm, 1) {
+            s.out.truncate(from)
+            if !s.full { u.trouble("$folder: ${std.text.from_utf8_lossy(name)} can't be saved") }
+        } else { s.out.push_str("\n") }
+        vm.pop()
+    }
+    if s.full { u.trouble("$folder: too much to save, the file stays as it is"); return }
+    out.push(Saved { folder: folder.clone(), character, bytes: move s.out })
+}
+
+priv struct Saver {
+    out: std.bytes.Bytes,
+    /// The tables around the one that is written: one that is in itself is left out.
+    way: Vec<u64> = [],
+    looks: u64 = 0,
+    full: bool = false,
+}
+
+/// An entry of a table that waits for its place: its key, and where its text is.
+priv struct Entry { n: i64, key: std.bytes.Bytes, from: u64, to: u64 }
+
+/// Writes the value on top of the stack, which stays. False, and nothing written, for what has no
+/// text: functions, frames, infinity.
+priv fn Saver.value(mut s: Saver, vm: luavm.Vm, deep: u64) -> bool needs { luavm.Lua } {
+    s.looks += 1
+    if s.full || s.looks > MAX_LOOKS || s.out.len() > MAX_SAVED { s.full = true; return false }
+    match vm.kind(-1) {
+        .Nil => s.out.push_str("nil"),
+        .Bool => s.out.push_str(if vm.truth(-1) { "true" } else { "false" }),
+        .Num => {
+            let n = vm.num(-1) ?? 0.0
+            // Not infinite and not NaN.
+            if n - n != 0.0 { return false }
+            s.out.push_str(saved_number(n))
+        }
+        .Text => { if vm.bytes(-1) is .Some(b) { quote(mut s.out, b) } }
+        .Table => return s.table(vm, deep),
+        _ => return false,
+    }
+    true
+}
+
+/// A whole number without a point, others as short as they can be and still be the same number.
+fn saved_number(n: f64) -> str { if n > -9_007_199_254_740_992.0 && n < 9_007_199_254_740_992.0 && n.to_i64().to_f64() == n { "${n.to_i64()}" } else { "$n" } }
+
+fn quote(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_str("\"")
+    let from: u64 = 0
+    for i in 0u64..s.len() {
+        let c = s[i]
+        let t = if c == 0x5cu8 { "\\\\" } else if c == 0x22u8 { "\\\"" } else if c == 0x0au8 { "\\n" } else if c == 0x0du8 { "\\r" } else if c == 0u8 { "\\000" } else { "" }
+        if t != "" { out.push_bytes(s[from..i]); out.push_str(t); from = i + 1 }
+    }
+    out.push_bytes(s[from..])
+    out.push_str("\"")
+}
+
+priv fn Saver.table(mut s: Saver, vm: luavm.Vm, deep: u64) -> bool needs { luavm.Lua } {
+    let me = vm.table(-1)
+    if deep > MAX_DEEP || s.way.contains(me) { return false }
+    s.way.push(me)
+    let at = vm.count()
+    // First everything as Lua has it, behind what there is; then in order.
+    let base = s.out.len()
+    let numbers: Vec<Entry> = []
+    let words: Vec<Entry> = []
+    let cursor = vm.each(at, 0)
+    while cursor != 0 {
+        let from = s.out.len()
+        if s.value(vm, deep + 1) {
+            let to = s.out.len()
+            match vm.kind(-2) {
+                .Num => { let n = vm.num(-2) ?? 0.5; let i = whole(n, -0x7fff_ffff_ffff_ffff, 0x7fff_ffff_ffff_ffff); if i.to_f64() == n { numbers.push(Entry { n: i, key: std.bytes.Bytes.new(), from, to }) } }
+                .Text => words.push(Entry { n: 0, key: vm.bytes(-2) ?? std.bytes.Bytes.new(), from, to }),
+                _ => {}
+            }
+        }
+        vm.pop(2)
+        if s.full { return false }
+        cursor = vm.each(at, cursor)
+    }
+    let _ = s.way.try_pop()
+    numbers.sort_by({ (a: Entry, b: Entry) -> Ordering => a.n.cmp(b.n) })
+    words.sort_by({ (a: Entry, b: Entry) -> Ordering => bytes_order(a.key, b.key) })
+    let raw = std.bytes.Bytes.with_capacity(s.out.len() - base)
+    raw.push_bytes(s.out.view_of()[base..])
+    s.out.truncate(base)
+    s.out.push_str("{\n")
+    let row: i64 = 1
+    for e in numbers {
+        tabs(mut s.out, deep)
+        let text = raw.view_of()[e.from - base..e.to - base]
+        if e.n == row {
+            s.out.push_bytes(text)
+            s.out.push_str(", -- [$row]\n")
+            row += 1
+        } else { s.out.push_str("[${e.n}] = "); s.out.push_bytes(text); s.out.push_str(",\n") }
+    }
+    for e in words {
+        tabs(mut s.out, deep)
+        s.out.push_str("[")
+        quote(mut s.out, e.key)
+        s.out.push_str("] = ")
+        s.out.push_bytes(raw.view_of()[e.from - base..e.to - base])
+        s.out.push_str(",\n")
+    }
+    tabs(mut s.out, deep - 1)
+    s.out.push_str("}")
+    true
+}
+
+priv fn tabs(mut out: std.bytes.Bytes, n: u64) { for _ in 0u64..n { out.push_byte(0x09u8) } }
+
+priv fn bytes_order(a: [u8], b: [u8]) -> Ordering {
+    for i in 0u64..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}

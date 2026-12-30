@@ -1,0 +1,130 @@
+/// What the cameras' threads and the feed's thread share: who watches which camera, when each is due
+/// its next picture, and the newest picture until the feed takes it. It is pure and lies under one
+/// lock, which nobody holds for longer than a look.
+///
+/// From `Hub`, `Watcher` and `Slot` in wrathplus-agent/src/stream.rs, with their pacing. There every
+/// watcher has a place for a picture. Here a camera has one, and its watchers share it.
+namespace feed
+
+/// Streams of one camera at once, not counting pipes. A client has as many in WrathPlus.
+const MAX_WATCHERS: u64 = 4
+
+/// One watcher's turn. Times are in nanoseconds.
+@derive(Copy)
+priv struct Pace {
+    seat: u64,
+    interval: u64,
+    /// When its next picture is due.
+    next: u64,
+    /// It counts towards `MAX_WATCHERS`.
+    counted: bool,
+    /// It hasn't been able to take anything for a while. Nothing is drawn for it until it does.
+    held: bool,
+}
+
+/// A quarter of an interval early still counts. So a watcher at 30 frames a second takes every
+/// picture of a camera that makes 27 to 30, and every other one of a camera that makes 60.
+priv fn Pace.from(p: Pace) -> u64 { p.next.saturating_sub(p.interval / 4) }
+
+struct Spot {
+    camera: u64,
+    paces: Vec<Pace>,
+    /// Counts the pictures somebody took.
+    number: u64,
+    fresh: Option<Picture>,
+    /// The seats that are to get it.
+    takers: Vec<u64>,
+    /// The camera is gone, and so is this once the last watcher has left.
+    over: bool,
+}
+
+struct Board {
+    gates: Vec<Gate>,
+    /// Cameras that somebody watches or has watched.
+    spots: Vec<Spot>,
+    /// Cameras that are gone, until the feed has ended their streams.
+    ended: Vec<u64>,
+}
+
+fn Board.new() -> Board { Board { gates: [], spots: [], ended: [] } }
+
+/// Lets a client be watched. A gate of the same name goes.
+fn Board.admit(mut b: Board, move g: Gate) {
+    b.gates.retain { x => x.name != g.name }
+    b.gates.push(move g)
+}
+
+/// A camera is gone, and so are its gates.
+fn Board.end(mut b: Board, camera: u64) {
+    b.gates.retain { x => x.camera != camera }
+    b.ended.push(camera)
+    for i in 0u64..b.spots.len() { if b.spots[i].camera == camera { b.spots[i].over = true } }
+    b.tidy()
+}
+
+priv fn Board.tidy(mut b: Board) { b.spots.retain { s => !(s.over && s.paces.is_empty()) } }
+
+fn Board.is_watched(b: Board, camera: u64) -> bool { if b.spot(camera) is .Some(i) { !b.spots[i].paces.is_empty() } else { false } }
+
+priv fn Board.spot(b: Board, camera: u64) -> Option<u64> { b.spots.find_index { s => s.camera == camera } }
+
+/// Begins to watch. False when too many do already.
+fn Board.watch(mut b: Board, camera: u64, seat: u64, fps: f64, counted: bool) -> bool {
+    let i = b.spot(camera) ?? b.spots.len()
+    if i == b.spots.len() { b.spots.push(Spot { camera, paces: [], number: 0, fresh: .None, takers: [], over: false }) }
+    let n: u64 = 0
+    for p in b.spots[i].paces { if p.counted { n = n + 1 } }
+    if counted && n >= MAX_WATCHERS { return false }
+    b.spots[i].paces.push(Pace { seat, interval: interval(fps), next: 0, counted, held: false })
+    true
+}
+
+fn interval(fps: f64) -> u64 { (1e9 / fps).to_u64() }
+
+fn Board.leave(mut b: Board, camera: u64, seat: u64) {
+    let .Some(i) = b.spot(camera) else { return }
+    b.spots[i].paces.retain { p => p.seat != seat }
+    b.spots[i].takers.retain { s => s != seat }
+    if b.spots[i].paces.is_empty() { b.spots[i].fresh = .None }
+    b.tidy()
+}
+
+/// Says whether a watcher can take pictures at all now.
+fn Board.hold(mut b: Board, camera: u64, seat: u64, held: bool) {
+    let .Some(i) = b.spot(camera) else { return }
+    for k in 0u64..b.spots[i].paces.len() { if b.spots[i].paces[k].seat == seat { b.spots[i].paces[k].held = held } }
+}
+
+/// The cameras of which somebody wants a picture that is ready at `at`. If there are none, the
+/// time from which there will be, or `.None` while nobody watches.
+fn Board.wanted(b: Board, at: u64, mut cameras: Vec<u64>) -> Option<u64> {
+    cameras.clear()
+    let next: Option<u64> = .None
+    for s in b.spots {
+        let first: Option<u64> = .None
+        for p in s.paces { if !p.held { first = .Some(std.num.min(first ?? p.from(), p.from())) } }
+        if first is .Some(t) {
+            if t <= at { cameras.push(s.camera) }
+            next = .Some(std.num.min(next ?? t, t))
+        }
+    }
+    next
+}
+
+/// Takes a picture for every watcher who is due one at `now`. Its next is an interval on, and at
+/// least half of one from now, so that a late picture doesn't bring a burst. What nobody has looked
+/// at yet makes room for it. Gives back what isn't needed, and whether anyone took the new one.
+fn Board.give(mut b: Board, camera: u64, now: u64, move p: Picture) -> (Option<Picture>, bool) {
+    let .Some(i) = b.spot(camera) else { return (.Some(move p), false) }
+    let taken = false
+    for k in 0u64..b.spots[i].paces.len() {
+        let w = b.spots[i].paces[k]
+        if w.held || now < w.from() { continue }
+        b.spots[i].paces[k].next = if w.next == 0 { now + w.interval } else { std.num.max(w.next + w.interval, now + w.interval / 2) }
+        if !b.spots[i].takers.contains(w.seat) { b.spots[i].takers.push(w.seat) }
+        taken = true
+    }
+    if !taken { return (.Some(move p), false) }
+    b.spots[i].number = b.spots[i].number + 1
+    (std.mem.replace(mut b.spots[i].fresh, .Some(move p)), true)
+}

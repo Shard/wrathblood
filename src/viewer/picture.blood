@@ -1,0 +1,171 @@
+/// `viewer picture`: one place, one moment, one PNG.
+namespace viewer
+
+@derive(cli.Command)
+struct PictureArgs {
+    @cli.Command(value_name: "PATH", help: "Where the picture goes.")
+    out: str,
+    @cli.Command(value_name: "NAME", help: "A place by name: see viewer places. The options below change parts of it.")
+    place: str = "northshire",
+    @cli.Command(value_name: "ID", help: "The map: 0 Eastern Kingdoms, 1 Kalimdor, 530 Outland, 571 Northrend, or an instance.")
+    map: Option<u32> = .None,
+    @cli.Command(value_name: "X,Y,Z", help: "Where the eye is, in the game's yards.")
+    at: Option<str> = .None,
+    @cli.Command(value_name: "DEGREES", help: "Which way it looks. 0 is north, 90 west.")
+    yaw: Option<str> = .None,
+    @cli.Command(value_name: "DEGREES", help: "How far up it looks.")
+    pitch: Option<str> = .None,
+    @cli.Command(value_name: "HH:MM", help: "The time of day.")
+    time: str = "12:00",
+    @cli.Command(value_name: "PATH", help: "A file with units to draw, one a line.")
+    units: Option<str> = .None,
+    @cli.Command(value_name: "YARDS", help: "How far one sees.")
+    far: str = "777",
+    @cli.Command(value_name: "WxH", help: "The size of the picture.")
+    size: str = "1280x720",
+    @cli.Command(value_name: "N", help: "1 or 4 samples a pixel. 4 smooths edges.")
+    samples: u32 = 1,
+    @cli.Command(value_name: "KIND", help: "rain, snow or sand at full strength.")
+    weather: Option<str> = .None,
+    @cli.Command(help: "The world as the dead see it.")
+    dead: bool = false,
+    @cli.Command(value_name: "PATH", help: "The game's Data folder. Left out, WOW_DATA names it.")
+    data: Option<str> = .None,
+    @cli.Command(help: "Say how long each step took and what is in the picture.")
+    verbose: bool = false,
+}
+
+/// In a degree.
+const RADIANS: f32 = 0.017453292
+
+fn data_folder(named: Option<str>) -> str needs { std.sys.Env } fails { Refused } {
+    if named is .Some(p) { return p.clone() }
+    if std.sys.Env.var("WOW_DATA") is .Some(p) { return p }
+    fail Refused { why: "where is the game? Name its Data folder with --data or WOW_DATA" }
+}
+
+fn size_of(text: str) -> (u32, u32) fails { Refused } {
+    let parts = text.split("x")
+    if parts.len() == 2 {
+        let (w, h) = (number(parts[0])?, number(parts[1])?)
+        if w >= 16.0 && h >= 16.0 && w <= 16384.0 && h <= 16384.0 { return (w.to_u32(), h.to_u32()) }
+    }
+    fail Refused { why: "$text is no size: 1280x720" }
+}
+
+fn falling_of(kind: str) -> scene.Falling fails { Refused } {
+    match kind { "rain" => scene.Falling.Rain, "snow" => scene.Falling.Snow, "sand" => scene.Falling.Sand, _ => fail Refused { why: "$kind is no weather: rain, snow or sand" } }
+}
+
+/// How long the camera has been there when the picture is taken, so that fog, doors and steps have
+/// come to rest, and how many moments of that are looked at.
+const REST_SECONDS: f64 = 12.0
+const REST_STEPS: u32 = 24
+
+fn picture(a: PictureArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu } fails { Refused, gfx.Failed, std.sys.IoError } {
+    let units: Vec<scene.Unit> = if a.units is .Some(path) { read_crowd(path)? } else { [] }
+    std.sys.Fs.write(a.out, drawn(a, move units)?)?
+    0
+}
+
+/// The picture, as a PNG.
+fn drawn(a: PictureArgs, move units: Vec<scene.Unit>) -> Vec<u8> needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu } fails { Refused, gfx.Failed } {
+    let start = std.perf.now_ns()
+    let place = place_named(a.place)?
+    if a.map is .Some(m) { place.map = m }
+    if a.at is .Some(t) { place.at = three(t)? }
+    if a.yaw is .Some(t) { place.yaw = number(t)? }
+    if a.pitch is .Some(t) { place.pitch = number(t)? }
+    let (w, h) = size_of(a.size)?
+    let minute = minute_of(a.time)?
+    let far = number(a.far)?.clamp(50.0, 3000.0)
+    if a.samples != 1 && a.samples != 4 { fail Refused { why: "a pixel has 1 or 4 samples" } }
+    let falls: Option<scene.Falling> = if a.weather is .Some(k) { .Some(falling_of(k)?) } else { .None }
+    let data = data_folder(a.data)?
+    let chain = own_chain(data)?
+    defer archive.Chain.close(move chain)
+    let folder = folder_of(chain, place.map)?
+    let t1 = ms_since(start)
+
+    let eye = scene.Eye { at: place.at, yaw: place.yaw * RADIANS, pitch: place.pitch * RADIANS, far, w, h }
+    let camera = Camera.new(eye, place.map, minute)
+    camera.units = move units
+    camera.cast.fades = false
+    camera.hour.dead = a.dead
+    if falls is .Some(f) { camera.weather.tell(f, 1.0, true, 0.0) }
+
+    let (stage, kit) = Stage.open(chain, w, h, a.samples)?
+    stage.costumes.files_at_once = 1000
+    let t2 = ms_since(start)
+    let land = ground.Land.new()
+    defer ground.Land.close(move land)
+    let kits = std.sync.Channel.new<Kit>(0)
+    defer std.sync.Channel.release(move kits)
+    let asks = std.sync.Channel.new<Ask>(0)
+    defer std.sync.Channel.release(move asks)
+    let news = std.sync.Channel.new<News>(0)
+    defer std.sync.Channel.release(move news)
+    let plots = std.sync.Channel.new<Plot>(0)
+    defer std.sync.Channel.release(move plots)
+    let loans = std.sync.Channel.new<Loan>(0)
+    defer end_loans(move loans)
+    let back: Option<Kit> = .None
+    let done: Result<(), gfx.Failed> = .Ok(())
+    scope {
+        let world = fork { bring_world(data, kits, asks, news) }
+        let solid = fork { bring_ground(data, plots, loans) }
+        let _ = kits.try_send(move kit)
+        done = try rest(mut stage, mut camera, mut land, chain, folder, asks, news, plots, loans)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(plots)
+        if move std.tasks.Task.join(move world) is .Ok(k) { back = move k }
+        let _ = std.tasks.Task.join(move solid)
+    }
+    if move done is .Err(e) { fail e }
+    let t3 = ms_since(start)
+    stage.painter.finish()?
+    let bytes = stage.painter.read()?
+    let t4 = ms_since(start)
+    let shot = gfx.png(w, h, .Bgra8Srgb, bytes, false, 6)
+    if a.verbose {
+        say("tables ${t1.round()} ms, card ${(t2 - t1).round()} ms, world ${(t3 - t2).round()} ms, drawn ${(t4 - t3).round()} ms, all ${ms_since(start).round()} ms")
+        say("${stage.painter.stats}, ${camera.cast.stats}, sky own ${camera.hour.own_sky}, indoors ${camera.hour.indoors}, under ${camera.hour.under}")
+        for b in stage.bad { say("missing or broken: $b") }
+    }
+    camera.cast.close(stage.dev)
+    stage.close(move back)
+    match move shot { .Ok(b) => b, .Err(e) => fail Refused { why: move e } }
+}
+
+/// Waits for all that the camera sees, and lets the seconds pass in which things come to rest.
+fn rest(mut s: Stage, mut c: Camera, mut l: ground.Land, chain: archive.Chain, folder: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, plots: std.sync.Channel<Plot>, loans: std.sync.Channel<Loan>)
+    needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let map = c.hour.map
+    let missing: Vec<ground.TileName> = []
+    l.want(map, c.eye.at, SOLID_REACH, 0, mut missing)
+    for u in c.units { l.want(map, u.at, 1.0, 0, mut missing) }
+    let awaited = missing.len()
+    let post = Post { asks: [.Jump { want: scene.Want { map, folder: folder.clone(), at: c.eye.at, far: c.eye.far }, turn: 1 }], plots: [Plot { map, folder: folder.clone(), tiles: move missing }] }
+    post.send(asks, plots)
+    let (here, thirsty) = (false, false)
+    while !here || thirsty {
+        let .Ok(n) = try news.recv() else { fail gfx.Failed { call: "load", label: folder.clone(), why: "the loading thread is gone" } }
+        if n is .World { .. } { here = true }
+        s.hold(move n, folder, mut post, mut thirsty)?
+        post.send(asks, plots)
+    }
+    while l.tiles() < awaited {
+        match try loans.recv() { .Ok(q) => take_loan(mut l, move q, 0), .Err(_) => break }
+    }
+    // The files of units come while the first moment is looked at.
+    s.view(mut c, l, chain, 0.0)?
+    let tries = 0u32
+    while c.cast.is_waiting() && tries < 50 { s.view(mut c, l, chain, 0.0)?; tries += 1 }
+    for i in 1u32..=REST_STEPS { s.view(mut c, l, chain, REST_SECONDS * i.to_f64() / REST_STEPS.to_f64())? }
+}
+
+/// How far around the eye the solid world is needed: for its room, for hills before the sun, and
+/// for roofs that rain falls on.
+const SOLID_REACH: f32 = 200.0
+
+fn take_loan(mut l: ground.Land, move q: Loan, now: u64) { let Loan { name, lease } = move q; l.hold(name, move lease, now) }

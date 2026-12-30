@@ -1,0 +1,466 @@
+/// What we carry and wear, the locks on it, and the orders that move it.
+///
+/// From WrathPlus: wrathplus-app-world/src/inventory.rs, wrathplus-app-core/src/
+/// pending_item_ops.rs and wrathplus-app-ui/src/ui_items/{drain,mod}.rs. Left out: links, icons and
+/// the question before an item binds, which `binds_on` answers for whoever wants to ask it.
+///
+/// The items themselves are objects of `world`: a slot of ours or of a bag holds a GUID. Nothing is
+/// counted ahead of a question. What is kept here is only what no field says: the locks, and when a
+/// timed item ends.
+///
+/// A place is a bag and a slot as the wire has them. Bag 255 is ourselves: slots 0 to 18 worn, 19 to
+/// 22 the bags, 23 to 38 the backpack, 39 to 66 the bank, 67 to 73 its bags, 86 to 117 the keyring.
+/// A bag's own number is the slot it is worn in.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub struct At { pub bag: u8, pub slot: u8 }
+
+pub const OURSELVES: u8 = 255
+pub const MAIN_HAND: u8 = 15
+pub const OFF_HAND: u8 = 16
+pub const RANGED: u8 = 17
+pub const FIRST_BAG: u8 = 19
+pub const FIRST_PACK: u8 = 23
+pub const FIRST_BANK: u8 = 39
+pub const FIRST_BANK_BAG: u8 = 67
+pub const FIRST_KEY: u8 = 86
+
+@derive(Copy, Eq, Show)
+pub enum BagNote {
+    /// A place is no longer locked.
+    Unlocked(At),
+    /// We were given an item: `total` of it are ours now.
+    Got { item: u32, count: u32, total: u32, made: bool, shown: bool },
+    /// The server refused to move, wear or use something. `reason` is its InventoryResult.
+    Refused { reason: u8, item: u64, other: u64 },
+    /// The page of a readable item may be shown, or not.
+    Read { item: u64, may: bool },
+    Bank { banker: u64 },
+    /// An equipment set was put on, or a part of it was missing.
+    OutfitWorn { error: u8 },
+    Outfits,
+}
+
+/// A move or a destruction the server hasn't answered: both places and what was there.
+@derive(Copy)
+priv struct Pending { a: At, a_guid: u64, a_count: u32, b: At, b_guid: u64, b_count: u32 }
+
+/// An item or an enchantment that ends.
+@derive(Copy)
+priv struct Ending { item: u64, slot: u32, at_ms: u64 }
+
+pub struct Bags {
+    pending: Vec<Pending>,
+    endings: Vec<Ending>,
+    /// `SMSG_EQUIPMENT_SET_LIST` as it came.
+    outfits: Vec<u8>,
+    /// A sum of what we wore and had in the backpack when we last asked about it.
+    known: u64,
+}
+
+pub fn Bags.new() -> Bags { Bags { pending: [], endings: [], outfits: [], known: 0 } }
+
+// --- Places -------------------------------------------------------------------------------------
+
+/// The item in a place, or 0.
+pub fn See.item_at(s: See, at: At) -> u64 {
+    let me = s.me()
+    if at.bag == OURSELVES {
+        if at.slot >= 118 || (at.slot > 73 && at.slot < FIRST_KEY) { return 0 }
+        return s.guid(me, fields.PLAYER_INV_SLOT_HEAD + at.slot.to_u16() * 2)
+    }
+    if !((at.bag >= FIRST_BAG && at.bag < FIRST_PACK) || (at.bag >= FIRST_BANK_BAG && at.bag <= 73)) || at.slot >= 36 { return 0 }
+    let bag = s.guid(me, fields.PLAYER_INV_SLOT_HEAD + at.bag.to_u16() * 2)
+    if bag == 0 { 0 } else { s.guid(bag, fields.CONTAINER_SLOT1 + at.slot.to_u16() * 2) }
+}
+
+/// How many items lie on each other here. An item counts as 1 until we know better.
+pub fn See.stack(s: See, item: u64) -> u32 {
+    if item == 0 { return 0 }
+    std.num.max(s.field(item, fields.ITEM_STACK_COUNT), 1u32)
+}
+
+/// The slots of a bag of ours, 0 when there is none.
+pub fn See.bag_size(s: See, bag: u8) -> u8 {
+    let guid = s.item_at(At { bag: OURSELVES, slot: bag })
+    if guid == 0 { 0 } else { std.num.min(s.field(guid, fields.CONTAINER_NUM_SLOTS), 36u32).to_u8() }
+}
+
+/// The place Lua means by a bag and a slot counted from 1: bag 0 the backpack, 1 to 4 the bags,
+/// -1 the bank, 5 to 11 its bags, -2 the keyring.
+pub fn from_lua(bag: i32, slot: u32) -> Option<At> {
+    if slot == 0 { return .None }
+    let i = slot - 1
+    if bag == 0 { return if i < 16 { .Some(At { bag: OURSELVES, slot: FIRST_PACK + i.to_u8() }) } else { .None } }
+    if bag == -1 { return if i < 28 { .Some(At { bag: OURSELVES, slot: FIRST_BANK + i.to_u8() }) } else { .None } }
+    if bag == -2 { return if i < 32 { .Some(At { bag: OURSELVES, slot: FIRST_KEY + i.to_u8() }) } else { .None } }
+    if i >= 36 { return .None }
+    if bag >= 1 && bag <= 4 { return .Some(At { bag: FIRST_BAG + (bag - 1).to_u8(), slot: i.to_u8() }) }
+    if bag >= 5 && bag <= 11 { return .Some(At { bag: FIRST_BANK_BAG + (bag - 5).to_u8(), slot: i.to_u8() }) }
+    .None
+}
+
+/// Where to look.
+@derive(Copy, Eq, Show)
+pub enum Where {
+    /// Bags and backpack.
+    Carried,
+    /// And what is worn, and the keyring.
+    OnUs,
+    /// And the bank.
+    Everywhere,
+    /// Only what is worn.
+    Worn,
+}
+
+/// Every item in these places, in the order in which the client searches: worn, bags with what is
+/// in them, backpack, bank, keyring. `on` answers false to stop.
+pub fn See.each_item(s: See, w: Where, on: |At, u64| -> bool) {
+    if w != .Carried && !s.each_slot(OURSELVES, 0u8, 19u8, on) { return }
+    if w == .Worn { return }
+    for bag in FIRST_BAG..FIRST_PACK { if !s.each_inside(bag, on) { return } }
+    if !s.each_slot(OURSELVES, FIRST_PACK, FIRST_BANK, on) { return }
+    if w == .Everywhere {
+        if !s.each_slot(OURSELVES, FIRST_BANK, FIRST_BANK_BAG, on) { return }
+        for bag in FIRST_BANK_BAG..74u8 { if !s.each_inside(bag, on) { return } }
+    }
+    if w != .Carried { let _ = s.each_slot(OURSELVES, FIRST_KEY, 118u8, on) }
+}
+
+/// The items in some slots. False when `on` wants no more.
+priv fn See.each_slot(s: See, bag: u8, first: u8, end: u8, on: |At, u64| -> bool) -> bool {
+    for slot in first..end {
+        let guid = s.item_at(At { bag, slot })
+        if guid != 0 && !on(At { bag, slot }, guid) { return false }
+    }
+    true
+}
+
+/// A bag, and then what is in it.
+priv fn See.each_inside(s: See, bag: u8, on: |At, u64| -> bool) -> bool {
+    s.each_slot(OURSELVES, bag, bag + 1, on) && s.each_slot(bag, 0u8, s.bag_size(bag), on)
+}
+
+/// Spells that make something name this as a reagent: a free slot.
+const FREE_SLOT: u32 = 0xffff_fffe
+
+/// How many of an item we have.
+pub fn See.count_item(s: See, entry: u32, w: Where) -> u32 {
+    if entry == FREE_SLOT { return s.free_slots() }
+    let n = 0u32
+    if entry == 0 { return 0 }
+    s.each_item(w, { _, guid =>
+        if s.entry(guid) == entry { n = n.saturating_add(s.stack(guid)) }
+        true
+    })
+    n
+}
+
+/// The first place with this item.
+pub fn See.find_item(s: See, entry: u32, w: Where) -> Option<(At, u64)> {
+    let found: Option<(At, u64)> = .None
+    if entry == 0 { return .None }
+    s.each_item(w, { at, guid =>
+        if s.entry(guid) == entry { found = .Some((at, guid)) }
+        found is .None
+    })
+    found
+}
+
+/// The empty slots of the backpack and the bags.
+pub fn See.free_slots(s: See) -> u32 {
+    let n = 0u32
+    for i in FIRST_PACK..FIRST_BANK { if s.item_at(At { bag: OURSELVES, slot: i }) == 0 { n += 1 } }
+    for bag in FIRST_BAG..FIRST_PACK { for i in 0u8..s.bag_size(bag) { if s.item_at(At { bag, slot: i }) == 0 { n += 1 } } }
+    n
+}
+
+// --- Locks --------------------------------------------------------------------------------------
+
+/// Whether a place waits for the server, so that nothing else may be done with it.
+pub fn Bags.locked(b: Bags, at: At) -> bool {
+    for p in b.pending { if p.a == at || p.b == at { return true } }
+    false
+}
+
+pub fn Bags.any_locked(b: Bags) -> bool { !b.pending.is_empty() }
+
+priv fn Bags.lock(mut b: Bags, x: At, y: At, see: See) {
+    let (g, h) = (see.item_at(x), see.item_at(y))
+    if b.pending.len() < 64 {
+        b.pending.push(Pending { a: x, a_guid: g, a_count: see.stack(g), b: y, b_guid: h, b_count: see.stack(h) })
+    }
+}
+
+priv fn freed(p: Pending, mut notes: Notes) {
+    notes.add(.Bags(.Unlocked(p.a)))
+    if p.b != p.a { notes.add(.Bags(.Unlocked(p.b))) }
+}
+
+/// After objects changed: a move is done as soon as one of its places holds something else, or
+/// another number of the same.
+pub fn Bags.settle(mut b: Bags, see: See, mut notes: Notes) {
+    if b.pending.is_empty() { return }
+    b.pending.retain({ p =>
+        let (g, h) = (see.item_at(p.a), see.item_at(p.b))
+        let same = g == p.a_guid && see.stack(g) == p.a_count && h == p.b_guid && see.stack(h) == p.b_count
+        if !same { freed(p, mut notes) }
+        same
+    })
+}
+
+/// Unlocks what waits for this item, as when the loot window of a lockbox closes.
+pub fn Bags.unlock(mut b: Bags, item: u64, mut notes: Notes) {
+    if item == 0 { return }
+    b.pending.retain({ p =>
+        let hit = p.a_guid == item || p.b_guid == item
+        if hit { freed(p, mut notes) }
+        !hit
+    })
+}
+
+/// The server refused: it names an item, not the order. One it doesn't name unlocks everything.
+priv fn Bags.refused(mut b: Bags, item: u64, mut notes: Notes) {
+    let known = false
+    for p in b.pending { if item != 0 && (p.a_guid == item || p.b_guid == item) { known = true } }
+    if known {
+        b.unlock(item, mut notes)
+        return
+    }
+    for p in b.pending { freed(p, mut notes) }
+    b.pending.clear()
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MoveRefusal { Empty, Locked, SamePlace, TooMany }
+
+priv fn Bags.may(b: Bags, from: At, see: See) -> Option<MoveRefusal> {
+    if see.item_at(from) == 0 { return .Some(.Empty) }
+    if b.locked(from) { .Some(.Locked) } else { .None }
+}
+
+/// Puts an item in another place. What lies there comes back, and two stacks of one kind join.
+pub fn Bags.move_item(mut b: Bags, from: At, to: At, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    if from == to { return .Some(.SamePlace) }
+    if b.locked(to) { return .Some(.Locked) }
+    if from.bag == OURSELVES && to.bag == OURSELVES {
+        let at = begin(mut tx, wire.CMSG_SWAP_INV_ITEM)
+        proto.items.put_swap_own(mut tx, from.slot, to.slot)
+        end(mut tx, at)
+    } else {
+        let at = begin(mut tx, wire.CMSG_SWAP_ITEM)
+        proto.items.put_swap(mut tx, from.bag, from.slot, to.bag, to.slot)
+        end(mut tx, at)
+    }
+    b.lock(from, to, see)
+    .None
+}
+
+/// Puts a part of a stack in another place.
+pub fn Bags.split_item(mut b: Bags, from: At, to: At, count: u32, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    if from == to { return .Some(.SamePlace) }
+    if b.locked(to) { return .Some(.Locked) }
+    if count == 0 || count > see.stack(see.item_at(from)) { return .Some(.TooMany) }
+    let at = begin(mut tx, wire.CMSG_SPLIT_ITEM)
+    proto.items.put_split(mut tx, from.bag, from.slot, to.bag, to.slot, count)
+    end(mut tx, at)
+    b.lock(from, to, see)
+    .None
+}
+
+/// Puts an item anywhere in a bag. The bag is one of ours or `OURSELVES` for the backpack.
+pub fn Bags.store_item(mut b: Bags, from: At, bag: u8, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    let at = begin(mut tx, wire.CMSG_AUTOSTORE_BAG_ITEM)
+    proto.items.put_store(mut tx, from.bag, from.slot, bag)
+    end(mut tx, at)
+    .None
+}
+
+/// Destroys an item, or some of a stack. 0 destroys all of it.
+pub fn Bags.destroy_item(mut b: Bags, from: At, count: u32, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    if count > see.stack(see.item_at(from)) { return .Some(.TooMany) }
+    let at = begin(mut tx, wire.CMSG_DESTROYITEM)
+    proto.items.put_destroy(mut tx, from.bag, from.slot, std.num.min(count, 255u32).to_u8())
+    end(mut tx, at)
+    b.lock(from, from, see)
+    .None
+}
+
+/// Puts an item on where it belongs. Ammunition is chosen instead. Asking first whether it may bind
+/// is for the caller.
+pub fn Bags.wear_item(mut b: Bags, from: At, see: See, shared: Shared, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    let entry = see.entry(see.item_at(from))
+    if shared.item(entry) is .Some(t) && t.worn == 24 {
+        choose_ammo(entry, mut tx)
+        return .None
+    }
+    place_order(wire.CMSG_AUTOEQUIP_ITEM, from, mut tx)
+    .None
+}
+
+pub fn choose_ammo(entry: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_SET_AMMO)
+    proto.items.put_word(mut tx, entry)
+    end(mut tx, at)
+}
+
+priv fn place_order(op: u32, from: At, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, op)
+    proto.items.put_place(mut tx, from.bag, from.slot)
+    end(mut tx, at)
+}
+
+/// Sends an item to the bank, or from there to the bags. A banker must be near.
+pub fn Bags.bank_item(mut b: Bags, from: At, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if b.may(from, see) is .Some(why) { return .Some(why) }
+    place_order(if in_bank(from) { wire.CMSG_AUTOSTORE_BANK_ITEM } else { wire.CMSG_AUTOBANK_ITEM }, from, mut tx)
+    .None
+}
+
+pub fn in_bank(at: At) -> bool {
+    if at.bag == OURSELVES { at.slot >= FIRST_BANK && at.slot < 74 } else { at.bag >= FIRST_BANK_BAG && at.bag < 74 }
+}
+
+/// Asks to read a page or a letter.
+pub fn read_item(from: At, mut tx: std.bytes.Bytes) { place_order(wire.CMSG_READ_ITEM, from, mut tx) }
+
+/// Opens a box or a clam. Its loot window follows, and it stays locked until that closes.
+pub fn Play.open_item(mut p: Play, from: At, see: See, mut tx: std.bytes.Bytes) -> Option<MoveRefusal> {
+    if p.bags.may(from, see) is .Some(why) { return .Some(why) }
+    p.loot.expect(see.item_at(from))
+    place_order(wire.CMSG_OPEN_ITEM, from, mut tx)
+    p.bags.lock(from, from, see)
+    .None
+}
+
+/// Whether the item would become ours for good if it were worn (`wear`) or used. The game asks
+/// before it does that.
+pub fn binds_on(item: u64, wear: bool, see: See, shared: Shared) -> bool {
+    if see.field(item, fields.ITEM_FLAGS) & 1 != 0 { return false }
+    if shared.item(see.entry(item)) is .Some(t) { t.binds == (if wear { 2u32 } else { 3u32 }) } else { false }
+}
+
+// --- Questions about worn items -----------------------------------------------------------------
+
+/// The hand whose weapon a disarm takes: the main hand if there is one, else the other.
+pub fn See.disarmed_hand(s: See, shared: Shared) -> Option<u8> {
+    if s.unit_flags(s.me()) & 0x0020_0000 == 0 { return .None }
+    for hand in [MAIN_HAND, OFF_HAND] {
+        if shared.item(s.entry(s.item_at(At { bag: OURSELVES, slot: hand }))) is .Some(t) && t.class == 2 { return .Some(hand) }
+    }
+    .None
+}
+
+/// Whether something fits what a spell wants worn. Broken items don't count, and one whose template
+/// isn't here yet does.
+pub fn See.wears(s: See, class: i32, subclasses: u32, hands: Option<u8>, shared: Shared) -> bool {
+    let hidden = s.disarmed_hand(shared)
+    for slot in 0u8..23u8 {
+        if hands is .Some(only) && only != slot { continue }
+        if hidden is .Some(h) && h == slot { continue }
+        let guid = s.item_at(At { bag: OURSELVES, slot })
+        if guid == 0 { continue }
+        let .Some(t) = shared.item(s.entry(guid)) else { return true }
+        if t.flags & 0x10 != 0 { continue }
+        if s.field(guid, fields.ITEM_MAXDURABILITY) > 0 && s.field(guid, fields.ITEM_DURABILITY) == 0 { continue }
+        if t.class.to_i32() == class && t.subclass < 32 && subclasses & (1u32 << t.subclass) != 0 { return true }
+    }
+    false
+}
+
+/// The spell an item casts when it is used.
+pub fn use_spell(t: proto.items.Template) -> Option<proto.items.Spell> {
+    for s in t.spells { if s.id != 0 && s.trigger == 0 { return .Some(s) } }
+    .None
+}
+
+/// Asks for the templates of what we wear and carry when that changed. Prices of repairs, the reach
+/// of a bow, what a spell wants worn, and whether an item binds have no answer without them.
+@overflow(wrap)
+pub fn Play.look_at_items(mut p: Play, now_ms: u64, see: See, mut shared: Shared, mut tx: std.bytes.Bytes) {
+    let sum = 1u64
+    for slot in 0u8..FIRST_BANK { sum = (sum ^ see.item_at(At { bag: OURSELVES, slot })) * 0x0000_0100_0000_01b3 }
+    if sum == p.bags.known { return }
+    let whole = true
+    see.each_item(.OnUs, { _, guid =>
+        if see.entry(guid) != 0 { let _ = shared.ask(.Item, see.entry(guid).to_u64(), guid, see.who, now_ms, mut tx) } else { whole = false }
+        true
+    })
+    // A slot may be told before the thing in it: then look again.
+    p.bags.known = if whole { sum } else { 0 }
+}
+
+// --- Things that end ----------------------------------------------------------------------------
+
+/// How long an item lasts (`slot` 0), or an enchantment on it. `.None` when it doesn't end.
+pub fn Bags.lasts_ms(b: Bags, item: u64, slot: u32, now_ms: u64) -> Option<u64> {
+    for e in b.endings { if e.item == item && e.slot == slot { return .Some(if e.at_ms > now_ms { e.at_ms - now_ms } else { 0 }) } }
+    .None
+}
+
+priv fn Bags.ends(mut b: Bags, item: u64, slot: u32, seconds: u32, now_ms: u64) {
+    b.endings.retain({ e => !(e.item == item && e.slot == slot) && e.at_ms > now_ms })
+    if seconds != 0 && b.endings.len() < 64 { b.endings.push(Ending { item, slot, at_ms: later(now_ms, seconds.to_u64() * 1000) }) }
+}
+
+pub fn Bags.outfit_list(b: Bags) -> Option<proto.items.Outfits> { if b.outfits.is_empty() { .None } else { proto.items.read_outfits(b.outfits) } }
+
+pub fn Bags.packet(mut b: Bags, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See) -> bool {
+    match op {
+        wire.SMSG_ITEM_PUSH_RESULT => {
+            let .Some(p) = proto.items.read_push(body) else { return notes.spoiled() }
+            if p.player == see.me() {
+                notes.add(.Bags(.Got { item: p.item, count: p.count, total: p.total, made: p.made, shown: p.shown }))
+            }
+        },
+        wire.SMSG_INVENTORY_CHANGE_FAILURE => {
+            let .Some(r) = proto.items.read_refusal(body) else { return notes.spoiled() }
+            // 0 is no refusal and unlocks nothing.
+            if r.reason == 0 { return true }
+            b.refused(r.item, mut notes)
+            if r.other != 0 { b.unlock(r.other, mut notes) }
+            notes.add(.Bags(.Refused { reason: r.reason, item: r.item, other: r.other }))
+        },
+        wire.SMSG_ITEM_TIME_UPDATE => {
+            let .Some(t) = proto.items.read_item_word(body) else { return notes.spoiled() }
+            b.ends(t.item, 0, t.word, now_ms)
+        },
+        wire.SMSG_ITEM_ENCHANT_TIME_UPDATE => {
+            let .Some(f) = proto.items.read_fading(body) else { return notes.spoiled() }
+            // Slot 0 is the item itself here.
+            b.ends(f.item, f.slot.saturating_add(1), f.seconds, now_ms)
+        },
+        wire.SMSG_READ_ITEM_OK | wire.SMSG_READ_ITEM_FAILED => {
+            let .Some(item) = proto.items.read_guid(body) else { return notes.spoiled() }
+            notes.add(.Bags(.Read { item, may: op == wire.SMSG_READ_ITEM_OK }))
+        },
+        wire.SMSG_SHOW_BANK => {
+            let .Some(banker) = proto.items.read_guid(body) else { return notes.spoiled() }
+            notes.add(.Bags(.Bank { banker }))
+        },
+        wire.SMSG_EQUIPMENT_SET_LIST => {
+            if proto.items.read_outfits(body) is .None { return notes.spoiled() }
+            let kept: Vec<u8> = Vec.with_capacity(body.len())
+            for x in body { kept.push(x) }
+            b.outfits = move kept
+            notes.add(.Bags(.Outfits))
+        },
+        wire.SMSG_EQUIPMENT_SET_USE_RESULT => {
+            let .Some(error) = proto.items.read_outfit_worn(body) else { return notes.spoiled() }
+            notes.add(.Bags(.OutfitWorn { error }))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Bags.heap(b: Bags) -> u64 { b.pending.cap() * std.mem.size_of<Pending>() + b.endings.cap() * std.mem.size_of<Ending>() + b.outfits.cap() }

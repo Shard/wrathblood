@@ -1,0 +1,492 @@
+/// The map in the corner: the ground around the player from above, or the rooms of the building he
+/// is in, cut to a circle, with the arrow that is him and what the program knows of others.
+///
+/// Ported from WrathPlus's crates/wrathplus-app-world/src/minimap/{mod,composite,interior}.rs and
+/// blips/{mod,dots}.rs, wrathplus-formats/src/minimap_translate.rs and
+/// wrathplus-assets/src/minimap_grid.rs, with their tests in map_tests.blood. Which units, points and
+/// members of the group are marked is the program's to say; where a mark goes, how large it is and
+/// when it turns into an arrow on the rim is here. Left out: the ping, which is a model that the
+/// interface shows itself. Different: rooms are drawn straight into the map and not first into a
+/// picture of 256 pixels.
+///
+/// The map is a picture of its own. It is drawn when something in it moved, and the page then only
+/// draws that place again.
+namespace paint
+
+/// Yards of a tile, and of the sixteenth of it that zooming goes by.
+const TILE_YARDS: f32 = 533.3333
+/// How many of those are across the map outdoors, and yards from the middle to the rim in rooms, by
+/// how far one has zoomed in.
+const ZOOMS: [f32; 6] = [14.0, 12.0, 10.0, 8.0, 6.0, 4.0]
+const ROOM_ZOOMS: [f32; 6] = [150.0, 120.0, 90.0, 60.0, 40.0, 25.0]
+
+/// How many yards the map reaches from its middle. `Look.Map` has both zooms.
+pub fn map_radius(zoom: u32, inside_zoom: u32, inside: bool) -> f32 {
+    if inside { ROOM_ZOOMS[std.num.min(inside_zoom, 5).to_u64()] } else { ZOOMS[std.num.min(zoom, 5).to_u64()] * TILE_YARDS / 32.0 }
+}
+
+/// The colour the ground is seen in at this time of day, from the light's two colours: `ambient` and
+/// `sun`. Rooms are white.
+pub fn map_tint(ambient: [f32; 3], sun: [f32; 3]) -> [f32; 3] {
+    let bright = 255.0 * (ambient[0] * 77.0 + ambient[1] * 151.0 + ambient[2] * 28.0) / 256.0
+    let t = std.f32.min(bright + 96.0, 255.0) / 256.0
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0u64..3 { out[i] = sun[i] * 0.25 + (ambient[i] + (1.0 - ambient[i]) * t) * 0.75 }
+    out
+}
+
+// ---- which files there are ----
+
+/// Which picture shows which piece of the world, for the whole process: `textures\Minimap\md5translate.trs`.
+/// Kept as numbers: 14,000 names would be a megabyte.
+pub struct Tiles { files: Map<u64, (u64, u64)> }
+
+pub const TILES_FILE: str = "textures\\Minimap\\md5translate.trs"
+
+pub fn Tiles.read(text: [u8]) -> Tiles {
+    let files: Map<u64, (u64, u64)> = Map.new()
+    let from = 0u64
+    while from < text.len() {
+        let end = from
+        while end < text.len() && text[end] != 10 { end += 1 }
+        let tab = from
+        while tab < end && text[tab] != 9 { tab += 1 }
+        // The name, a tab, and 32 digits before ".blp". Lines with a directory have no tab.
+        if tab + 33 <= end && tab > from {
+            let hi = sixteen(text[tab + 1..tab + 17])
+            let lo = sixteen(text[tab + 17..tab + 33])
+            if hi is .Some(h) && lo is .Some(l) { files.insert(name_mark(text[from..tab]), (h, l)) }
+        }
+        from = end + 1
+    }
+    Tiles { files: move files }
+}
+
+pub fn Tiles.count(t: Tiles) -> u64 { t.files.len() }
+
+priv fn sixteen(b: [u8]) -> Option<u64> {
+    let out: u64 = 0
+    for c in b {
+        let d = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { return .None }
+        out = (out << 4) | d.to_u64()
+    }
+    .Some(out)
+}
+
+/// FNV-1a over small letters.
+@overflow(wrap)
+priv fn name_mark(name: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for c in name { h = (h ^ (if c >= 'A' && c <= 'Z' { c + 32 } else if c == '/' { 0x5c } else { c }).to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+/// The file of a tile such as `Azeroth\map32_48.blp`. `.None` where nobody drew one: the open sea.
+pub fn Tiles.file(t: Tiles, name: str) -> Option<str> {
+    let (h, l) = t.files.get_cloned(name_mark(std.bytes.of_str(name)))?
+    let out = std.bytes.Bytes.with_capacity(54)
+    out.push_str("textures\\minimap\\")
+    out.push_hex(h, 16, .Lower)
+    out.push_hex(l, 16, .Lower)
+    out.push_str(".blp")
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+// ---- which of them lie around the player ----
+
+/// A picture of the ground and where its corners are, in yards to the right of the player and down
+/// from him, north being up: upper left, lower left, upper right, lower right.
+pub struct MapTile { pub file: str, pub at: [f32; 8] }
+
+/// The ground outdoors. `dir` is the map's folder, such as "Azeroth".
+pub fn Tiles.around(t: Tiles, dir: str, x: f32, y: f32, radius: f32) -> Vec<MapTile> {
+    let out: Vec<MapTile> = []
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return out }
+    for ty in tile_of(y + radius)..tile_of(y - radius) + 1 { for tx in tile_of(x + radius)..tile_of(x - radius) + 1 {
+        // The name has the column first: from west to east, which is along y.
+        let .Some(file) = t.file("$dir\\map${ty}_${tx}.blp") else { continue }
+        let left = y - (32.0 - ty.to_f32()) * TILE_YARDS
+        let top = x - (32.0 - tx.to_f32()) * TILE_YARDS
+        out.push(MapTile { file, at: [left, top, left, top + TILE_YARDS, left + TILE_YARDS, top, left + TILE_YARDS, top + TILE_YARDS] })
+    } }
+    out
+}
+
+/// The row or column of the 64 by 64 tiles.
+priv fn tile_of(v: f32) -> u32 { std.f32.clamp(std.f32.floor(32.0 - v / TILE_YARDS), 0.0, 63.0).to_u32() }
+
+/// Yards of a pixel in a room's picture, the least and the most pixels it has, and by how much a
+/// picture at a room's edge is larger, so that no gap shows between rooms.
+const ROOM_YARDS: f32 = 0.5
+const BLEED: f32 = 1.0
+
+/// How many pictures a room has along an axis, and how many yards each covers.
+fn room_grid(long: f32) -> (u32, f32) {
+    let px: u32 = 32
+    while px < 256 && px.to_f32() < long / ROOM_YARDS { px *= 2 }
+    (std.f32.clamp(std.f32.ceil(long / 128.0), 1.0, 64.0).to_u32(), px.to_f32() * ROOM_YARDS)
+}
+
+/// The rooms of a building: those one may reach from the player's through doors close by. `file` is
+/// the building's, `out` leads from its axes to the world's, `room` is the player's.
+pub fn Tiles.rooms(t: Tiles, file: str, b: models.Building, out: models.Mat, room: u32, at: [f32; 3], radius: f32) -> Vec<MapTile> {
+    let tiles: Vec<MapTile> = []
+    let low = key_of(file)
+    let b_low: [u8] = low
+    let stem = if low.starts_with("world\\") { std.text.from_utf8_lossy(b_low[6..]) } else { low.clone() }
+    let seen = reached(b, out, room, at, radius)
+    // Lower floors first, and the player's own room over all.
+    let order: Vec<(f32, u32)> = []
+    for i in 0u32..b.rooms.len().to_u32() {
+        if !seen[i.to_u64()] { continue }
+        let r = b.rooms[i.to_u64()]
+        order.push((if i == room { std.f32.INFINITY } else { (r.low.z + r.high.z) * 0.5 }, i))
+    }
+    order.sort_by({ a, b => rank(a.0, b.0) })
+    for o in order {
+        let r = b.rooms[o.1.to_u64()]
+        let (nx, wx) = room_grid(r.high.x - r.low.x)
+        let (ny, wy) = room_grid(r.high.y - r.low.y)
+        let z = (r.low.z + r.high.z) * 0.5
+        for col in 0u32..nx { for row in 0u32..ny {
+            let .Some(name) = t.file("${stem}_${three(o.1)}_${two(col)}_${two(row)}.blp") else { continue }
+            let x0 = r.low.x + col.to_f32() * wx - (if col == 0 { BLEED } else { 0.0 })
+            let x1 = r.low.x + (col + 1).to_f32() * wx + (if col + 1 == nx { BLEED } else { 0.0 })
+            let y0 = r.low.y + row.to_f32() * wy - (if row == 0 { BLEED } else { 0.0 })
+            let y1 = r.low.y + (row + 1).to_f32() * wy + (if row + 1 == ny { BLEED } else { 0.0 })
+            // Its outermost pixels have their middle at the edge.
+            let sx = (x1 - x0) * 0.5 * (wx / ROOM_YARDS) / (wx / ROOM_YARDS - 1.0)
+            let sy = (y1 - y0) * 0.5 * (wy / ROOM_YARDS) / (wy / ROOM_YARDS - 1.0)
+            let mx = (x0 + x1) * 0.5
+            let my = (y0 + y1) * 0.5
+            let c: [f32; 8] = [0.0; 8]
+            // In the building's own axes its picture has x to the right and y up.
+            let corners = [(-sx, sy), (-sx, -sy), (sx, sy), (sx, -sy)]
+            for i in 0u64..4 {
+                let p = moved(out, models.Vec3 { x: mx + corners[i].0, y: my + corners[i].1, z })
+                c[i * 2] = at[1] - p.y
+                c[i * 2 + 1] = at[0] - p.x
+            }
+            tiles.push(MapTile { file: name, at: c })
+        } }
+    }
+    tiles
+}
+
+priv fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn three(n: u32) -> str { if n < 100 { "0${two(n)}" } else { "$n" } }
+
+priv fn moved(m: models.Mat, p: models.Vec3) -> models.Vec3 { m.x.times(p.x).add(m.y.times(p.y)).add(m.z.times(p.z)).add(m.at) }
+
+/// Goes from room to room through doors that reach into a box around the player: twice the map's
+/// radius to each side, one and a half down, one up.
+fn reached(b: models.Building, out: models.Mat, first: u32, at: [f32; 3], radius: f32) -> Vec<bool> {
+    let n = b.rooms.len()
+    let shown: Vec<bool> = Vec.filled(n, false)
+    let been: Vec<bool> = Vec.filled(n, false)
+    if first.to_u64() >= n { return shown }
+    let lo = [at[0] - 2.0 * radius, at[1] - 2.0 * radius, at[2] - 1.5 * radius]
+    let hi = [at[0] + 2.0 * radius, at[1] + 2.0 * radius, at[2] + radius]
+    // Each door is told twice, once for each side, and each time with the room behind it.
+    let links: Vec<(u32, u32, u16)> = []
+    let next: Vec<u32> = []
+    let head: Vec<u32> = Vec.filled(n, NONE)
+    let other: Vec<u32> = Vec.filled(b.portals.len(), NONE)
+    for d in b.doorways {
+        let p = d.portal.to_u64()
+        if p >= other.len() || d.room.to_u64() >= n { continue }
+        if other[p] == NONE { other[p] = d.room.to_u32(); continue }
+        for way in [(d.room.to_u32(), other[p]), (other[p], d.room.to_u32())] {
+            next.push(head[way.0.to_u64()])
+            head[way.0.to_u64()] = links.len().to_u32()
+            links.push((way.0, way.1, d.portal))
+        }
+    }
+    let ways: Vec<u32> = [first]
+    while ways.len() > 0 {
+        let i = (ways.pop() ?? 0).to_u64()
+        if i >= n || been[i] { continue }
+        been[i] = true
+        let r = b.rooms[i]
+        // The outside leads nowhere.
+        if r.flags & 8 != 0 { continue }
+        let least = [std.f32.INFINITY, std.f32.INFINITY]
+        let most = [-std.f32.INFINITY, -std.f32.INFINITY]
+        for k in 0u32..8 {
+            let p = moved(out, models.Vec3 { x: if k & 1 == 0 { r.low.x } else { r.high.x }, y: if k & 2 == 0 { r.low.y } else { r.high.y }, z: if k & 4 == 0 { r.low.z } else { r.high.z } })
+            least = [std.f32.min(least[0], p.x), std.f32.min(least[1], p.y)]
+            most = [std.f32.max(most[0], p.x), std.f32.max(most[1], p.y)]
+        }
+        if least[0] > hi[0] || most[0] < lo[0] || least[1] > hi[1] || most[1] < lo[1] { continue }
+        if r.flags & 0x88 == 0 { shown[i] = true }
+        let at_link = head[i]
+        while at_link != NONE {
+            let l = links[at_link.to_u64()]
+            at_link = next[at_link.to_u64()]
+            if been[l.1.to_u64()] { continue }
+            // Wholly on the far side of one of the six walls?
+            let out_of: u32 = 63
+            let corners = b.corners(l.2)
+            for c in corners {
+                let p = moved(out, c)
+                let v = [p.x, p.y, p.z]
+                let bits: u32 = 0
+                for k in 0u64..3 {
+                    if v[k] < lo[k] { bits = bits | (1u32 << (2 * k).to_u32()) }
+                    if v[k] > hi[k] { bits = bits | (2u32 << (2 * k).to_u32()) }
+                }
+                out_of = out_of & bits
+            }
+            if corners.len() > 0 && out_of == 0 { ways.push(l.1) }
+        }
+    }
+    shown
+}
+
+fn rank(a: f32, b: f32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+// ---- marks ----
+
+/// Something on the map besides the ground.
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    /// A unit or a thing that is close enough: a cell of ObjectIcons.
+    Dot(u32)
+    /// A row of AreaPOI for this map with bit 1 of its flags. `icon`: a cell of POIIcons, only with
+    /// bit 2. `rank`: its importance, the lowest first when there are too many arrows.
+    Place { icon: Option<u32>, rank: i32 }
+    /// A member of the group: a dot, or an arrow on the rim.
+    Friend
+    /// One's own body.
+    Corpse
+    /// Where a guard or a quest sends one, with its icon.
+    Goal(u32)
+}
+
+/// Cells of ObjectIcons.
+pub const DOT_FRIEND: u32 = 0
+pub const DOT_UNIT: u32 = 2
+pub const DOT_ORE: u32 = 6
+pub const DOT_TOWN: u32 = 8
+pub const DOT_OFFER: u32 = 9
+pub const DOT_DONE: u32 = 10
+pub const DOT_AGAIN: u32 = 11
+
+/// `grey`: it is in a building and the player isn't, or the other way round.
+@derive(Copy, Eq)
+pub struct Blip { pub mark: Mark, pub at: [f32; 3], pub grey: bool = false }
+
+/// What the map shows.
+pub struct MapView {
+    pub at: [f32; 3],
+    /// 0 is north, more is to the left.
+    pub facing: f32,
+    /// `map_radius`.
+    pub radius: f32,
+    /// `Tiles.around` or `Tiles.rooms`.
+    pub tiles: Vec<MapTile>,
+    pub inside: bool = false,
+    /// `map_tint` outdoors.
+    pub tint: [f32; 3] = [1.0, 1.0, 1.0],
+    pub blips: Vec<Blip> = [],
+    /// What `SetMaskTexture`, `SetBlipTexture`, `SetIconTexture` and `SetPlayerTexture` said.
+    pub mask: str = "Textures\\MinimapMask",
+    pub dots: str = "Interface\\Minimap\\ObjectIcons",
+    pub places: str = "Interface\\Minimap\\POIIcons",
+    pub arrow: str = "Interface\\Minimap\\MinimapArrow",
+}
+
+/// All sizes were chosen for a map 140.8 pixels wide.
+const BASIS: f32 = 140.8
+const ARROW: f32 = 33.6
+/// The arrow's middle isn't quite that of its picture.
+const ARROW_OFF: [f32; 2] = [0.51, -1.73]
+const RIM_ARROW: f32 = 38.4
+const ICON: f32 = 16.0
+/// Where on the way to the rim things turn into arrows, and where these are.
+const RIM: f32 = 0.8
+/// Places further away than this many yards have no arrow, and only three of them have.
+const PLACE_YARDS: f32 = 694.444
+
+/// The picture is larger than the map, for marks at its edge.
+const ROOMY: f32 = 1.25
+
+/// The map of one page.
+pub struct Chart {
+    dev: gfx.Device,
+    side: u32,
+    tex: Option<gfx.Texture>,
+    view: gfx.Buffer,
+    group: Option<gfx.Group>,
+    room: gfx.Buffer,
+    space: u64,
+    /// As it was drawn last.
+    heap: Heap,
+    cut: u64,
+}
+
+pub fn Chart.open(dev: gfx.Device) -> Chart needs { gfx.Gpu } fails { gfx.Failed } {
+    Chart { dev, side: 0, tex: .None, view: dev.buffer("map", 16, gfx.UNIFORM)?, group: .None, room: dev.buffer("map quads", 64 * QUAD_BYTES.to_u64(), gfx.VERTICES)?, space: 64, heap: Heap.new(), cut: 0 }
+}
+
+pub fn Chart.close(move c: Chart) needs { gfx.Gpu } {
+    if c.group is .Some(g) { c.dev.release_group(g) }
+    if c.tex is .Some(t) { c.dev.release_texture(t) }
+    c.dev.release_buffer(c.view)
+    c.dev.release_buffer(c.room)
+}
+
+/// Draws the map for a page, if anything in it moved. Call it before `Page.turn` while the page shows
+/// a map (`Page.map_slot`).
+pub fn Chart.turn(mut c: Chart, mut k: Kit, mut p: Page, v: MapView, frame: gfx.Frame) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    let .Some(wide) = p.map_slot() else { return false }
+    let side = std.num.clamp(std.f32.ceil(wide * ROOMY).to_u32(), 16, 4096)
+    if side != c.side {
+        if c.group is .Some(g) { c.dev.release_group(g) }
+        if c.tex is .Some(t) { c.dev.release_texture(t) }
+        let tex = c.dev.texture(gfx.TextureDesc { label: "map", w: side, h: side, format: LAYER, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })?
+        c.tex = .Some(tex)
+        c.group = .Some(c.dev.group("map", k.quads.layouts[0], [(0, .Buffer(c.view)), (1, .Texture(k.white)), (2, .Sampler(k.soft))])?)
+        c.dev.write_floats(c.view, 0, [2.0 / side.to_f32(), 2.0 / side.to_f32(), 0.0, 0.0])?
+        c.side = side
+        c.heap = Heap.new()
+        p.lend(mut k, MAP, tex, side, side, true, true)?
+    }
+    let h = Heap.new()
+    let cut = lay_map(mut h, mut k, v, side.to_f32() * 0.5, wide * 0.5)
+    if h.bytes == c.heap.bytes && h.pics == c.heap.pics && cut == c.cut { return false }
+    let n = h.pics.len()
+    if n > c.space {
+        while c.space < n { c.space *= 2 }
+        let room = c.dev.buffer("map quads", c.space * QUAD_BYTES.to_u64(), gfx.VERTICES)?
+        c.dev.release_buffer(c.room)
+        c.room = room
+    }
+    if n > 0 { c.dev.write(c.room, 0, h.bytes)? }
+    let .Some(tex) = c.tex else { return false }
+    let .Some(group) = c.group else { return false }
+    let pass = frame.pass("map", [gfx.Colour { to: tex.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+    pass.bind(0, group)
+    pass.vertices(0, c.room, 0)
+    pass.indices(k.corners, false, 0)
+    for i in 0u64..n {
+        // The ground, then the mask that keeps its share of it, then the marks.
+        if i == 0 || i == cut || i == cut + 1 { pass.pipeline(if i == cut { k.mask } else { k.over }) }
+        pass.bind(1, if h.pics[i] != NONE && k.pictures.all[h.pics[i].to_u64()].group is .Some(g) { g } else { k.white_group })
+        pass.draw_indexed(.{ count: 6, instance: i.to_u32() })
+    }
+    pass.end()
+    c.heap = move h
+    c.cut = cut
+    p.stir(k, MAP)
+    true
+}
+
+/// The quads of the map: `half` is the middle of the picture, `far` pixels from there to the rim.
+/// Returns the place of the mask.
+fn lay_map(mut h: Heap, mut k: Kit, v: MapView, half: f32, far: f32) -> u64 {
+    let each = far / v.radius
+    let all_of = Box { l: half - far, t: half - far, r: half + far, b: half + far }
+    let white: [u32; 4] = [0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]
+    if !(each > 0.0) || !std.f32.is_finite(each) { return 0 }
+    // Between rooms it is black.
+    if v.inside { h.put([all_of.l, all_of.t, all_of.l, all_of.b, all_of.r, all_of.t, all_of.r, all_of.b], WHOLE_UV, [0xff00_0000, 0xff00_0000, 0xff00_0000, 0xff00_0000], OPEN, PLAIN, NONE) }
+    let t = packed([v.tint[0], v.tint[1], v.tint[2], 1.0])
+    for m in v.tiles {
+        let at: [f32; 8] = [0.0; 8]
+        for i in 0u64..8 { at[i] = half + m.at[i] * each }
+        let b = around(at)
+        if b.cut(all_of).none() { continue }
+        let n = k.picture(m.file)
+        if k.pictures.all[n.to_u64()].tex is .None { continue }
+        h.put(at, WHOLE_UV, [t, t, t, t], window_of(WHOLE_UV, k.pictures.all[n.to_u64()].w, k.pictures.all[n.to_u64()].h), k.pictures.all[n.to_u64()].flags | (if v.inside { SOLID } else { 0u32 }), n)
+    }
+    let cut = h.pics.len()
+    let mask = k.picture(v.mask)
+    // All of the picture is behind the mask, whose edge is clear.
+    let grow = half / far * 0.5
+    h.put([0.0, 0.0, 0.0, half * 2.0, half * 2.0, 0.0, half * 2.0, half * 2.0], [0.5 - grow, 0.5 - grow, 0.5 - grow, 0.5 + grow, 0.5 + grow, 0.5 - grow, 0.5 + grow, 0.5 + grow], white, window_of(WHOLE_UV, std.num.max(k.pictures.all[mask.to_u64()].w, 1), std.num.max(k.pictures.all[mask.to_u64()].h, 1)),
+        if k.pictures.all[mask.to_u64()].tex is .None { PLAIN } else { FRINGE }, mask)
+    let unit = far * 2.0 / BASIS
+    let near: Vec<Blip> = []
+    let places: Vec<(i32, f32, Blip)> = []
+    let arrows: Vec<(u32, [f32; 2])> = []
+    let dots: Vec<Blip> = []
+    for b in v.blips {
+        let dx = b.at[0] - v.at[0]
+        let dy = b.at[1] - v.at[1]
+        let dz = b.at[2] - v.at[2]
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        match b.mark {
+            .Dot(_) => if std.f32.sqrt(dx * dx + dy * dy + dz * dz) <= v.radius { dots.push(b) },
+            .Place { icon, rank } => if d <= v.radius * RIM { near.push(b) } else if d <= PLACE_YARDS { places.push((rank, d, b)) },
+            .Goal(_) => if d <= v.radius * RIM { near.push(b) } else if d <= PLACE_YARDS { places.push((0, d, b)) },
+            .Friend => if d <= v.radius * RIM { dots.push(b) } else { arrows.push((k.picture(GROUP_ARROW), way(v, b))) },
+            .Corpse => if d <= v.radius * RIM { near.push(b) } else { arrows.push((k.picture(CORPSE_ARROW), way(v, b))) },
+        }
+    }
+    let icons = k.picture(v.places)
+    let cells = k.picture(v.dots)
+    for b in near {
+        // A skull for the body.
+        let cell: Option<u32> = match b.mark { .Place { icon, rank } => icon, .Goal(c) => .Some(c), _ => .Some(7) }
+        if cell is .Some(c) && c < 64 { h.sprite(k, icons, spot_of(v, b, half, each), ICON * unit * (if b.mark == .Corpse { 0.968 } else { 1.0 }), 0.0, [(c % 8).to_f32() / 8.0, (c / 8).to_f32() / 8.0, 0.125, 0.125], 0xffff_ffff) }
+    }
+    places.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { rank(a.1, b.1) } })
+    let rim: Vec<(u32, [f32; 2])> = []
+    for i in 0u64..std.num.min(places.len(), 3) { rim.push((k.picture(if places[i].2.mark is .Goal(_) { GOAL_ARROW } else { PLACE_ARROW }), way(v, places[i].2))) }
+    for a in arrows { rim.push(a) }
+    for a in rim {
+        let w = a.1
+        h.sprite(k, a.0, [half + w[0] * far * RIM, half + w[1] * far * RIM], RIM_ARROW * unit, std.f32.atan2(w[0], -w[1]), [0.0, 0.0, 1.0, 1.0], 0xffff_ffff)
+    }
+    // The player, turned to where he looks.
+    let s = std.f32.sin(-v.facing)
+    let c = std.f32.cos(-v.facing)
+    let hand = k.picture(v.arrow)
+    h.sprite(k, hand, [half + (ARROW_OFF[0] * c - ARROW_OFF[1] * s) * unit, half + (ARROW_OFF[0] * s + ARROW_OFF[1] * c) * unit], ARROW * unit, -v.facing, [0.0, 0.0, 1.0, 1.0], 0xffff_ffff)
+    for b in dots {
+        let cell = if b.mark is .Dot(c) { c } else { DOT_FRIEND }
+        if cell < 16 { h.sprite(k, cells, spot_of(v, b, half, each), ICON * unit, 0.0, [(cell % 8).to_f32() / 8.0, (cell / 8).to_f32() / 2.0, 0.125, 0.5], if b.grey { 0xffb0_b0b0 } else { 0xffff_ffff }) }
+    }
+    cut
+}
+
+const PLACE_ARROW: str = "Interface\\Minimap\\Rotating-MinimapArrow"
+const GROUP_ARROW: str = "Interface\\Minimap\\Rotating-MinimapGroupArrow"
+const CORPSE_ARROW: str = "Interface\\Minimap\\Rotating-MinimapCorpseArrow"
+const GOAL_ARROW: str = "Interface\\Minimap\\Rotating-MinimapGuideArrow"
+
+priv fn around(at: [f32; 8]) -> Box {
+    Box {
+        l: std.f32.min(std.f32.min(at[0], at[2]), std.f32.min(at[4], at[6])), r: std.f32.max(std.f32.max(at[0], at[2]), std.f32.max(at[4], at[6])),
+        t: std.f32.min(std.f32.min(at[1], at[3]), std.f32.min(at[5], at[7])), b: std.f32.max(std.f32.max(at[1], at[3]), std.f32.max(at[5], at[7])),
+    }
+}
+
+/// The way to something, one long: right and down.
+priv fn way(v: MapView, b: Blip) -> [f32; 2] {
+    let x = v.at[1] - b.at[1]
+    let y = v.at[0] - b.at[0]
+    let d = std.f32.sqrt(x * x + y * y)
+    if d > 0.0 { [x / d, y / d] } else { [0.0, 0.0] }
+}
+
+/// Marks move by half pixels, so that a small step doesn't draw all of them again.
+priv fn spot_of(v: MapView, b: Blip, half: f32, each: f32) -> [f32; 2] {
+    [half + std.f32.round((v.at[1] - b.at[1]) * each * 2.0) * 0.5, half + std.f32.round((v.at[0] - b.at[0]) * each * 2.0) * 0.5]
+}
+
+/// A square of a picture around a point, turned clockwise. `cell`: its left, top, width and height
+/// in the picture.
+priv fn Heap.sprite(mut h: Heap, k: Kit, n: u32, mid: [f32; 2], side: f32, turn: f32, cell: [f32; 4], color: u32) {
+    let i = n.to_u64()
+    if k.pictures.all[i].tex is .None { return }
+    let s = std.f32.sin(turn) * side * 0.5
+    let c = std.f32.cos(turn) * side * 0.5
+    let w = cell[0] + cell[2]
+    let d = cell[1] + cell[3]
+    let uv = [cell[0], cell[1], cell[0], d, w, cell[1], w, d]
+    // (-1, -1), (-1, 1), (1, -1), (1, 1) turned.
+    h.put([mid[0] - c + s, mid[1] - s - c, mid[0] - c - s, mid[1] - s + c, mid[0] + c + s, mid[1] + s - c, mid[0] + c - s, mid[1] + s + c], uv, [color, color, color, color], window_of(uv, k.pictures.all[i].w, k.pictures.all[i].h), k.pictures.all[i].flags, n)
+}

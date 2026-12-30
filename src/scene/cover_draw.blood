@@ -1,0 +1,218 @@
+/// Draws what grows near an eye. The plants of each chunk are copied into one mesh when an eye
+/// comes near, and the mesh goes when no eye has been there for a while.
+///
+/// From wrathplus-world/src/clutter.rs. The client fades plants out over the last quarter of 70
+/// yards ahead of the eye.
+namespace scene
+
+/// Beyond this many yards ahead nothing grows.
+priv const COVER_FAR: f32 = 70.0
+/// A chunk gets its mesh this much before it can be seen, and a picture makes no more than so many.
+priv const COVER_EARLY: f32 = 8.0
+priv const COVER_MADE_AT_ONCE: u32 = 8
+/// Pictures that a mesh stays after the last that needed it.
+priv const COVER_REST: u64 = 240
+/// How high plants reach over the ground.
+priv const COVER_HEIGHT: f32 = 3.0
+/// The client's alpha test for plants, lower than that of models.
+priv const COVER_KEY: f32 = 0.5019608
+
+/// A plant's model: its points stay in memory, for they are copied into the meshes of chunks.
+pub struct TuftArt {
+    /// Place and coordinates of the texture: five numbers a point.
+    priv points: Vec<f32>
+    priv indices: Vec<u16>
+    priv parts: Vec<TuftPart>
+    priv textures: Vec<gfx.Texture>
+}
+@derive(Copy)
+priv struct TuftPart { first: u32, count: u32, group: gfx.Group }
+
+/// The mesh of a chunk.
+priv struct Patch { tile: (u32, u32), chunk: u32, points: gfx.Buffer, indices: gfx.Buffer, parts: Vec<TuftPart>, used: u64 }
+
+priv const COVER_LOOK: ModelKey = ModelKey { mesh: .Wall, blend: .Solid, two_sided: true }
+
+/// Reads the model of a plant with its textures. An empty one when the file is missing or broken.
+priv fn read_tuft(k: ModelKit, c: archive.Chain, material: gfx.Buffer, file: str) -> TuftArt needs { gfx.Gpu } fails { gfx.Failed } {
+    let out = TuftArt { points: [], indices: [], parts: [], textures: [] }
+    let b: Vec<u8> = []
+    if !read_file(c, file, mut b) { return move out }
+    let read: Result<models.Model, models.Fault> = try models.Model.read(b)
+    let .Ok(m) = move read else { return move out }
+    if !read_file(c, m.skin_file(file, 0), mut b) { return move out }
+    let read: Result<models.Skin, models.Fault> = try m.skin(b)
+    let .Ok(skin) = move read else { return move out }
+    let count = m.points.len() / models.POINT
+    for i in 0u64..count {
+        let at = i * models.POINT
+        for o in [0u64, 4, 8, models.POINT_UV, models.POINT_UV + 4] { out.points.push(std.f32.from_bits(std.bytes.load_u32_le(m.points, at + o))) }
+    }
+    // A mesh counts its points in 16 bits for each plant.
+    for i in skin.indices { if i.to_u64() >= count { return move out } }
+    out.indices = skin.indices.clone()
+    for d in skin.draws {
+        if d.count == 0 || (d.first + d.count).to_u64() > out.indices.len() { continue }
+        let art: Option<gfx.Texture> = .None
+        let repeats = [true, true]
+        if d.stages > 0 && d.one.texture != models.NONE {
+            let t = m.textures[d.one.texture.to_u64()]
+            repeats = [t.wrap_x, t.wrap_y]
+            if read_texture(k.dev, c, low(t.name))? is .Some((x, _)) { out.textures.push(x); art = .Some(x) }
+        }
+        out.parts.push(TuftPart { first: d.first, count: d.count, group: k.group_of(ModelArt { one: art, one_repeats: repeats }, material)? })
+    }
+    move out
+}
+
+fn TuftArt.release(a: TuftArt, d: gfx.Device) needs { gfx.Gpu } {
+    for p in a.parts { d.release_group(p.group) }
+    for t in a.textures { d.release_texture(t) }
+}
+
+fn Patch.release(p: Patch, d: gfx.Device) needs { gfx.Gpu } { d.release_buffer(p.points); d.release_buffer(p.indices) }
+
+/// How a plant is drawn: by the sun on the ground's normal, and gone at the end of its range.
+priv fn cover_numbers() -> [u32; 44] {
+    let f = [0.0f32; 44]
+    f[0] = COVER_FAR * 0.75
+    f[1] = COVER_FAR
+    f[3] = 1.0
+    f[8] = 1.0
+    f[12] = 1.0
+    f[13] = 1.0
+    f[14] = 1.0
+    ModelNumbers { f }.words()
+}
+
+/// Copies the plants of a chunk into one mesh, model by model.
+priv fn make_patch(d: gfx.Device, tile: (u32, u32), chunk: u32, plants: [Tuft], arts: [Option<TuftArt>]) -> Patch needs { gfx.Gpu } fails { gfx.Failed } {
+    let points: Vec<u32> = []
+    let indices: Vec<u32> = []
+    let parts: Vec<TuftPart> = []
+    // The chunk's north-west corner.
+    let north = (32.0 - tile.1.to_f32()) * ground.TILE - (chunk / 16).to_f32() * ground.CHUNK
+    let west = (32.0 - tile.0.to_f32()) * ground.TILE - (chunk % 16).to_f32() * ground.CHUNK
+    let kinds: Vec<u64> = []
+    for t in plants { if !kinds.contains(t.file()) { kinds.push(t.file()) } }
+    let bases: Vec<u32> = []
+    for k in kinds {
+        if k >= arts.len() { continue }
+        if arts[k] is .Some(a) {
+            if a.parts.is_empty() { continue }
+            bases.clear()
+            for t in plants {
+                if t.file() != k { continue }
+                bases.push((points.len() / 9).to_u32())
+                put_tuft(mut points, a, t, north, west)
+            }
+            for p in a.parts {
+                let first = indices.len().to_u32()
+                for b in bases { for i in p.first.to_u64()..(p.first + p.count).to_u64() { indices.push(b + a.indices[i].to_u32()) } }
+                parts.push(TuftPart { first, count: indices.len().to_u32() - first, group: p.group })
+            }
+        }
+    }
+    // Even a chunk without any mesh is remembered, so that it isn't tried again.
+    if points.is_empty() { points.push(0); indices.push(0) }
+    let p = d.buffer_of_words("cover", points, gfx.VERTICES)?
+    errdefer d.release_buffer(p)
+    Patch { tile, chunk, points: p, indices: d.buffer_of_words("cover", indices, gfx.INDICES)?, parts: move parts, used: 0 }
+}
+
+/// Points as walls have them: place, normal, coordinates, colour.
+priv fn put_tuft(mut out: Vec<u32>, a: TuftArt, t: Tuft, north: f32, west: f32) {
+    let angle: f32 = t.turn.to_f32() / 65536.0 * 6.2831855 - 3.1415927
+    let (s, c) = (angle.sin(), angle.cos())
+    let size: f32 = 0.9 + t.size.to_f32() / 255.0 * 0.2
+    let (x, y) = (north - t.south.to_f32() / 65535.0 * ground.CHUNK, west - t.east.to_f32() / 65535.0 * ground.CHUNK)
+    let up = [t.normal[0].to_f32() / 127.0, t.normal[1].to_f32() / 127.0, t.normal[2].to_f32() / 127.0]
+    let colour: u32 = if t.kind & IN_SHADE != 0 { 0xFFC0_C0C0 } else { 0xFFFF_FFFF }
+    let i = 0u64
+    while i + 5 <= a.points.len() {
+        let (px, py) = (a.points[i] * size, a.points[i + 1] * size)
+        for v in [x + px * c - py * s, y + px * s + py * c, t.z + a.points[i + 2] * size, up[0], up[1], up[2], a.points[i + 3], a.points[i + 4]] { out.push(v.to_bits()) }
+        out.push(colour)
+        i += 5
+    }
+}
+
+/// Everything that grows, for one `World`.
+struct Meadow { arts: Vec<Option<TuftArt>>, patches: Vec<Patch>, turn: u64 }
+priv fn no_meadow() -> Meadow { Meadow { arts: [], patches: [], turn: 0 } }
+
+fn Meadow.clear(mut m: Meadow, d: gfx.Device) needs { gfx.Gpu } {
+    for p in m.patches { p.release(d) }
+    m.patches = []
+}
+fn Meadow.close(mut m: Meadow, d: gfx.Device) needs { gfx.Gpu } {
+    m.clear(d)
+    for a in m.arts { if a is .Some(a) { a.release(d) } }
+    m.arts = []
+}
+/// The tiles are gone, or others stand in their place.
+fn Meadow.forget(mut m: Meadow, tiles: Vec<(u32, u32)>, d: gfx.Device) needs { gfx.Gpu } {
+    for p in m.patches { if tiles.contains(p.tile) { p.release(d) } }
+    m.patches.retain({ p => !tiles.contains(p.tile) })
+}
+
+/// Adds what grows round the eye. `row` is the instance that only changes axes.
+fn Meadow.add(mut m: Meadow, mut p: Painter, tiles: [TileArt], row: u32, doors: Doors) needs { gfx.Gpu } fails { gfx.Failed } {
+    m.turn += 1
+    let s = p.sight
+    // The end lies on a plane ahead of the eye, so the corners of the picture see farthest.
+    let reach = COVER_FAR * s.corner() + COVER_EARLY
+    let wanted: Vec<(f32, u32, u32)> = []
+    for i in 0u64..tiles.len() {
+        if tiles[i].cover.is_empty() { continue }
+        let (north, west) = ((32.0 - tiles[i].y.to_f32()) * ground.TILE, (32.0 - tiles[i].x.to_f32()) * ground.TILE)
+        if gap(s.at[0], north - ground.TILE, north) > reach || gap(s.at[1], west - ground.TILE, west) > reach { continue }
+        for k in 0u64..256 {
+            let (from, to) = tiles[i].cover.rows[k]
+            if from == to { continue }
+            let (n, w) = (north - (k / 16).to_f32() * ground.CHUNK, west - (k % 16).to_f32() * ground.CHUNK)
+            let (lo, hi) = tiles[i].cover.heights[k]
+            let (dx, dy, dz) = (gap(s.at[0], n - ground.CHUNK, n), gap(s.at[1], w - ground.CHUNK, w), gap(s.at[2], lo, hi + COVER_HEIGHT))
+            let far = dx * dx + dy * dy + dz * dz
+            if far > reach * reach { continue }
+            let known = false
+            for q in 0u64..m.patches.len() {
+                if m.patches[q].chunk == k.to_u32() && m.patches[q].tile == (tiles[i].x, tiles[i].y) { m.patches[q].used = m.turn; known = true; break }
+            }
+            if !known { wanted.push((far, i.to_u32(), k.to_u32())) }
+        }
+    }
+    // The nearest first: the rest comes with the next pictures.
+    wanted.sort_by({ (a: (f32, u32, u32), b: (f32, u32, u32)) -> std.Ordering => a.0.to_bits().cmp(b.0.to_bits()) })
+    let made = 0u32
+    for (_, i, k) in wanted {
+        if made == COVER_MADE_AT_ONCE { break }
+        made += 1
+        let t = tiles[i.to_u64()]
+        let (from, to) = t.cover.rows[k.to_u64()]
+        let q = make_patch(p.dev, (t.x, t.y), k, t.cover.tufts[from.to_u64()..to.to_u64()], m.arts)?
+        q.used = m.turn
+        m.patches.push(move q)
+    }
+    let turn = m.turn
+    for q in m.patches { if q.used + COVER_REST < turn { q.release(p.dev) } }
+    m.patches.retain({ q => q.used + COVER_REST >= turn })
+
+    let at: Option<u32> = .None
+    for q in m.patches {
+        if q.used != turn || q.parts.is_empty() { continue }
+        let (north, west) = ((32.0 - q.tile.1.to_f32()) * ground.TILE - (q.chunk / 16).to_f32() * ground.CHUNK, (32.0 - q.tile.0.to_f32()) * ground.TILE - (q.chunk % 16).to_f32() * ground.CHUNK)
+        let (lo, hi) = (-4000.0f32, 4000.0f32)
+        for t in tiles { if (t.x, t.y) == q.tile { let h = t.cover.heights[q.chunk.to_u64()]; lo = h.0; hi = h.1 } }
+        if !doors.sees_box(s, [north - ground.CHUNK - 2.0, west - ground.CHUNK - 2.0, lo - 1.0], [north + 2.0, west + 2.0, hi + COVER_HEIGHT]) { continue }
+        if at is .None { at = .Some(p.numbers(cover_numbers()) ?? return) }
+        let look = p.model_look(COVER_LOOK)?
+        for part in q.parts {
+            p.holes(Draw { look, material: .Some(part.group), at: at ?? 0, vertices: q.points, indices: q.indices, wide: true, what: gfx.Indexed { first: part.first, count: part.count, instance: row } })
+        }
+    }
+}
+
+/// How far a number lies outside a range.
+@inline
+priv fn gap(v: f32, lo: f32, hi: f32) -> f32 { (lo - v).max(v - hi).max(0.0) }

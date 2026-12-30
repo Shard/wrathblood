@@ -1,0 +1,134 @@
+/// The logon server's protocol, the realm's half. New code, for the fake realm and for tests; the
+/// layouts are the ones `logon.blood` names. Readers answer `.Ok(.None)` while bytes are missing.
+namespace wire
+
+/// What a client says about itself.
+pub struct Hello {
+    pub account: str,
+    pub version: [u8; 3],
+    pub build: u16,
+    /// The platform and the system as text, such as "x86" and "OSX".
+    pub platform: str,
+    pub system: str,
+    pub locale: str,
+}
+
+pub struct LogonProof { pub a: [u8; 32], pub m1: [u8; 20], pub version: [u8; 20] }
+
+/// Whether the client proved it runs the files of build 12340 for Mac.
+pub fn LogonProof.version_ok(p: LogonProof) -> bool { p.version == version_proof(p.a) }
+
+/// Reads LOGON_CHALLENGE.
+pub fn read_hello(mut r: std.bytes.Reader) -> Result<Option<Hello>, LogonErr> {
+    let .Some(op) = r.u8() else { return .Ok(.None) }
+    if op != LOGON_CHALLENGE { return .Err(.Malformed) }
+    // The protocol version, then the length of the rest.
+    let .Some(protocol) = r.u8() else { return .Ok(.None) }
+    let .Some(n) = r.u16_le() else { return .Ok(.None) }
+    let .Some(d) = r.take(n.to_u64()) else { return .Ok(.None) }
+    let .Some(h) = hello(d) else { return .Err(.Malformed) }
+    if protocol != 8u8 { return .Err(.Malformed) }
+    .Ok(.Some(h))
+}
+
+priv fn hello(d: [u8]) -> Option<Hello> {
+    let r = std.bytes.Reader.new(d)
+    if r.u32_be()? != 0x576f5700 { return .None }
+    let version = [r.u8()?, r.u8()?, r.u8()?]
+    let build = r.u16_le()?
+    let platform = tag(r.u32_le()?)?
+    let system = tag(r.u32_le()?)?
+    let locale = tag(r.u32_le()?)?
+    // Time zone and address.
+    r.skip(8)?
+    let n = r.u8()?.to_u64()
+    let .Ok(account) = try std.bytes.to_str(r.take(n)?) else { return .None }
+    done(r, Hello { account, version, build, platform, system, locale })
+}
+
+/// Four letters stored backwards, padded with zeros at the end.
+priv fn tag(v: u32) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    for i in 0u32..4u32 {
+        let c = (v >> (24u32 - i * 8u32)).to_u8()
+        if c != 0u8 { b.push_byte(c) }
+    }
+    (try b.to_str()).ok()
+}
+
+/// Answers a hello: our public key B, the one known group, and the account's salt.
+pub fn put_challenge(mut b: std.bytes.Bytes, public: [u8; 32], salt: [u8; 32], crc_salt: [u8; 16]) {
+    b.push_bytes([LOGON_CHALLENGE, 0u8, 0u8])
+    b.push_bytes(public)
+    b.push_bytes([1u8, srp.GENERATOR, 32u8])
+    b.push_bytes(srp.PRIME)
+    b.push_bytes(salt)
+    b.push_bytes(crc_salt)
+    // No PIN, matrix or token.
+    b.push_byte(0u8)
+}
+
+/// Turns a hello down with a WOW_FAIL_* code, such as 4 for an unknown account.
+pub fn put_challenge_refusal(mut b: std.bytes.Bytes, code: u8) { b.push_bytes([LOGON_CHALLENGE, 0u8, code]) }
+
+/// Reads LOGON_PROOF.
+pub fn read_proof(mut r: std.bytes.Reader) -> Result<Option<LogonProof>, LogonErr> {
+    let .Some(op) = r.peek_u8() else { return .Ok(.None) }
+    if op != LOGON_PROOF { return .Err(.Malformed) }
+    if r.remaining() < 75 { return .Ok(.None) }
+    let .Some(p) = proof(mut r) else { return .Err(.Malformed) }
+    .Ok(.Some(p))
+}
+
+priv fn proof(mut r: std.bytes.Reader) -> Option<LogonProof> {
+    r.skip(1)?
+    let p = LogonProof { a: take32(mut r)?, m1: take20(mut r)?, version: take20(mut r)? }
+    // Telemetry keys and security answers would follow here.
+    if r.u16_le()? != 0u16 { return .None }
+    .Some(p)
+}
+
+/// Accepts a proof and sends ours, M2.
+pub fn put_proof_reply(mut b: std.bytes.Bytes, m2: [u8; 20]) {
+    b.push_bytes([LOGON_PROOF, 0u8])
+    b.push_bytes(m2)
+    // Account flags, survey and login flags.
+    b.push_bytes([0u8; 10])
+}
+
+/// Turns a proof down. Clients read the code and stop; real servers pad it with two bytes.
+pub fn put_proof_refusal(mut b: std.bytes.Bytes, code: u8) { b.push_bytes([LOGON_PROOF, code, 0u8, 0u8]) }
+
+/// Reads the realm list request.
+pub fn read_realms_ask(mut r: std.bytes.Reader) -> Result<Option<()>, LogonErr> {
+    let .Some(op) = r.u8() else { return .Ok(.None) }
+    if op != REALM_LIST { return .Err(.Malformed) }
+    if r.skip(4) is .None { return .Ok(.None) }
+    .Ok(.Some(()))
+}
+
+/// Sends the realm list. False, with nothing written, when it doesn't fit its 16-bit length.
+pub fn put_realms(mut b: std.bytes.Bytes, list: [Realm]) -> bool {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_le(0)
+    d.push_u16_le(list.len().to_u16())
+    for x in list {
+        d.push_byte(x.icon)
+        d.push_byte(if x.locked { 1u8 } else { 0u8 })
+        d.push_byte(if x.build is .Some(_) { x.flags | 0x04u8 } else { x.flags & 0xfbu8 })
+        put_text(mut d, x.name)
+        put_text(mut d, x.address)
+        put_f32(mut d, x.population)
+        d.push_bytes([x.characters, x.timezone, x.id])
+        if x.build is .Some(n) {
+            d.push_bytes([3u8, 3u8, 5u8])
+            d.push_u16_le(n)
+        }
+    }
+    d.push_u16_le(0x0010)
+    if d.len() > 65535 { return false }
+    b.push_byte(REALM_LIST)
+    b.push_u16_le(d.len().to_u16())
+    b.push_bytes(d)
+    true
+}

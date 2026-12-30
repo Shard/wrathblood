@@ -1,0 +1,207 @@
+/// Plays recordings on a thread of its own, and writes what their characters see as the same messages that
+/// a host sends for a client that plays. So a camera can't tell the two apart.
+///
+/// The thread reads the game's tables when somebody opens the first recording, and before that it sleeps.
+namespace cameras
+
+enum TapeAsk {
+    Open { tape: u32, path: str, at_ms: u64, speed: f32 }
+    /// Goes on from another moment, or at another speed.
+    Go { tape: u32, at_ms: Option<u64>, speed: f32 }
+    Close(u32)
+}
+
+/// How a tape's time runs: at `since_ns` it was at `at_ms`, and from then on it goes at `speed` up to `end_ms`.
+@derive(Copy, Eq, Show)
+struct Pace { at_ms: u64, since_ns: u64, speed: f32, end_ms: u64 }
+
+struct TapeSaid { tape: u32, what: TapeNews }
+enum TapeNews {
+    /// It plays, or plays on from elsewhere: throw away what was seen until now.
+    Plays(Pace)
+    /// What was seen at `at_ms`. Of the moments before `Pace.at_ms` some come at once, all together.
+    View { at_ms: u64, message: Vec<u8> }
+    /// Its character is in no world at this moment.
+    Away
+    Trouble(str)
+}
+
+/// In milliseconds.
+fn Pace.now(p: Pace, now_ns: u64) -> u64 { std.num.min(p.end_ms, p.at_ms + (now_ns.saturating_sub(p.since_ns).to_f64() * p.speed.to_f64() / 1000000.0).to_u64()) }
+
+priv struct Tape { tape: u32, player: record.Player, pace: Pace, due_ns: u64, away: bool }
+
+/// How often a tape is written, in milliseconds.
+const TAPE_MS: u64 = 100
+const TAPE_FASTEST_MS: u64 = 25
+/// A larger file is no recording: an hour takes about a megabyte.
+const TAPE_MOST: u64 = 1_000_000_000
+
+/// Plays until the asks end. `up` wakes the thread that draws.
+fn play_tapes(data: str, asks: std.sync.Channel<TapeAsk>, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) needs { std.sys.Fs, std.sys.Clock } {
+    let first: Option<TapeAsk> = try asks.recv()
+    if move first is .Some(a) {
+        let t: Option<play.Tables> = try read_tables(data)
+        if t is .Some(tables) { run_tapes(tables, move a, asks, said, up) } else { tell(said, up, 0, .Trouble("the game's tables can't be read")) }
+    }
+}
+
+priv fn read_tables(data: str) -> play.Tables needs { std.sys.Fs } fails { gfx.Failed, archive.Error, gamedata.TableError } {
+    let c = own_chain(data)?
+    defer archive.Chain.close(move c)
+    let u = archive.Unpacker.new()
+    let .Some(d) = gamedata.Data.new("enUS") else { fail gfx.Failed { call: "tables", label: "", why: "" } }
+    for k in gamedata.KINDS { let bytes: Vec<u8> = []; c.read(k.file(), mut u, mut bytes)?; d.load(k, move bytes)? }
+    let t = play.Tables.new(move d)
+    for k in play.EXTRAS { let bytes: Vec<u8> = []; c.read(k.file(), mut u, mut bytes)?; t.load(k, move bytes)? }
+    t
+}
+
+priv fn tell(said: std.sync.Channel<TapeSaid>, up: std.sys.Waker, tape: u32, move what: TapeNews) { let _ = said.try_send(TapeSaid { tape, what: move what }); std.sys.Waker.wake(up) }
+
+priv fn run_tapes(tables: play.Tables, move first: TapeAsk, asks: std.sync.Channel<TapeAsk>, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) needs { std.sys.Fs, std.sys.Clock } {
+    let crew = game.Crew.new(tables)
+    let all: Vec<Tape> = []
+    obey(mut all, mut crew, move first, said, up)
+    let b = std.bytes.Bytes.new()
+    while true {
+        let now = std.sys.Clock.now()
+        let due = std.u64.MAX
+        for t in all { if t.pace.speed > 0.0 && !t.player.is_over() { due = std.num.min(due, t.due_ns) } }
+        let next: Option<TapeAsk> = if due == std.u64.MAX { match try asks.recv() { .Ok(a) => Option.Some(move a), .Err(_) => return } } else {
+            match asks.recv_timeout(due.saturating_sub(now)) { .Ok(a) => Option.Some(move a), .Err(e) => { if e is .Closed { return }; .None } }
+        }
+        if move next is .Some(a) { obey(mut all, mut crew, move a, said, up); continue }
+        let now = std.sys.Clock.now()
+        for i in 0u64..all.len() {
+            if all[i].due_ns > now || !(all[i].pace.speed > 0.0) || all[i].player.is_over() { continue }
+            let step = std.num.max((TAPE_MS.to_f32() / all[i].pace.speed).to_u64(), TAPE_FASTEST_MS)
+            all[i].due_ns = now + step * 1_000_000
+            all[i].player.run_to(all[i].pace.now(now), mut crew)
+            all[i].show(crew, mut b, said, up)
+        }
+        // Nobody answers what its game would like to know, or hears what it has to tell.
+        let _ = crew.take_news()
+        let _ = crew.take_wishes()
+    }
+}
+
+priv fn Tape.show(mut t: Tape, crew: game.Crew, mut b: std.bytes.Bytes, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) {
+    b.clear()
+    if t.player.see(crew, mut b) { t.away = false; tell(said, up, t.tape, .View { at_ms: t.player.at_ms(), message: [c for c in b.view_of()] }) } else if !t.away { t.away = true; tell(said, up, t.tape, .Away) }
+}
+
+priv fn obey(mut all: Vec<Tape>, mut crew: game.Crew, move a: TapeAsk, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) needs { std.sys.Fs, std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    match move a {
+        .Open { tape, path, at_ms, speed } => {
+            let bytes: Option<Vec<u8>> = try { if std.sys.Fs.stat(path)?.len <= TAPE_MOST { std.sys.Fs.read(path)? } else { [] } }
+            let .Some(d) = move bytes else { return tell(said, up, tape, .Trouble("$path can't be read")) }
+            let .Some(p) = record.Player.open(tape.to_u64(), move d) else { return tell(said, up, tape, .Trouble("$path is no recording")) }
+            p.watch(true)
+            all.push(Tape { tape, player: move p, pace: Pace { at_ms, since_ns: 0, speed, end_ms: 0 }, due_ns: 0, away: false })
+            all[all.len() - 1].turn_to(at_ms, speed, mut crew, mut b, said, up)
+        },
+        .Go { tape, at_ms, speed } => for i in 0u64..all.len() {
+            if all[i].tape == tape { let at = at_ms ?? all[i].pace.now(std.sys.Clock.now()); all[i].turn_to(at, speed, mut crew, mut b, said, up) }
+        },
+        .Close(tape) => {
+            for i in 0u64..all.len() { if all[i].tape == tape { all[i].player.leave(mut crew) } }
+            all.retain({ t => t.tape != tape })
+        },
+    }
+}
+
+priv fn Tape.turn_to(mut t: Tape, at_ms: u64, speed: f32, mut crew: game.Crew, mut b: std.bytes.Bytes, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) needs { std.sys.Clock } {
+    let end = t.player.length_ms()
+    let at = std.num.min(at_ms, end)
+    // What happened just before belongs to the picture: who walks where, and how fast one runs behind.
+    let from = at.saturating_sub(4 * TAPE_MS)
+    t.player.jump(from, mut crew)
+    let now = std.sys.Clock.now()
+    t.pace = Pace { at_ms: at, since_ns: now, speed, end_ms: end }
+    t.due_ns = now
+    t.away = false
+    tell(said, up, t.tape, .Plays(t.pace))
+    for k in 0u64..5 { t.player.run_to(std.num.min(from + k * TAPE_MS, at), mut crew); t.show(crew, mut b, said, up) }
+}
+
+// ---- the other side: what the thread that draws knows of them ----
+
+priv struct Playing {
+    tape: u32
+    seat: u64
+    pace: Option<Pace>
+    /// What to add to its time, in seconds, for the painter's: that one never goes back.
+    base: f64
+    last: f64
+    /// It has just gone somewhere else, and nobody is where he was.
+    turned: bool
+}
+
+/// Every view of a recording has one of its own, since two may look at different moments.
+struct Tapes { rows: Vec<Playing>, asks: Vec<TapeAsk>, made: u32 }
+
+fn Tapes.new() -> Tapes { Tapes { rows: [], asks: [], made: 0 } }
+
+/// Views start at a clock of 0 like one that has never shown anything, so ours begins a little later.
+const TAPE_START: u64 = 1000
+
+/// Opens a recording. Returns its number and its seat.
+fn Tapes.open(mut t: Tapes, mut h: Hosts, path: str, from_ms: u64, speed: f32) -> (u32, u64) {
+    t.made += 1
+    let (seat, _) = h.take_seat(.Tape(t.made))
+    t.rows.push(Playing { tape: t.made, seat, pace: .None, base: 0.0, last: 0.0, turned: false })
+    t.asks.push(.Open { tape: t.made, path: path.clone(), at_ms: from_ms, speed })
+    (t.made, seat)
+}
+fn Tapes.close(mut t: Tapes, mut h: Hosts, tape: u32) {
+    let .Some(i) = t.rows.find_index({ r => r.tape == tape }) else { return }
+    let _ = h.rise(t.rows[i].seat)
+    t.rows.retain({ r => r.tape != tape })
+    t.asks.push(.Close(tape))
+}
+fn Tapes.go(mut t: Tapes, tape: u32, at_ms: Option<u64>, speed: f32) { t.asks.push(.Go { tape, at_ms, speed }) }
+
+fn Tapes.send(mut t: Tapes, asks: std.sync.Channel<TapeAsk>) { let a = std.mem.take(mut t.asks); for x in move a { let _ = asks.try_send(move x) } }
+
+/// Takes what the thread said. `seconds` is the painter's clock for all that is live.
+fn Tapes.hear(mut t: Tapes, mut h: Hosts, move x: TapeSaid, seconds: f64) needs { std.sys.Clock } {
+    let TapeSaid { tape, what } = move x
+    // It may have been closed since. Number 0 is for everybody.
+    if tape == 0 { if move what is .Trouble(why) { for r in t.rows { h.seats[r.seat].why = why.clone() } }; return }
+    let .Some(i) = t.rows.find_index({ r => r.tape == tape }) else { return }
+    let seat = t.rows[i].seat
+    match move what {
+        .Plays(p) => {
+            // Only another speed: everybody stays where he is.
+            let on = if t.rows[i].pace is .Some(old) { let was = old.now(p.since_ns); std.num.max(was, p.at_ms) - std.num.min(was, p.at_ms) < 300 } else { false }
+            t.rows[i].base = seconds.max(t.rows[i].last) - p.at_ms.to_f64() / 1000.0
+            t.rows[i].turned = t.rows[i].turned || !on
+            t.rows[i].pace = .Some(p)
+            h.views[seat] = view.View.new()
+            h.seats[seat].here = false
+        },
+        .View { at_ms, message } => {
+            let .Some(p) = t.rows[i].pace else { return }
+            let now = if at_ms < p.at_ms { at_ms } else { std.num.max(at_ms, p.now(std.sys.Clock.now())) }
+            let _ = h.reads(seat, message, now + TAPE_START)
+        },
+        .Away => h.seats[seat].here = false,
+        .Trouble(why) => h.seats[seat].why = move why,
+    }
+}
+
+/// The time of a recording: for `View.show`, and for the painter. `.None` until it plays.
+fn Tapes.time(mut t: Tapes, tape: u32, now_ns: u64) -> Option<(u64, f64)> {
+    let i = t.rows.find_index({ r => r.tape == tape })?
+    let p = t.rows[i].pace?
+    let ms = p.now(now_ns)
+    let s = t.rows[i].base + ms.to_f64() / 1000.0
+    t.rows[i].last = s
+    .Some((ms + TAPE_START, s))
+}
+/// Where a recording is and how long it is, in milliseconds, for who asks.
+fn Tapes.place(t: Tapes, tape: u32, now_ns: u64) -> Option<(u64, u64)> { let p = t.rows.find({ r => r.tape == tape })?.pace?; .Some((p.now(now_ns), p.end_ms)) }
+/// Whether it has gone elsewhere since the last call.
+fn Tapes.turned(mut t: Tapes, tape: u32) -> bool { if t.rows.find_index({ r => r.tape == tape }) is .Some(i) { std.mem.replace(mut t.rows[i].turned, false) } else { false } }

@@ -1,0 +1,472 @@
+/// What is said around us, in a buffer that never grows past its size.
+///
+/// From WrathPlus's ui_chat/{native_message,feed,net}.rs and ui/src/script/chat_send.rs. A line is
+/// kept as the packet that brought it and read again when asked. A line whose speaker has no name
+/// yet is told when the name comes, or after two seconds without one. Two things are new: whole
+/// kinds of chat can be switched off, so that a thousand agents in one city don't each keep its
+/// trade channel, and a player whom we ignore hears so when they whisper, as in 1.12. Left out:
+/// the $ macros of creatures' lines, links of achievements, complaints, and speech bubbles.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum ChatNote {
+    Says(Say),
+    /// Whom we whispered to isn't there, or there are several: `Chat.named` fills the `_S`.
+    SaysOf(Say),
+    /// A line of chat, by its number: ask `Chat.heard`. The event is CHAT_MSG_ and `kind_name`, or
+    /// CHAT_MSG_ADDON for what addons send to each other.
+    Line { number: u32 }, Addon { number: u32 },
+    /// News of a channel: CHAT_MSG_CHANNEL_NOTICE, _NOTICE_USER, _JOIN or _LEAVE.
+    Channel { number: u32 },
+    /// Somebody waves, or the server speaks.
+    Emote { number: u32 }, Word { number: u32 },
+    /// A slot got another name, another state, or went away: CHANNEL_UI_UPDATE.
+    Slots,
+    /// The list of who is in a channel came or changed: `Chat.members`.
+    Members,
+}
+
+/// What a kept packet is.
+@derive(Copy)
+pub enum Heard {
+    Line(proto.chat.Line),
+    Channel(proto.channel.Notice),
+    Emote(proto.chat.Said),
+    /// Of the server about itself, such as a shutdown.
+    Server(proto.chat.ServerWord),
+    /// In the middle of the screen: SMSG_NOTIFICATION and SMSG_AREA_TRIGGER_MESSAGE.
+    OnScreen([u8]),
+    Alarm(proto.chat.Alarm),
+    /// The message of the day.
+    Motd(proto.npc.Rows<proto.chat.Motd>),
+}
+
+@derive(Copy)
+pub struct Kept {
+    pub number: u32,
+    pub at_ms: u64,
+    /// The number that its channel had then, or 0.
+    pub slot: u8,
+    /// We joined a channel under its new name: YOU_CHANGED instead of YOU_JOINED.
+    pub changed: bool,
+    pub what: Heard,
+}
+
+/// What a line needs besides its packet: its number, when it came, how it is read, whether it was
+/// told, the number of its channel and how long the packet is.
+const HEAD: u64 = 17
+
+pub struct Chat {
+    /// Heads and packets, one after the other, the oldest first.
+    priv kept: Vec<u8>,
+    /// The most bytes of them.
+    priv room: u32,
+    priv next: u32,
+    /// How many wait for a name.
+    priv waiting: u32,
+    /// Kinds of chat that are switched off, a bit each.
+    priv hushed: u64,
+    /// For the lines with an `_S`.
+    pub named: str,
+    /// Channels by their number, which is the place plus one. An empty name is a free place.
+    pub slots: Vec<ChannelSlot>,
+    /// Channels of the game that we left by hand, a bit for each row of ChatChannels.
+    priv unwanted: u32,
+    /// The zone that the channels were last fitted to.
+    priv zone: u32,
+    /// Who is in the channel that we asked about.
+    pub members_of: str,
+    pub members: Vec<proto.channel.Member>,
+    priv ignored: Ignored,
+}
+
+pub fn Chat.new() -> Chat {
+    Chat {
+        kept: [], room: 4096, next: 1, waiting: 0, hushed: 0, named: "", slots: [], unwanted: 0, zone: 0, members_of: "", members: [],
+        ignored: Ignored.new(),
+    }
+}
+
+/// Another size for the buffer, in bytes. A line of ordinary length takes some 100.
+pub fn Chat.keep(mut c: Chat, bytes: u32) { c.room = bytes }
+
+/// Switches a kind of chat off or on again, such as `proto.chat.CHANNEL`. A line that is off costs
+/// nothing: it isn't kept, told, or asked about.
+pub fn Chat.hush(mut c: Chat, kind: u8, off: bool) {
+    if kind >= 64 { return }
+    let bit = 1u64 << kind
+    c.hushed = if off { c.hushed | bit } else { c.hushed & (0xffff_ffff_ffff_ffff ^ bit) }
+}
+
+// How a kept packet is read.
+const AS_LINE: u8 = 0
+const AS_GM_LINE: u8 = 1
+const AS_CHANNEL: u8 = 2
+const AS_EMOTE: u8 = 3
+const AS_SERVER: u8 = 4
+const AS_NOTICE: u8 = 5
+const AS_SCREEN: u8 = 6
+const AS_ALARM: u8 = 7
+const AS_MOTD: u8 = 8
+const AS_CHANGED: u8 = 9
+
+pub fn Chat.packet(mut c: Chat, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_MESSAGECHAT | wire.SMSG_GM_MESSAGECHAT => {
+            let gm = op == wire.SMSG_GM_MESSAGECHAT
+            let .Some(l) = proto.chat.line(body, gm) else { return notes.spoiled() }
+            if l.kind < 64 && c.hushed & (1u64 << l.kind) != 0 { return true }
+            if c.ignored.has(l.sender) {
+                if l.kind == proto.chat.WHISPER && l.language != proto.chat.ADDON {
+                    let at = begin(mut notes.tx, wire.CMSG_CHAT_IGNORED)
+                    proto.chat.put_ignored(mut notes.tx, l.sender)
+                    end(mut notes.tx, at)
+                }
+                return true
+            }
+            if l.language != proto.chat.ADDON && kind_name(l.kind) == "" { return true }
+            let slot = if l.kind == proto.chat.CHANNEL { c.number_of(l.channel) } else { 0u8 }
+            c.put(if gm { AS_GM_LINE } else { AS_LINE }, slot, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_CHANNEL_NOTIFY => {
+            let .Some(n) = proto.channel.notice(body) else { return notes.spoiled() }
+            // The client shows nothing for a member's new rank.
+            if n.what == proto.channel.MODE_CHANGE { return true }
+            let changed = n.what == proto.channel.YOU_JOINED && c.we_joined(n)
+            c.put(if changed { AS_CHANGED } else { AS_CHANNEL }, c.number_of(n.channel), body, now_ms, see, mut shared, mut notes)
+            // The line still has the number that the channel had.
+            if n.what == proto.channel.YOU_LEFT { c.we_left(n) }
+            if n.what == proto.channel.YOU_JOINED || n.what == proto.channel.YOU_LEFT { notes.add(.Chat(.Slots)) }
+        },
+        wire.SMSG_CHANNEL_LIST => {
+            let .Some(m) = proto.channel.members(body) else { return notes.spoiled() }
+            c.members_of = std.text.from_utf8_lossy(m.channel)
+            c.members = Vec.with_capacity(m.all.len())
+            let rows = m.all
+            while rows.next() is .Some(x) {
+                c.members.push(x)
+                let _ = shared.ask(.Player, x.who, 0, see.who, now_ms, mut notes.tx)
+            }
+            notes.add(.Chat(.Members))
+        },
+        wire.SMSG_USERLIST_ADD | wire.SMSG_USERLIST_UPDATE | wire.SMSG_USERLIST_REMOVE => {
+            let left = op == wire.SMSG_USERLIST_REMOVE
+            let .Some(x) = proto.channel.change(body, left) else { return notes.spoiled() }
+            if !same_name(c.members_of, x.channel) { return true }
+            c.members.retain({ m => m.who != x.member.who })
+            if !left { c.members.push(x.member) }
+            notes.add(.Chat(.Members))
+        },
+        wire.SMSG_TEXT_EMOTE => {
+            let .Some(e) = proto.chat.said(body) else { return notes.spoiled() }
+            if c.ignored.has(e.who) || c.hushed & (1u64 << proto.chat.TEXT_EMOTE) != 0 { return true }
+            c.put(AS_EMOTE, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_CHAT_SERVER_MESSAGE => {
+            if proto.chat.server_word(body) is .None { return notes.spoiled() }
+            c.put(AS_SERVER, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_NOTIFICATION => {
+            if proto.npc.only_text(body) is .None { return notes.spoiled() }
+            c.put(AS_NOTICE, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_AREA_TRIGGER_MESSAGE => {
+            if proto.chat.screen_line(body) is .None { return notes.spoiled() }
+            c.put(AS_SCREEN, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_DEFENSE_MESSAGE => {
+            if proto.chat.alarm(body) is .None { return notes.spoiled() }
+            c.put(AS_ALARM, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_MOTD => {
+            if proto.chat.motd(body) is .None { return notes.spoiled() }
+            c.put(AS_MOTD, 0, body, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_CHAT_PLAYER_NOT_FOUND | wire.SMSG_CHAT_PLAYER_AMBIGUOUS => {
+            let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
+            c.named = std.text.from_utf8_lossy(name)
+            notes.add(.Chat(.SaysOf(if op == wire.SMSG_CHAT_PLAYER_NOT_FOUND { .ChatNotFound } else { .ChatAmbiguous })))
+        },
+        wire.SMSG_CHAT_WRONG_FACTION => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Chat(.Says(.ChatWrongFaction)))
+        },
+        // The friends' window and trading read these too.
+        wire.SMSG_CONTACT_LIST | wire.SMSG_FRIEND_STATUS => {
+            c.ignored.packet(op, body)
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+// --- The buffer ---------------------------------------------------------------------------------
+
+/// Keeps a packet and tells of it, unless a name is missing.
+priv fn Chat.put(mut c: Chat, how: u8, slot: u8, body: [u8], now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let need = HEAD + body.len()
+    // Longer than anything a server may send in a line. Its length wouldn't fit the head either.
+    if body.len() > 0xffff { return }
+    c.make_room(need)
+    let number = c.next
+    c.next = if c.next == 0xffff_ffff { 1 } else { c.next + 1 }
+    let told = names_there(how, body, now_ms, see, mut shared, mut notes)
+    c.grow(need)
+    for i in 0u32..4u32 { c.kept.push(((number >> (i * 8)) & 0xff).to_u8()) }
+    for i in 0u64..8u64 { c.kept.push(((now_ms >> (i * 8)) & 0xff).to_u8()) }
+    c.kept.push(how)
+    c.kept.push(if told { 1 } else { 0 })
+    c.kept.push(slot)
+    c.kept.push((body.len() & 0xff).to_u8())
+    c.kept.push((body.len() >> 8).to_u8())
+    c.kept.push_bytes(body)
+    if told { tell(how, number, body, mut notes) } else { c.waiting += 1 }
+}
+
+/// Makes the buffer longer: first a quarter of what it may be, then all of it. Doubling step by step
+/// would go past that, and leave a hole of each size in the memory of every session.
+priv fn Chat.grow(mut c: Chat, need: u64) {
+    let want = c.kept.len() + need
+    if want <= c.kept.cap() { return }
+    let room = c.room.to_u64()
+    let more: Vec<u8> = Vec.with_capacity(std.num.max(want, if want <= room / 4 { room / 4 } else { room }))
+    more.push_bytes(c.kept[0..])
+    c.kept = move more
+}
+
+/// Drops the oldest lines until this many bytes fit, and some more, so that not every line moves all
+/// the others.
+priv fn Chat.make_room(mut c: Chat, need: u64) {
+    if c.kept.len() + need <= c.room.to_u64() { return }
+    let want = (c.room / 4 * 3).to_u64()
+    let cut: u64 = 0
+    while cut < c.kept.len() && c.kept.len() - cut + need > want {
+        if c.kept[cut + 13] == 0 && c.waiting > 0 { c.waiting -= 1 }
+        cut += c.size_at(cut)
+    }
+    let left = c.kept.len() - cut
+    for i in 0u64..left { c.kept[i] = c.kept[i + cut] }
+    c.kept.truncate(left)
+    // A single huge line shouldn't hold its memory for ever.
+    if c.kept.cap() > c.room.to_u64() + 512 {
+        let less: Vec<u8> = Vec.with_capacity(left + need)
+        less.push_bytes(c.kept[0..])
+        c.kept = move less
+    }
+}
+
+priv fn Chat.size_at(c: Chat, at: u64) -> u64 { HEAD + (c.kept[at + 15].to_u64() | (c.kept[at + 16].to_u64() << 8)) }
+
+priv fn Chat.number_at(c: Chat, at: u64) -> u32 { std.bytes.load_u32_le(c.kept, at) }
+
+/// Whether every name in a packet is known. Those that aren't are asked for.
+priv fn names_there(how: u8, body: [u8], now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> bool {
+    let all: [u64; 2] = [0, 0]
+    match how {
+        AS_LINE | AS_GM_LINE => {
+            let .Some(l) = proto.chat.line(body, how == AS_GM_LINE) else { return true }
+            if l.name.is_empty() && l.kind != proto.chat.SYSTEM { all[0] = l.sender }
+            // Most lines are to us. That name is wanted, but nobody waits for it.
+            if l.to_name.is_empty() { all[1] = l.to }
+        },
+        AS_CHANNEL | AS_CHANGED => { if proto.channel.notice(body) is .Some(n) { all = [n.who, n.by] } },
+        AS_EMOTE => { if proto.chat.said(body) is .Some(e) { all[0] = e.who } },
+        _ => (),
+    }
+    let there = true
+    for g in all {
+        if g == 0 || !(wire.kind_of(g) is .Some(k) && k == .Player) { continue }
+        if !shared.ask(.Player, g, 0, see.who, now_ms, mut notes.tx) && g != see.me() { there = false }
+    }
+    there
+}
+
+priv fn tell(how: u8, number: u32, body: [u8], mut notes: Notes) {
+    notes.add(.Chat(match how {
+        AS_LINE | AS_GM_LINE => if proto.chat.line(body, how == AS_GM_LINE) is .Some(l) && l.language == proto.chat.ADDON { .Addon { number } } else { .Line { number } },
+        AS_CHANNEL | AS_CHANGED => .Channel { number },
+        AS_EMOTE => .Emote { number },
+        _ => .Word { number },
+    }))
+}
+
+/// How long a line waits for the name of who said it.
+const NAME_WAIT_MS: u64 = 2000
+
+/// Tells the lines whose names came, and those that waited too long. Returns when to call again.
+pub fn Chat.settle(mut c: Chat, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> Option<u64> {
+    if c.waiting == 0 { return .None }
+    let next: Option<u64> = .None
+    let at: u64 = 0
+    while at < c.kept.len() {
+        let size = c.size_at(at)
+        if c.kept[at + 13] == 0 {
+            let due = later(std.bytes.load_u64_le(c.kept, at + 4), NAME_WAIT_MS)
+            let body: [u8] = c.kept[at + HEAD..at + size]
+            let how = c.kept[at + 12]
+            if names_there(how, body, now_ms, see, mut shared, mut notes) || now_ms >= due {
+                tell(how, c.number_at(at), body, mut notes)
+                c.kept[at + 13] = 1
+                c.waiting -= 1
+            } else if next is .None { next = .Some(due) }
+        }
+        at += size
+    }
+    next
+}
+
+/// The lines that are still there, the oldest first. `on` answers false to stop.
+pub fn Chat.each(c: Chat, on: Kept -> bool) {
+    let at: u64 = 0
+    while at < c.kept.len() {
+        let size = c.size_at(at)
+        if c.read_at(at, size) is .Some(k) { if !on(k) { return } }
+        at += size
+    }
+}
+
+/// A line by the number in its note. `.None` once newer ones took its room.
+pub fn Chat.heard(c: Chat, number: u32) -> Option<Kept> {
+    let at: u64 = 0
+    while at < c.kept.len() {
+        let size = c.size_at(at)
+        if c.number_at(at) == number { return c.read_at(at, size) }
+        at += size
+    }
+    .None
+}
+
+priv fn Chat.read_at(c: Chat, at: u64, size: u64) -> Option<Kept> {
+    let body: [u8] = c.kept[at + HEAD..at + size]
+    let what: Heard = match c.kept[at + 12] {
+        AS_LINE => .Line(proto.chat.line(body, false)?),
+        AS_GM_LINE => .Line(proto.chat.line(body, true)?),
+        AS_CHANNEL | AS_CHANGED => .Channel(proto.channel.notice(body)?),
+        AS_EMOTE => .Emote(proto.chat.said(body)?),
+        AS_SERVER => .Server(proto.chat.server_word(body)?),
+        AS_NOTICE => .OnScreen(proto.npc.only_text(body)?),
+        AS_SCREEN => .OnScreen(proto.chat.screen_line(body)?),
+        AS_ALARM => .Alarm(proto.chat.alarm(body)?),
+        _ => .Motd(proto.chat.motd(body)?),
+    }
+    .Some(Kept { number: c.number_at(at), at_ms: std.bytes.load_u64_le(c.kept, at + 4), slot: c.kept[at + 14], changed: c.kept[at + 12] == AS_CHANGED, what })
+}
+
+/// Who says a line: the name in it, or the player's. "Unknown" when the server doesn't say.
+pub fn speaker(l: proto.chat.Line, shared: Shared) -> [u8] {
+    if !l.name.is_empty() { return l.name }
+    if l.kind == proto.chat.SYSTEM || l.sender == 0 { return b"" }
+    if shared.player(l.sender) is .Some(p) { p.name } else { b"Unknown" }
+}
+
+/// The end of the event's name for a kind of line, CHAT_MSG_SAY and so on. Empty for kinds that
+/// show nothing.
+pub fn kind_name(kind: u8) -> str {
+    match kind {
+        0x00 => "SYSTEM", 0x01 => "SAY", 0x02 => "PARTY", 0x03 => "RAID", 0x04 => "GUILD", 0x05 => "OFFICER", 0x06 => "YELL",
+        0x07 | 0x08 => "WHISPER", 0x09 => "WHISPER_INFORM", 0x0a => "EMOTE", 0x0b => "TEXT_EMOTE", 0x0c => "MONSTER_SAY",
+        0x0d => "MONSTER_PARTY", 0x0e => "MONSTER_YELL", 0x0f => "MONSTER_WHISPER", 0x10 => "MONSTER_EMOTE", 0x11 => "CHANNEL",
+        0x12 => "CHANNEL_JOIN", 0x13 => "CHANNEL_LEAVE", 0x14 => "CHANNEL_LIST", 0x15 => "CHANNEL_NOTICE", 0x16 => "CHANNEL_NOTICE_USER",
+        0x17 => "AFK", 0x18 => "DND", 0x19 => "IGNORED", 0x1a => "SKILL", 0x1b => "LOOT", 0x1c => "MONEY", 0x1d => "OPENING",
+        0x1e => "TRADESKILLS", 0x1f => "PET_INFO", 0x20 => "COMBAT_MISC_INFO", 0x21 => "COMBAT_XP_GAIN", 0x22 => "COMBAT_HONOR_GAIN",
+        0x23 => "COMBAT_FACTION_CHANGE", 0x24 => "BG_SYSTEM_NEUTRAL", 0x25 => "BG_SYSTEM_ALLIANCE", 0x26 => "BG_SYSTEM_HORDE",
+        0x27 => "RAID_LEADER", 0x28 => "RAID_WARNING", 0x29 => "RAID_BOSS_EMOTE", 0x2a => "RAID_BOSS_WHISPER", 0x2b => "FILTERED",
+        0x2c => "BATTLEGROUND", 0x2d => "BATTLEGROUND_LEADER", 0x2e => "RESTRICTED", 0x30 => "ACHIEVEMENT", 0x31 => "GUILD_ACHIEVEMENT",
+        0x33 => "PARTY_LEADER", _ => "",
+    }
+}
+
+/// How an addon's line came, as CHAT_MSG_ADDON says it.
+pub fn addon_way(kind: u8) -> str {
+    match kind { 2 => "PARTY", 3 => "RAID", 4 => "GUILD", 7 | 8 | 0x2f => "WHISPER", 0x2c => "BATTLEGROUND", _ => "UNKNOWN" }
+}
+
+// --- What we say --------------------------------------------------------------------------------
+
+/// The most bytes that a server takes in one line.
+pub const LINE_MAX: u64 = 255
+
+/// Says something. `to` is a player's name for a whisper, and empty otherwise; for a channel use
+/// `Chat.say_in`. `language` is `.None` for the tongue of our own people.
+pub fn say(kind: u8, language: Option<u32>, to: [u8], text: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if kind == proto.chat.CHANNEL { return .Some(.NoSuch) }
+    say_to(kind, language, to, text, see, mut tx)
+}
+
+priv fn say_to(kind: u8, language: Option<u32>, to: [u8], text: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if !sayable(kind) { return .Some(.NoSuch) }
+    // Only being away is worth saying without words: it switches that off.
+    if text.is_empty() && kind != proto.chat.AFK && kind != proto.chat.DND { return .Some(.BadText) }
+    if text.len() > LINE_MAX || !std.bytes.is_valid_utf8(text) { return .Some(.BadText) }
+    if kind == proto.chat.WHISPER && to.is_empty() { return .Some(.NoName) }
+    let tongue = match language {
+        .Some(n) => n,
+        .None => if see.tables.data.race(see.race(see.me())) is .Some(r) { r.language() } else { proto.chat.UNIVERSAL },
+    }
+    let at = begin(mut tx, wire.CMSG_MESSAGECHAT)
+    if !proto.chat.put_line(mut tx, kind, tongue, to, text) {
+        tx.truncate(at - 8)
+        return .Some(.NoSuch)
+    }
+    end(mut tx, at)
+    .None
+}
+
+/// The kinds that a player may say.
+priv fn sayable(kind: u8) -> bool {
+    match kind {
+        proto.chat.SAY | proto.chat.PARTY | proto.chat.RAID | proto.chat.GUILD | proto.chat.OFFICER | proto.chat.YELL | proto.chat.WHISPER | proto.chat.EMOTE
+            | proto.chat.CHANNEL | proto.chat.AFK | proto.chat.DND | proto.chat.RAID_LEADER | proto.chat.RAID_WARNING | proto.chat.BATTLEGROUND
+            | proto.chat.BATTLEGROUND_LEADER | proto.chat.PARTY_LEADER => true,
+        _ => false,
+    }
+}
+
+/// Says something in the channel with this number.
+pub fn Chat.say_in(c: Chat, number: u8, text: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(name) = c.joined(number) else { return .Some(.NoSuch) }
+    say_to(proto.chat.CHANNEL, .None, name, text, see, mut tx)
+}
+
+/// Sends data to other players' addons. `kind` is PARTY, RAID, GUILD, BATTLEGROUND or WHISPER.
+pub fn say_addon(kind: u8, to: [u8], prefix: [u8], body: [u8], mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    match kind {
+        proto.chat.PARTY | proto.chat.RAID | proto.chat.GUILD | proto.chat.BATTLEGROUND | proto.chat.WHISPER => (),
+        _ => return .Some(.NoSuch),
+    }
+    if kind == proto.chat.WHISPER && to.is_empty() { return .Some(.NoName) }
+    // A tab ends the prefix and a zero the line.
+    if prefix.is_empty() || has_byte(prefix, 9u8) || has_byte(prefix, 0u8) || has_byte(body, 0u8) || prefix.len() + body.len() > 254 { return .Some(.BadText) }
+    let line = Vec.with_capacity(prefix.len() + body.len() + 1)
+    line.push_bytes(prefix)
+    line.push(9u8)
+    line.push_bytes(body)
+    let at = begin(mut tx, wire.CMSG_MESSAGECHAT)
+    if !proto.chat.put_line(mut tx, kind, proto.chat.ADDON, if kind == proto.chat.WHISPER { to } else { to[0..0] }, line[0..]) {
+        tx.truncate(at - 8)
+        return .Some(.NoSuch)
+    }
+    end(mut tx, at)
+    .None
+}
+
+priv fn has_byte(s: [u8], b: u8) -> bool {
+    for i in 0u64..s.len() { if s[i] == b { return true } }
+    false
+}
+
+/// Waves, bows and so on. `emote` is a row of EmotesText, `at` whom we have targeted or 0.
+pub fn gesture(emote: u32, at: u64, mut tx: std.bytes.Bytes) {
+    let from = begin(mut tx, wire.CMSG_TEXT_EMOTE)
+    // The voice is the listener's business: every client picks one.
+    proto.chat.put_said(mut tx, emote, 0xffff_ffff, at)
+    end(mut tx, from)
+}
+
+/// Bytes on the heap.
+pub fn Chat.heap(c: Chat) -> u64 {
+    let n = c.kept.cap() + c.slots.cap() * std.mem.size_of<ChannelSlot>() + c.members.cap() * std.mem.size_of<proto.channel.Member>() + c.ignored.who.cap() * 8
+    for s in c.slots { if s.name.len() > 23 { n += s.name.len() } }
+    n
+}

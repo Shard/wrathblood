@@ -1,0 +1,693 @@
+/// `wrathblood host`: many sessions in several processes, behind one port.
+///
+/// New: with WrathPlus each client is a process that its agent starts by itself. Blood ends the whole
+/// process when something traps, and with it every session in it. So the sessions are spread over
+/// workers of a few hundred each. The host itself plays nobody and reads no game data. It
+/// - starts the workers, and starts one again when it ends, after a delay that grows with each time;
+/// - remembers who each session is, so that they log in again in the new one, with the same token and
+///   the same port;
+/// - passes on what comes to its own port: `/s/<name>/..` goes to the worker that has the session, and
+///   `GET`, `POST` and `DELETE /sessions` are its own (port/relay.blood).
+///
+/// **A session that kills its worker.** The third time in a row a worker ends, its sessions are divided
+/// between two. So a session that always traps is soon alone, and disturbs only itself.
+///
+/// Sessions that `POST /sessions` started are gone when the host ends. The roster's come back.
+namespace wrathblood
+
+@derive(cli.Command)
+struct HostArgs {
+    @cli.Command(value_name: "PATH", help: "The sessions to start with, as JSON without secrets. See src/wrathblood/roster.blood.")
+    roster: Option<str> = .None,
+    @cli.Command(value_name: "PORT", help: "The host's own port on 127.0.0.1. 0 takes any that is free.")
+    port: u16 = 17980,
+    @cli.Command(value_name: "HOST:PORT", help: "The logon server of sessions that name none.")
+    server: str = "127.0.0.1:3724",
+    @cli.Command(value_name: "NAME", help: "The realm of sessions that name none. Left out, the first that is online.")
+    realm: str = "",
+    @cli.Command(value_name: "DIR", help: "Where each session's folder is made, under sessions/. Left out, WRATHPLUS_HOME or the current folder.")
+    home: Option<str> = .None,
+    @cli.Command(value_name: "N", help: "The most sessions in one process.")
+    per_worker: u32 = 250,
+    @cli.Command(value_name: "N", help: "Dials in flight at once, in each process.")
+    dials: u32 = 8,
+    @cli.Command(value_name: "MB", help: "The most memory for one session's Lua.")
+    lua_mb: u64 = 16,
+    @cli.Command(value_name: "MB", help: "Memory in each process for the maps that routes are found on.")
+    nav_mb: u64 = 256,
+    @cli.Command(value_name: "KB", help: "The most memory for one session's event log.")
+    log_kb: u64 = 128,
+    @cli.Command(value_name: "M", help: "Millions of instructions one POST /lua may use.")
+    chunk: u64 = 20,
+}
+
+/// A session and where it is.
+priv struct Place {
+    id: u64,
+    login: port.NewSession,
+    folder: str,
+    worker: u64,
+    /// As the worker told: its port, its screen, and what is wrong.
+    port: u16 = 0,
+    screen: Option<port.Screen> = .None,
+    why: str = "",
+    /// Who asked for it and hasn't heard yet.
+    asker: Option<u64> = .None,
+}
+
+priv linear struct Worker {
+    child: Option<std.sys.IoChild>,
+    /// What it has to say to be believed.
+    key: str,
+    cable: Option<u64>,
+    door: u16,
+    born_ms: u64,
+    /// When to start it again, while it isn't there.
+    again_ms: Option<u64>,
+    /// How often it has ended in a row.
+    losses: u32,
+    /// It has been told to end, or has nobody left.
+    done: bool,
+    /// When to stop waiting for its end.
+    kill_ms: u64,
+}
+
+@derive(Copy)
+priv enum Role {
+    Client { line: u64 },
+    /// To a worker's door, for a client's line.
+    Lane { line: u64 },
+    /// Someone who hasn't said yet which worker it is.
+    Stranger,
+    Link { worker: u64 },
+}
+
+priv linear struct Cable {
+    fd: Option<std.os.Fd>,
+    role: Role,
+    unsent: std.bytes.Bytes,
+    dialing: bool,
+    ending: bool,
+    lines: Lines,
+}
+
+linear struct Boss {
+    args: HostArgs,
+    home: str,
+    operator: str,
+    /// The environment of a worker, without secrets that aren't its business.
+    vars: Vec<str>,
+    program: str,
+    relay: port.Relay,
+    out: port.RelayOut,
+    places: Vec<Place>,
+    next_id: u64,
+    workers: Vec<Worker>,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    cables: Vec<Cable>,
+    free: Vec<u64>,
+    /// Lines to their two cables.
+    clients: Map<u64, u64>,
+    lanes: Map<u64, u64>,
+    fleet: std.os.Fd,
+    yard: std.os.Fd,
+    yard_port: u16,
+    buf: std.bytes.Bytes,
+    ending: bool,
+}
+
+const FLEET_DOOR: u64 = 1 << 40
+const YARD_DOOR: u64 = (1 << 40) + 1
+
+/// The delay before the next start after so many ends in a row.
+fn delay_ms(losses: u32) -> u64 { std.num.min(1_000u64 << std.num.min(losses, 6).to_u64(), 60_000) }
+/// A worker that lived this long had no trouble with its start.
+const STEADY_MS: u64 = 300_000
+/// How often a worker may end in a row before its sessions are divided.
+const DIVIDE_AT: u32 = 3
+/// Workers get as long to log out as they need, and a little more.
+const PATIENCE_MS: u64 = 30_000
+
+fn host(a: HostArgs) -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError, Refused } {
+    if a.per_worker == 0 { fail Refused { why: "--per-worker takes 1 or more" } }
+    if !is_folder(std.sys.Env.var("WOW_DATA") ?? "") { fail Refused { why: "WOW_DATA must name the Data folder of a 3.3.5a client" } }
+    // Each session has a connection to its server, a port of its own, and a few that agents make.
+    let files = std.os.nofile_soft_limit()
+    if files < a.per_worker.to_u64() * 4 + 64 { fail Refused { why: "${a.per_worker} sessions in a process need more than the $files open files allowed: try ulimit -n 8192" } }
+    let operator = token_from_env()?
+    let hidden: Vec<str> = ["WOW_PASS", "WOW_AGENT_TOKEN", BOSS_VAR, KEY_VAR]
+    let logins: Vec<port.NewSession> = []
+    if a.roster is .Some(path) {
+        let text: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let entries = match read_roster(text ?? []) { .Ok(x) => x, .Err(why) => fail Refused { why: if text is .None { "can't read the roster $path" } else { "$path: $why" } } }
+        for e in move entries {
+            let Entry { login, password, token } = move e
+            if password is .Variable { name } { hidden.push(name.clone()) }
+            if token is .Variable { name } { hidden.push(name.clone()) }
+            login.password = secret_of(login.name, "password", password)?
+            if !(token is .Nowhere) { login.token = secret_of(login.name, "token", token)? }
+            logins.push(login)
+        }
+    }
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let b = Boss.open(a, operator, hidden)?
+    defer b.close()
+    say_line("host: listening on http://127.0.0.1:${std.sys.Net.local_port(b.fleet)?}, ${many(logins.len())} to start")
+    if std.sys.Env.var_non_empty("WOW_AGENT_TOKEN") is .None { say_line("host: WOW_AGENT_TOKEN isn't set, so nobody can use this port") }
+    for l in move logins {
+        let name = l.name.clone()
+        if b.take_on(l, .None) is .Some(why) { fail Refused { why: "$name: $why" } }
+    }
+    b.run(stop)?
+}
+
+priv fn many(n: u64) -> str { if n == 1 { "1 session" } else { "$n sessions" } }
+
+priv fn secret_of(name: str, what: str, s: Secret) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    match try s.fetch() { .Ok(t) => t, .Err(e) => fail Refused { why: "$name's $what: ${e.why}" } }
+}
+
+/// A line of the log. Nothing in it is ever a password or a token.
+fn say_line(what: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let _ = try std.sys.Stdio.write_out("${std.time.format_rfc3339(std.sys.Clock.wall())}  INFO wrathblood: $what\n")
+}
+
+priv fn door(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{ backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+fn Boss.open(a: HostArgs, operator: str, hidden: Vec<str>) -> Boss needs { std.sys.Host } fails { std.sys.IoError, Refused } {
+    let relay = match port.Relay.new(operator) { .Ok(r) => r, .Err(why) => fail Refused { why: "WOW_AGENT_TOKEN: $why" } }
+    let home = whole_path(a.home ?? std.sys.Env.var_non_empty("WRATHPLUS_HOME") ?? ".")
+    let vars = ["$k=$v" for (k, v) in std.sys.Env.vars() if !hidden.contains(k)]
+    let fleet = door(a.port)?
+    errdefer std.sys.Net.close_quiet(move fleet)
+    let yard = door(0)?
+    errdefer std.sys.Net.close_quiet(move yard)
+    let yard_port = std.sys.Net.local_port(yard)?
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fleet.borrow(), .{ raw: FLEET_DOOR }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, yard.borrow(), .{ raw: YARD_DOOR }, std.sys.Interest.of(.Readable))?
+    Boss {
+        args: a.clone(), home, operator: operator.clone(), vars, program: std.sys.Process.self_path()?, relay, out: port.RelayOut.new(), places: [], next_id: 1,
+        workers: Vec.new_linear(), poller: move poller, events: Vec.with_capacity(std.sys.Poll.batch_capacity()), cables: Vec.new_linear(), free: [],
+        clients: Map.new(), lanes: Map.new(), fleet: move fleet, yard: move yard, yard_port, buf: std.bytes.Bytes.with_capacity(65_536), ending: false,
+    }
+}
+
+fn Boss.close(move b: Boss) needs { std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let Boss { workers, cables, fleet, yard, poller, .. } = move b
+    std.sys.Net.close_quiet(move fleet)
+    std.sys.Net.close_quiet(move yard)
+    Vec.drain_with(move cables) { move x =>
+        let Cable { fd, .. } = move x
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    // One that still runs ends by itself when it sees that its host is gone.
+    Vec.drain_with(move workers) { move x =>
+        let Worker { child, .. } = move x
+        if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn Boss.run(mut b: Boss, stop: std.sys.SignalWatcher) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    while true {
+        let now = now_ms()
+        let wait: u64 = 1_000
+        for k in 0u64..b.workers.len_linear() {
+            // Only one that isn't on the line has to be looked at.
+            if b.workers[k].child is .Some(_) && b.workers[k].cable is .None { wait = std.num.min(wait, 50) }
+            if b.workers[k].again_ms is .Some(at) { wait = std.num.min(wait, std.u64.saturating_sub(at, now)) }
+        }
+        if b.relay.due() is .Some(at) { wait = std.num.min(wait, std.u64.saturating_sub(at, now)) }
+        let _ = std.sys.Poll.wait(mut b.poller, mut b.events, .Some(wait * 1_000_000))?
+        now = now_ms()
+        for k in 0u64..b.events.len() {
+            let e = b.events[k]
+            if e.token.raw == FLEET_DOOR || e.token.raw == YARD_DOOR { b.welcome(e.token.raw == FLEET_DOOR, now) } else { b.on_cable(e, now) }
+        }
+        b.relay.timer(now, mut b.out)
+        b.settle(now)
+        for k in 0u64..b.workers.len_linear() { b.look_after(k, now)? }
+        b.settle(now)
+        if (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_) {
+            if b.ending { return 1 }
+            b.ending = true
+            say_line("host: ending, ${many(b.places.len())} to log out")
+            for k in 0u64..b.workers.len_linear() { b.dismiss_worker(k, now) }
+        }
+        if b.ending {
+            let left = false
+            for k in 0u64..b.workers.len_linear() { if b.workers[k].child is .Some(_) { left = true } }
+            if !left { return 0 }
+        }
+    }
+    0
+}
+
+// --- Sessions ------------------------------------------------------------------------------------
+
+/// Takes a session on and gives it to a worker. The answer is why not, if it can't be.
+priv fn Boss.take_on(mut b: Boss, move l: port.NewSession, asker: Option<u64>) -> Option<str> needs { std.sys.Host } {
+    if l.account.is_empty() { return .Some("account is missing") }
+    if l.password.is_empty() { return .Some("password is missing") }
+    if l.server.is_empty() { l.server = b.args.server.clone() }
+    if l.realm.is_empty() { l.realm = b.args.realm.clone() }
+    if l.token.is_empty() {
+        let t: Option<str> = try random_token()
+        let .Some(token) = t else { return .Some("no random bytes for a token") }
+        l.token = token
+    }
+    let name = l.name.clone()
+    let k = b.room_for_one()
+    b.places.push(Place { id: b.next_id, folder: scripts_under("${b.home}/sessions/$name"), login: l, worker: k, asker })
+    b.next_id = b.next_id + 1
+    b.relay.place(name, .None)
+    if b.workers[k].cable is .Some(_) { b.hand_over(b.places.len() - 1) }
+    .None
+}
+
+/// A worker with a free place, or a new one.
+priv fn Boss.room_for_one(mut b: Boss) -> u64 needs { std.sys.Clock } {
+    let now = now_ms()
+    for k in 0u64..b.workers.len_linear() {
+        // One in trouble gets nobody new until it has lived for a while.
+        if b.workers[k].child is .Some(_) && std.u64.saturating_sub(now, b.workers[k].born_ms) >= STEADY_MS { b.workers[k].losses = 0 }
+        if !b.workers[k].done && b.workers[k].losses == 0 && b.count(k) < b.args.per_worker.to_u64() { return k }
+    }
+    b.new_worker(0, now)
+}
+
+priv fn Boss.count(b: Boss, k: u64) -> u64 {
+    let n: u64 = 0
+    for p in b.places { if p.worker == k { n = n + 1 } }
+    n
+}
+
+priv fn Boss.new_worker(mut b: Boss, losses: u32, at_ms: u64) -> u64 {
+    // The place of one that has ended for good, if there is any: nobody is in it.
+    for k in 0u64..b.workers.len_linear() {
+        if !b.workers[k].done || b.workers[k].child is .Some(_) { continue() }
+        b.workers[k].done = false
+        b.workers[k].losses = losses
+        b.workers[k].again_ms = .Some(at_ms)
+        b.workers[k].kill_ms = std.u64.MAX
+        return k
+    }
+    b.workers.push_linear(Worker { child: .None, key: "", cable: .None, door: 0, born_ms: 0, again_ms: .Some(at_ms), losses, done: false, kill_ms: std.u64.MAX })
+    b.workers.len_linear() - 1
+}
+
+/// Tells its worker about a session.
+priv fn Boss.hand_over(mut b: Boss, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let p = b.places[i]
+    let l = p.login
+    let bid = Bid {
+        what: "add", id: p.id, name: l.name.clone(), account: l.account.clone(), password: l.password.clone(), server: l.server.clone(), realm: l.realm.clone(),
+        character: l.character.clone(), contract: if l.contract is .Some(c) { c.name().clone() } else { "" }, token: l.token.clone(),
+        // Whoever knows its port finds it there again.
+        port: if p.port != 0 { p.port.to_u32() } else { l.port.to_u32() }, folder: p.folder.clone(),
+    }
+    let k = p.worker
+    b.bid(k, bid)
+}
+
+priv fn Boss.bid(mut b: Boss, k: u64, x: Bid) needs { std.sys.Net, std.sys.Poll } {
+    if b.workers[k].cable is .Some(c) { b.send(c, x.line()) }
+}
+
+/// What the relay leaves to us.
+priv fn Boss.order(mut b: Boss, move o: port.Order, now: u64) needs { std.sys.Host } {
+    let line = o.line
+    let to = std.bytes.Bytes.new()
+    match o.what {
+        .List => {
+            to.push_str("{\"sessions\":[")
+            let all = [i for i in 0u64..b.places.len()]
+            all.sort_by({ x, y => b.places[x].login.name.cmp(b.places[y].login.name) })
+            for n in 0u64..all.len() {
+                if n > 0 { to.push_byte(',') }
+                b.put_place(all[n], mut to)
+                to.push_byte('}')
+            }
+            to.push_str("],\"total\":${all.len()}}")
+            b.relay.answer(line, 200, to, now, mut b.out)
+        },
+        .Start { login } => {
+            let refusal = if b.ending { Option<str>.Some("the host is ending") } else { b.take_on(login, .Some(line)) }
+            if refusal is .Some(why) {
+                to.push_str("{\"error\":")
+                std.json.push_str(mut to, why)
+                to.push_byte('}')
+                b.relay.answer(line, 400, to, now, mut b.out)
+            }
+        },
+        .Stop { name } => {
+            if b.places.find_index({ p => p.login.name == name }) is .Some(i) {
+                let k = b.places[i].worker
+                b.bid(k, Bid { what: "end", id: b.places[i].id })
+                b.forget(i, "a client ended it", now)
+            }
+            to.push_str("{\"dropped\":")
+            std.json.push_str(mut to, name)
+            to.push_byte('}')
+            b.relay.answer(line, 200, to, now, mut b.out)
+        },
+    }
+}
+
+/// One session for a person or a program, without the closing brace. `trouble` is there when it has any.
+priv fn Boss.put_place(b: Boss, i: u64, mut to: std.bytes.Bytes) {
+    let p = b.places[i]
+    port.put_listed(mut to, p.login.name, p.login.contract, p.port, p.screen)
+    if !p.why.is_empty() {
+        to.push_str(",\"trouble\":")
+        std.json.push_str(mut to, p.why)
+    }
+}
+
+/// Takes a session off the list. A worker with nobody left ends.
+priv fn Boss.forget(mut b: Boss, i: u64, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let .Ok(p) = move try b.places.swap_remove(i) else { return }
+    say_line("host: ${p.login.name} is off the list: ${if why.is_empty() { "logged out" } else { why }}")
+    b.relay.forget(p.login.name)
+    if p.asker is .Some(line) {
+        let to = std.bytes.Bytes.new()
+        to.push_str("{\"error\":")
+        std.json.push_str(mut to, why)
+        to.push_byte('}')
+        b.relay.answer(line, 400, to, now, mut b.out)
+    }
+    if b.count(p.worker) == 0 { b.dismiss_worker(p.worker, now) }
+}
+
+// --- Workers -------------------------------------------------------------------------------------
+
+/// Starts a worker, and sees whether one has ended.
+priv fn Boss.look_after(mut b: Boss, k: u64, now: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    if b.workers[k].again_ms is .Some(at) && now >= at {
+        b.workers[k].again_ms = .None
+        if b.count(k) == 0 { b.workers[k].done = true } else { b.hire(k, now)? }
+    }
+    if !(b.workers[k].child is .Some(_)) || b.workers[k].cable is .Some(_) && now < b.workers[k].kill_ms { return }
+    // Taken out for the question, because Blood can't change a value inside an `Option` in place.
+    let .Some(child) = std.mem.replace(mut b.workers[k].child, .None) else { return }
+    let ended = try std.sys.IoChild.try_wait(mut child)
+    if ended is .Ok(.None) {
+        if now >= b.workers[k].kill_ms { let _ = try std.sys.Process.kill(child.pid().to_u64(), 9) }
+        if std.mem.replace(mut b.workers[k].child, .Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+        return
+    }
+    let _ = try std.sys.IoChild.close_exit(move child)
+    b.workers[k].kill_ms = std.u64.MAX
+    let how = match ended { .Ok(.Some(.Code { code })) => "with code $code", .Ok(.Some(.Signal { number })) => "by signal $number", _ => "somehow" }
+    b.unlink(k, now)
+    if b.workers[k].done || b.ending {
+        say_line("host: worker $k has ended")
+        return
+    }
+    if std.u64.saturating_sub(now, b.workers[k].born_ms) >= STEADY_MS { b.workers[k].losses = 0 }
+    let wait = delay_ms(b.workers[k].losses)
+    b.workers[k].losses = b.workers[k].losses + 1
+    b.workers[k].again_ms = .Some(now + wait)
+    let n = b.count(k)
+    say_line("host: worker $k ended $how, and with it ${many(n)}: again in ${wait / 1000} s")
+    if b.workers[k].losses >= DIVIDE_AT && n > 1 {
+        let other = b.new_worker(b.workers[k].losses, now + wait)
+        let moved: u64 = 0
+        for i in 0u64..b.places.len() {
+            if b.places[i].worker == k && moved < n / 2 {
+                b.places[i].worker = other
+                moved = moved + 1
+            }
+        }
+        say_line("host: $moved of them go to worker $other")
+    }
+}
+
+priv fn Boss.hire(mut b: Boss, k: u64, now: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    b.workers[k].key = random_token()?
+    let vars = b.vars.clone()
+    vars.push("$BOSS_VAR=${b.yard_port}")
+    vars.push("$KEY_VAR=${b.workers[k].key}")
+    vars.push("WOW_AGENT_TOKEN=${b.operator}")
+    let cmd = std.sys.command(b.program)
+    let a = b.args
+    cmd.args = [
+        "worker", "--dials", "${a.dials}", "--lua-mb", "${a.lua_mb}", "--nav-mb", "${a.nav_mb}", "--log-kb", "${a.log_kb}", "--chunk", "${a.chunk}",
+    ]
+    cmd.env = .Some(vars)
+    // In a group of its own, so that Ctrl-C reaches the host only, which lets its sessions log out.
+    let started = try std.sys.spawn_io(cmd, .{ stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: false })
+    match move started {
+        .Ok(c) => {
+            say_line("host: worker $k is process ${c.pid()}, for ${many(b.count(k))}")
+            if std.mem.replace(mut b.workers[k].child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+            b.workers[k].born_ms = now
+        },
+        .Err(e) => {
+            say_line("host: can't start worker $k: ${e.kind}")
+            b.workers[k].losses = b.workers[k].losses + 1
+            b.workers[k].again_ms = .Some(now + delay_ms(b.workers[k].losses))
+        },
+    }
+}
+
+/// Lets a worker's sessions log out, and ends it.
+priv fn Boss.dismiss_worker(mut b: Boss, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if b.workers[k].done { return }
+    b.workers[k].done = true
+    b.workers[k].again_ms = .None
+    b.workers[k].kill_ms = now + PATIENCE_MS
+    b.bid(k, Bid { what: "quit" })
+}
+
+/// A worker is off the line: its sessions can't be reached until it is back.
+priv fn Boss.unlink(mut b: Boss, k: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.take(mut b.workers[k].cable) is .Some(c) { b.cut(c) }
+    for i in 0u64..b.places.len() {
+        if b.places[i].worker != k { continue }
+        b.places[i].screen = .None
+        b.relay.place(b.places[i].login.name, .None)
+        if std.mem.take(mut b.places[i].asker) is .Some(line) { b.relay.answer(line, 503, b"{\"error\":\"the session's process has ended and is starting again\"}", now, mut b.out) }
+    }
+    if b.workers[k].child is .Some(_) { b.workers[k].kill_ms = std.num.min(b.workers[k].kill_ms, now + PATIENCE_MS) }
+}
+
+/// A line from a worker, or from one that says it is.
+priv fn Boss.told(mut b: Boss, c: u64, t: Told, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if b.cables[c].role is .Stranger {
+        let who: Option<u64> = .None
+        for k in 0u64..b.workers.len_linear() { if t.what == "hello" && b.workers[k].child is .Some(_) && b.workers[k].cable is .None && t.key == b.workers[k].key { who = .Some(k) } }
+        let .Some(k) = who else { return b.cut(c) }
+        b.cables[c].role = .Link { worker: k }
+        b.workers[k].cable = .Some(c)
+        b.workers[k].door = t.port.to_u16()
+        for i in 0u64..b.places.len() { if b.places[i].worker == k { b.hand_over(i) } }
+        if b.workers[k].done { b.bid(k, Bid { what: "quit" }) }
+        return
+    }
+    let .Some(i) = b.places.find_index({ p => p.id == t.id }) else { return }
+    let name = b.places[i].login.name.clone()
+    match t.what {
+        "open" => {
+            b.places[i].port = t.port.to_u16()
+            b.relay.place(name, .Some(b.places[i].worker.to_u32()))
+            if std.mem.take(mut b.places[i].asker) is .Some(line) {
+                let to = std.bytes.Bytes.new()
+                b.put_place(i, mut to)
+                to.push_str(",\"token\":")
+                std.json.push_str(mut to, b.places[i].login.token)
+                to.push_byte('}')
+                b.relay.answer(line, 201, to, now, mut b.out)
+            }
+        },
+        "state" => {
+            for s in [port.Screen.Login, port.Screen.CharSelect, port.Screen.CharCreate, port.Screen.InWorld] { if s.name() == t.state { b.places[i].screen = .Some(s) } }
+            if t.why != b.places[i].why {
+                if !t.why.is_empty() { say_line("$name: ${t.why}") }
+                b.places[i].why = t.why.clone()
+            }
+        },
+        // It couldn't be added: its port is taken, for instance.
+        "gone" => b.forget(i, t.why, now),
+        _ => (),
+    }
+}
+
+// --- Sockets -------------------------------------------------------------------------------------
+
+/// Does what the relay wants, until it wants nothing more.
+priv fn Boss.settle(mut b: Boss, now: u64) needs { std.sys.Host } {
+    while !b.out.moves.is_empty() || !b.out.orders.is_empty() {
+        let out = std.mem.replace(mut b.out, port.RelayOut.new())
+        for m in out.moves {
+            match m {
+                .Reply { line, from, to, close } => if b.clients.lookup(line) is .Some(c) {
+                    if close { b.cables[c].ending = true }
+                    b.send(c, out.tx.view_of()[from..to])
+                },
+                .Pass { line, lane, from, to } => b.pass(line, lane.to_u64(), out.tx.view_of()[from..to], now),
+                .Drop { line } => if b.lanes.lookup(line) is .Some(c) { b.cut(c) },
+            }
+        }
+        while out.orders.pop_front() is .Some(o) { b.order(o, now) }
+    }
+}
+
+priv fn Boss.pass(mut b: Boss, line: u64, k: u64, d: [u8], now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if b.lanes.lookup(line) is .Some(c) { return b.send(c, d) }
+    if k >= b.workers.len_linear() || b.workers[k].cable is .None { return b.relay.cut_off(line, now, mut b.out) }
+    match try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(b.workers[k].door)) {
+        .Ok(.Connected { fd }) => if b.lay(move fd, .Lane { line }, false) is .Some(c) { b.send(c, d) } else { b.relay.cut_off(line, now, mut b.out) },
+        .Ok(.InProgress { fd }) => if b.lay(move fd, .Lane { line }, true) is .Some(c) { b.cables[c].unsent.push_bytes(d) } else { b.relay.cut_off(line, now, mut b.out) },
+        .Err(_) => b.relay.cut_off(line, now, mut b.out),
+    }
+}
+
+priv fn Boss.welcome(mut b: Boss, fleet: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let came = if fleet { try std.sys.Net.accept_nonblocking(b.fleet) } else { try std.sys.Net.accept_nonblocking(b.yard) }
+        let .Ok(fd) = move came else { return }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        if !fleet {
+            let _ = b.lay(move fd, .Stranger, false)
+            continue()
+        }
+        let .Some(line) = b.relay.open(now) else {
+            std.sys.Net.close_quiet(move fd)
+            continue()
+        }
+        if b.lay(move fd, .Client { line }, false) is .None { b.relay.lost(line, mut b.out) }
+    }
+}
+
+/// Puts a connection among the others. `.None` if the poller has no place for it.
+priv fn Boss.lay(mut b: Boss, move fd: std.os.Fd, role: Role, dialing: bool) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let c = b.free.try_pop() ?? b.cables.len_linear()
+    let what = std.sys.Interest.of(.Readable)
+    if dialing { what = std.sys.Interest.of(.Writable) }
+    let watched = (try std.sys.Poll.register_fd(mut b.poller, fd.borrow(), .{ raw: c }, what)) is .Ok(_)
+    let one = Cable { fd: .None, role, unsent: std.bytes.Bytes.new(), dialing, ending: false, lines: Lines.new() }
+    if c == b.cables.len_linear() { b.cables.push_linear(move one) } else {
+        let Cable { fd: none, .. } = move one
+        if move none is .Some(x) { std.sys.Net.close_quiet(move x) }
+        b.cables[c].role = role
+        b.cables[c].dialing = dialing
+        b.cables[c].ending = false
+        b.cables[c].lines = Lines.new()
+    }
+    if !watched {
+        std.sys.Net.close_quiet(move fd)
+        b.free.push(c)
+        return .None
+    }
+    if std.mem.replace(mut b.cables[c].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    match role {
+        .Client { line } => { b.clients.insert(line, c) },
+        .Lane { line } => { b.lanes.insert(line, c) },
+        _ => (),
+    }
+    .Some(c)
+}
+
+/// Ends a connection and forgets it. Whoever has to know is told by the caller.
+priv fn Boss.cut(mut b: Boss, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = std.mem.replace(mut b.cables[c].fd, .None) else { return }
+    let _ = try std.sys.Poll.deregister_fd(mut b.poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    match b.cables[c].role {
+        .Client { line } => { let _ = b.clients.remove(line) },
+        .Lane { line } => { let _ = b.lanes.remove(line) },
+        _ => (),
+    }
+    b.cables[c].unsent = std.bytes.Bytes.new()
+    b.free.push(c)
+}
+
+/// The other side is gone.
+priv fn Boss.lost(mut b: Boss, c: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let role = b.cables[c].role
+    b.cut(c)
+    match role {
+        .Client { line } => b.relay.lost(line, mut b.out),
+        .Lane { line } => b.relay.cut_off(line, now, mut b.out),
+        .Link { worker } => {
+            b.workers[worker].cable = .None
+            b.unlink(worker, now)
+        },
+        .Stranger => (),
+    }
+}
+
+/// Sends bytes, or keeps what the other side doesn't take yet.
+priv fn Boss.send(mut b: Boss, c: u64, d: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    b.cables[c].unsent.push_bytes(d)
+    // More was waiting already, so the poller tells when there is room.
+    if b.cables[c].dialing || b.cables[c].unsent.len() > d.len() { return }
+    if !b.push(c) { b.cables[c].ending = true }
+}
+
+/// Offers what waits. False when the connection is beyond use: the poller will say so too.
+priv fn Boss.push(mut b: Boss, c: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !b.cables[c].unsent.is_empty() {
+        let r = if b.cables[c].fd is .Some(fd) { try std.sys.Net.send_from(fd, b.cables[c].unsent, 0) } else { return false }
+        match r {
+            .Ok(n) => if n == b.cables[c].unsent.len() { b.cables[c].unsent = std.bytes.Bytes.new() } else { b.cables[c].unsent.consume(n) },
+            .Err(e) => if !(e.kind is .WouldBlock) { return false },
+        }
+    }
+    let more = !b.cables[c].unsent.is_empty()
+    if !more && b.cables[c].ending {
+        b.cut(c)
+        return true
+    }
+    let what = std.sys.Interest.of(.Readable)
+    if more { what = what.with(.Writable) }
+    if b.cables[c].fd is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut b.poller, fd.borrow(), .{ raw: c }, what) }
+    true
+}
+
+priv fn Boss.on_cable(mut b: Boss, e: std.sys.PollEvent, now: u64) needs { std.sys.Host } {
+    let c = e.token.raw
+    if c >= b.cables.len_linear() || !(b.cables[c].fd is .Some(_)) { return }
+    if b.cables[c].dialing {
+        let up = if b.cables[c].fd is .Some(fd) { (try std.sys.Net.connect_finish(fd)) is .Ok(_) } else { false }
+        if !up { return b.lost(c, now) }
+        b.cables[c].dialing = false
+        if !b.push(c) { b.lost(c, now) }
+        return b.settle(now)
+    }
+    if e.writable && !b.cables[c].unsent.is_empty() && !b.push(c) { return b.lost(c, now) }
+    if !(e.readable || e.hangup || e.error) { return }
+    b.buf.clear()
+    let r = if b.cables[c].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut b.buf, 65_536) } else { return }
+    match r {
+        .Ok(0) => b.lost(c, now),
+        .Err(e) => if !(e.kind is .WouldBlock) { b.lost(c, now) },
+        .Ok(_) => match b.cables[c].role {
+            .Client { line } => b.relay.bytes(line, b.buf, now, mut b.out),
+            .Lane { line } => b.relay.heard(line, b.buf, now, mut b.out),
+            .Stranger | .Link { .. } => {
+                if !b.cables[c].lines.add(b.buf) { return b.lost(c, now) }
+                while b.cables[c].fd is .Some(_) && b.cables[c].lines.next() is .Some(l) { if read_told(l) is .Some(t) { b.told(c, t, now) } }
+            },
+        },
+    }
+    b.settle(now)
+}
+
+/// A path from the root, also of a folder that isn't there yet.
+fn whole_path(p: str) -> str needs { std.sys.Fs } {
+    if p.starts_with("/") { return p.clone() }
+    let here: Option<str> = try std.sys.Fs.resolve(".")
+    if p == "." { return here ?? "." }
+    "${here ?? "."}/$p"
+}

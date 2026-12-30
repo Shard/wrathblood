@@ -1,0 +1,300 @@
+/// A standing body, a capsule, pushed against faces: how far it goes, what it touches, and how it
+/// slides along that.
+///
+/// The laws are WrathPlus's, from crates/wrathplus-world/src/collision/one_sided.rs: a face stops
+/// only who comes at its front, and one that a body has gone through lets it out. The slide is that
+/// of avian3d 0.6.1, src/character_controller (MIT or Apache-2.0), as WrathPlus changed it. Where
+/// they search for a distance step by step, the distance between an upright segment and a triangle
+/// is computed here, so answers differ by a few hundred-thousandths of a yard.
+namespace ground
+
+/// The body: an upright segment of twice `half` with `radius` round it.
+@derive(Copy)
+priv struct Shape { half: f32, radius: f32 }
+
+/// How far the body stays from what it stands on and leans against, and how far it is kept from a
+/// face while it slides.
+priv const SKIN: f32 = 0.02
+priv const SLIDE_SKIN: f32 = 0.01
+/// The client's own number: a face stops a motion only when the two go against each other by more
+/// than this, so a body slides past a wall that it touches.
+priv const FACING: f32 = -1.0e-5
+/// A face that lies farther than this behind the body's leading point is one it has passed.
+priv const PASSED: f32 = 1.0 / 36.0
+priv const TOUCH: f32 = 1.0e-5
+priv const SMALL_DOT: f32 = 0.005
+
+/// From a face to the body: the direction, the distance from the body's segment, and the face's
+/// point. `deep` when the segment goes through the face, and `far` is then how much less than
+/// nothing lies between them.
+@derive(Copy)
+priv struct Gap { way: V, far: f32, on: V }
+
+/// Is a point of the triangle's plane inside it?
+@inline
+priv fn is_within(f: Near, p: V) -> bool {
+    dot(cross(sub(f.b, f.a), sub(p, f.a)), f.normal) >= 0.0 && dot(cross(sub(f.c, f.b), sub(p, f.b)), f.normal) >= 0.0
+        && dot(cross(sub(f.a, f.c), sub(p, f.c)), f.normal) >= 0.0
+}
+
+/// The shortest way from a face to the segment of `half` above and below `p`.
+priv fn gap_of(f: Near, p: V, half: f32) -> Gap {
+    let mid = dot(f.normal, sub(p, f.a))
+    let lean = f.normal.z * half
+    let (foot, head) = (mid - lean, mid + lean)
+    if foot * head <= 0.0 {
+        let q = if foot == head { p } else { up(p, half * (2.0 * foot / (foot - head) - 1.0)) }
+        if is_within(f, q) { return depth_of(f, p, half) }
+    }
+    // The end that is nearer to the plane, when it is over the face.
+    let (d, end) = if foot.abs() <= head.abs() { (foot, up(p, -half)) } else { (head, up(p, half)) }
+    let q = along(end, f.normal, -d)
+    if foot * head > 0.0 && is_within(f, q) { return Gap { way: if d < 0.0 { mul(f.normal, -1.0) } else { f.normal }, far: d.abs(), on: q } }
+    let (best, way, on) = (std.f32.MAX, ZERO, ZERO)
+    for (a, b) in [(f.a, f.b), (f.b, f.c), (f.c, f.a)] {
+        let (w, e) = (sub(a, p), sub(b, a))
+        let level: f32 = e.x * e.x + e.y * e.y
+        let u = if level > 1.0e-12 { (-(w.x * e.x + w.y * e.y) / level).max(0.0).min(1.0) } else { 0.0 }
+        let z = w.z + u * e.z
+        if z.abs() > half {
+            // Beyond the end of the segment, which is then the point to look from.
+            let s = if z > 0.0 { half } else { -half }
+            let long = dot(e, e)
+            if long > 1.0e-12 { u = (-(w.x * e.x + w.y * e.y + (w.z - s) * e.z) / long).max(0.0).min(1.0) }
+        }
+        let q = along(w, e, u)
+        let r = V { x: -q.x, y: -q.y, z: q.z.max(-half).min(half) - q.z }
+        let n = dot(r, r)
+        if n < best { best = n; way = r; on = add(p, q) }
+    }
+    let far = best.sqrt()
+    if far > 1.0e-9 { Gap { way: mul(way, 1.0 / far), far, on } } else { depth_of(f, p, half) }
+}
+
+/// The shortest way out for a segment that goes through a face: to one side of the face, or off one
+/// of its edges.
+priv fn depth_of(f: Near, p: V, half: f32) -> Gap {
+    let mid = dot(f.normal, sub(p, f.a))
+    let lean = (f.normal.z * half).abs()
+    let (best, way) = (mid - lean, f.normal)
+    if -mid - lean > best { best = -mid - lean; way = mul(f.normal, -1.0) }
+    for (a, b, c) in [(f.a, f.b, f.c), (f.b, f.c, f.a), (f.c, f.a, f.b)] {
+        let e = sub(b, a)
+        let n = unit(V { x: e.y, y: -e.x, z: 0.0 }) ?? continue
+        if dot(n, sub(c, a)) > 0.0 { n = mul(n, -1.0) }
+        let d = dot(n, sub(p, a))
+        // Seen from above a face that stands upright has no sides but its own.
+        if dot(n, sub(c, a)).abs() < 1.0e-6 { continue }
+        if d > best { best = d; way = n }
+    }
+    Gap { way, far: best, on: p }
+}
+
+/// Did the body, which overlaps the face, go through it before?
+priv fn is_passed(f: Near, p: V, s: Shape, d: V) -> bool {
+    let lead = dot(p, d) + s.half * d.z.abs() + s.radius
+    dot(f.a, d).max(dot(f.b, d)).max(dot(f.c, d)) - lead < -PASSED
+}
+
+/// What a sweep ran into.
+@derive(Copy)
+priv struct Bump {
+    /// Until they touch.
+    reach: f32
+    /// As far as the body may go and keep its skin.
+    free: f32
+    /// From the face toward the body.
+    normal: V
+    /// Where they touch, round the middle of the faces.
+    on: V
+    face: u64
+}
+
+/// When a body from `p` along `d` touches a face, before `far`.
+priv fn meeting(f: Near, p: V, d: V, s: Shape, far: f32) -> Option<(f32, Gap)> {
+    let slope = dot(f.normal, d)
+    if slope > FACING { return .None }
+    // The body's lowest point over the face's plane, or how far all of it is behind.
+    let (mid, lean) = (dot(f.normal, sub(p, f.a)), (f.normal.z * s.half).abs())
+    if mid + lean < -s.radius - TOUCH { return .None }
+    let t = 0.0
+    let clear: f32 = mid - lean - s.radius
+    if clear > 0.0 {
+        if clear > -slope * far { return .None }
+        t = clear / -slope
+    }
+    // The distance to a convex thing falls ever slower, so steps by its slope never go too far.
+    for _ in 0u32..40 {
+        let g = gap_of(f, along(p, d, t), s.half)
+        let closing = dot(g.way, d)
+        let left = g.far - s.radius
+        if left <= if t == 0.0 { TOUCH } else { 1.0e-6 } {
+            // They touch at the start: only a motion into the face is stopped.
+            if t == 0.0 && (closing >= 0.0 || is_passed(f, p, s, d)) { return .None }
+            return .Some((t, g))
+        }
+        if closing > -1.0e-7 { return .None }
+        t += left / -closing
+        if !(t < far) { return .None }
+    }
+    .Some((t, gap_of(f, along(p, d, t), s.half)))
+}
+
+/// Pushes a body from `at` by `by` and says what stops it. `at` and `by` are the world's.
+priv fn sweep(l: Land, map: u32, mut n: Nearby, s: Shape, at: V, by: V, skin: f32) -> Option<Bump> {
+    let len = size(by)
+    let d = if len > 1.0e-9 { mul(by, 1.0 / len) } else { V { x: 1.0, y: 0.0, z: 0.0 } }
+    let reach = len + skin
+    let to = add(at, by)
+    let air = V { x: s.radius + skin, y: s.radius + skin, z: s.half + s.radius + skin }
+    let box = Box { lo: sub(low(at, to), air), hi: add(high(at, to), air) }
+    need(l, map, box, mut n)
+    let p = sub(at, n.middle)
+    let (lo, hi) = (sub(box.lo, n.middle), sub(box.hi, n.middle))
+    let best: Option<Bump> = .None
+    let far = reach
+    let faces: [Near] = n.faces
+    for i in 0u64..faces.len() {
+        let f = faces[i]
+        if f.a.x.min(f.b.x).min(f.c.x) > hi.x || f.a.x.max(f.b.x).max(f.c.x) < lo.x || f.a.y.min(f.b.y).min(f.c.y) > hi.y
+            || f.a.y.max(f.b.y).max(f.c.y) < lo.y || f.a.z.min(f.b.z).min(f.c.z) > hi.z || f.a.z.max(f.b.z).max(f.c.z) < lo.z { continue }
+        if meeting(f, p, d, s, far) is .Some((t, g)) {
+            if t < far {
+                far = t
+                best = .Some(Bump { reach: t, free: 0.0, normal: g.way, on: g.on, face: i })
+            }
+        }
+    }
+    let .Some(b) = best else { return .None }
+    .Some(Bump { free: (b.reach - skin / (-dot(d, b.normal)).max(SMALL_DOT)).max(0.0), ..b })
+}
+
+/// How a mover takes the faces that it slides along.
+@derive(Copy)
+priv enum Gait {
+    /// On its feet. Up to `ceiling` it goes up what is too steep to stand on, as a cone at its feet
+    /// would.
+    Walk { ceiling: f32 },
+    Air,
+}
+
+priv const GROUND_COS: f32 = 0.642788
+/// How steep the cone at a body's feet is: the client's step over things.
+priv const CONE: f32 = 1.849399
+priv const OVERHANG: f32 = -1.0e-4
+
+priv fn is_steep(nz: f32) -> bool { nz >= OVERHANG && nz < GROUND_COS }
+
+/// Bends a velocity at a face that it meets. Returns whether the cone took it.
+priv fn bend(g: Gait, n: V, z: f32, mut v: V) -> bool {
+    if g is .Walk { ceiling } {
+        if n.z >= GROUND_COS && dot(v, n) < 0.0 {
+            // Up and down a floor at full speed over the ground.
+            v = V { x: v.x, y: v.y, z: -(v.x * n.x + v.y * n.y) / n.z }
+            return false
+        }
+        if z < ceiling && is_steep(n.z) {
+            let k = 1.0 / n.x.hypot(n.y)
+            let into = -(v.x * n.x + v.y * n.y) * k
+            if into > 0.0 { v = V { x: v.x, y: v.y, z: into * CONE }; return true }
+        }
+    }
+    if is_steep(n.z) {
+        // A wall takes what is pushed into it and leaves the fall alone.
+        let into = dot(v, n)
+        if into < 0.0 { v = along(v, flat(n), -into / (n.x * n.x + n.y * n.y)) }
+    }
+    false
+}
+
+/// The most planes that a body can be wedged between at once.
+priv const PLANES: u64 = 20
+/// Planes within 5 degrees of each other count as one.
+priv const ALIKE: f32 = 0.9961947
+
+@derive(Copy)
+priv struct Slid { at: V, rode: bool }
+
+/// Moves a body for some seconds, bending its way along what it meets.
+priv fn slide(l: Land, map: u32, mut n: Nearby, s: Shape, from: V, velocity: V, seconds: f32, gait: Gait) -> Slid {
+    let (at, v, left, rode) = (from, velocity, seconds, false)
+    for _ in 0u32..4 {
+        let by = mul(v, left)
+        let len = size(by)
+        if !(len >= 1.0e-4) { break }
+        let .Some(b) = sweep(l, map, mut n, s, at, by, SLIDE_SKIN) else { at = add(at, by); break }
+        left -= left * (b.free / len)
+        at = along(at, by, b.free / len)
+        if bend(gait, b.normal, at.z, mut v) { rode = true }
+        let planes: [V; 20] = [ZERO; 20]
+        planes[0] = b.normal
+        let count = 1u64
+        // Everything else that it touches there.
+        if unit(v) is .Some(d) {
+            let wide = SLIDE_SKIN * 2.0
+            let air = V { x: s.radius + wide, y: s.radius + wide, z: s.half + s.radius + wide }
+            need(l, map, Box { lo: sub(at, air), hi: add(at, air) }, mut n)
+            let p = sub(at, n.middle)
+            let faces: [Near] = n.faces
+            for i in 0u64..faces.len() {
+                let f = faces[i]
+                if dot(f.normal, d) > FACING { continue }
+                let (mid, lean) = (dot(f.normal, sub(p, f.a)), (f.normal.z * s.half).abs())
+                if mid - lean > s.radius + wide || mid + lean < -s.radius { continue }
+                let g = gap_of(f, p, s.half)
+                if g.far - s.radius > wide || dot(g.way, f.normal) <= 0.0 { continue }
+                if g.far < s.radius && is_passed(f, p, s, d) { continue }
+                let known = false
+                for k in 0u64..count {
+                    if dot(g.way, planes[k]) >= ALIKE {
+                        if dot(g.way, v) < dot(planes[k], v) { planes[k] = g.way }
+                        known = true
+                        break
+                    }
+                }
+                if known { continue }
+                if count >= PLANES { break }
+                if bend(gait, g.way, at.z, mut v) { rode = true }
+                planes[count] = g.way
+                count += 1
+            }
+        }
+        v = clipped(v, planes[0..count])
+    }
+    Slid { at, rode }
+}
+
+/// Which planes hold a velocity so far.
+@derive(Copy)
+priv enum Corner { Free, One(V), Two(V, V) }
+
+/// The velocity nearest to `v` that goes into none of the planes.
+priv fn clipped(v: V, planes: [V]) -> V {
+    let x = mul(v, -1.0)
+    let search = x
+    let held: Corner = .Free
+    for _ in 0u32..10 {
+        if dot(search, search) < SMALL_DOT * SMALL_DOT { break }
+        let (best, most) = (0u64, -std.f32.MAX)
+        for i in 0u64..planes.len() { let k = dot(planes[i], search); if k >= most { most = k; best = i } }
+        if planes.is_empty() || most <= SMALL_DOT { break }
+        let n = planes[best]
+        match held {
+            .Free => { search = along(x, n, -dot(n, x)); held = .One(n) }
+            .One(m) => {
+                let c = cross(n, m)
+                let k = dot(x, c)
+                search = mul(c, k / dot(c, c).max(1.0e-20))
+                held = if k > 0.0 { .Two(n, m) } else { .Two(m, n) }
+            }
+            .Two(a, b) => {
+                let (c, e) = (cross(a, n), cross(n, b))
+                let (cc, ee) = (dot(c, c).max(1.0e-20), dot(e, e).max(1.0e-20))
+                let (i, j) = (dot(x, c), dot(x, e))
+                if i <= 0.0 && j <= 0.0 { return ZERO }
+                if i * i.abs() * ee > j * j.abs() * cc { search = mul(c, i / cc); held = .Two(a, n) } else { search = mul(e, j / ee); held = .Two(n, b) }
+            }
+        }
+    }
+    mul(search, -1.0)
+}

@@ -1,0 +1,233 @@
+/// The channels that we are in, their numbers, and those of the game that follow us from zone to
+/// zone.
+///
+/// From WrathPlus's ui_chat/{edit,channels,native_membership}.rs, input/channel_verbs.rs and formats'
+/// chat_channels.rs. A number belongs to a channel until we leave it: nothing moves up. Difference: a
+/// slot remembers its row of ChatChannels, where WrathPlus finds it by the name each time. Left out:
+/// the guild recruitment channel, which comes and goes with a guild.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    /// We are in it, or it is one of the game's and we asked to be.
+    Joined,
+    /// Asked for under its new name. The server's yes says then that it changed, not that we joined.
+    Renamed,
+    /// One of the game's that has no place here. It keeps its number.
+    Asleep,
+}
+
+pub struct ChannelSlot {
+    pub name: str,
+    /// A row of ChatChannels, or 0 for a channel that players made.
+    pub id: u32,
+    pub state: SlotState,
+    /// What the server says of the channel.
+    pub flags: u8,
+    /// We asked to leave.
+    priv leaving: bool,
+}
+
+pub const MAX_CHANNELS: u64 = 10
+
+/// The number of a channel, or 0.
+pub fn Chat.number_of(c: Chat, name: [u8]) -> u8 {
+    if name.is_empty() { return 0 }
+    for i in 0u64..c.slots.len() { if same_name(c.slots[i].name, name) { return i.to_u8() + 1 } }
+    0
+}
+
+/// The name of a channel that we are in.
+pub fn Chat.joined(c: Chat, number: u8) -> Option<[u8]> {
+    if number == 0 || number.to_u64() > c.slots.len() { return .None }
+    let s = c.slots[number.to_u64() - 1]
+    if s.name.is_empty() || s.state != .Joined { .None } else { .Some(s.name) }
+}
+
+/// The place for a channel: its own, else the first free one. `.None` when all ten are taken.
+priv fn Chat.claim(mut c: Chat, name: [u8], id: u32) -> Option<u64> {
+    let n = c.number_of(name)
+    if n != 0 { return .Some(n.to_u64() - 1) }
+    let slot = ChannelSlot { name: std.text.from_utf8_lossy(name), id, state: .Joined, flags: 0, leaving: false }
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].name.is_empty() {
+            c.slots[i] = move slot
+            return .Some(i)
+        }
+    }
+    if c.slots.len() >= MAX_CHANNELS { return .None }
+    c.slots.push(move slot)
+    .Some(c.slots.len() - 1)
+}
+
+/// The server let us in. Returns whether that is a channel which only changed its name.
+pub fn Chat.we_joined(mut c: Chat, n: proto.channel.Notice) -> bool {
+    let changed = false
+    if n.id != 0 && c.number_of(n.channel) == 0 {
+        // One of the game's channels keeps its place when the zone gives it another name.
+        for i in 0u64..c.slots.len() {
+            if c.slots[i].id == n.id && !c.slots[i].leaving {
+                c.slots[i].name = std.text.from_utf8_lossy(n.channel)
+                changed = c.slots[i].state != .Asleep
+            }
+        }
+    }
+    let .Some(i) = c.claim(n.channel, n.id) else { return false }
+    if c.slots[i].state == .Renamed { changed = true }
+    c.slots[i].state = .Joined
+    c.slots[i].id = n.id
+    c.slots[i].flags = n.flags
+    c.slots[i].leaving = false
+    changed
+}
+
+/// We are out. One of the game's channels keeps its number, unless we asked to leave it.
+pub fn Chat.we_left(mut c: Chat, n: proto.channel.Notice) {
+    let number = c.number_of(n.channel)
+    if number == 0 { return }
+    let i = number.to_u64() - 1
+    if n.constant && !c.slots[i].leaving { c.slots[i].state = .Asleep } else { c.slots[i] = ChannelSlot { name: "", id: 0, state: .Asleep, flags: 0, leaving: false } }
+}
+
+/// A bit for each row of ChatChannels.
+priv fn row_bit(id: u32) -> u32 { if id == 0 || id > 32 { 0 } else { 1u32 << (id - 1) } }
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Joins a channel that players made, or makes it.
+pub fn Chat.join(mut c: Chat, name: [u8], password: [u8], mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if name.is_empty() || !std.bytes.is_valid_utf8(name) { return .Some(.BadText) }
+    let free = c.slots.len() < MAX_CHANNELS || c.slots.any({ s => s.name.is_empty() })
+    if c.number_of(name) == 0 && !free { return .Some(.NoSuch) }
+    ask_in(name, 0, password, mut tx)
+    .None
+}
+
+priv fn ask_in(name: [u8], id: u32, password: [u8], mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_JOIN_CHANNEL)
+    proto.channel.put_join(mut tx, id, name, password)
+    end(mut tx, at)
+}
+
+priv fn ask_out(name: [u8], mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_LEAVE_CHANNEL)
+    proto.channel.put_leave(mut tx, name)
+    end(mut tx, at)
+}
+
+/// Leaves a channel for good. One of the game's doesn't come back in the next zone.
+pub fn Chat.leave(mut c: Chat, number: u8, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if c.joined(number) is .None { return .Some(.NoSuch) }
+    let i = number.to_u64() - 1
+    c.slots[i].leaving = true
+    c.unwanted = c.unwanted | row_bit(c.slots[i].id)
+    ask_out(c.slots[i].name, mut tx)
+    .None
+}
+
+/// An order about a channel that takes only its name: CMSG_CHANNEL_LIST, _OWNER, _ANNOUNCEMENTS,
+/// _MODERATE, CMSG_SET_CHANNEL_WATCH, or with a second text, a player or a password: CMSG_CHANNEL_KICK,
+/// _BAN, _UNBAN, _INVITE, _MODERATOR, _UNMODERATOR, _MUTE, _UNMUTE, _SET_OWNER and _PASSWORD.
+pub fn Chat.run_channel(c: Chat, op: u32, number: u8, other: Option<[u8]>, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let pair = match op {
+        wire.CMSG_CHANNEL_LIST | wire.CMSG_CHANNEL_DISPLAY_LIST | wire.CMSG_CHANNEL_OWNER | wire.CMSG_CHANNEL_ANNOUNCEMENTS | wire.CMSG_CHANNEL_MODERATE
+            | wire.CMSG_SET_CHANNEL_WATCH => false,
+        wire.CMSG_CHANNEL_KICK | wire.CMSG_CHANNEL_BAN | wire.CMSG_CHANNEL_UNBAN | wire.CMSG_CHANNEL_INVITE | wire.CMSG_CHANNEL_MODERATOR
+            | wire.CMSG_CHANNEL_UNMODERATOR | wire.CMSG_CHANNEL_MUTE | wire.CMSG_CHANNEL_UNMUTE | wire.CMSG_CHANNEL_SET_OWNER | wire.CMSG_CHANNEL_PASSWORD => true,
+        _ => return .Some(.NoSuch),
+    }
+    let .Some(name) = c.joined(number) else { return .Some(.NoSuch) }
+    if pair && other is .None { return .Some(.NoName) }
+    let at = begin(mut tx, op)
+    if other is .Some(o) && pair { proto.channel.put_pair(mut tx, name, o) } else { wire.put_text(mut tx, name) }
+    end(mut tx, at)
+    .None
+}
+
+/// Forgets who is in the channel that we asked about.
+pub fn Chat.forget_members(mut c: Chat) {
+    c.members = []
+    c.members_of = ""
+}
+
+// --- The channels of the game -------------------------------------------------------------------
+
+// Flags of ChatChannels.
+const ROW_INITIAL: u32 = 0x1
+const ROW_ZONE: u32 = 0x2
+const ROW_CITY_ONLY: u32 = 0x10
+const ROW_CITY_NAME: u32 = 0x20
+
+/// Joins General, Trade, LocalDefense and LookingForGroup for the zone that we are in, and leaves
+/// those of the last one, as the client does. Call it at login and when the zone changed, before
+/// anything else is joined, also on a server that puts its players into channels by itself: it is
+/// here that Trade gets the number 2 and the first of our own channels 5, wherever we stand. `area`
+/// is where we are, and `rows` is ChatChannels (37 columns).
+pub fn Chat.fit_zone(mut c: Chat, area: u32, rows: gamedata.Table, see: See, mut notes: Notes) {
+    let .Some(zone) = see.tables.data.zone_of(area) else { return }
+    if zone.id() == c.zone { return }
+    c.zone = zone.id()
+    let in_city = zone.flags() & 0x8 != 0
+    let city: [u8] = b""
+    let areas = see.tables.data.table(.AreaTable)
+    // One row has the word "City" itself.
+    for i in 0u64..areas.len() { if areas.at(i) is .Some(a) && a.u32(4) & 0x200 != 0 { city = a.local(11); break } }
+    let moved = false
+    let walked: u32 = 0
+
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].name.is_empty() || c.slots[i].id == 0 { continue }
+        let .Some(row) = rows.find(c.slots[i].id) else { continue }
+        walked = walked | row_bit(row.id())
+        let old = c.slots[i].name.clone()
+        let was = c.slots[i].state
+        let here = in_city || row.u32(1) & ROW_CITY_ONLY == 0
+        let name = channel_name(row, zone.name(), city)
+        let same = same_name(name, old)
+        if same && was != .Asleep && here { continue }
+        if same && was == .Asleep {
+            if here {
+                c.slots[i].state = .Joined
+                ask_in(name, row.id(), b"", mut notes.tx)
+            }
+            continue
+        }
+        if was == .Joined { ask_out(old, mut notes.tx) }
+        if here && !name.is_empty() {
+            c.slots[i].name = std.text.from_utf8_lossy(name)
+            c.slots[i].state = if was == .Asleep { .Joined } else { .Renamed }
+            ask_in(name, row.id(), b"", mut notes.tx)
+        } else { c.slots[i].state = .Asleep }
+        moved = true
+    }
+    for i in 0u64..rows.len() {
+        let .Some(row) = rows.at(i) else { break }
+        let bit = row_bit(row.id())
+        if row.u32(1) & ROW_INITIAL == 0 || (walked | c.unwanted) & bit != 0 { continue }
+        let name = channel_name(row, zone.name(), city)
+        if name.is_empty() { continue }
+        // Its number is its own even where it can't be joined.
+        let .Some(at) = c.claim(name, row.id()) else { continue }
+        moved = true
+        if in_city || row.u32(1) & ROW_CITY_ONLY == 0 {
+            c.slots[at].state = .Joined
+            ask_in(name, row.id(), b"", mut notes.tx)
+        } else { c.slots[at].state = .Asleep }
+    }
+    if moved { notes.add(.Chat(.Slots)) }
+}
+
+/// The name of one of the game's channels here, "General - Elwynn Forest". Empty when the word for
+/// its place is missing.
+priv fn channel_name(row: gamedata.Row, zone: [u8], city: [u8]) -> Vec<u8> {
+    let pattern = row.local(3)
+    let out: Vec<u8> = Vec.with_capacity(pattern.len() + zone.len())
+    if row.u32(1) & ROW_ZONE == 0 { out.push_bytes(pattern); return out }
+    let place = if row.u32(1) & ROW_CITY_NAME != 0 { city } else { zone }
+    if place.is_empty() || zone.is_empty() { return out }
+    let i: u64 = 0
+    while i < pattern.len() {
+        if i + 1 < pattern.len() && pattern[i] == 37u8 && pattern[i + 1] == 115u8 { out.push_bytes(place); i += 2 } else { out.push(pattern[i]); i += 1 }
+    }
+    out
+}

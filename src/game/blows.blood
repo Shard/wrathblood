@@ -1,0 +1,308 @@
+/// The combat log: who did what to whom, as the packets tell it.
+///
+/// From wrathplus-app-ui/src/combat_log/{native,native_miss}.rs. Names, the flags of both sides and the
+/// rules about which spells may show belong to whoever tells it: see units_log.blood in `agentapi`.
+///
+/// Left out: WrathPlus sees every unit whose health falls to 0. The world doesn't say here what has
+/// changed, so only units that were hurt before our eyes are watched until they die or are well again.
+/// A unit that a script kills without a blow is missing.
+namespace game
+
+/// The events of the log, by the names that Lua has for them.
+@derive(Copy, Eq, Show)
+pub enum BlowKind {
+    /// With a miss in `n`: its kind as in `proto.combat_log.Misses`, and how much was missed or 0.
+    SwingMissed, SpellMissed, ShieldMissed, PeriodicMissed,
+    /// With `amount, overkill, school, resisted, blocked, absorbed`, and `CRITICAL` and its kin in `marks`.
+    Swing, Spell, Periodic, Shield, Split,
+    /// The same, and `spell` says what it was: 0 tired, 1 drowning, 2 falling, 3 lava, 4 slime, 5 fire.
+    World,
+    /// With `amount, overheal, absorbed`, and `CRITICAL`.
+    Heal, PeriodicHeal,
+    /// With `amount, kind of power`, and for the last two what the caster gets of it.
+    Energize, PeriodicEnergize, Drain, PeriodicLeech,
+    CastStart, CastSuccess,
+    /// With the reason, one of 3.3.5a's results.
+    CastFailed,
+    /// With `HARMFUL` in `marks`, and for the doses how many there are now.
+    AuraApplied, AuraRemoved, AuraRefresh, AuraAppliedDose, AuraRemovedDose,
+    /// With the other spell, and for the first two `HARMFUL`.
+    Dispel, Stolen, DispelFailed, Interrupt,
+    /// With how many.
+    ExtraAttacks,
+    /// With the item, or without for all of them.
+    Durability, DurabilityAll,
+    Resurrect, Summon, Create, Instakill, PartyKill,
+    /// With the enchantment and the item.
+    EnchantApplied, EnchantRemoved,
+    Died,
+}
+
+pub const CRITICAL: u8 = 1
+pub const GLANCING: u8 = 2
+pub const CRUSHING: u8 = 4
+pub const HARMFUL: u8 = 1
+/// Either side was our target when it happened. One who dies stops being it.
+pub const BY_TARGET: u8 = 64
+pub const TO_TARGET: u8 = 128
+
+/// One entry. `by` and `to` are 0 for nobody, and `spell` is 0 for none. `BlowKind` says what is in `n`.
+@derive(Copy, Eq, Show)
+pub struct Blow { pub kind: BlowKind, pub by: u64, pub to: u64, pub spell: u32, pub n: [u32; 6], pub marks: u8 }
+
+priv fn blow(kind: BlowKind, by: u64, to: u64, spell: u32) -> Blow { Blow { kind, by, to, spell, n: [0u32; 6], marks: 0 } }
+
+/// How many hurt units are watched at once.
+const MOST_HURT: u64 = 64
+
+/// Hears a packet before `play` does, because it compares auras with those from before.
+fn Game.strike(mut g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_ms: u64) {
+    match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => if !g.hurt.is_empty() { g.dying(see, mut k, now_ms) },
+        wire.SMSG_ATTACKERSTATEUPDATE => if proto.combat.read_swing(body) is .Some(s) { g.struck(swing(s), see, mut k, now_ms) },
+        wire.SMSG_SPELLNONMELEEDAMAGELOG => if proto.combat_log.read_damage(body) is .Some(d) {
+            let b = blow(if d.hit & 0x8 != 0 { .Split } else if d.periodic { .Periodic } else { .Spell }, d.attacker, d.target, d.spell)
+            b.n = [d.damage, d.overkill, d.school.to_u32(), std.num.max(d.resisted, 0).to_u32(), d.blocked, d.absorbed]
+            if d.hit & 0x2 != 0 { b.marks = CRITICAL }
+            g.struck(b, see, mut k, now_ms)
+        },
+        wire.SMSG_PERIODICAURALOG => if proto.combat_log.read_ticks(body) is .Some(t) {
+            t.each({ x =>
+                let b = blow(.Periodic, t.caster, t.target, t.spell)
+                match x {
+                    .Damage { amount, overkill, school, absorbed, resisted, critical } => {
+                        b.n = [amount, overkill, school, std.num.max(resisted, 0).to_u32(), 0, absorbed]
+                        if critical { b.marks = CRITICAL }
+                    },
+                    .Heal { amount, overheal, absorbed, critical } => {
+                        b.kind = .PeriodicHeal
+                        b.n = [amount, overheal, absorbed, 0, 0, 0]
+                        if critical { b.marks = CRITICAL }
+                    },
+                    .Energize { power, amount } => {
+                        b.kind = .PeriodicEnergize
+                        b.n = [amount, power, 0, 0, 0, 0]
+                    },
+                    .Leech { power, amount, multiplier } => {
+                        b.kind = .PeriodicLeech
+                        b.n = [amount, power, gained(amount, multiplier), 0, 0, 0]
+                    },
+                }
+                g.struck(b, see, mut k, now_ms)
+            })
+        },
+        wire.SMSG_SPELLHEALLOG => if proto.combat_log.read_heal(body) is .Some(h) {
+            let b = blow(.Heal, h.healer, h.target, h.spell)
+            b.n = [h.amount, h.overheal, h.absorbed, 0, 0, 0]
+            if h.critical { b.marks = CRITICAL }
+            g.log(b, mut k)
+        },
+        wire.SMSG_SPELLENERGIZELOG => if proto.combat_log.read_energize(body) is .Some(e) {
+            let b = blow(.Energize, e.caster, e.target, e.spell)
+            b.n = [e.amount, e.power, 0, 0, 0, 0]
+            g.log(b, mut k)
+        },
+        wire.SMSG_SPELLDAMAGESHIELD => if proto.combat_log.read_shield(body) is .Some(s) {
+            // Whoever bears the shield hurts the one who struck it: "%1$s %2$s reflects .. to %4$s".
+            // WrathPlus has them the other way round.
+            let b = blow(.Shield, s.victim, s.attacker, s.spell)
+            b.n = [s.damage, s.overkill, s.school, 0, 0, 0]
+            g.struck(b, see, mut k, now_ms)
+        },
+        // The client takes both of these for a shield that hurt nobody, unless the second says otherwise.
+        wire.SMSG_SPELLLOGMISS => if proto.combat_log.read_misses(body) is .Some(m) {
+            m.each({ to, why => g.missed(.ShieldMissed, m.caster, to, m.spell, why, mut k) })
+        },
+        wire.SMSG_SPELLORDAMAGE_IMMUNE => if proto.combat_log.read_nothing(body) is .Some(x) {
+            g.missed(if x.format == 0u8 { .ShieldMissed } else { .PeriodicMissed }, x.caster, x.target, x.spell, IMMUNE, mut k)
+        },
+        wire.SMSG_PROCRESIST => if proto.combat_log.read_nothing(body) is .Some(x) { g.missed(.SpellMissed, x.caster, x.target, x.spell, RESISTED_PROC, mut k) },
+        wire.SMSG_SPELL_START => if proto.spells.read_start(body) is .Some(s) { g.log(blow(.CastStart, s.caster, 0, s.spell), mut k) },
+        wire.SMSG_SPELL_GO => if proto.spells.read_go(body) is .Some(s) {
+            g.log(blow(.CastSuccess, s.caster, s.aim.unit ?? 0, s.spell), mut k)
+            // Spells without a missile that never tell their misses: AttributesEx2 0x80.
+            if s.misses != 0 && see.spell(s.spell) is .Some(x) && (x.speed() != 0.0 || x.attributes(2) & 0x80 == 0) {
+                s.each_miss({ m => g.missed(.SpellMissed, s.caster, m.unit, s.spell, m.why, mut k) })
+            }
+        },
+        wire.SMSG_SPELL_FAILURE => if proto.spells.read_broken(body) is .Some(f) {
+            let b = blow(.CastFailed, f.caster, 0, f.spell)
+            b.n[0] = f.reason.to_u32()
+            g.log(b, mut k)
+        },
+        wire.SMSG_AURA_UPDATE => if proto.auras.read(body) is .Some(list) { list.each({ x => g.aura(list.unit, x, mut k, now_ms) }) },
+        wire.SMSG_SPELLDISPELLOG => if proto.combat_log.read_dispels(body) is .Some(d) { g.dispelled(.Dispel, d, mut k) },
+        wire.SMSG_SPELLSTEALLOG => if proto.combat_log.read_dispels(body) is .Some(d) { g.dispelled(.Stolen, d, mut k) },
+        wire.SMSG_DISPEL_FAILED => if proto.combat_log.read_undispelled(body) is .Some(u) {
+            u.each({ other =>
+                let b = blow(.DispelFailed, u.caster, u.victim, u.spell)
+                b.n[0] = other
+                g.log(b, mut k)
+            })
+        },
+        wire.SMSG_SPELLLOGEXECUTE => if proto.combat_log.read_deeds(body) is .Some(d) { d.each({ x => g.done_deed(d.caster, d.spell, x, mut k) }) },
+        wire.SMSG_SPELLINSTAKILLLOG => if proto.combat_log.read_execution(body) is .Some(e) {
+            g.log(blow(.Instakill, e.caster, e.victim, e.spell), mut k)
+            g.watch(e.victim, see, now_ms)
+        },
+        wire.SMSG_PARTYKILLLOG => if proto.combat.read_kill(body) is .Some(x) { g.log(blow(.PartyKill, x.killer, x.victim, 0), mut k) },
+        wire.SMSG_ENVIRONMENTAL_DAMAGE_LOG => if proto.combat_log.read_hazard(body) is .Some(h) {
+            // No school comes with it: physical.
+            let b = blow(.World, 0, h.victim, if h.kind > 5u8 { 0 } else { h.kind.to_u32() })
+            b.n = [h.damage, 0, 1, h.resisted, 0, h.absorbed]
+            g.struck(b, see, mut k, now_ms)
+        },
+        wire.SMSG_ENCHANTMENTLOG => if proto.combat_log.read_enchantment(body) is .Some(e) {
+            let b = blow(if e.caster == 0 { .EnchantRemoved } else { .EnchantApplied }, e.caster, e.owner, 0)
+            b.n[0] = e.enchantment
+            b.n[1] = e.item
+            g.log(b, mut k)
+        },
+        _ => (),
+    }
+}
+
+const IMMUNE: u8 = 7
+/// A proc that was resisted. Its line ends in a 0, unlike that of a resisted spell.
+pub const RESISTED_PROC: u8 = 255
+
+priv fn Game.log(g: Game, move b: Blow, mut k: Kit) {
+    let target = g.play.targets.now
+    if target != 0 { b.marks = b.marks | (if b.by == target { BY_TARGET } else { 0u8 }) | (if b.to == target { TO_TARGET } else { 0u8 }) }
+    k.news.push((g.who, .Blow(b)))
+}
+
+/// Somebody was hurt.
+priv fn Game.struck(mut g: Game, b: Blow, see: play.See, mut k: Kit, now_ms: u64) {
+    g.log(b, mut k)
+    if b.n[0] != 0 { g.watch(b.to, see, now_ms) }
+}
+
+/// Watches a unit that may die of it.
+priv fn Game.watch(mut g: Game, who: u64, see: play.See, now_ms: u64) {
+    if !see.is_unit(who) || see.field(who, fields.UNIT_HEALTH) == 0 { return }
+    for i in 0u64..g.hurt.len() {
+        if g.hurt[i].0 == who {
+            g.hurt[i].1 = now_ms
+            return
+        }
+    }
+    if g.hurt.len() < MOST_HURT { g.hurt.push((who, now_ms)) }
+}
+
+/// The blow is told before the health that it leaves. Until then the unit seems well.
+const BLOW_MS: u64 = 5_000
+
+/// Says which of the watched units have died, and lets go of those that are gone or well.
+priv fn Game.dying(mut g: Game, see: play.See, mut k: Kit, now_ms: u64) {
+    let i: u64 = 0
+    while i < g.hurt.len() {
+        let (who, at) = g.hurt[i]
+        let health = see.field(who, fields.UNIT_HEALTH)
+        if see.is_unit(who) && health != 0 && (health < see.field(who, fields.UNIT_MAX_HEALTH) || now_ms < at.saturating_add(BLOW_MS)) {
+            i += 1
+            continue
+        }
+        if see.is_unit(who) && health == 0 { g.log(blow(.Died, 0, who, 0), mut k) }
+        g.hurt[i] = g.hurt[g.hurt.len() - 1]
+        let _ = g.hurt.try_pop()
+    }
+    // Most sessions fight now and then, and rest long.
+    if g.hurt.is_empty() { g.hurt = [] }
+}
+
+priv fn Game.missed(g: Game, kind: BlowKind, by: u64, to: u64, spell: u32, why: u8, mut k: Kit) {
+    if why == 0u8 || (why > 11u8 && why != RESISTED_PROC) { return }
+    let b = blow(kind, by, to, spell)
+    b.n[0] = why.to_u32()
+    g.log(b, mut k)
+}
+
+/// What the caster gets of what the other loses.
+priv fn gained(amount: u32, multiplier: f32) -> u32 {
+    let x = amount.to_f32() * multiplier
+    if x >= 1.0 && x < 4.0e9 { x.to_u32() } else { 0 }
+}
+
+/// A swing: it hurts, or it says why not.
+priv fn swing(s: proto.combat.Swing) -> Blow {
+    let (absorbed, resisted): (u32, u32) = (0, 0)
+    for i in 0u64..std.num.min(s.parts.to_u64(), 2) {
+        absorbed = absorbed.saturating_add(s.part[i].absorbed)
+        resisted = resisted.saturating_add(s.part[i].resisted)
+    }
+    if s.damage > 0 {
+        let b = blow(.Swing, s.attacker, s.victim, 0)
+        b.n = [s.damage, s.overkill, s.part[0].school, resisted, s.blocked, absorbed]
+        b.marks = (if s.hit & 0x200 != 0 { CRITICAL } else { 0u8 }) | (if s.hit & 0x1_0000 != 0 { GLANCING } else { 0u8 }) | (if s.hit & 0x2_0000 != 0 { CRUSHING } else { 0u8 })
+        return b
+    }
+    let b = blow(.SwingMissed, s.attacker, s.victim, 0)
+    if s.hit & 0x60 != 0 { b.n = [10, absorbed, 0, 0, 0, 0] }
+    else if s.hit & 0x180 != 0 { b.n = [2, resisted, 0, 0, 0, 0] }
+    else {
+        b.n[0] = match s.outcome { 2 => 3, 3 => 4, 5 => 5, 6 => 6, 7 => 7, 8 => 9, _ => 1 }
+        if s.outcome == 5u8 { b.n[1] = s.blocked }
+    }
+    b
+}
+
+/// One slot of a unit's auras is another now.
+priv fn Game.aura(g: Game, unit: u64, x: proto.auras.Aura, mut k: Kit, now_ms: u64) {
+    let had: Option<play.Aura> = .None
+    g.play.auras.each(unit, now_ms, { a => if a.slot == x.slot { had = .Some(a) } })
+    if had is .Some(h) && h.spell != x.spell { g.aura_line(.AuraRemoved, h.caster, unit, h.spell, !h.helpful(), 0, mut k) }
+    if x.spell == 0 { return }
+    let kind: BlowKind = .AuraApplied
+    if had is .Some(h) && h.spell == x.spell { kind = if x.stacks > h.stacks { .AuraAppliedDose } else if x.stacks < h.stacks { .AuraRemovedDose } else { .AuraRefresh } }
+    g.aura_line(kind, x.caster, unit, x.spell, !x.helpful(), x.stacks, mut k)
+}
+
+priv fn Game.aura_line(g: Game, kind: BlowKind, by: u64, to: u64, spell: u32, harmful: bool, stacks: u8, mut k: Kit) {
+    let b = blow(kind, by, to, spell)
+    b.n[0] = stacks.to_u32()
+    if harmful { b.marks = HARMFUL }
+    g.log(b, mut k)
+}
+
+priv fn Game.dispelled(g: Game, kind: BlowKind, d: proto.combat_log.Dispels, mut k: Kit) {
+    d.each({ other, harmful =>
+        let b = blow(kind, d.caster, d.victim, d.spell)
+        b.n[0] = other
+        if harmful { b.marks = HARMFUL }
+        g.log(b, mut k)
+    })
+}
+
+/// What a spell did besides hurting and healing.
+priv fn Game.done_deed(g: Game, by: u64, spell: u32, x: proto.combat_log.Deed, mut k: Kit) {
+    match x {
+        .Drain { unit, amount, power, multiplier } => {
+            let b = blow(.Drain, by, unit, spell)
+            b.n = [amount, power, gained(amount, multiplier), 0, 0, 0]
+            g.log(b, mut k)
+        },
+        .ExtraAttacks { unit, count } => {
+            let b = blow(.ExtraAttacks, by, unit, spell)
+            b.n[0] = count
+            g.log(b, mut k)
+        },
+        .Interrupt { unit, spell: other } => {
+            let b = blow(.Interrupt, by, unit, spell)
+            b.n[0] = other
+            g.log(b, mut k)
+        },
+        .Wear { unit, item, .. } => {
+            let b = blow(if item < 0 { .DurabilityAll } else { .Durability }, by, unit, spell)
+            if item >= 0 { b.n[0] = item.to_u32() }
+            g.log(b, mut k)
+        },
+        .Touch { effect, unit } => match effect {
+            18 | 113 => g.log(blow(.Resurrect, by, unit, spell), mut k),
+            // Opening a lock and sending a pet away are no part of the log.
+            33 | 102 => (),
+            _ => g.log(blow(if wire.kind_of(unit) is .Some(o) && o == .GameObject { .Create } else { .Summon }, by, unit, spell), mut k),
+        },
+        .MakeItem { .. } | .FeedPet { .. } => (),
+    }
+}

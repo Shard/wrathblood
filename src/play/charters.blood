@@ -1,0 +1,386 @@
+/// Charters: buying one, collecting signatures, signing those of others, and handing it in. For a
+/// guild or an arena team.
+///
+/// From WrathPlus's wrathplus-app-ui/src/ui_petition/ and wrathplus-ui/src/script/petition.rs. Where
+/// it was measured there, walking away closes the registrar but not a charter, and closing somebody
+/// else's charter tells them that we declined. Differences:
+/// - Who signed or declined is asked for by name if nobody knows them. The game says nothing then.
+/// - A line about somebody carries their GUID, as in `Party`.
+/// - What the window's buttons refuse is refused here with the line that the server would answer.
+/// - We sign once and wait for the answer, until a charter is shown to us anew. WrathPlus would send
+///   the same signature again.
+/// Left out: charters in tooltips, and petitions that are neither guild's nor team's.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum CharterNote {
+    /// The game says this, about `who` if that isn't 0.
+    Says { line: GuildSay, who: u64 },
+    /// GUILD_REGISTRAR_SHOW and GUILD_REGISTRAR_CLOSED.
+    Registrar { npc: u64 }, RegistrarClosed,
+    /// PETITION_VENDOR_SHOW and PETITION_VENDOR_CLOSED: whoever sells charters of arena teams.
+    Vendor { npc: u64 }, VendorClosed,
+    /// PETITION_SHOW: a charter is open, or changed, and its name and those of all who signed are known.
+    Shown, Closed,
+    /// We signed, or somebody signed ours: `proto.petition.RESULT_*`.
+    Signed { who: u64, result: u32 },
+    /// We handed ours in.
+    TurnedIn { result: u32 },
+}
+
+pub struct Charters { book: Vec<CharterBook> }
+
+pub struct CharterBook {
+    /// Who founds guilds, and what they want for a charter in copper. 0 for nobody.
+    pub registrar: u64,
+    pub price: u32,
+    /// Who sells the charters of arena teams, and which.
+    pub vendor: u64,
+    pub wares: Vec<proto.petition.Ware>,
+    /// The charter that is open, or 0; whose it is, its number and who signed.
+    pub item: u64,
+    pub owner: u64,
+    pub id: u32,
+    pub signers: Vec<u64>,
+    /// It was told as `Shown`.
+    told: bool,
+    /// We signed it and the server hasn't answered.
+    signing: bool,
+    records: Vec<CharterRecord>,
+}
+
+/// What a charter is for. `known` is false until the server says.
+pub struct CharterRecord { pub id: u32, pub known: bool, pub arena: bool, pub owner: u64, pub name: str, pub least: u32, pub most: u32 }
+
+const RECORDS_KEPT: u64 = 4
+
+pub fn Charters.new() -> Charters { Charters { book: [] } }
+
+pub fn Charters.page(c: Charters) -> Option<view CharterBook> { if c.book.is_empty() { .None } else { .Some(c.book[0]) } }
+
+/// What the open charter is for. `.None` when none is open or the server hasn't said.
+pub fn Charters.record(c: Charters) -> Option<view CharterRecord> {
+    if c.book.is_empty() || c.book[0].item == 0 { return .None }
+    let i = c.book[0].records.find_index({ r => r.known && r.id == c.book[0].id })?
+    .Some(c.book[0].records[i])
+}
+
+priv fn Charters.start(mut c: Charters) {
+    if !c.book.is_empty() { return }
+    c.book = Vec.with_capacity(1)
+    c.book.push(CharterBook {
+        registrar: 0, price: 0, vendor: 0, wares: [], item: 0, owner: 0, id: 0, signers: [], told: false, signing: false, records: [],
+    })
+}
+
+pub fn Charters.packet(mut c: Charters, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared, friends: Friends) -> bool {
+    match op {
+        wire.SMSG_PETITION_SHOWLIST => {
+            let .Some(s) = proto.petition.stock(body) else { return notes.spoiled() }
+            c.offered(s, now_ms, mut notes, see, mut shared)
+        },
+        wire.SMSG_PETITION_SHOW_SIGNATURES => {
+            let .Some(s) = proto.petition.shown(body) else { return notes.spoiled() }
+            // Nothing from somebody we ignore.
+            if s.item == 0 || friends.ignored.has(s.owner) { return true }
+            c.start()
+            c.shut(mut notes)
+            // Some refusals aren't answered as such. What we signed before has nothing to do with this one.
+            c.book[0].signing = false
+            c.book[0].item = s.item
+            c.book[0].owner = s.owner
+            c.book[0].id = s.id
+            c.book[0].signers.clear()
+            let all = s.all
+            while all.next() is .Some(x) { c.book[0].signers.push(x.who) }
+            for who in c.book[0].signers { let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx) }
+            let _ = shared.ask(.Player, s.owner, 0, see.who, now_ms, mut notes.tx)
+            c.ask_record(s.id, s.item, mut notes.tx)
+            c.named(shared, mut notes)
+        },
+        wire.SMSG_PETITION_QUERY_RESPONSE => {
+            let .Some(r) = proto.petition.charter(body) else { return notes.spoiled() }
+            c.learn(r)
+            c.named(shared, mut notes)
+        },
+        wire.SMSG_PETITION_SIGN_RESULTS => {
+            let .Some(s) = proto.petition.signed(body) else { return notes.spoiled() }
+            c.signed(s, now_ms, mut notes, see, mut shared)
+        },
+        wire.SMSG_TURN_IN_PETITION_RESULTS => {
+            let .Some(result) = proto.npc.only_u32(body) else { return notes.spoiled() }
+            match result {
+                proto.petition.RESULT_ALREADY_IN_GUILD => notes.add(.Charters(.Says { line: .SignInGuild, who: 0 })),
+                proto.petition.RESULT_NEEDS_MORE => notes.add(.Charters(.Says { line: .NeedsMore, who: 0 })),
+                _ => (),
+            }
+            notes.add(.Charters(.TurnedIn { result }))
+            if result == proto.petition.RESULT_OK {
+                c.shut(mut notes)
+                c.close_registrar(mut notes)
+            }
+        },
+        wire.MSG_PETITION_DECLINE => {
+            let .Some(who) = proto.npc.only_guid(body) else { return notes.spoiled() }
+            let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Charters(.Says { line: .CharterDeclined, who }))
+        },
+        wire.MSG_PETITION_RENAME => {
+            let .Some(r) = proto.petition.renamed(body) else { return notes.spoiled() }
+            if c.book.is_empty() || r.item == 0 || c.book[0].item != r.item { return true }
+            let id = c.book[0].id
+            if c.book[0].records.find_index({ x => x.id == id }) is .Some(i) { c.book[0].records[i].name = kept(r.name, NAME_KEPT) }
+            c.book[0].told = false
+            c.named(shared, mut notes)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Who sells charters: a tabard designer founds guilds, and all others deal with arena teams.
+priv fn Charters.offered(mut c: Charters, s: proto.petition.Stock, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    let flags = see.field(s.npc, fields.UNIT_NPC_FLAGS)
+    if !see.is_unit(s.npc) || (flags & NPC_PETITIONS) == 0u32 { return }
+    let all = s.all
+    if (flags & NPC_TABARDS) != 0u32 {
+        let .Some(first) = all.next() else { return }
+        c.start()
+        c.book[0].registrar = s.npc
+        c.book[0].price = first.price
+        notes.add(.Charters(.Registrar { npc: s.npc }))
+        return
+    }
+    c.start()
+    c.book[0].vendor = s.npc
+    c.book[0].wares.clear()
+    while all.next() is .Some(w) {
+        let _ = shared.ask(.Item, w.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+        c.book[0].wares.push(w)
+    }
+    notes.add(.Charters(.Vendor { npc: s.npc }))
+}
+
+/// Asks once what a charter is for.
+priv fn Charters.ask_record(mut c: Charters, id: u32, item: u64, mut tx: std.bytes.Bytes) {
+    if c.book[0].records.find_index({ r => r.id == id }) is .Some(_) { return }
+    c.make_room()
+    c.book[0].records.push(CharterRecord { id, known: false, arena: false, owner: 0, name: "", least: 0, most: 0 })
+    let at = begin(mut tx, wire.CMSG_PETITION_QUERY)
+    proto.petition.put_ask(mut tx, id, item)
+    end(mut tx, at)
+}
+
+/// Forgets the oldest record that isn't open.
+priv fn Charters.make_room(mut c: Charters) {
+    if c.book[0].records.len() < RECORDS_KEPT { return }
+    let (any, open) = (c.book[0].item != 0, c.book[0].id)
+    if c.book[0].records.find_index({ r => !any || r.id != open }) is .Some(i) { let _ = try c.book[0].records.remove(i) }
+}
+
+priv fn Charters.learn(mut c: Charters, r: proto.petition.Charter) {
+    c.start()
+    let new = CharterRecord { id: r.id, known: true, arena: r.arena, owner: r.owner, name: kept(r.name, NAME_KEPT), least: r.least, most: r.most }
+    if c.book[0].records.find_index({ x => x.id == r.id }) is .Some(i) { c.book[0].records[i] = move new } else {
+        c.make_room()
+        c.book[0].records.push(move new)
+    }
+}
+
+/// Something came. Tells of the open charter once all about it is known.
+fn Charters.named(mut c: Charters, shared: Shared, mut notes: Notes) {
+    if c.book.is_empty() || c.book[0].item == 0 || c.book[0].told || c.record() is .None { return }
+    for who in c.book[0].signers { if !shared.settled(.Player, who) { return } }
+    c.book[0].told = true
+    notes.add(.Charters(.Shown))
+}
+
+priv fn Charters.signed(mut c: Charters, s: proto.petition.Signed, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    notes.add(.Charters(.Signed { who: s.who, result: s.result }))
+    if s.who != see.me() {
+        // Ours to know of, whatever the result is.
+        let _ = shared.ask(.Player, s.who, 0, see.who, now_ms, mut notes.tx)
+        notes.add(.Charters(.Says { line: .SignedBy, who: s.who }))
+        if c.book.is_empty() || c.book[0].item != s.item || c.book[0].signers.contains(s.who) || c.book[0].signers.len() >= 255 { return }
+        c.book[0].signers.push(s.who)
+        c.book[0].told = false
+        c.named(shared, mut notes)
+        return
+    }
+    if !c.book.is_empty() { c.book[0].signing = false }
+    let line: GuildSay = match s.result {
+        proto.petition.RESULT_OK => .Signed,
+        proto.petition.RESULT_ALREADY_SIGNED => .AlreadySigned,
+        proto.petition.RESULT_ALREADY_IN_GUILD => .SignInGuild,
+        proto.petition.RESULT_OWN => .SignOwn,
+        proto.petition.RESULT_OTHER_SERVER => .SignOtherServer,
+        _ => return,
+    }
+    notes.add(.Charters(.Says { line, who: 0 }))
+    if s.result == proto.petition.RESULT_OK { c.shut(mut notes) }
+}
+
+/// Closes the charter, and says nothing to anybody.
+priv fn Charters.shut(mut c: Charters, mut notes: Notes) {
+    if c.book.is_empty() || c.book[0].item == 0 { return }
+    if c.book[0].told { notes.add(.Charters(.Closed)) }
+    c.book[0].item = 0
+    c.book[0].told = false
+    c.book[0].signers = []
+}
+
+/// Closing the registrar's window sends nothing.
+pub fn Charters.close_registrar(mut c: Charters, mut notes: Notes) {
+    if c.registrar() == 0 { return }
+    c.book[0].registrar = 0
+    notes.add(.Charters(.RegistrarClosed))
+}
+
+pub fn Charters.close_vendor(mut c: Charters, mut notes: Notes) {
+    if c.vendor() == 0 { return }
+    c.book[0].vendor = 0
+    c.book[0].wares = []
+    notes.add(.Charters(.VendorClosed))
+}
+
+/// Who founds guilds and has a window open, or 0.
+pub fn Charters.registrar(c: Charters) -> u64 { if c.book.is_empty() { 0 } else { c.book[0].registrar } }
+/// Who sells the charters of arena teams and has a window open, or 0.
+pub fn Charters.vendor(c: Charters) -> u64 { if c.book.is_empty() { 0 } else { c.book[0].vendor } }
+/// The charter that is open, or 0.
+pub fn Charters.item(c: Charters) -> u64 { if c.book.is_empty() { 0 } else { c.book[0].item } }
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks an NPC for charters: the registrar of guilds, or whoever deals with arena teams.
+pub fn Charters.ask(_c: Charters, npc: u64, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !see.is_unit(npc) || (see.field(npc, fields.UNIT_NPC_FLAGS) & NPC_PETITIONS) == 0u32 { return .Some(.NoSuch) }
+    send_guid(mut tx, wire.CMSG_PETITION_SHOWLIST, npc)
+    .None
+}
+
+priv fn send_buy(npc: u64, name: [u8], index: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_PETITION_BUY)
+    proto.petition.put_buy(mut tx, npc, name, index)
+    end(mut tx, at)
+}
+
+/// Buys the charter of a new guild. It lands in our bags.
+pub fn Charters.buy_guild(c: Charters, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.registrar() == 0 { return .Some(.NotOpen) }
+    if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
+    send_buy(c.registrar(), name, 1, mut tx)
+    .None
+}
+
+/// Buys the charter of a new arena team, of 2, 3 or 5.
+pub fn Charters.buy_team(c: Charters, size: u32, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.vendor() == 0 { return .Some(.NotOpen) }
+    let .Some(entry) = charter_of(size) else { return .Some(.BadValue) }
+    let .Some(i) = c.book[0].wares.find_index({ w => w.item == entry }) else { return .Some(.NoSuch) }
+    if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
+    send_buy(c.vendor(), name, c.book[0].wares[i].index, mut tx)
+    .None
+}
+
+/// The charter's item for an arena team of this size.
+pub fn charter_of(size: u32) -> Option<u32> {
+    match size { 2 => .Some(proto.petition.CHARTER_2), 3 => .Some(proto.petition.CHARTER_3), 5 => .Some(proto.petition.CHARTER_5), _ => .None }
+}
+
+/// The charter that we carry: for a guild with a `size` of 0, or for an arena team.
+pub fn carried_charter(size: u32, see: See) -> Option<u64> {
+    let entry = if size == 0u32 { proto.petition.GUILD_CHARTER } else { charter_of(size)? }
+    .Some(see.find_item(entry, .Carried)?.1)
+}
+
+/// Opens a charter that we carry.
+pub fn Charters.open(_c: Charters, size: u32, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(item) = carried_charter(size, see) else { return .Some(.Says(.NoCharter)) }
+    send_guid(mut tx, wire.CMSG_PETITION_SHOW_SIGNATURES, item)
+    .None
+}
+
+/// Whether the window lets us sign. `.None` if it does.
+pub fn Charters.cant_sign(c: Charters, see: See) -> Option<GuildRefusal> {
+    if c.item() == 0 { return .Some(.NotOpen) }
+    if c.book[0].signers.contains(see.me()) { return .Some(.Says(.AlreadySigned)) }
+    if c.book[0].owner == see.me() { return .Some(.Says(.SignOwn)) }
+    let .Some(r) = c.record() else { return .None }
+    if r.owner == see.me() { return .Some(.Says(.SignOwn)) }
+    if !r.arena && see.field(see.me(), fields.PLAYER_GUILDID) != 0u32 { return .Some(.Says(.SignInGuild)) }
+    if c.book[0].signers.len() >= r.most.to_u64() { return .Some(.AtLimit) }
+    .None
+}
+
+/// Signs the charter that somebody shows us.
+pub fn Charters.sign(mut c: Charters, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.cant_sign(see) is .Some(x) { return .Some(x) }
+    if c.book[0].signing { return .Some(.Waiting) }
+    let at = begin(mut tx, wire.CMSG_PETITION_SIGN)
+    proto.petition.put_sign(mut tx, c.book[0].item)
+    end(mut tx, at)
+    c.book[0].signing = true
+    .None
+}
+
+/// Shows our open charter to a player.
+pub fn Charters.offer(c: Charters, who: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.item() == 0 { return .Some(.NotOpen) }
+    if who == see.me() { return .Some(.Says(.SignOwn)) }
+    if !see.is_player(who) { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_OFFER_PETITION)
+    proto.petition.put_offer(mut tx, c.item(), who)
+    end(mut tx, at)
+    notes.add(.Charters(.Says { line: .Offered, who }))
+    .None
+}
+
+/// Gives the guild or team to be another name.
+pub fn Charters.rename(c: Charters, name: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.item() == 0 { return .Some(.NotOpen) }
+    if c.book[0].owner != see.me() { return .Some(.NotAllowed) }
+    if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
+    let at = begin(mut tx, wire.MSG_PETITION_RENAME.to_u32())
+    proto.petition.put_rename(mut tx, c.item(), name)
+    end(mut tx, at)
+    .None
+}
+
+/// Founds the guild. The server wants us at a registrar.
+pub fn Charters.found_guild(_c: Charters, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { turn_in(0, .None, see, mut tx) }
+
+/// Founds the arena team, with its banner: background, emblem, its colour, border and its colour.
+/// Colours are ARGB.
+pub fn Charters.found_team(_c: Charters, size: u32, banner: [u32; 5], see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if charter_of(size) is .None { return .Some(.BadValue) }
+    turn_in(size, .Some(banner), see, mut tx)
+}
+
+priv fn turn_in(size: u32, banner: Option<[u32; 5]>, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(item) = carried_charter(size, see) else { return .Some(.Says(.NoCharter)) }
+    let at = begin(mut tx, wire.CMSG_TURN_IN_PETITION)
+    proto.petition.put_turn_in(mut tx, item, banner)
+    end(mut tx, at)
+    .None
+}
+
+/// Closes the charter. If it is somebody else's and we haven't just signed, they hear that we
+/// declined.
+pub fn Charters.close(mut c: Charters, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    if c.item() == 0 { return }
+    if !c.book[0].signing && c.record() is .Some(_) && c.book[0].owner != see.me() {
+        send_guid(mut tx, wire.MSG_PETITION_DECLINE.to_u32(), c.item())
+    }
+    c.shut(mut notes)
+}
+
+/// Bytes on the heap.
+pub fn Charters.heap(c: Charters) -> u64 {
+    let n = c.book.cap() * std.mem.size_of<CharterBook>()
+    for b in c.book {
+        n += b.wares.cap() * std.mem.size_of<proto.petition.Ware>() + b.signers.cap() * 8 + b.records.cap() * std.mem.size_of<CharterRecord>()
+        for r in b.records { n += r.name.len() }
+    }
+    n
+}

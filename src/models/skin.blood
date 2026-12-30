@@ -1,0 +1,310 @@
+/// Skin files: which triangles a model draws, and how.
+///
+/// From `parse_wrath_skin` in wrathplus-m2/src/wrath.rs and `render_submeshes` in
+/// wrathplus-formats/src/models/wrath.rs, with mat_anim.rs and tex_anim.rs. WrathPlus makes a mesh
+/// for each batch and bakes its colours and texture movements for each sequence. Here a batch is a
+/// range of one index buffer over the model's own points, and what moves is sampled when asked.
+namespace models
+
+/// One way into the points of a model. A model has up to four, the later ones coarser.
+pub struct Skin {
+    /// Rows of the model's points, three to a triangle.
+    pub indices: Vec<u16>,
+    /// In the order they are drawn.
+    pub draws: Vec<Draw>,
+}
+
+/// How what is drawn mixes with what is there.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    /// It covers.
+    Solid,
+    /// It covers where it is opaque enough, and leaves holes elsewhere.
+    Holes,
+    /// By its alpha.
+    Alpha,
+    /// Added, by its alpha.
+    Add,
+    /// Multiplied.
+    Multiply,
+    /// Multiplied and doubled, so grey changes nothing.
+    MultiplyTwice,
+}
+
+/// What distance turns it into, so that far things vanish in the fog however they are blended.
+@derive(Copy, Eq, Show)
+pub enum Fog { Off, Scene, Black, White, Grey }
+
+/// Where a point looks into its texture.
+@derive(Copy, Eq, Show)
+pub enum Coords {
+    First,
+    Second,
+    /// By the normal, as if the surface were a mirror.
+    Mirror,
+}
+
+@derive(Copy)
+pub struct Stage {
+    /// A row of `Model.textures`, or NONE for plain white.
+    pub texture: u16,
+    pub coords: Coords,
+    /// Which movement of the texture, or NONE.
+    priv transform: u16,
+}
+
+/// One range of triangles with one look.
+@derive(Copy)
+pub struct Draw {
+    /// Which part of the body it is, as hair styles and gloves are chosen. 0 is always there.
+    pub part: u16,
+    /// Which section of the skin: draws of one section cover the same triangles.
+    pub section: u16,
+    /// A row of `Model.materials`, which also says whether it takes light, and shows its back.
+    pub material: u16,
+    pub blend: Blend,
+    pub fog: Fog,
+    /// Its indices.
+    pub first: u32,
+    pub count: u32,
+    /// 0, 1 or 2 textures.
+    pub stages: u8,
+    pub one: Stage,
+    pub two: Stage,
+    /// How the second texture `t1` joins the first `t0` and the light `c`, a number of the client's:
+    /// 1 multiplies, 4 multiplies and doubles, 8 is `t1·(c + t0)`, and so on up to 7.
+    pub mix: u8,
+    /// Some of its points hang on a bone that turns to the camera.
+    pub faces_camera: bool,
+    /// Rows of the model's colours and weights, or NONE.
+    priv colour: u16,
+    priv weight: u16,
+}
+
+/// How a batch looks now.
+@derive(Copy)
+pub struct Look {
+    /// 0 or less: don't draw it. Below 1 even a solid one is mixed.
+    pub alpha: f32,
+    pub tint: Vec3,
+}
+
+/// How a texture lies now: `u' = 0.5 + d.x·c - d.y·s`, `v' = 0.5 + d.x·s + d.y·c`, with
+/// `d = ((u, v) + shift - 0.5)·stretch`.
+@derive(Copy, Eq, Show)
+pub struct Slide { pub shift: [f32; 2], pub stretch: [f32; 2], pub c: f32, pub s: f32 }
+
+pub const UNSLID: Slide = Slide { shift: [0.0, 0.0], stretch: [1.0, 1.0], c: 1.0, s: 0.0 }
+
+pub fn Slide.at(s: Slide, u: f32, v: f32) -> [f32; 2] {
+    let x: f32 = (u + s.shift[0] - 0.5) * s.stretch[0]
+    let y: f32 = (v + s.shift[1] - 0.5) * s.stretch[1]
+    [0.5 + x * s.c - y * s.s, 0.5 + x * s.s + y * s.c]
+}
+
+/// The name of one of the model's skin files.
+pub fn Model.skin_file(_m: Model, path: str, skin: u32) -> str {
+    let end: u64 = if path.len() > 3 { path.len() - 3 } else { 0 }
+    "${path[0..end]}0${skin}.skin"
+}
+
+/// Reads one of the model's `.skin` files. A few coarse ones of the game don't fit their model and
+/// are refused; the first one always works.
+pub fn Model.skin(m: Model, b: [u8]) -> Skin fails { Fault } {
+    if b.len() < 4 || word(b, 0) != 0x4E49_4B53 { fail .NotThis }
+    if b.len() < 48 { fail .Short { part: .Header } }
+    let points: u64 = m.points.len() / POINT
+    let own = halves(b, list(b, 4), .Vertices)?
+    let triangles = halves(b, list(b, 12), .Triangles)?
+    let l = list(b, 28)
+    let sections = rows(b, l, 48, .Sections)?
+    let batches = list(b, 36)
+    let raw = rows(b, batches, 24, .Batches)?
+
+    // Two steps in the file, one here.
+    let indices = Vec.with_capacity<u16>(triangles.len())
+    for t in triangles {
+        if t.to_u64() >= own.len() { fail .Bad { part: .Triangles } }
+        let p = own[t.to_u64()]
+        indices.push(p)
+    }
+    let turns = false
+    for bone in m.bones { if bone.faces_camera() { turns = true } }
+    let draws: Vec<Draw> = []
+    for i in 0u64..batches.count {
+        let u: [u8] = raw[i * 24..i * 24 + 24]
+        let section: u64 = half(u, 4).to_u64()
+        if section >= l.count { fail .Bad { part: .Sections } }
+        let s: [u8] = sections[section * 48..section * 48 + 48]
+        // The high half of the start is there for models with more than 65,535 indices.
+        let first: u64 = half(s, 8).to_u64() + (half(s, 2).to_u64() << 16)
+        let count: u64 = half(s, 10).to_u64()
+        if first + count > indices.len() { fail .Bad { part: .Triangles } }
+        let near = false
+        for p in indices[first..first + count] {
+            if p.to_u64() >= points { fail .Bad { part: .Vertices } }
+            // Few models have such bones, so most skip this.
+            if turns && !near { near = m.is_near_camera(p.to_u64()) }
+        }
+        let stages = half(u, 0xe)
+        if stages > 2 { fail .Bad { part: .Batches } }
+        let material = half(u, 0xa)
+        if material.to_u64() >= m.materials.len() { fail .Bad { part: .Materials } }
+        let look = m.materials[material.to_u64()]
+        let blend: Blend = match look.blend {
+            0 => .Solid, 1 => .Holes, 2 => .Alpha, 3 | 4 => .Add, 5 => .Multiply, 6 => .MultiplyTwice,
+            _ => fail .Bad { part: .Materials },
+        }
+        let fog: Fog = if look.flags & 2 != 0 { .Off } else {
+            match blend { .Add => Fog.Black, .Multiply => Fog.White, .MultiplyTwice => Fog.Grey, _ => Fog.Scene }
+        }
+        let texture = half(u, 0x10)
+        let coords = half(u, 0x12)
+        let transform = half(u, 0x16)
+        let one = Stage {
+            texture: m.texture_row(texture), transform: m.transform_row(transform),
+            // With two textures the first always takes the first coordinates.
+            coords: if m.is_mirror(coords) { .Mirror } else if stages != 2 && at_or_none(m.unit_lookup, coords) == 1 { .Second } else { .First },
+        }
+        if stages > 0 && one.texture == NONE { fail .Bad { part: .Textures } }
+        let two = Stage { texture: NONE, transform: NONE, coords: .Second }
+        let mix = 0u8
+        if stages == 2 {
+            mix = m.mix_of(half(u, 2), blend)?
+            // Past the last row the lookups say NONE, which is a mirror as well.
+            let next: u16 = std.num.min(coords, 0xFFFE) + 1
+            two = Stage {
+                texture: m.texture_row(std.num.min(texture, 0xFFFE) + 1), transform: m.transform_row(std.num.min(transform, 0xFFFE) + 1),
+                coords: if m.is_mirror(next) { .Mirror } else if one.coords is .Mirror { .First } else { .Second },
+            }
+            if two.texture == NONE { fail .Bad { part: .Textures } }
+        }
+        let colour = half(u, 8)
+        let weight: u16 = if stages == 0 { NONE } else { at_or_none(m.weight_lookup, half(u, 0x14)) }
+        let d = Draw {
+            part: half(s, 0), section: section.to_u16(), material, blend, fog, first: first.to_u32(), count: count.to_u32(),
+            stages: stages.to_u8(), one, two, mix, faces_camera: near,
+            colour: if colour.to_u64() < m.colours.count { colour } else { NONE }, weight: if weight.to_u64() < m.weights.count { weight } else { NONE },
+        }
+        if count > 0 && !m.is_never_seen(d) { draws.push(d) }
+    }
+    if m.is_trap(draws) { draws.clear() }
+    Skin { indices: move indices, draws: move draws }
+}
+
+@inline
+priv fn at_or_none(l: [u16], i: u16) -> u16 { if i.to_u64() < l.len() { l[i.to_u64()] } else { NONE } }
+
+priv fn Model.texture_row(m: Model, i: u16) -> u16 {
+    let t = at_or_none(m.texture_lookup, i)
+    if t.to_u64() < m.textures.len() { t } else { NONE }
+}
+
+priv fn Model.transform_row(m: Model, i: u16) -> u16 {
+    let t = at_or_none(m.transform_lookup, i)
+    if t.to_u64() < m.transforms.count { t } else { NONE }
+}
+
+priv fn Model.is_mirror(m: Model, coords: u16) -> bool { at_or_none(m.unit_lookup, coords) > 2 }
+
+priv fn Model.is_near_camera(m: Model, point: u64) -> bool {
+    let at: u64 = point * POINT
+    for k in 0u64..4 {
+        let bone: u64 = m.points[at + POINT_BONES + k].to_u64()
+        if m.points[at + POINT_WEIGHTS + k] != 0 && bone < m.bones.len() && m.bones[bone].faces_camera() { return true }
+    }
+    false
+}
+
+/// Which of the client's programs mixes the two textures.
+priv fn Model.mix_of(m: Model, shader: u16, blend: Blend) -> u8 fails { Fault } {
+    if m.combiners.is_empty() { return 0 }
+    let i: u64 = shader.to_u64()
+    if i + 1 >= m.combiners.len() { fail .Bad { part: .Combiners } }
+    let second = m.combiners[i + 1]
+    if second > 7 { fail .Bad { part: .Combiners } }
+    let first: u16 = if blend is .Solid { 0 } else { m.combiners[i] }
+    match first {
+        0 | 1 => second.to_u8(),
+        4 => if second == 1 || second == 4 { 4 } else { fail .Bad { part: .Combiners } },
+        3 => if second == 1 { 8 } else { fail .Bad { part: .Combiners } },
+        _ => fail .Bad { part: .Combiners },
+    }
+}
+
+/// An alpha that is 0 in every sequence. Some models hide parts of their body so.
+priv fn Model.is_never_seen(m: Model, d: Draw) -> bool {
+    let a: f32 = if d.colour == NONE { 1.0 } else { m.steady(m.colours.at.to_u32() + d.colour.to_u32() * 2 + 1) ?? 1.0 }
+    let b: f32 = if d.weight == NONE { 1.0 } else { m.steady(m.weights.at.to_u32() + d.weight.to_u32()) ?? 1.0 }
+    a * b <= 0.0
+}
+
+/// What a track says if it always says the same, whatever the model plays.
+priv fn Model.steady(m: Model, track: u32) -> Option<f32> {
+    let t = m.tracks[track.to_u64()]
+    if !t.keyed { return .Some(1.0) }
+    // An `.anim` file could say something else.
+    for p in m.elsewhere { if p.track == track { return .None } }
+    let out: Option<f32> = .None
+    let own: u32 = m.sequences.len().to_u32()
+    for s in 0u32..own + 1 {
+        if t.clock != NONE && s < own { continue }
+        // A sequence that plays another's keys, and one past those the track has a place for.
+        if s < own && (s >= t.sequences || m.sequences[s.to_u64()].source != s) { continue }
+        if s == own && t.clock == NONE { continue }
+        let .Some(r) = find_run(m.keys, s, track) else {
+            if out is .Some(v) && v != 1.0 { return .None }
+            out = .Some(1.0)
+            continue
+        }
+        for i in 0u64..r.count.to_u64() * numbers_of(t) {
+            let v = number_at(m.keys, t.kind, r.values.to_u64() + i)
+            if out is .Some(w) && v != w { return .None }
+            out = .Some(v)
+        }
+    }
+    out
+}
+
+/// A flat white tile. The game puts it where a trap lies, and never means it to be seen.
+priv fn Model.is_trap(m: Model, draws: [Draw]) -> bool {
+    let box = m.bounds.high.sub(m.bounds.low)
+    if draws.is_empty() || !(box.x.abs() < 0.001 || box.y.abs() < 0.001 || box.z.abs() < 0.001) { return false }
+    for d in draws {
+        if !(d.blend is .Solid) || d.one.texture == NONE { return false }
+        if !std.text.ascii_lower_str(m.textures[d.one.texture.to_u64()].name).ends_with("white1.blp") { return false }
+    }
+    true
+}
+
+/// How visible a batch is now, and its colour. `keys` are those of the sequence: `m.keys`, or what
+/// `Model.anim` read.
+pub fn Model.look(m: Model, keys: Keys, d: Draw, now: Moment) -> Look {
+    let alpha: f32 = 1.0
+    let tint = ONE
+    if d.colour != NONE {
+        let t: u32 = m.colours.at.to_u32() + d.colour.to_u32() * 2
+        // What multiplies shows its bare texture.
+        if !(d.blend is .Multiply | .MultiplyTwice) { tint = vector_now(m, keys, t, now, ONE) }
+        alpha = number_now(m, keys, t + 1, now, 1.0)
+    }
+    if d.weight != NONE { alpha *= number_now(m, keys, m.weights.at.to_u32() + d.weight.to_u32(), now, 1.0) }
+    Look { alpha, tint }
+}
+
+/// How the texture of a stage lies now.
+pub fn Model.slide(m: Model, keys: Keys, s: Stage, now: Moment) -> Slide {
+    if s.transform == NONE { return UNSLID }
+    let t: u32 = m.transforms.at.to_u32() + s.transform.to_u32() * 3
+    let shift = vector_now(m, keys, t, now, ZERO)
+    let q = turn_now(m, keys, t + 1, now)
+    let size = vector_now(m, keys, t + 2, now, ONE)
+    Slide { shift: [shift.x, shift.y], stretch: [size.x, size.y], c: 1.0 - 2.0 * q.z * q.z, s: 2.0 * q.z * q.w }
+}
+
+/// Whether its texture ever moves. If not, `slide` need not be asked for each frame.
+pub fn Model.slides(m: Model, s: Stage) -> bool {
+    if s.transform == NONE { return false }
+    let t: u64 = m.transforms.at + s.transform.to_u64() * 3
+    m.tracks[t].keyed || m.tracks[t + 1].keyed || m.tracks[t + 2].keyed
+}

@@ -1,0 +1,442 @@
+/// Strength, armor, damage, attack power and the rest of the character sheet; and the list of skills.
+///
+/// From wrathplus-ui/src/script/{char_stats,char_skill,stat_unit,wrath_paperdoll,skills}.rs and
+/// wrathplus-app-ui/src/{ui_char,ui_paperdoll}.rs. All of it is read from the fields of the unit.
+///
+/// What ratings and attributes are worth is in units_rates.blood. Without its tables, weapon skill and defense
+/// raise an error for a character that has a rating in them.
+namespace agentapi
+
+/// Whose sheet a token names. Only we and our pet have one.
+@derive(Copy, Eq)
+priv enum Sheet { Mine, Pets, Creature, Nobody }
+
+priv fn sheet_of(c: game.Call, who: u64) -> Sheet {
+    if who == 0 { return .Nobody }
+    if who == c.see.me() { return .Mine }
+    if who == my_pet_of(c, c.see.me()) && c.see.is_unit(who) { return .Pets }
+    if c.see.is_unit(who) && !c.see.is_player(who) { .Creature } else { .Nobody }
+}
+
+priv fn has_sheet(s: Sheet) -> bool { s == .Mine || s == .Pets }
+
+priv fn signed(c: game.Call, who: u64, at: u16) -> i32 { c.see.field(who, at).to_i32() }
+
+priv fn real(c: game.Call, who: u64, at: u16) -> f32 {
+    let x = std.f32.from_bits(c.see.field(who, at))
+    if x == x && x.abs() < 1.0e30 { x } else { 0.0 }
+}
+
+/// `UnitStat(unit, 1 .. 5) -> value, value, bonus, malus`: strength, agility, stamina, intellect, spirit
+fn unit_stat(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let how = "UnitStat(\"unit\", statIndex)"
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, how) }
+    let .Some(n) = whole(vm.num(2)) else { return usage(vm, how) }
+    if n < 1 || n > 5 { return vm.fail("Invalid stat index in UnitStat") }
+    let i = (n - 1).to_u16()
+    let on = has_sheet(sheet_of(c, who))
+    let raw = if on { signed(c, who, fields.UNIT_STAT0 + i) } else { 0i32 }
+    vm.push(raw.to_f64())
+    vm.push(std.num.max(raw, 0).to_f64())
+    // The split comes as whole numbers.
+    vm.push(if on { signed(c, who, fields.UNIT_POSSTAT0 + i).to_f64() } else { 0.0 })
+    vm.push(if on { signed(c, who, fields.UNIT_NEGSTAT0 + i).to_f64() } else { 0.0 })
+    4
+}
+
+/// Pushes `base, now, bonus, malus` of armor (0) or a resistance, and armor's second total.
+priv fn push_resistance(c: game.Call, vm: luavm.Vm, who: u64, school: u16, armor: bool) needs { luavm.Lua } {
+    let s = sheet_of(c, who)
+    let raw = if has_sheet(s) { signed(c, who, fields.UNIT_RESISTANCES + school).to_i64() } else { 0i64 }
+    let up = if has_sheet(s) { signed(c, who, fields.UNIT_RESISTANCEBUFFMODSPOSITIVE + school).to_i64() } else { 0i64 }
+    let down = if has_sheet(s) { signed(c, who, fields.UNIT_RESISTANCEBUFFMODSNEGATIVE + school).to_i64() } else { 0i64 }
+    let now = std.num.max(raw, 0)
+    // A pet's resistances aren't split.
+    let split = armor || s == .Mine
+    vm.push(if split { (raw - up - down).to_f64() } else { now.to_f64() })
+    vm.push(now.to_f64())
+    if armor { vm.push(now.to_f64()) }
+    vm.push(if split { up.to_f64() } else { 0.0 })
+    vm.push(if split { down.to_f64() } else { 0.0 })
+}
+
+/// `UnitResistance(unit, 0 .. 6) -> base, now, bonus, malus`: armor, holy, fire, nature, frost, shadow, arcane
+fn unit_resistance(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let how = "UnitResistance(\"unit\", resistanceIndex)"
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, how) }
+    let .Some(n) = whole(vm.num(2)) else { return usage(vm, how) }
+    if n < 0 || n > 6 { return vm.fail("Invalid resistance index in UnitResistance") }
+    push_resistance(c, vm, who, n.to_u16(), false)
+    4
+}
+
+/// `UnitArmor(unit) -> base, now, now, bonus, malus`
+fn unit_armor(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitArmor(\"unit\")") }
+    push_resistance(c, vm, who, 0, true)
+    5
+}
+
+/// What a unit's damage is multiplied by when it has no sheet of its own.
+priv fn plain_share(s: Sheet) -> f64 { if s == .Creature { 1.0 } else { 0.0 } }
+
+/// `UnitDamage(unit) -> low, high, off hand low, off hand high, bonus, malus, share`
+fn unit_damage(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitDamage(\"unit\")") }
+    let s = sheet_of(c, who)
+    if !has_sheet(s) {
+        for _ in 0u64..6u64 { vm.push(0.0) }
+        vm.push(plain_share(s))
+        return 7
+    }
+    for at in [fields.UNIT_MINDAMAGE, fields.UNIT_MAXDAMAGE, fields.UNIT_MINOFFHANDDAMAGE, fields.UNIT_MAXOFFHANDDAMAGE] { vm.push(real(c, who, at).to_f64()) }
+    push_bonus(c, vm, s, 0)
+    7
+}
+
+/// Pushes what a school's damage gains, loses and is multiplied by.
+priv fn push_bonus(c: game.Call, vm: luavm.Vm, s: Sheet, school: u16) needs { luavm.Lua } {
+    let me = c.see.me()
+    vm.push(if s == .Mine { signed(c, me, fields.PLAYER_MOD_DAMAGE_DONE_POS + school).to_f64() } else { 0.0 })
+    vm.push(if s == .Mine { signed(c, me, fields.PLAYER_MOD_DAMAGE_DONE_NEG + school).to_f64() } else { 0.0 })
+    vm.push(if s == .Mine { real(c, me, fields.PLAYER_MOD_DAMAGE_DONE_PCT + school).to_f64() } else { 1.0 })
+}
+
+/// What we wear at a place, once its template is here.
+priv fn worn_at(mut c: game.Call, slot: u8) -> Option<(u32, u32, u32)> {
+    let item = c.see.item_at(play.At { bag: play.OURSELVES, slot })
+    let entry = c.see.entry(item)
+    if entry == 0 || !c.ask(.Item, entry.to_u64(), item) { return .None }
+    let t = c.kit.shared.item(entry)?
+    let school: u32 = 0
+    for d in t.damage {
+        if d.min > 0.0 {
+            if d.school < 7 { school = d.school }
+            break
+        }
+    }
+    .Some((t.class, t.subclass, school))
+}
+
+const MAIN_HAND: u8 = 15
+const OFF_HAND: u8 = 16
+const WEAPON: u32 = 2
+const WAND: u32 = 19
+
+priv fn swing_time(ms: u32) -> f64 { if ms == 0 { 2.0 } else { ms.to_f64() / 1000.0 } }
+
+/// `UnitAttackSpeed(unit) -> seconds, seconds of the off hand | nil`
+fn unit_attack_speed(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitAttackSpeed(\"unit\")") }
+    let s = sheet_of(c, who)
+    if !has_sheet(s) {
+        vm.push(0.0)
+        vm.push_nil()
+        return 2
+    }
+    vm.push(swing_time(c.see.field(who, fields.UNIT_BASEATTACKTIME)))
+    if s == .Mine && worn_at(mut c, OFF_HAND) is .Some(w) && w.0 == WEAPON { vm.push(swing_time(c.see.field(who, fields.UNIT_BASEATTACKTIME + 1))) } else { vm.push_nil() }
+    2
+}
+
+/// `UnitAttackPower(unit)`, `UnitRangedAttackPower(unit) -> base, bonus, malus`
+fn unit_attack_power(mut c: game.Call, m: Mind, vm: luavm.Vm, ranged: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitAttackPower(\"unit\")") }
+    if !has_sheet(sheet_of(c, who)) {
+        for _ in 0u64..3u64 { vm.push(0.0) }
+        return 3
+    }
+    let at = if ranged { fields.UNIT_RANGED_ATTACK_POWER } else { fields.UNIT_ATTACK_POWER }
+    let mods = c.see.field(who, at + 1)
+    let share = real(c, who, at + 2).to_f64() + 1.0
+    for x in [signed(c, who, at), half(mods & 0xffff), half(mods >> 16)] { vm.push((nearest_whole(.Some((share * x.to_f64()).to_f32().to_f64())) ?? 0).to_f64()) }
+    3
+}
+
+/// Sixteen bits with a sign.
+priv fn half(x: u32) -> i32 { if x & 0x8000 != 0 { x.to_i32() - 0x1_0000 } else { x.to_i32() } }
+
+/// `UnitRangedDamage(unit) -> seconds, low, high, bonus, malus, share`. A wand's bonus is its school's.
+fn unit_ranged_damage(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitRangedDamage(\"unit\")") }
+    let s = sheet_of(c, who)
+    if !has_sheet(s) {
+        for _ in 0u64..5u64 { vm.push(0.0) }
+        vm.push(plain_share(s))
+        return 6
+    }
+    let school = if s == .Mine && worn_at(mut c, play.RANGED) is .Some(w) { w.2 } else { 0u32 }
+    vm.push(c.see.field(who, fields.UNIT_RANGEDATTACKTIME).to_f64() / 1000.0)
+    vm.push(real(c, who, fields.UNIT_MINRANGEDDAMAGE).to_f64())
+    vm.push(real(c, who, fields.UNIT_MAXRANGEDDAMAGE).to_f64())
+    push_bonus(c, vm, s, school.to_u16())
+    6
+}
+
+fn has_wand(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } { flag(vm, worn_at(mut c, play.RANGED) is .Some(w) && w.0 == WEAPON && w.1 == WAND) }
+
+/// The skill that a kind of weapon needs, by its subclass. 162 is fists.
+const WEAPON_SKILLS: [u32; 21] = [44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 162, 0, 173, 176, 253, 226, 228, 356]
+const UNARMED: u32 = 162
+const DEFENSE: u32 = 95
+
+priv fn weapon_line(w: Option<(u32, u32, u32)>) -> u32 {
+    if w is .Some(x) && x.0 == WEAPON && x.1 < 21 && WEAPON_SKILLS[x.1.to_u64()] != 0 { WEAPON_SKILLS[x.1.to_u64()] } else { 0 }
+}
+
+/// A skill of ours: its value with what lasts, and what is added for now.
+priv fn skill_pair(c: game.Call, line: u32) -> (i32, i32) {
+    let me = c.see.me()
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        if c.see.field(me, at) & 0xffff != line { continue }
+        let value = (c.see.field(me, at + 1) & 0xffff).to_i32()
+        let bonus = c.see.field(me, at + 2)
+        return (if value == 0 { 0 } else { value + half(bonus >> 16) }, half(bonus & 0xffff))
+    }
+    (0, 0)
+}
+
+priv fn push_skill(vm: luavm.Vm, x: (i32, i32)) needs { luavm.Lua } {
+    vm.push(x.0.to_f64())
+    vm.push(if x.0 + x.1 < 0 { (0 - x.0).to_f64() } else { x.1.to_f64() })
+}
+
+/// `UnitAttackBothHands(unit) -> skill, bonus, off hand skill, bonus`
+fn unit_both_hands(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitAttackBothHands(\"unit\")") }
+    let s = sheet_of(c, who)
+    if s == .Mine {
+        if lacks_rates(c, goods, [0u64, 20, 21]) { return vm.fail("UnitAttackBothHands: $NO_RATES") }
+        for i in 0u64..2u64 {
+            let line = weapon_line(worn_at(mut c, if i == 0 { MAIN_HAND } else { OFF_HAND }))
+            let x = skill_pair(c, if line == 0 { UNARMED } else { line })
+            push_skill(vm, (x.0, x.1 + rated_points(c, goods, [0u64, 20 + i])))
+        }
+        return 4
+    }
+    for _ in 0u64..2u64 {
+        vm.push(if s == .Pets { std.num.min(c.see.level(who), 255).to_f64() * 5.0 } else { 0.0 })
+        vm.push(0.0)
+    }
+    4
+}
+
+/// `UnitRangedAttack(unit) -> skill, bonus`
+fn unit_ranged_attack(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitRangedAttack(\"unit\")") }
+    let x: (i32, i32) = (0, 0)
+    if sheet_of(c, who) == .Mine {
+        if lacks_rates(c, goods, [0u64, 22]) { return vm.fail("UnitRangedAttack: $NO_RATES") }
+        let line = weapon_line(worn_at(mut c, play.RANGED))
+        if line != 0 { x = skill_pair(c, line) }
+        x.1 += rated_points(c, goods, [0u64, 22])
+    }
+    vm.push(x.0.to_f64())
+    vm.push(x.1.to_f64())
+    2
+}
+
+/// `UnitDefense(unit) -> skill, bonus`
+fn unit_defense(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "UnitDefense(\"unit\")") }
+    let s = sheet_of(c, who)
+    if s == .Mine {
+        if lacks_rates(c, goods, [1u64]) { return vm.fail("UnitDefense: $NO_RATES") }
+        let x = skill_pair(c, DEFENSE)
+        push_skill(vm, (x.0, x.1 + rated_points(c, goods, [1u64])))
+        return 2
+    }
+    vm.push(if s == .Pets { std.num.min(c.see.level(who), 255).to_f64() * 5.0 } else { 0.0 })
+    vm.push(0.0)
+    2
+}
+
+/// One of our fields that holds a share in per cent or a whole number.
+fn my_figure(mut c: game.Call, vm: luavm.Vm, at: u16, whole_number: bool) -> i32 needs { luavm.Lua } {
+    number(vm, if whole_number { signed(c, c.see.me(), at).to_f64() } else { real(c, c.see.me(), at).to_f64() })
+}
+
+/// `GetSpellPenetration()`
+fn get_penetration(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } { number(vm, 0.0 - signed(c, c.see.me(), fields.PLAYER_MOD_TARGET_RESISTANCE).to_f64()) }
+
+/// `GetExpertise() -> main hand, off hand`; `GetExpertisePercent()` a quarter of that
+fn get_expertise(mut c: game.Call, vm: luavm.Vm, share: f64) -> i32 needs { luavm.Lua } {
+    vm.push(signed(c, c.see.me(), fields.PLAYER_EXPERTISE).to_f64() * share)
+    vm.push(signed(c, c.see.me(), fields.PLAYER_OFFHAND_EXPERTISE).to_f64() * share)
+    2
+}
+
+/// `GetCombatRating(1 .. 25)`, `GetMaxCombatRatingBonus(1 .. 25)`
+fn get_rating(mut c: game.Call, vm: luavm.Vm, f: str, most: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "$f(ratingIndex)") }
+    if n < 1 || n > 25 { return vm.fail("ratingIndex is in the range 1 .. 25") }
+    if most { return number(vm, if n >= 15 && n <= 17 { 33.000001311302185 } else { -1.0 }) }
+    number(vm, signed(c, c.see.me(), fields.PLAYER_COMBAT_RATING1 + (n - 1).to_u16()).to_f64())
+}
+
+/// `GetSpellCritChance(1 .. 7)`, `GetSpellBonusDamage(1 .. 7)`: physical, holy, fire, nature, frost, shadow, arcane
+fn get_school_figure(mut c: game.Call, vm: luavm.Vm, f: str, crit: bool) -> i32 needs { luavm.Lua } {
+    let n = whole(vm.num(1)) ?? 0
+    if n < 1 || n > 7 { return usage(vm, "$f(school)") }
+    let (me, i) = (c.see.me(), (n - 1).to_u16())
+    number(vm, if crit { real(c, me, fields.PLAYER_SPELL_CRIT_PERCENTAGE1 + i).to_f64() }
+        else { signed(c, me, fields.PLAYER_MOD_DAMAGE_DONE_POS + i).to_f64() + signed(c, me, fields.PLAYER_MOD_DAMAGE_DONE_NEG + i).to_f64() })
+}
+
+// --- Skills -------------------------------------------------------------------------------------
+
+/// A row of the skill window: a skill of ours in `at`, or the heading of a category.
+@derive(Copy)
+priv struct SkillRow { category: u32, order: u32, line: u32, at: u16, value: u32, open: bool }
+
+/// Every row: headings in the game's order, and below each its skills, the untrained ones last, by name.
+/// Rows of folded categories come at the end, where the game finds them too.
+priv fn skill_rows(c: game.Call, m: Mind) -> Vec<SkillRow> {
+    let me = c.see.me()
+    let (race, class, level) = (c.see.race(me), c.see.class(me), c.see.level(me))
+    let list: Vec<SkillRow> = []
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        let line = c.see.field(me, at) & 0xffff
+        if line == 0 { continue }
+        let (.Some(s), .Some(r)) = (c.see.tables.data.skill(line), skill_row(c, line, race, class)) else { continue }
+        let .Some(k) = c.see.tables.table(.SkillCategories).find(s.category()) else { continue }
+        if r.u32(4) & 0x2 != 0 { continue }
+        let value = c.see.field(me, at + 1) & 0xffff
+        if value == 0 && r.u32(4) & 0x1 == 0 && !(r.u32(4) & 0x4 != 0 && level >= r.u32(5)) { continue }
+        let row = SkillRow { category: s.category(), order: k.u32(18), line, at, value, open: true }
+        list.push(row)
+        let n = list.len() - 1
+        while n > 0 && skill_before(c, row, list[n - 1]) {
+            list[n] = list[n - 1]
+            n -= 1
+        }
+        list[n] = row
+    }
+    let (out, folded): (Vec<SkillRow>, Vec<SkillRow>) = ([], [])
+    let last: u32 = 0
+    for x in list {
+        let open = !m.units.folded_skills.any({ k => k == x.category })
+        if x.category != last || out.is_empty() { out.push(SkillRow { category: x.category, order: x.order, line: 0, at: 0, value: 0, open }) }
+        last = x.category
+        if open { out.push(x) } else { folded.push(SkillRow { category: x.category, order: x.order, line: x.line, at: x.at, value: x.value, open: false }) }
+    }
+    for x in folded { out.push(x) }
+    out
+}
+
+priv fn skill_before(c: game.Call, a: SkillRow, b: SkillRow) -> bool {
+    if a.order != b.order { return a.order < b.order }
+    if a.category != b.category { return a.category < b.category }
+    if (a.value == 0) != (b.value == 0) { return b.value == 0 }
+    let (.Some(x), .Some(y)) = (c.see.tables.data.skill(a.line), c.see.tables.data.skill(b.line)) else { return false }
+    lower_order(x.name(), y.name()) < 0
+}
+
+priv fn small_letter(x: u8) -> u8 { if x >= 0x41u8 && x <= 0x5au8 { x | 0x20u8 } else { x } }
+
+/// Compares two texts without regard to capitals.
+fn lower_order(a: [u8], b: [u8]) -> i32 {
+    for i in 0u64..std.num.min(a.len(), b.len()) { if small_letter(a[i]) != small_letter(b[i]) { return if small_letter(a[i]) < small_letter(b[i]) { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// How many rows are to be seen: folded ones aren't.
+fn get_num_skills(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n: u64 = 0
+    for x in skill_rows(c, m) { if x.line == 0 || x.open { n += 1 } }
+    number(vm, n.to_f64())
+}
+
+priv fn grown_skill(value: u32, lasting: i32) -> i32 { if value == 0 { 0 } else { std.num.max(value.to_i32() + lasting, 0) } }
+
+/// `GetSkillLineInfo(row) -> name, heading, open, rank, 0, bonus, most, can be unlearned, nil, nil, level, cost, text`
+fn get_skill_info(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetSkillLineInfo(index)") }
+    let rows = skill_rows(c, m)
+    if n < 1 || n.to_u64() > rows.len() {
+        for _ in 0u64..3u64 { vm.push_nil() }
+        for _ in 0u64..4u64 { vm.push(0.0) }
+        for _ in 0u64..3u64 { vm.push_nil() }
+        vm.push(0.0)
+        vm.push(0.0)
+        vm.push_nil()
+        return 13
+    }
+    let x = rows[n.to_u64() - 1]
+    if x.line == 0 {
+        if c.see.tables.table(.SkillCategories).find(x.category) is .Some(k) { vm.push_bytes(k.local(1)) } else { vm.push_text("") }
+        vm.push(1.0)
+        put_flag(vm, x.open)
+        for _ in 0u64..4u64 { vm.push(0.0) }
+        for _ in 0u64..3u64 { vm.push_nil() }
+        vm.push(0.0)
+        vm.push(0.0)
+        return 12
+    }
+    let me = c.see.me()
+    let (.Some(s), .Some(r)) = (c.see.tables.data.skill(x.line), skill_row(c, x.line, c.see.race(me), c.see.class(me))) else { return 0 }
+    let bonus = c.see.field(me, x.at + 2)
+    let lasting = half(bonus >> 16)
+    let most = c.see.field(me, x.at + 1) >> 16
+    let mono = r.u32(4) & 0x400 != 0
+    vm.push_bytes(s.name())
+    vm.push_nil()
+    vm.push_nil()
+    vm.push((if mono { std.num.min(grown_skill(x.value, lasting), 1) } else { grown_skill(x.value, lasting) }).to_f64())
+    vm.push(0.0)
+    vm.push(half(bonus & 0xffff).to_f64())
+    vm.push(if mono { 1.0 } else { grown_skill(most, lasting).to_f64() })
+    put_flag(vm, c.see.field(me, x.at) >> 16 != 0 && r.u32(4) & 0x20 != 0)
+    vm.push_nil()
+    vm.push_nil()
+    vm.push(r.u32(5).to_f64())
+    vm.push((std.num.min(r.u32(7), 1000) + 1).to_f64())
+    vm.push_bytes(s.description())
+    13
+}
+
+/// `CollapseSkillHeader(row)`, `ExpandSkillHeader(row)`: 0 is all of them.
+fn fold_skills(mut c: game.Call, mut m: Mind, vm: luavm.Vm, f: str, fold: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "$f(index)") }
+    let rows = skill_rows(c, m)
+    if n > 0 && n.to_u64() > rows.len() { return 0 }
+    for i in 0u64..rows.len() {
+        if n > 0 && i != n.to_u64() - 1 { continue }
+        let k = rows[i].category
+        m.units.folded_skills.retain({ x => x != k })
+        if fold { m.units.folded_skills.push(k) }
+    }
+    m.events.add("SKILL_LINES_CHANGED", c.now)
+    0
+}
+
+/// The skill in a row, 0 for a heading or none.
+priv fn skill_in(c: game.Call, m: Mind, n: i64) -> u32 {
+    let rows = skill_rows(c, m)
+    if n < 1 || n.to_u64() > rows.len() { 0 } else { rows[n.to_u64() - 1].line }
+}
+
+fn set_selected_skill(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "SetSelectedSkill(index)") }
+    m.units.skill = skill_in(c, m, n)
+    0
+}
+
+fn get_selected_skill(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let rows = skill_rows(c, m)
+    let at = rows.find_index({ x => x.line != 0 && x.open && x.line == m.units.skill })
+    number(vm, if m.units.skill != 0 && at is .Some(i) { (i + 1).to_f64() } else { 0.0 })
+}
+
+/// `AbandonSkill(row)`: unlearns a profession.
+fn abandon_skill(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "AbandonSkill(index)") }
+    let line = skill_in(c, m, n)
+    if line == 0 { return 0 }
+    let b = std.bytes.Bytes.new()
+    proto.progress.put_unlearn_skill(mut b, line)
+    c.send(wire.CMSG_UNLEARN_SKILL, b)
+    0
+}

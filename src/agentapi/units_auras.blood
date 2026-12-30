@@ -1,0 +1,347 @@
+/// Buffs and debuffs: `UnitAura` and its kin, and the menu of the minimap's tracking.
+///
+/// From wrathplus-ui/src/script/aura/{wrath,tracking}.rs and wrathplus-app-ui/src/ui_aura/{native,order}.rs.
+/// `play.Auras` keeps the auras of every unit in the order in which they came, and the game's order is
+/// made from that when somebody asks.
+///
+/// Left out: `RequiredAuraVision`, as there. The row that `SetTracking` chooses only matters to
+/// a minimap, so it isn't written into a CVar.
+namespace agentapi
+
+/// Effects that lie on an area. An aura of one is shown though its spell is passive.
+const AREA_EFFECTS: [u32; 7] = [27, 35, 65, 119, 128, 129, 143]
+
+fn has_area(s: gamedata.Spell) -> bool {
+    for i in 0u64..3u64 { if s.effect(i) is .Some(e) { for k in AREA_EFFECTS { if e.kind() == k { return true } } } }
+    false
+}
+
+/// Tracks creatures, resources or stealthed ones.
+priv fn is_tracking(s: gamedata.Spell) -> bool {
+    for i in 0u64..3u64 { if s.effect(i) is .Some(e) && (e.aura() == 44 || e.aura() == 45 || e.aura() == 151) { return true } }
+    false
+}
+
+/// What a filter such as "HARMFUL|PLAYER" asks for.
+@derive(Copy)
+priv struct Sieve { helpful: bool = true, mine: bool = false, raid: bool = false, cancelable: bool = false, lasting: bool = false }
+
+priv fn Sieve.of(text: [u8]) -> Sieve {
+    let s = Sieve {}
+    let from: u64 = 0
+    for i in 0u64..text.len() + 1 {
+        if i < text.len() && text[i] != 0x20u8 && text[i] != 0x7cu8 { continue }
+        let word = text[from..i]
+        from = i + 1
+        if same_text(word, std.bytes.of_str("HELPFUL")) { s.helpful = true }
+        if same_text(word, std.bytes.of_str("HARMFUL")) { s.helpful = false }
+        if same_text(word, std.bytes.of_str("PLAYER")) { s.mine = true }
+        if same_text(word, std.bytes.of_str("RAID")) { s.raid = true }
+        if same_text(word, std.bytes.of_str("CANCELABLE")) { s.cancelable = true }
+        if same_text(word, std.bytes.of_str("NOT_CANCELABLE")) { s.lasting = true }
+    }
+    s
+}
+
+/// One that we, our pet or our totem cast.
+priv fn cast_by_us(c: game.Call, caster: u64) -> bool {
+    let me = c.see.me()
+    if me == 0 || caster == 0 { return false }
+    caster == me || master_of(c, caster) == me || servant_of(c, caster) == me
+}
+
+/// Who charmed a unit in view, else who made it.
+priv fn master_of(c: game.Call, guid: u64) -> u64 {
+    let charmer = c.see.guid(guid, fields.UNIT_CHARMEDBY)
+    if charmer != 0 { charmer } else { c.see.guid(guid, fields.UNIT_CREATEDBY) }
+}
+
+/// Whom a unit in view charmed, else whom it called.
+priv fn servant_of(c: game.Call, guid: u64) -> u64 {
+    let charmed = c.see.guid(guid, fields.UNIT_CHARM)
+    if charmed != 0 { charmed } else { c.see.guid(guid, fields.UNIT_SUMMON) }
+}
+
+/// Whether we or our pet know a spell.
+priv fn is_known(c: game.Call, spell: u32) -> bool {
+    if c.game.play.spells.has(spell) { return true }
+    for b in c.game.play.pets.bar() { if b.spells.any({ w => w & 0x00ff_ffff == spell }) { return true } }
+    false
+}
+
+/// Whether the game shows an aura at all, on a unit in view.
+fn is_shown(c: game.Call, unit: u64, a: play.Aura) -> bool {
+    if a.flags & 7 == 0 { return false }
+    let .Some(s) = c.see.spell(a.spell) else { return true }
+    if s.attributes(0) & 0x80 != 0 || s.attributes(1) & 0x1000_0000 != 0 || is_tracking(s) { return false }
+    if s.attributes(0) & 0x40 != 0 && !has_area(s) { return false }
+    if s.attributes(5) & (if a.flags & 8 != 0 { 0x0800_0000u32 } else { 0x1000_0000u32 }) != 0 { return false }
+    s.attributes(6) & 0x0010_0000 == 0 || (a.caster != 0 && (a.caster == c.see.me() || a.caster == my_pet_of(c, c.see.me())))
+}
+
+/// Ours first, then those we could cast on a whole area, then the rest. Within each as they came.
+priv fn aura_order(c: game.Call, a: play.Aura) -> u8 {
+    if cast_by_us(c, a.caster) { return 0 }
+    if is_known(c, a.spell) && c.see.spell(a.spell) is .Some(s) && (has_area(s) || s.effect(0) is .Some(x) && x.kind() == 6 || s.effect(1) is .Some(y) && y.kind() == 6 || s.effect(2) is .Some(z) && z.kind() == 6) { return 1 }
+    2
+}
+
+/// For the filter "RAID": buffs we can give to others, and debuffs we can take off.
+priv fn is_for_raid(c: game.Call, a: play.Aura) -> bool {
+    let .Some(s) = c.see.spell(a.spell) else { return false }
+    if a.flags & 0x80 == 0 {
+        return c.game.play.spells.has(a.spell) && s.attributes(3) & 0x4000 == 0 && !(s.effect(0) is .Some(e) && e.target_a() == 1) && !has_area(s)
+    }
+    for id in c.game.play.spells.all() {
+        if c.see.spell(id) is .Some(k) {
+            for i in 0u64..3u64 { if k.effect(i) is .Some(e) && e.kind() == 38 && e.target_a() != 6 && e.misc().to_u32() == s.dispel() { return true } }
+        }
+    }
+    false
+}
+
+/// The auras of a unit in the order of the game. Of a member out of view what the server told.
+priv fn auras_of(c: game.Call, unit: u64, mut out: Vec<play.Aura>) {
+    if c.see.is_unit(unit) || unit == c.see.me() {
+        for rank in 0u8..3u8 {
+            c.game.play.auras.each(unit, c.now, { a => if is_shown(c, unit, a) && aura_order(c, a) == rank { out.push(a) } })
+        }
+        return
+    }
+    let list = c.game.play.party.auras_of(unit)
+    if list is .None && c.game.play.party.pet_owner(unit) is .Some(owner) && c.game.play.party.record(owner) is .Some(r) {
+        for x in r.pet[0].auras { out.push(play.Aura { caster: 0, spell: x.spell, full_ms: 0, left_ms: 0, slot: x.slot, flags: x.flags, level: 0, stacks: 1 }) }
+        return
+    }
+    for x in list ?? [] {
+        if c.see.spell(x.spell) is .Some(s) && (s.attributes(0) & 0x80 != 0 || s.attributes(1) & 0x1000_0000 != 0 || is_tracking(s)) { continue }
+        out.push(play.Aura { caster: 0, spell: x.spell, full_ms: 0, left_ms: 0, slot: x.slot, flags: x.flags, level: 0, stacks: 1 })
+    }
+}
+
+/// Reads `(unit, index | name[, rank][, filter])` and finds the aura. The outer `.None` is for wrong
+/// arguments. `helpful` overrides the filter.
+priv fn find_aura(c: game.Call, m: Mind, vm: luavm.Vm, helpful: Option<bool>) -> Option<(u64, Option<play.Aura>)> needs { luavm.Lua } {
+    let unit = who_at(c, m, vm, 1)?
+    let index = nearest_whole(vm.num(2))
+    let name = if index is .None { vm.bytes(2)? } else { std.bytes.Bytes.new() }
+    let rank: Option<std.bytes.Bytes> = if index is .None { vm.bytes(3) } else { .None }
+    let words = vm.bytes(if index is .None { 4 } else { 3 }) ?? std.bytes.Bytes.new()
+    let f = Sieve.of(words)
+    if helpful is .Some(h) { f.helpful = h }
+    if unit == 0 { return .Some((0, .None)) }
+    let list: Vec<play.Aura> = []
+    auras_of(c, unit, mut list)
+    let left = index ?? 1
+    if left < 1 { return .Some((unit, .None)) }
+    for a in list {
+        if (a.flags & 0x80 == 0) != f.helpful { continue }
+        if f.mine && !cast_by_us(c, a.caster) { continue }
+        if (if a.flags & 0x10 != 0 { f.lasting } else { f.cancelable }) { continue }
+        if f.raid && !is_for_raid(c, a) { continue }
+        if index is .None {
+            let .Some(s) = c.see.spell(a.spell) else { continue }
+            if !same_text(name, s.name()) || (rank is .Some(r) && !same_text(r, s.rank())) { continue }
+        }
+        left -= 1
+        if left == 0 { return .Some((unit, .Some(a))) }
+    }
+    .Some((unit, .None))
+}
+
+/// `UnitAura`, `UnitBuff`, `UnitDebuff`: `name, rank, icon, count, "Magic", duration, ends, caster,
+/// stealable, consolidate, spell`, or nothing.
+fn unit_aura(mut c: game.Call, m: Mind, vm: luavm.Vm, name: str, helpful: Option<bool>) -> i32 needs { luavm.Lua } {
+    let .Some((unit, found)) = find_aura(c, m, vm, helpful) else { return usage(vm, "$name(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])") }
+    let .Some(a) = found else { return 0 }
+    let s = c.see.spell(a.spell)
+    if s is .Some(x) {
+        vm.push_bytes(x.name())
+        vm.push_bytes(x.rank())
+        put_icon(c, vm, x.icon())
+    } else {
+        vm.push_text("")
+        vm.push_text("")
+        vm.push_nil()
+    }
+    vm.push(a.stacks.to_f64())
+    let dispel = if s is .Some(x) { x.dispel() } else { 0u32 }
+    if dispel != 0 && c.see.tables.table(.Dispels).find(dispel) is .Some(r) && r.u32(19) != 0 && !r.text(20).is_empty() { vm.push_bytes(r.text(20)) } else { vm.push_nil() }
+    vm.push(a.full_ms.to_f64() / 1000.0)
+    vm.push(if a.flags & 0x20 == 0 { 0.0 } else { (c.now + a.left_ms.to_u64()).to_f64() / 1000.0 })
+    push_caster(c, m, vm, a.caster)
+    put_flag(vm, s is .Some(x) && is_stealable(c, unit, a, x))
+    put_flag(vm, s is .Some(x) && x.attributes(7) & 0x1000_0000 != 0)
+    vm.push(a.spell.to_f64())
+    11
+}
+
+/// The path of an icon, or nil.
+fn put_icon(c: game.Call, vm: luavm.Vm, icon: u32) needs { luavm.Lua } {
+    if c.see.tables.table(.SpellIcons).find(icon) is .Some(r) && !r.text(1).is_empty() { vm.push_bytes(r.text(1)) } else { vm.push_nil() }
+}
+
+/// Whether a spell of ours that steals buffs would take this one.
+priv fn is_stealable(c: game.Call, unit: u64, a: play.Aura, s: gamedata.Spell) -> bool {
+    if a.flags & 0x80 != 0 || s.attributes(0) & 0x40 != 0 || s.attributes(1) & 0x44 != 0 || s.attributes(4) & 0x40 != 0 || s.dispel() > 31 { return false }
+    for i in 0u64..3u64 { if a.flags & (1u8 << i.to_u8()) != 0 && s.effect(i) is .Some(e) { for k in AREA_EFFECTS { if e.kind() == k { return false } } } }
+    if !c.game.play.can_attack(unit, c.see) { return false }
+    let mask: u32 = 0
+    for id in c.game.play.spells.all() {
+        if c.see.spell(id) is .Some(k) && k.effect(0) is .Some(e) && e.kind() == 126 && e.target_a() == 6 { mask = 1u32 << (e.misc().to_u32() & 31) }
+    }
+    mask & (1u32 << s.dispel()) != 0
+}
+
+/// Pushes the token of whoever cast an aura, or of its master, or nil.
+priv fn push_caster(c: game.Call, m: Mind, vm: luavm.Vm, caster: u64) needs { luavm.Lua } {
+    if caster == 0 {
+        vm.push_nil()
+        return
+    }
+    let t = token_of(c, m, caster, caster)
+    if t == "" { t = token_of(c, m, master_of(c, caster), servant_of(c, caster)) }
+    if t == "" { vm.push_nil() } else { vm.push_text(t) }
+}
+
+/// The first token that names one of two units, or "".
+fn token_of(c: game.Call, m: Mind, a: u64, b: u64) -> str {
+    let me = c.see.me()
+    let party = c.game.play.party
+    if me != 0 && (me == a || me == b) { return "player" }
+    if c.game.play.vehicles.mine(c.see) is .Some(v) && v.vehicle != 0 && (v.vehicle == a || v.vehicle == b) { return "vehicle" }
+    let pet = my_pet_of(c, me)
+    if pet != 0 && (pet == a || pet == b) { return "pet" }
+    if party.grouped() {
+        for i in 0u64..4u64 {
+            let who = party.slot(i) ?? 0
+            if who == 0 { continue }
+            if who == a || who == b { return "party${i + 1}" }
+            let p = my_pet_of(c, who)
+            if p != 0 && (p == a || p == b) { return "partypet${i + 1}" }
+        }
+        for i in 0u64..40u64 {
+            let who = party.raid_slot(me, i) ?? 0
+            if who == 0 { continue }
+            if who == a || who == b { return "raid${i + 1}" }
+            let p = my_pet_of(c, who)
+            if p != 0 && (p == a || p == b) { return "raidpet${i + 1}" }
+        }
+    }
+    let target = c.game.play.targets.now
+    if target != 0 && (target == a || target == b) { return "target" }
+    if m.units.focus != 0 && (m.units.focus == a || m.units.focus == b) { return "focus" }
+    let npc = c.game.play.dealing_with()
+    if npc != 0 && (npc == a || npc == b) { return "npc" }
+    ""
+}
+
+/// `CancelUnitBuff("player", index | name[, rank][, filter])`
+fn cancel_unit_buff(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some((unit, found)) = find_aura(c, m, vm, .None) else { return usage(vm, "CancelUnitBuff(\"unit\", [index] or [\"name\", \"rank\"][, \"filter\"])") }
+    let .Some(a) = found else { return 0 }
+    if unit != c.see.me() { return 0 }
+    if a.flags & 0x10 != 0 || (c.see.spell(a.spell) is .Some(s) && s.attributes(1) & 0x4 != 0) {
+        let b = std.bytes.Bytes.new()
+        proto.spells.put_spell(mut b, a.spell)
+        c.send(wire.CMSG_CANCEL_AURA, b)
+    }
+    0
+}
+
+// --- The minimap's tracking ---------------------------------------------------------------------
+
+/// A row of the menu: the end of its key in GlobalStrings.lua, its picture, and which classes have it, 0 for all.
+const TRACKS: [(str, str, u32); 15] = [
+    ("REPAIR", "Repair", 0), ("VENDOR_FOOD", "Food", 0), ("VENDOR_POISON", "Poisons", 0x10), ("VENDOR_AMMO", "Ammunition", 0x1a),
+    ("VENDOR_REAGENT", "Reagents", 0), ("INNKEEPER", "Innkeeper", 0), ("FLIGHTMASTER", "FlightMaster", 0),
+    ("STABLEMASTER", "StableMaster", 0x8), ("BATTLEMASTER", "BattleMaster", 0), ("TRAINER_CLASS", "Class", 0),
+    ("TRAINER_PROFESSION", "Profession", 0), ("AUCTIONEER", "Auctioneer", 0), ("BANKER", "Banker", 0), ("MAILBOX", "Mailbox", 0),
+    ("TRIVIAL_QUESTS", "TrivialQuests", 0),
+]
+
+priv fn has_track(c: game.Call, i: u64) -> bool { TRACKS[i].2 == 0 || TRACKS[i].2 & (1u32 << (c.see.class(c.see.me()) & 31)) != 0 }
+
+/// Entry `n` of the menu, from 1: one of our spells, or a row.
+priv fn track_at(c: game.Call, n: i64) -> (u32, Option<u64>) {
+    let left = n
+    if left < 1 { return (0, .None) }
+    for id in c.game.play.spells.all() {
+        if c.see.spell(id) is .Some(s) && s.attributes(0) & 0x40 == 0 && is_tracking(s) {
+            left -= 1
+            if left == 0 { return (id, .None) }
+        }
+    }
+    for i in 0u64..15u64 {
+        if has_track(c, i) {
+            left -= 1
+            if left == 0 { return (0, .Some(i)) }
+        }
+    }
+    (0, .None)
+}
+
+/// The spell whose aura on us tracks something, or 0.
+fn tracking_spell(c: game.Call) -> u32 {
+    let found: u32 = 0
+    c.game.play.auras.each(c.see.me(), c.now, { a => if c.see.spell(a.spell) is .Some(s) && is_tracking(s) { found = a.spell } })
+    found
+}
+
+fn get_num_tracking_types(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n: i64 = 0
+    while true {
+        let (spell, row) = track_at(c, n + 1)
+        if spell == 0 && row is .None { break }
+        n += 1
+    }
+    number(vm, n.to_f64())
+}
+
+/// `GetTrackingInfo(index) -> name, texture, active, "spell" | "other"`
+fn get_tracking_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (spell, row) = track_at(c, whole(vm.num(1)) ?? 0)
+    if spell != 0 && c.see.spell(spell) is .Some(s) {
+        vm.push_bytes(s.name())
+        put_icon(c, vm, s.icon())
+        put_flag(vm, tracking_spell(c) == spell)
+        vm.push_text("spell")
+        return 4
+    }
+    let .Some(i) = row else { return 0 }
+    let name = goods.text("MINIMAP_TRACKING_${TRACKS[i].0}")
+    if name.is_empty() { vm.push_text(TRACKS[i].1) } else { vm.push_bytes(name) }
+    vm.push_text("Interface\\Minimap\\Tracking\\${TRACKS[i].1}")
+    put_flag(vm, m.units.track.to_u64() == i + 1)
+    vm.push_text("other")
+    4
+}
+
+/// `SetTracking([index])`
+fn set_tracking(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = whole(vm.num(1))
+    let (spell, row) = track_at(c, n ?? 0)
+    if n is .Some(_) && spell == 0 && row is .None { return 0 }
+    if spell != 0 {
+        cast_here(mut c, mut m, spell, .Selected)
+        return 0
+    }
+    let old = tracking_spell(c)
+    if old != 0 {
+        let b = std.bytes.Bytes.new()
+        proto.spells.put_spell(mut b, old)
+        c.send(wire.CMSG_CANCEL_AURA, b)
+    }
+    m.units.track = if row is .Some(i) { (i + 1).to_u8() } else { 0u8 }
+    m.events.add("MINIMAP_UPDATE_TRACKING", c.now)
+    0
+}
+
+fn get_tracking_texture(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.units.track != 0u8 {
+        vm.push_text("Interface\\Minimap\\Tracking\\${TRACKS[m.units.track.to_u64() - 1].1}")
+        return 1
+    }
+    if c.see.spell(tracking_spell(c)) is .Some(s) { put_icon(c, vm, s.icon()) } else { vm.push_text("Interface\\Minimap\\Tracking\\None") }
+    1
+}

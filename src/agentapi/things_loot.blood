@@ -1,0 +1,263 @@
+/// The loot window, and rolling for things in a group.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{loot,wrath_loot,loot_roll}.rs, loot_roll/wrath.rs, and
+/// wrathplus-app-ui/src/{ui_loot,ui_loot_roll}. The coins are the first row and keep it once they
+/// are taken. Left out: the portrait of what is looted.
+///
+/// Difference: an item whose template isn't here yet has an empty name and quality -1. WrathPlus
+/// opens the window only when it has all of them.
+namespace agentapi
+
+/// The item in row `n` of the window, by its place in `Loot.rows`.
+priv fn loot_place(c: game.Call, m: Mind, n: i32) -> Option<u64> {
+    let i = n.to_i64() - (if m.things.coins { 2i64 } else { 1i64 })
+    if !c.game.play.loot.is_open() || i < 0 || i.to_u64() >= c.game.play.loot.rows.len() { .None } else { .Some(i.to_u64()) }
+}
+
+priv fn is_coins(c: game.Call, m: Mind, n: i32) -> bool { m.things.coins && n == 1 && c.game.play.loot.is_open() && c.game.play.loot.copper > 0 }
+
+/// The highest row with something in it.
+fn get_num_loot_items(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = if m.things.coins { 1u64 } else { 0u64 }
+    let most = 0u64
+    if c.game.play.loot.is_open() {
+        most = n
+        for i in 0u64..c.game.play.loot.rows.len() { if !c.game.play.loot.rows[i].gone { most = i + 1 + n } }
+    }
+    vm.push(most.to_f64())
+    1
+}
+
+/// `3 Silver 20 Copper`
+priv fn money_words(copper: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for (n, word) in [(copper / 10_000, "Gold"), (copper / 100 % 100, "Silver"), (copper % 100, "Copper")] {
+        if n == 0 && !(copper == 0 && word == "Copper") { continue }
+        if !b.is_empty() { b.push_str(" ") }
+        b.push_str("$n $word")
+    }
+    b
+}
+
+/// icon, name, count, quality, locked. An empty row is nil, "", 0, -1, and one that never was nil, "", 0, 0.
+fn get_loot_slot_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    if is_coins(c, m, n) {
+        vm.push_text(coin_icon(c.game.play.loot.copper.to_i64()))
+        vm.push_bytes(money_words(c.game.play.loot.copper))
+        vm.push(0.0)
+        vm.push(0.0)
+        vm.push_nil()
+        return 5
+    }
+    let at = loot_place(c, m, n)
+    if at is .None || c.game.play.loot.rows[at ?? 0].gone {
+        let was = at is .Some(_) || (n == 1 && m.things.coins && c.game.play.loot.is_open())
+        vm.push_nil()
+        vm.push_text("")
+        vm.push(0.0)
+        vm.push(if was { -1.0 } else { 0.0 })
+        vm.push_nil()
+        return 5
+    }
+    let r = c.game.play.loot.rows[at ?? 0]
+    if has_template(mut c, r.item) && template_of(c, r.item) is .Some(t) {
+        push_icon(vm, goods, t.display)
+        let name = std.bytes.Bytes.new()
+        put_rolled_name(mut name, c.see.tables, t.name, r.property)
+        vm.push_bytes(name)
+        vm.push(r.count.to_f64())
+        vm.push(t.quality.to_f64())
+    } else {
+        vm.push_text("Interface\\Icons\\INV_Misc_QuestionMark")
+        vm.push_text("")
+        vm.push(r.count.to_f64())
+        vm.push(-1.0)
+    }
+    push_flag(vm, r.access == .Locked)
+    5
+}
+
+fn get_loot_slot_link(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (entry, roll) = (0u32, 0i32)
+    if loot_place(c, m, whole_at(vm, 1) ?? 0) is .Some(at) && !c.game.play.loot.rows[at].gone {
+        entry = c.game.play.loot.rows[at].item
+        roll = c.game.play.loot.rows[at].property
+    }
+    push_link(vm, link_to(mut c, entry, roll, 0))
+    1
+}
+
+fn loot_slot_is(mut c: game.Call, m: Mind, vm: luavm.Vm, coins: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail(if coins { "Usage: LootSlotIsCoin(slot)" } else { "Usage: LootSlotIsItem(slot)" }) }
+    push_flag(vm, if coins { is_coins(c, m, n) } else { loot_place(c, m, n) is .Some(at) && !c.game.play.loot.rows[at].gone })
+    1
+}
+
+fn is_fishing_loot(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.loot.is_open() && c.game.play.loot.kind == 3u8)
+    1
+}
+
+/// Takes a row. What would become ours for good asks first with LOOT_BIND_CONFIRM, and then
+/// `ConfirmLootSlot` takes it.
+fn loot_slot(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm, sure: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: LootSlot(slot)") }
+    if sure && m.things.loot_asked != n { return 0 }
+    if is_coins(c, m, n) {
+        let _ = c.game.play.loot.take_money(mut c.kit.tx)
+        return 0
+    }
+    let .Some(at) = loot_place(c, m, n) else { return 0 }
+    let r = c.game.play.loot.rows[at]
+    if r.gone { return 0 }
+    match r.access {
+        .Rolling => {
+            tell_error(mut m, goods, "ERR_LOOT_ROLL_PENDING", c.now)
+            return 0
+        },
+        .Locked => {
+            tell_error(mut m, goods, "ERR_LOOT_CANT_LOOT_THAT", c.now)
+            return 0
+        },
+        .Master => {
+            m.events.add("OPEN_MASTER_LOOT_LIST", c.now)
+            return 0
+        },
+        // It was given to us, binding or not.
+        .Ours => (),
+        .Free => if !sure && template_of(c, r.item) is .Some(t) && t.binds == 1 && t.quality >= 2 && t.flags & 0x800 == 0 {
+            m.things.loot_asked = n
+            m.events.add("LOOT_BIND_CONFIRM", c.now)
+            m.events.int(n.to_i64())
+            return 0
+        },
+    }
+    m.things.loot_asked = 0
+    let _ = c.game.play.loot.take(at, mut c.kit.tx)
+    0
+}
+
+fn close_loot(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if flag_at(vm, 1) && c.game.play.loot.is_open() { tell_error(mut m, goods, "ERR_LOOT_NO_UI", c.now) }
+    let _ = c.game.play.close_loot(c.now, c.see, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+/// Who may be given something, in the order of the list: a raid's have a place by their group.
+priv fn candidate(c: game.Call, n: i32) -> u64 {
+    if n < 1 || n > 40 { return 0 }
+    if !c.game.play.party.is_raid() {
+        return if n.to_u64() <= c.game.play.loot.candidates.len() { c.game.play.loot.candidates[(n - 1).to_u64()] } else { 0 }
+    }
+    let used: [u8; 8] = [0u8; 8]
+    for who in c.game.play.loot.candidates {
+        let group = c.game.play.party.subgroup.to_u32()
+        for x in c.game.play.party.members { if x.who == who { group = x.subgroup.to_u32() } }
+        let g = (group & 7).to_u64()
+        if used[g] < 5u8 && g * 5 + used[g].to_u64() + 1 == n.to_u64() { return who }
+        used[g] = std.num.min(used[g] + 1u8, 5u8)
+    }
+    0
+}
+
+fn get_master_loot_candidate(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = candidate(c, whole_at(vm, 1) ?? 0)
+    if who == 0 { vm.push_nil() } else { push_name(mut c, vm, who) }
+    1
+}
+
+fn give_master_loot(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = candidate(c, whole_at(vm, 2) ?? 0)
+    if who != 0 && loot_place(c, m, whole_at(vm, 1) ?? 0) is .Some(at) { let _ = c.game.play.loot.give(at, who, mut c.kit.tx) }
+    0
+}
+
+// --- Rolls --------------------------------------------------------------------------------------
+
+/// The number that Lua knows a roll by. START_LOOT_ROLL has it.
+fn roll_mark(from: u64, slot: u32) -> i64 { ((from & 0xff_ffff) << 5 | (slot & 0x1f).to_u64()).to_i64() }
+
+/// The roll with the number in argument 1, by its place in `Loot.rolls`.
+priv fn roll_at(c: game.Call, vm: luavm.Vm) -> Option<u64> needs { luavm.Lua } {
+    let n = cut_number(vm.num(1) ?? 0.0).to_i64()
+    for i in 0u64..c.game.play.loot.rolls.len() {
+        let r = c.game.play.loot.rolls[i]
+        if !r.chosen && r.until > c.now && roll_mark(r.from, r.slot) == n { return .Some(i) }
+    }
+    .None
+}
+
+/// icon, name, count, quality, bindOnPickUp, canNeed, canGreed, canDisenchant, then why not for each of
+/// them, and the skill that disenchanting it takes. Nothing at all for an unknown roll.
+fn get_loot_roll_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(i) = roll_at(c, vm) else { return 0 }
+    let r = c.game.play.loot.rolls[i]
+    if !has_template(mut c, r.item) { return 0 }
+    let full = owns_enough(c, r.item, r.count, goods)
+    let .Some(t) = template_of(c, r.item) else { return 0 }
+    push_icon(vm, goods, t.display)
+    vm.push_bytes(t.name)
+    vm.push(r.count.to_f64())
+    vm.push(t.quality.to_f64())
+    push_flag(vm, t.binds == 1)
+    push_flag(vm, r.choices & 2u8 != 0u8)
+    push_flag(vm, r.choices & 4u8 != 0u8)
+    push_flag(vm, r.choices & 8u8 != 0u8)
+    vm.push(if r.choices & 2u8 != 0u8 { 0.0 } else if full { 2.0 } else if t.flags2 & 0x100 != 0 { 5.0 } else { 1.0 })
+    vm.push(if r.choices & 4u8 != 0u8 { 0.0 } else { 2.0 })
+    vm.push(if r.choices & 8u8 != 0u8 { 0.0 } else if t.disenchant < 0 { 3.0 } else { 4.0 })
+    vm.push(t.disenchant.to_f64())
+    12
+}
+
+/// Whether we may have no more of an item, by its own limit or by that of its kind.
+priv fn owns_enough(c: game.Call, entry: u32, count: u32, goods: Goods) -> bool {
+    let .Some(t) = template_of(c, entry) else { return false }
+    if t.owned_max > 0 && c.see.count_item(entry, .Everywhere).saturating_add(count) > t.owned_max.to_u32() { return true }
+    let .Some(most) = goods.limit(t.limit_category) else { return false }
+    if t.limit_category == 0 { return false }
+    let n = count
+    c.see.each_item(.Everywhere, { _, item =>
+        if template_of(c, c.see.entry(item)) is .Some(x) && x.limit_category == t.limit_category { n = n.saturating_add(c.see.stack(item)) }
+        true
+    })
+    n > most
+}
+
+fn get_loot_roll_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (entry, w) = (0u32, LinkWords {})
+    if roll_at(c, vm) is .Some(i) {
+        entry = c.game.play.loot.rolls[i].item
+        w = LinkWords { roll: c.game.play.loot.rolls[i].property, unique: c.game.play.loot.rolls[i].suffix.to_i32() }
+    }
+    if entry != 0 && has_template(mut c, entry) && template_of(c, entry) is .Some(t) { vm.push_bytes(bare_link(entry, w, 0, t.name, t.quality)) } else { vm.push_nil() }
+    1
+}
+
+/// Milliseconds.
+fn get_loot_roll_time_left(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if roll_at(c, vm) is .Some(i) { (c.game.play.loot.rolls[i].until - c.now).to_f64() } else { 0.0 })
+    1
+}
+
+/// Rolls: 0 passes, 1 needs, 2 is greedy, 3 disenchants. What would bind to us asks first with
+/// CONFIRM_LOOT_ROLL, and then `ConfirmLootRoll` answers.
+fn roll_on_loot(mut c: game.Call, mut m: Mind, vm: luavm.Vm, sure: bool) -> i32 needs { luavm.Lua } {
+    let kind = whole_at(vm, 2) ?? -1
+    let .Some(i) = roll_at(c, vm) else { return 0 }
+    let r = c.game.play.loot.rolls[i]
+    if kind < 0 || kind > 3 || r.choices & (1u8 << kind.to_u8()) == 0u8 { return 0 }
+    if !sure && kind != 0 && template_of(c, r.item) is .Some(t) {
+        let event = if kind == 3 { if t.quality > 2 { "CONFIRM_DISENCHANT_ROLL" } else { "" } } else if t.binds == 1 { "CONFIRM_LOOT_ROLL" } else { "" }
+        if !event.is_empty() {
+            m.events.add(event, c.now)
+            m.events.int(roll_mark(r.from, r.slot))
+            m.events.int(kind.to_i64())
+            return 0
+        }
+    }
+    let choice: proto.loot.Choice = match kind { 0 => .Pass, 1 => .Need, 2 => .Greed, _ => .Disenchant }
+    let _ = c.game.play.loot.choose(r.from, r.slot, choice, c.now, mut c.kit.tx)
+    0
+}

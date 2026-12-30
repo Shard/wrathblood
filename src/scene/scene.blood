@@ -1,0 +1,250 @@
+/// Draws the world as one session sees it, with gfx, from the game's own files.
+///
+/// `Painter` in frame.blood makes a picture, and its top says how a part of the world adds itself.
+/// camera.blood has the eye, frame_light.blood the one light, frame_model.blood how models are
+/// drawn. The still world is a `World`: ground (land.blood), models that stand about (static.blood)
+/// and buildings (static_house.blood), brought to the card by a `Loader` (stream.blood) and thinned
+/// out room by room (cull.blood). Everything is in the game's axes, x north, y west, z up, until it
+/// goes to the card.
+///
+/// ```blood
+/// let p = Painter.open(dev, .{ w: 1280, h: 720 })?
+/// let l = Loader.open(mut p)?
+/// let w = World.open(l)
+/// w.hold(l.load(chain, want, std.u64.MAX)?, mut p)?     // or with a small limit, picture by picture
+/// p.begin(eye, seconds)
+/// w.look(p.sight, inside)
+/// w.add(mut p)?
+/// p.finish()?
+/// ```
+///
+/// Port of WrathPlus's renderer, wrathplus-world and parts of wrathplus-assets and
+/// wrathplus-app-world. Bevy's schedule, asset server and render graph have no counterpart here.
+namespace scene
+
+/// A tile that is there.
+priv struct TileArt {
+    x: u32
+    y: u32
+    ground: Option<GroundArt>
+    things: Vec<Placed>
+    lanterns: Vec<Lantern>
+    /// Where its ground lies in shadow: 64 rows of 64 bits for each chunk, or empty.
+    shade: Vec<u64>
+    cover: Cover
+}
+
+/// All of the world that is on the card and stands still.
+pub struct World {
+    priv dev: gfx.Device
+    priv land: LandKit
+    priv tiles: Vec<TileArt>
+    priv sites: Vec<Site>
+    priv far: Option<FarArt>
+    /// By the loader's numbers.
+    priv things: Vec<Option<ThingArt>>
+    priv houses: Vec<Option<HouseArt>>
+    priv picks: Picks
+    /// Doodads with bones idle. Pictures that are compared need them to stand still.
+    pub moves: bool
+    /// What `look` found: of each site, of the open, and the room the eye is in.
+    priv seen: Vec<Seen>
+    priv doors: Doors
+    priv inside: Option<ground.Inside>
+    priv meadow: Meadow
+}
+
+pub fn World.open(l: Loader) -> World {
+    World { dev: l.dev, land: l.land, tiles: [], sites: [], far: .None, things: [], houses: [], picks: no_picks(), moves: true, seen: [], doors: Doors { all: true, open: [] }, inside: .None, meadow: no_meadow() }
+}
+
+/// Takes in what a loader brought. Parcels must come in the order they were made. A shader that no
+/// thing needed until now is compiled here.
+pub fn World.hold(mut w: World, move news: Parcel, mut p: Painter) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let d = w.dev
+    if news.fresh { w.clear() }
+    if !news.gone_tiles.is_empty() {
+        for t in w.tiles { if news.gone_tiles.contains((t.x, t.y)) { if t.ground is .Some(g) { g.release(d) } } }
+        w.tiles.retain({ t => !news.gone_tiles.contains((t.x, t.y)) })
+        w.meadow.forget(news.gone_tiles, d)
+    }
+    if !news.gone_sites.is_empty() { w.sites.retain({ s => !news.gone_sites.contains(s.id) }) }
+    for n in news.gone_houses { if n.to_u64() < w.houses.len() { if w.houses[n.to_u64()].take() is .Some(h) { h.release(d) } } }
+    for n in news.gone_things { w.picks.smoke.forget(n, d) }
+    for n in news.gone_things { if n.to_u64() < w.things.len() { if w.things[n.to_u64()].take() is .Some(a) { a.release(d) } } }
+    for t in news.gone_textures { d.release_texture(t) }
+    for n in news.gone_tufts { if n.to_u64() < w.meadow.arts.len() { if w.meadow.arts[n.to_u64()].take() is .Some(a) { a.release(d) } } }
+
+    let Parcel { things, houses, sites, tiles, far, tufts, .. } = move news
+    for (n, a) in move tufts {
+        while w.meadow.arts.len() <= n.to_u64() { w.meadow.arts.push(.None) }
+        w.meadow.arts[n.to_u64()] = .Some(move a)
+    }
+    let looks: Vec<ModelKey> = []
+    for (n, a) in move things {
+        for q in a.parts { note_look(mut looks, p, q.key); note_look(mut looks, p, q.faded) }
+        learn_smoke(mut p, a.model)?
+        while w.things.len() <= n.to_u64() { w.things.push(.None) }
+        w.things[n.to_u64()] = .Some(move a)
+    }
+    for (n, h) in move houses {
+        for r in h.rooms { for q in r.walls { note_look(mut looks, p, q.key) } }
+        while w.houses.len() <= n.to_u64() { w.houses.push(.None) }
+        w.houses[n.to_u64()] = .Some(move h)
+    }
+    if !looks.is_empty() { learn_models(mut p, looks)? }
+    for t in move tiles {
+        let TileNews { x, y, ground, shade, places, cover, .. } = move t
+        let out = TileArt { x, y, ground: move ground, things: [], lanterns: [], shade: move shade, cover: move cover }
+        for (n, m) in places {
+            if n.to_u64() >= w.things.len() { continue }
+            if w.things[n.to_u64()] is .Some(a) {
+                let dark = shaded_in(out.shade, m.at.x, m.at.y)
+                note_lanterns(a, n, m, out.things.len(), mut out.lanterns)
+                out.things.push(put_thing(a, n, m, if dark { .Shaded } else { .Still }, 0))
+            }
+        }
+        w.tiles.push(move out)
+    }
+    for (n, s) in move sites {
+        if n.to_u64() >= w.houses.len() { continue }
+        if w.houses[n.to_u64()] is .Some(h) { w.sites.push(site_of(s, n, h, w.things)) }
+    }
+    w.shade_sites()
+    if move far is .Some(f) { w.far = .Some(move f) }
+}
+
+priv fn note_look(mut out: Vec<ModelKey>, p: Painter, k: ModelKey) { if !knows_model(p, k) && !out.contains(k) { out.push(k) } }
+
+/// Things of buildings under the sky lie in the ground's shadow like others, but the ground may
+/// come later than the building.
+priv fn World.shade_sites(mut w: World) {
+    for i in 0u64..w.sites.len() {
+        if !w.sites[i].unshaded { continue }
+        let left = false
+        for k in 0u64..w.sites[i].props.len() {
+            let t = w.sites[i].props[k]
+            if t.light is .Room { continue }
+            let at = from_card([t.rows[3], t.rows[7], t.rows[11]])
+            if w.shadow(at[0], at[1]) is .Some(dark) { w.sites[i].props[k].light = if dark { .Shaded } else { .Still } } else { left = true }
+        }
+        w.sites[i].unshaded = left
+    }
+}
+
+/// Whether the ground lies in shadow at a place, or `.None` where no tile is there. Units take it
+/// for `Tag.shade`.
+pub fn World.shadow(w: World, x: f32, y: f32) -> Option<bool> {
+    let at = ground.tile_of(x, y)
+    for t in w.tiles { if (t.x, t.y) == at { return .Some(shaded_in(t.shade, x, y)) } }
+    .None
+}
+
+priv fn shaded_in(shade: [u64], x: f32, y: f32) -> bool {
+    if shade.is_empty() { return false }
+    // In sixty-fourths of a chunk, from the north-west corner of the tile.
+    let side: f32 = ground.TILE / 1024.0
+    let row = ((32.0 * ground.TILE - x) / side).clamp(0.0, 65535.0).to_u64() % 1024
+    let col = ((32.0 * ground.TILE - y) / side).clamp(0.0, 65535.0).to_u64() % 1024
+    (shade[((row / 64) * 16 + col / 64) * 64 + row % 64] >> (col % 64).to_u32()) & 1 == 1
+}
+
+/// Adds the world to a picture, as `look` found that it shows.
+pub fn World.add(mut w: World, mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let row = p.place(placed(models.UNMOVED), 0)
+    w.picks.all.clear()
+    for t in w.tiles {
+        if t.ground is .Some(g) { add_ground(g, w.land, mut p, row, w.doors) }
+        for q in t.things { if w.doors.sees(p.sight, q.mid, q.reach) { offer(mut w.picks, p.sight, q, Tag {}) } }
+        for l in t.lanterns { light_lantern(l, w.things, mut p) }
+    }
+    let open = Doors { all: true, open: [] }
+    for i in 0u64..w.sites.len() {
+        let s = w.sites[i]
+        let own: bool = if w.inside is .Some(r) { r.placement == s.id } else { false }
+        if w.houses[s.house.to_u64()] is .Some(h) { add_site(s, h, w.things, w.seen[i], if own { open } else { w.doors }, mut p, mut w.picks)? }
+    }
+    draw_picks(mut w.picks, mut p, w.things, w.moves)?
+    w.meadow.add(mut p, w.tiles, row, w.doors)?
+    if w.far is .Some(f) { add_far(f, mut p, row, w.doors) }
+}
+
+/// Finds out what walls hide from an eye: first in each picture, since sky, water, foam and units go
+/// by it too, and another camera may have looked since. `Hour.look` calls it. `inside` is the room
+/// the eye is in, as `ground.Land.room` finds it for feet 1.7 yards below the eye: from there one
+/// sees the open only through the doors. `.None` is the open.
+pub fn World.look(mut w: World, s: Sight, inside: Option<ground.Inside>) {
+    let doors: Vec<Opening> = []
+    let indoors = false
+    let seen: Vec<Seen> = []
+    for t in w.sites {
+        let room: Option<u32> = if inside is .Some(r) && r.placement == t.id { .Some(r.room) } else { .None }
+        if room is .Some(_) { indoors = true }
+        if w.houses[t.house.to_u64()] is .Some(h) { seen.push(walk_rooms(h, t, s, room, mut doors)) } else { seen.push(Seen { rooms: [] }) }
+    }
+    w.seen = move seen
+    // A room of a building that isn't loaded hides nothing.
+    w.doors = Doors { all: !indoors, open: move doors }
+    w.inside = inside
+}
+
+/// How a unit shows in the picture that `look` was last called for: `room` is the one it is in, as
+/// `ground.Land.room` finds it. One in a room shows while that room or the next does, for it may
+/// stand in a door. With `fog`, it takes `Tag.room_fog`.
+pub fn World.shows(w: World, s: Sight, mid: [f32; 3], reach: f32, room: Option<ground.Inside>) -> Way {
+    let .Some(r) = room else { return Way { shows: w.doors.sees(s, mid, reach), fog: false } }
+    if !s.sees(mid, reach) { return Way { shows: false, fog: false } }
+    for i in 0u64..std.num.min(w.sites.len(), w.seen.len()) {
+        if w.sites[i].id != r.placement { continue }
+        let own = w.seen[i].room(r.room.to_u64())
+        if own.shows { return own }
+        if w.houses[w.sites[i].house.to_u64()] is .Some(h) {
+            if r.room.to_u64() >= h.rooms.len() { break }
+            let q = h.rooms[r.room.to_u64()]
+            for d in q.first_doorway.to_u64()..std.num.min((q.first_doorway + q.doorways).to_u64(), h.b.doorways.len()) {
+                if w.seen[i].room(h.b.doorways[d].room.to_u64()).shows { return Way { shows: true, fog: false } }
+            }
+        }
+        return Way { shows: false, fog: false }
+    }
+    Way { shows: true, fog: false }
+}
+
+/// How light falls on a unit in a room, as `ground.Land.room` finds it. `feet` is where it stands and
+/// `mid` its middle.
+pub fn World.light_in(w: World, room: ground.Inside, feet: [f32; 3], mid: [f32; 3], up: bool) -> UnitLight {
+    if room.flags & 0x48 != 0 { return .Sunny }
+    for s in w.sites {
+        if s.id != room.placement { continue }
+        if w.houses[s.house.to_u64()] is .Some(h) { return room_floor_light(s, h, feet, mid, up) }
+    }
+    .Sunny
+}
+
+/// The building that a room belongs to, for its fog (`room_air`) and its own sky: the building's
+/// file, the room's rows of fog, and a place seen from the building's own axes.
+pub fn World.with_room<T>(w: World, room: ground.Inside, at: [f32; 3], tell: (models.Building, RoomArt, [f32; 3]) -> T) -> Option<T> {
+    for s in w.sites {
+        if s.id != room.placement { continue }
+        if w.houses[s.house.to_u64()] is .Some(h) && room.room.to_u64() < h.rooms.len() { return .Some(tell(h.b, h.rooms[room.room.to_u64()], list_of(s.back.point(vec_of(at))))) }
+    }
+    .None
+}
+
+priv fn World.clear(mut w: World) needs { gfx.Gpu } {
+    let d = w.dev
+    for t in w.tiles { if t.ground is .Some(g) { g.release(d) } }
+    for h in w.houses { if h is .Some(h) { h.release(d) } }
+    for a in w.things { if a is .Some(a) { a.release(d) } }
+    if w.far is .Some(f) { f.release(d) }
+    w.meadow.close(d)
+    w.picks.smoke.clear(d)
+    w.tiles = []
+    w.sites = []
+    w.houses = []
+    w.things = []
+    w.far = .None
+}
+
+/// Takes all of it off the card, except textures, which belong to the loader.
+pub fn World.close(move w: World) needs { gfx.Gpu } { w.clear() }

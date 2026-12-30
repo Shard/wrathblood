@@ -1,0 +1,542 @@
+/// The loot window, opening what lies in the world, and rolls for items.
+///
+/// From WrathPlus: wrathplus-app-core/src/app_core/loot.rs (with its `wrath` lifecycle),
+/// wrathplus-app-world/src/{loot.rs,target/lock.rs}, wrathplus-app-net/src/go_templates.rs and
+/// wrathplus-app-ui/src/{ui_loot,ui_loot_roll}. Left out: kneeling, the pages of the window, and
+/// the raid's places of a master looter's list. An object's skill lock is judged by the profession
+/// itself (herbalism, mining, lockpicking) and not by each opening spell's own strength.
+///
+/// Rows are held only while a window is open.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum LootNote {
+    /// The window opened. See `Loot.rows`.
+    Opened { from: u64 },
+    /// The server refused to open it. `why` is its LootError.
+    Refused { from: u64, why: u8 },
+    /// An item left the window, taken by us or by another.
+    Taken { slot: u8, item: u32 },
+    MoneyGone,
+    /// We got money, a share of it unless `alone`.
+    Money { copper: u32, alone: bool },
+    Closed { from: u64 },
+    /// An item to roll for.
+    Roll { from: u64, slot: u32, item: u32, count: u32 },
+    /// Someone rolled or passed. `kind` is the wire's: 0 pass, 1 need, 2 greed, 3 disenchant.
+    Vote { from: u64, slot: u32, item: u32, player: u64, number: u8, kind: u8 },
+    Won { from: u64, slot: u32, item: u32, player: u64, number: u8, kind: u8 },
+    /// Nobody wanted it. It lies there for whoever takes it.
+    AllPassed { from: u64, slot: u32, item: u32 },
+    Candidates,
+    /// A fish is on our bobber: use it now.
+    Bite { bobber: u64 },
+    /// Nothing had bitten yet, or it was too strong for us.
+    NoFish { escaped: bool },
+    /// Who may loot this corpse, as its killer's group has it.
+    Owners { corpse: u64, master: u64, looter: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Closed, Asked, Open, Leaving }
+
+@derive(Copy, Eq, Show)
+pub struct LootRow {
+    pub item: u32,
+    pub count: u32,
+    pub suffix: u32,
+    pub property: i32,
+    /// The number the server knows it by.
+    pub slot: u8,
+    pub access: proto.loot.Access,
+    /// It has left the window. The others keep their places.
+    pub gone: bool,
+    /// We have asked for it and wait.
+    pub asked: bool,
+    /// Which of our questions it was.
+    order: u16,
+}
+
+/// An item that waits for our choice.
+@derive(Copy, Eq, Show)
+pub struct Rolling {
+    pub from: u64,
+    pub slot: u32,
+    pub item: u32,
+    pub suffix: u32,
+    pub property: i32,
+    pub count: u32,
+    pub until: u64,
+    /// What we may choose: 1 pass, 2 need, 4 greed, 8 disenchant.
+    pub choices: u8,
+    pub chosen: bool,
+}
+
+pub struct Loot {
+    pub stage: Stage,
+    pub from: u64,
+    /// When `stage` became `Asked` or `Leaving`.
+    since: u64,
+    /// What we opened by a click, an item or a spell, whose window may come without `Asked`.
+    expects: u64,
+    /// 1 a corpse, 2 a pickpocketed one, 3 a fishing catch and so on, as the server says.
+    pub kind: u8,
+    pub copper: u32,
+    money_asked: bool,
+    asked: u16,
+    pub rows: Vec<LootRow>,
+    /// Whom a master looter may give things to.
+    pub candidates: Vec<u64>,
+    pub rolls: Vec<Rolling>,
+}
+
+pub fn Loot.new() -> Loot {
+    Loot { stage: .Closed, from: 0, since: 0, expects: 0, kind: 0u8, copper: 0, money_asked: false, asked: 0u16, rows: [], candidates: [], rolls: [] }
+}
+
+pub fn Loot.is_open(l: Loot) -> bool { l.stage == .Open }
+
+/// Nothing is left in the window.
+pub fn Loot.is_empty(l: Loot) -> bool {
+    if l.copper != 0 { return false }
+    for r in l.rows { if !r.gone { return false } }
+    true
+}
+
+/// Forgets the window and frees it. Rolls go on without it.
+priv fn Loot.shut(mut l: Loot) {
+    l.stage = .Closed
+    l.from = 0
+    l.expects = 0
+    l.copper = 0
+    l.money_asked = false
+    l.rows = []
+    l.candidates = []
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum LootRefusal {
+    /// Another window is open or opening.
+    Busy,
+    /// Nothing there that we may loot.
+    NotLootable,
+    TooFar,
+    Dead,
+    /// The row is empty, or we have asked already.
+    Nothing,
+    /// Someone is rolling for it, or only the master looter may give it.
+    NotOurs,
+    Closed,
+    /// The lock wants a key or a skill that we don't have.
+    Locked,
+    /// Its template isn't here yet. The question is out: ask again.
+    Unknown,
+}
+
+/// How far a corpse and an object may be to be opened, in yards.
+const CORPSE_YARDS: f32 = 5.0
+const OBJECT_YARDS: f32 = 5.5555
+const BOBBER_YARDS: f32 = 100.0
+
+priv fn Play.near(p: Play, guid: u64, yards: f32, see: See) -> bool {
+    if see.objects.position(guid) is .Some(at) { apart(p.stand.pose(), at) <= yards } else { false }
+}
+
+/// We have opened something whose window will come: a chest, a box in our bags.
+pub fn Loot.expect(mut l: Loot, guid: u64) { l.expects = guid }
+
+/// Some orders are never answered, such as one for a corpse that is just being removed. After this
+/// long we stop waiting. WrathPlus waits until the session ends.
+const UNANSWERED_MS: u64 = 5_000
+
+/// Opens the loot of a dead creature, or of a player's corpse.
+pub fn Play.open_loot(mut p: Play, guid: u64, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<LootRefusal> {
+    if see.is_dead_or_ghost(see.me()) { return .Some(.Dead) }
+    let yards = CORPSE_YARDS
+    if see.is_unit(guid) {
+        if see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 1 == 0 || !see.is_dead(guid) { return .Some(.NotLootable) }
+        yards = std.num.max(reach_of(guid, see) + reach_of(see.me(), see) + 1.3333334, CORPSE_YARDS)
+    } else if !(see.objects.kind(guid) is .Some(k) && k == .Corpse) || see.field(guid, fields.CORPSE_DYNAMIC_FLAGS) & 1 == 0 { return .Some(.NotLootable) }
+    if !p.near(guid, yards, see) { return .Some(.TooFar) }
+    if p.loot.stage == .Open || (p.loot.stage != .Closed && now_ms < later(p.loot.since, UNANSWERED_MS)) { return .Some(.Busy) }
+    p.loot.shut()
+    p.loot.stage = .Asked
+    p.loot.from = guid
+    p.loot.since = now_ms
+    send_guid(mut tx, wire.CMSG_LOOT, guid)
+    .None
+}
+
+/// Takes one row of the window, by its place in `Loot.rows`.
+pub fn Loot.take(mut l: Loot, row: u64, mut tx: std.bytes.Bytes) -> Option<LootRefusal> {
+    if l.stage != .Open { return .Some(.Closed) }
+    if row >= l.rows.len() || l.rows[row].gone || l.rows[row].asked { return .Some(.Nothing) }
+    let r = l.rows[row]
+    if r.access != .Free && r.access != .Ours { return .Some(.NotOurs) }
+    l.rows[row].asked = true
+    l.asked = l.asked.wrapping_add(1u16)
+    l.rows[row].order = l.asked
+    let at = begin(mut tx, wire.CMSG_AUTOSTORE_LOOT_ITEM)
+    proto.loot.put_take(mut tx, r.slot)
+    end(mut tx, at)
+    .None
+}
+
+pub fn Loot.take_money(mut l: Loot, mut tx: std.bytes.Bytes) -> Option<LootRefusal> {
+    if l.stage != .Open { return .Some(.Closed) }
+    if l.copper == 0 || l.money_asked { return .Some(.Nothing) }
+    l.money_asked = true
+    send_empty(mut tx, wire.CMSG_LOOT_MONEY)
+    .None
+}
+
+/// Takes the money and every item that is free. How many orders went out.
+pub fn Loot.take_all(mut l: Loot, mut tx: std.bytes.Bytes) -> u32 {
+    let n = 0u32
+    if l.take_money(mut tx) is .None { n += 1 }
+    for i in 0u64..l.rows.len() { if l.take(i, mut tx) is .None { n += 1 } }
+    n
+}
+
+/// Closes the window. What is in it stays where it lay.
+pub fn Play.close_loot(mut p: Play, now_ms: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    if p.loot.stage != .Open { return false }
+    p.release_loot(now_ms, see, mut notes, mut tx)
+    true
+}
+
+priv fn Play.release_loot(mut p: Play, now_ms: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    let from = p.loot.from
+    send_guid(mut tx, wire.CMSG_LOOT_RELEASE, from)
+    p.loot.shut()
+    // Until the server has let go, the same corpse can't be opened again.
+    p.loot.stage = .Leaving
+    p.loot.from = from
+    p.loot.since = now_ms
+    p.bags.unlock(from, mut notes)
+    notes.add(.Loot(.Closed { from }))
+    // An emptied corpse is no target any more.
+    if p.targets.now == from && see.is_dead(from) { p.let_go(now_ms, mut notes, mut tx) }
+}
+
+/// The target that goes takes its window along.
+pub fn Play.close_loot_of(mut p: Play, guid: u64, now_ms: u64, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    if p.loot.stage != .Open || p.loot.from != guid { return }
+    send_guid(mut tx, wire.CMSG_LOOT_RELEASE, guid)
+    p.loot.shut()
+    p.loot.stage = .Leaving
+    p.loot.from = guid
+    p.loot.since = now_ms
+    notes.add(.Loot(.Closed { from: guid }))
+}
+
+/// Chooses in a roll. Refused for a choice the server didn't offer.
+pub fn Loot.choose(mut l: Loot, from: u64, slot: u32, c: proto.loot.Choice, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<LootRefusal> {
+    let bit = match c { .Pass => 1u8, .Need => 2u8, .Greed => 4u8, .Disenchant => 8u8 }
+    for i in 0u64..l.rolls.len() {
+        let r = l.rolls[i]
+        if r.from != from || r.slot != slot { continue }
+        if r.chosen || now_ms >= r.until { return .Some(.Nothing) }
+        if r.choices & bit == 0 { return .Some(.NotOurs) }
+        l.rolls[i].chosen = true
+        let at = begin(mut tx, wire.CMSG_LOOT_ROLL)
+        proto.loot.put_vote(mut tx, from, slot, c)
+        end(mut tx, at)
+        return .None
+    }
+    .Some(.Nothing)
+}
+
+/// Gives a row to one of `candidates`, as the master looter.
+pub fn Loot.give(l: Loot, row: u64, player: u64, mut tx: std.bytes.Bytes) -> Option<LootRefusal> {
+    if l.stage != .Open { return .Some(.Closed) }
+    if row >= l.rows.len() || l.rows[row].gone { return .Some(.Nothing) }
+    if l.rows[row].access != .Master || !l.candidates.contains(player) { return .Some(.NotOurs) }
+    let at = begin(mut tx, wire.CMSG_LOOT_MASTER_GIVE)
+    proto.loot.put_give(mut tx, l.from, l.rows[row].slot, player)
+    end(mut tx, at)
+    .None
+}
+
+// --- Objects ------------------------------------------------------------------------------------
+
+/// What it takes to open an object.
+@derive(Copy, Eq, Show)
+pub enum Opening {
+    /// A click is enough.
+    Click,
+    /// This spell of ours, cast at it.
+    Spell(u32),
+    /// This key that we carry.
+    Key(At),
+}
+
+/// Finds out how an object opens. Doors, chests, herbs and veins have locks in the client's tables.
+pub fn Play.how_to_open(p: Play, guid: u64, now_ms: u64, see: See, mut shared: Shared, mut tx: std.bytes.Bytes) -> Result<Opening, LootRefusal> {
+    if !(see.objects.kind(guid) is .Some(k) && k == .GameObject) { return .Err(.NotLootable) }
+    let entry = see.entry(guid)
+    if !shared.ask(.Object, entry.to_u64(), guid, see.who, now_ms, mut tx) { return .Err(.Unknown) }
+    let .Some(o) = shared.object(entry) else { return .Err(.NotLootable) }
+    let place: Option<u64> = match o.kind { 0 | 1 => .Some(1), 2 | 3 | 6 | 10 | 12 | 13 | 24 | 26 => .Some(0), 25 => .Some(4), _ => .None }
+    let .Some(at) = place else { return .Ok(.Click) }
+    let lock = o.data[at].to_u32()
+    // Its state and whether it is flagged as locked decide which ways count.
+    let state = see.field(guid, fields.GAMEOBJECT_BYTES1) & 0xff
+    let barred = see.field(guid, fields.GAMEOBJECT_FLAGS) & 0x2 != 0
+    let real = false
+    for i in 0u64..8u64 {
+        let .Some(w) = see.tables.lock_way(lock, i) else { continue }
+        if w.kind != 1 && w.kind != 2 { continue }
+        real = true
+        if !way_counts(w.action, state, barred) { continue }
+        if w.kind == 1 {
+            if see.find_item(w.index, .OnUs) is .Some(key) { return .Ok(.Key(key.0)) }
+            continue
+        }
+        let wants = if w.skill != 0 { w.skill } else { see.field(guid, fields.GAMEOBJECT_LEVEL).saturating_mul(5) }
+        if craft_of(w.index) is .Some(line) && skill_value(line, see) < wants { continue }
+        for id in p.spells.all() {
+            if see.spell(id) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 33 && e.misc() == w.index.to_i32() { return .Ok(.Spell(id)) }
+        }
+    }
+    if real { .Err(.Locked) } else { .Ok(.Click) }
+}
+
+/// Whether a way to open counts now. `state`: 0 open, 1 closed, 2 broken open.
+priv fn way_counts(action: u32, state: u32, barred: bool) -> bool {
+    if action == 4 { return state == 2 }
+    if state == 2 { return false }
+    match action { 0 => state == 1 && !barred, 1 => state == 1 && barred, 2 => state == 0, 3 => state == 1, _ => true }
+}
+
+/// The profession behind a kind of lock: lockpicking, herbs, veins, fish.
+priv fn craft_of(lock_kind: u32) -> Option<u32> {
+    match lock_kind { 1 => .Some(633), 2 => .Some(182), 3 => .Some(186), 19 => .Some(356), _ => .None }
+}
+
+/// Our points in a skill, with what gear and race add. 0 for one we haven't learned.
+pub fn skill_value(line: u32, see: See) -> u32 {
+    let me = see.me()
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        if see.field(me, at) & 0xffff != line { continue }
+        let bonus = see.field(me, at + 2)
+        return (see.field(me, at + 1) & 0xffff) + (bonus & 0xffff) + (bonus >> 16)
+    }
+    0
+}
+
+/// Opens an object: a chest, a herb, a door, a lever, a bobber. The loot window follows by itself.
+pub fn Play.use_object(mut p: Play, guid: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Result<Cast, LootRefusal> {
+    if see.is_dead_or_ghost(see.me()) { return .Err(.Dead) }
+    match p.how_to_open(guid, now_ms, see, mut shared, mut tx) {
+        .Err(why) => .Err(why),
+        .Ok(way) => {
+            let bobber = shared.object(see.entry(guid)) is .Some(o) && o.kind == 17
+            if !p.near(guid, if bobber { BOBBER_YARDS } else { OBJECT_YARDS }, see) { return .Err(.TooFar) }
+            p.loot.expects = guid
+            match way {
+                .Click => {
+                    send_guid(mut tx, wire.CMSG_GAMEOBJ_USE, guid)
+                    // The server counts some uses only by this.
+                    send_guid(mut tx, wire.CMSG_GAMEOBJ_REPORT_USE, guid)
+                    .Ok(.Sent)
+                },
+                .Spell(id) => .Ok(p.cast(id, .Object(guid), now_ms, see, mut shared, mut notes, mut tx)),
+                .Key(at) => .Ok(p.use_item(at, .Object(guid), now_ms, see, mut shared, mut notes, mut tx)),
+            }
+        },
+    }
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+const MAX_ROLLS: u64 = 64
+
+pub fn Play.loot_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_LOOT_RESPONSE => {
+            let .Some(reply) = proto.loot.read_reply(body) else { return notes.spoiled() }
+            match reply {
+                .Refused { from, why } => p.loot_refused(from, why, mut notes),
+                .Open(w) => p.loot_opened(w, now_ms, see, mut shared, mut notes),
+            }
+        },
+        wire.SMSG_LOOT_RELEASE_RESPONSE => {
+            let .Some(from) = proto.loot.read_closed(body) else { return notes.spoiled() }
+            p.bags.unlock(from, mut notes)
+            if p.loot.from != from || p.loot.stage == .Closed { return true }
+            let was = p.loot.stage
+            p.loot.shut()
+            // Letting go is also how the server refuses what is too far away or has nothing for us.
+            if was != .Leaving { notes.add(.Loot(.Closed { from })) }
+            if was == .Open { p.drop_looted(from, now_ms, see, mut notes) }
+        },
+        wire.SMSG_LOOT_REMOVED => {
+            let .Some(slot) = proto.loot.read_removed(body) else { return notes.spoiled() }
+            for i in 0u64..p.loot.rows.len() {
+                if p.loot.rows[i].slot == slot && !p.loot.rows[i].gone {
+                    p.loot.rows[i].gone = true
+                    notes.add(.Loot(.Taken { slot, item: p.loot.rows[i].item }))
+                }
+            }
+            p.close_if_empty(now_ms, see, mut notes)
+        },
+        wire.SMSG_LOOT_CLEAR_MONEY => {
+            if proto.loot.read_money_gone(body) is .None { return notes.spoiled() }
+            p.loot.copper = 0
+            notes.add(.Loot(.MoneyGone))
+            p.close_if_empty(now_ms, see, mut notes)
+        },
+        wire.SMSG_LOOT_MONEY_NOTIFY => {
+            let .Some(m) = proto.loot.read_money(body) else { return notes.spoiled() }
+            notes.add(.Loot(.Money { copper: m.copper, alone: m.alone }))
+        },
+        wire.SMSG_LOOT_MASTER_LIST => {
+            let .Some(list) = proto.loot.read_candidates(body) else { return notes.spoiled() }
+            p.loot.candidates = []
+            list.each({ guid => if p.loot.candidates.len() < 40 { p.loot.candidates.push(guid) } })
+            notes.add(.Loot(.Candidates))
+        },
+        wire.SMSG_LOOT_LIST => {
+            let .Some(o) = proto.loot.read_owners(body) else { return notes.spoiled() }
+            notes.add(.Loot(.Owners { corpse: o.corpse, master: o.master, looter: o.looter }))
+        },
+        wire.SMSG_LOOT_START_ROLL => {
+            let .Some(r) = proto.loot.read_roll(body) else { return notes.spoiled() }
+            let x = r.prize
+            p.loot.rolls.retain({ o => (o.from != x.from || o.slot != x.slot) && now_ms < o.until })
+            if p.loot.rolls.len() < MAX_ROLLS {
+                p.loot.rolls.push(Rolling { from: x.from, slot: x.slot, item: x.item, suffix: x.suffix, property: x.property, count: r.count, until: later(now_ms, r.ms.to_u64()), choices: r.votes, chosen: false })
+            }
+            notes.add(.Loot(.Roll { from: x.from, slot: x.slot, item: x.item, count: r.count }))
+        },
+        wire.SMSG_LOOT_ROLL => {
+            let .Some(v) = proto.loot.read_vote(body) else { return notes.spoiled() }
+            notes.add(.Loot(.Vote { from: v.prize.from, slot: v.prize.slot, item: v.prize.item, player: v.player, number: v.number, kind: v.kind }))
+        },
+        wire.SMSG_LOOT_ROLL_WON => {
+            let .Some(w) = proto.loot.read_won(body) else { return notes.spoiled() }
+            p.loot.rolls.retain({ o => o.from != w.prize.from || o.slot != w.prize.slot })
+            p.loot.free_row(w.prize.from, w.prize.slot)
+            notes.add(.Loot(.Won { from: w.prize.from, slot: w.prize.slot, item: w.prize.item, player: w.player, number: w.number, kind: w.kind }))
+        },
+        wire.SMSG_LOOT_ALL_PASSED => {
+            let .Some(x) = proto.loot.read_all_passed(body) else { return notes.spoiled() }
+            p.loot.rolls.retain({ o => o.from != x.from || o.slot != x.slot })
+            p.loot.free_row(x.from, x.slot)
+            notes.add(.Loot(.AllPassed { from: x.from, slot: x.slot, item: x.item }))
+        },
+        wire.SMSG_GAMEOBJECT_CUSTOM_ANIM => {
+            let .Some(m) = proto.loot.read_moved(body) else { return notes.spoiled() }
+            // Only a fishing bobber, object type 17, has something to say by moving.
+            let ours = see.guid(m.object, fields.OBJECT_CREATED_BY) == see.me()
+            if ours && (see.field(m.object, fields.GAMEOBJECT_BYTES1) >> 8) & 0xff == 17 { notes.add(.Loot(.Bite { bobber: m.object })) }
+        },
+        wire.SMSG_FISH_NOT_HOOKED | wire.SMSG_FISH_ESCAPED => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Loot(.NoFish { escaped: op == wire.SMSG_FISH_ESCAPED }))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// Loot that the server starts by itself: pickpocketed, fished, disenchanted, skinned, prospected,
+/// milled.
+priv fn unasked(kind: u8) -> bool { kind is 2 | 3 | 4 | 6 | 7 | 8 }
+
+priv fn Play.loot_opened(mut p: Play, w: proto.loot.Window, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let from = w.from
+    let ours = p.loot.from == from && (p.loot.stage == .Asked || p.loot.stage == .Open)
+    let idle = p.loot.stage == .Closed && (p.loot.expects == from || (p.loot.expects == 0 && unasked(w.kind)))
+    if !ours && !idle {
+        // Not what we asked for: the server is told that we don't look at it.
+        send_guid(mut notes.tx, wire.CMSG_LOOT_RELEASE, from)
+        if p.loot.stage == .Asked { p.loot.shut() }
+        p.loot.expects = 0
+        p.bags.unlock(from, mut notes)
+        return
+    }
+    // A master looter's list comes before its window.
+    let candidates: Vec<u64> = []
+    std.mem.swap(mut candidates, mut p.loot.candidates)
+    p.loot.shut()
+    p.loot.stage = .Open
+    p.loot.from = from
+    p.loot.expects = from
+    p.loot.kind = w.kind
+    p.loot.copper = w.copper
+    p.loot.candidates = move candidates
+    p.loot.rows.reserve(w.count.to_u64())
+    w.each({ r =>
+        p.loot.rows.push(LootRow { item: r.item, count: r.count, suffix: r.suffix, property: r.property, slot: r.slot, access: r.access, gone: false, asked: false, order: 0u16 })
+    })
+    notes.add(.Loot(.Opened { from }))
+    // The body becomes the target, and an attack on another one ends.
+    if see.is_unit(from) {
+        let tx = std.bytes.Bytes.new()
+        let _ = p.select(from, now_ms, see, mut shared, mut notes, mut tx)
+        notes.tx.push_bytes(tx.view_of())
+    }
+}
+
+priv fn Play.loot_refused(mut p: Play, from: u64, why: u8, mut notes: Notes) {
+    let ours = p.loot.expects == from || (p.loot.stage == .Asked && p.loot.from == from)
+    // Full bags of another and the like leave a window open.
+    let stays = ours && (why is 10 | 12 | 13 | 14 | 16)
+    if !stays {
+        p.loot.expects = 0
+        if p.loot.stage == .Asked { p.loot.shut() }
+        p.bags.unlock(from, mut notes)
+    }
+    // What we didn't ask for is only told when a pocket is empty already.
+    if ours || why == 15 { notes.add(.Loot(.Refused { from, why })) }
+}
+
+/// A roll for this row is over, so it lies there for the winner.
+priv fn Loot.free_row(mut l: Loot, from: u64, slot: u32) {
+    if l.stage != .Open || l.from != from { return }
+    for i in 0u64..l.rows.len() { if l.rows[i].slot.to_u32() == slot { l.rows[i].access = .Free } }
+}
+
+/// An emptied corpse is no target any more.
+priv fn Play.drop_looted(mut p: Play, from: u64, now_ms: u64, see: See, mut notes: Notes) {
+    if p.targets.now != from || !see.is_unit(from) || !see.is_dead(from) { return }
+    let tx = std.bytes.Bytes.new()
+    p.let_go(now_ms, mut notes, mut tx)
+    notes.tx.push_bytes(tx.view_of())
+}
+
+/// The last thing left the window: the client closes it by itself. One that was empty from the
+/// start stays.
+priv fn Play.close_if_empty(mut p: Play, now_ms: u64, see: See, mut notes: Notes) {
+    if p.loot.stage != .Open || !p.loot.is_empty() { return }
+    let tx = std.bytes.Bytes.new()
+    p.release_loot(now_ms, see, mut notes, mut tx)
+    notes.tx.push_bytes(tx.view_of())
+}
+
+/// The bags were full, or something else spoke against a row we asked for: the first of them can be
+/// asked for again. The server doesn't say which it was.
+pub fn Loot.refused(mut l: Loot) {
+    let first: Option<u64> = .None
+    for i in 0u64..l.rows.len() {
+        if l.rows[i].asked && !l.rows[i].gone && (if first is .Some(f) { l.rows[i].order < l.rows[f].order } else { true }) { first = .Some(i) }
+    }
+    if first is .Some(i) { l.rows[i].asked = false }
+}
+
+/// After objects changed: a window whose corpse or chest is gone closes.
+pub fn Play.settle_loot(mut p: Play, see: See, mut notes: Notes) {
+    if p.loot.stage == .Closed || p.loot.from == 0 || see.known(p.loot.from) { return }
+    let open = p.loot.stage == .Open
+    let from = p.loot.from
+    p.loot.shut()
+    if open { notes.add(.Loot(.Closed { from })) }
+}
+
+/// The bytes it holds beside itself.
+pub fn Loot.heap(l: Loot) -> u64 { l.rows.cap() * std.mem.size_of<LootRow>() + l.candidates.cap() * 8 + l.rolls.cap() * std.mem.size_of<Rolling>() }

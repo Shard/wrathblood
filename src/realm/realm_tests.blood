@@ -1,0 +1,846 @@
+// A client made of `wire`'s and `srp`'s client halves, which have WrathPlus's test values, talks to
+// the realm. It behaves, except where a test makes it do wrong. `world` reads what the realm sends.
+namespace realm
+
+const ACCOUNT: str = "BENCH1"
+const SECRET: [u8; 32] = [0x5bu8; 32]
+
+struct Got { op: u16, body: Vec<u8> }
+
+struct Puppet {
+    conn: u64,
+    frames: wire.Frames,
+    key: [u8; 40],
+    /// Bytes per call in either direction.
+    cut: u64,
+    seed: u32,
+    seen: Vec<Got>,
+    after: After,
+    broken: bool,
+    pings: u32,
+    pinged: u64,
+}
+
+priv fn Puppet.hear(mut p: Puppet, d: [u8], after: After) {
+    p.after = after
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.num.min(at + p.cut, d.len())
+        let seen: Vec<Got> = []
+        let fine = p.frames.feed(d[at..to]) { op, body =>
+            seen.push(Got { op, body: body.to_vec() })
+            true
+        }
+        if fine is .Err(_) { p.broken = true }
+        for g in move seen { p.seen.push(move g) }
+        at = to
+    }
+}
+
+priv fn Puppet.say(mut p: Puppet, mut r: Realm, now: u64, op: u32, body: [u8]) {
+    let b = std.bytes.Bytes.new()
+    assert p.frames.seal(mut b, op, body)
+    p.send(mut r, now, b.view_of())
+}
+
+priv fn Puppet.send(mut p: Puppet, mut r: Realm, now: u64, d: [u8]) {
+    let to = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let after = After.Keep
+    while at < d.len() && after == .Keep {
+        let end = std.num.min(at + p.cut, d.len())
+        after = r.bytes(p.conn, d[at..end], now, mut to)
+        at = end
+    }
+    p.hear(to.view_of(), after)
+}
+
+priv fn Puppet.count(p: Puppet, op: u16) -> u64 {
+    let n: u64 = 0
+    for g in p.seen { if g.op == op { n = n + 1 } }
+    n
+}
+
+/// The body of the last packet with this opcode.
+priv fn Puppet.last(p: Puppet, op: u16) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    for g in p.seen { if g.op == op { found = .Some(g.body.clone()) } }
+    found
+}
+
+/// Logs on and gives the session key.
+priv fn logon(mut r: Realm, account: str, pass: str) -> Option<[u8; 40]> {
+    let conn = r.open(.Auth)
+    let to = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    assert wire.put_hello(mut b, account)
+    let after = r.bytes(conn, b.view_of(), 0, mut to)
+    let .Ok(.Some(c)) = wire.read_challenge(mut std.bytes.Reader.new(to.view_of())) else {
+        assert after != .Keep || r.script_trouble()
+        return .None
+    }
+    let p = srp.prove(srp.prime(), account, pass, c.salt, c.b, SECRET)
+    b.clear()
+    wire.put_proof(mut b, p.a, p.m1)
+    to.clear()
+    let _ = r.bytes(conn, b.view_of(), 0, mut to)
+    let .Ok(.Some(reply)) = wire.read_proof_reply(mut std.bytes.Reader.new(to.view_of())) else { return .None }
+    if !srp.server_ok(p, reply.m2) { return .None }
+    r.closed(conn)
+    .Some(p.key)
+}
+
+priv fn Realm.script_trouble(r: Realm) -> bool { r.shared.script.trouble.trick != .None }
+
+/// Connects to the world server and reads its greeting.
+priv fn dial(mut r: Realm, now: u64, key: [u8; 40], cut: u64) -> Puppet {
+    let p = Puppet {
+        conn: r.open(.World), frames: wire.Frames.new(), key, cut, seed: 0, seen: [], after: .Keep, broken: false,
+        pings: 0, pinged: now,
+    }
+    let to = std.bytes.Bytes.new()
+    let after = r.bytes(p.conn, [], now, mut to)
+    p.hear(to.view_of(), after)
+    if p.last(wire.SMSG_AUTH_CHALLENGE) is .Some(body) { p.seed = wire.read_auth_challenge(body) ?? 0 }
+    p
+}
+
+priv fn Puppet.auth(mut p: Puppet, mut r: Realm, now: u64, account: str) {
+    let b = std.bytes.Bytes.new()
+    wire.put_auth_session(mut b, account, 1, 0x1122_3344, p.seed, p.key)
+    p.auth_with(mut r, now, b.view_of())
+}
+
+priv fn Puppet.auth_with(mut p: Puppet, mut r: Realm, now: u64, body: [u8]) {
+    let b = std.bytes.Bytes.new()
+    assert p.frames.seal(mut b, wire.CMSG_AUTH_SESSION, body)
+    p.frames.encrypt(srp.client_out(p.key), srp.client_in(p.key))
+    p.send(mut r, now, b.view_of())
+}
+
+priv fn Puppet.enter(mut p: Puppet, mut r: Realm, now: u64) {
+    p.say(mut r, now, wire.CMSG_CHAR_ENUM, [])
+    let .Some(body) = p.last(wire.SMSG_CHAR_ENUM) else { return }
+    let .Some(all) = wire.read_characters(body) else { return }
+    for c in all { if c.name == "Bench" { p.say(mut r, now, wire.CMSG_PLAYER_LOGIN, wire.whole_guid(c.guid)) } }
+}
+
+/// A client that did everything right so far.
+priv fn login(mut r: Realm, now: u64, account: str, cut: u64) -> Puppet {
+    let .Some(key) = logon(mut r, account, "bench") else {
+        assert false
+        return dial(mut r, now, [0u8; 40], cut)
+    }
+    let p = dial(mut r, now, key, cut)
+    p.auth(mut r, now, account)
+    p.enter(mut r, now)
+    p.sync(mut r, now)
+    p
+}
+
+/// The puppet's own clock. It passes 2^32 after a minute.
+priv fn its_clock(now: u64) -> u32 { now.to_u32().wrapping_sub(60_000) }
+
+/// Answers the last time sync.
+priv fn Puppet.sync(mut p: Puppet, mut r: Realm, now: u64) {
+    let .Some(body) = p.last(wire.SMSG_TIME_SYNC_REQ) else { return }
+    let .Some(counter) = wire.read_time_sync(body) else { return }
+    p.say(mut r, now, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(counter, its_clock(now)))
+}
+
+/// Lets time pass in steps of 50 ms. With `good`, the client pings and answers as it should.
+priv fn Puppet.live(mut p: Puppet, mut r: Realm, from: u64, to: u64, good: bool) {
+    let now = from
+    while now < to && p.after == .Keep {
+        now = now + 50
+        let asked = p.count(wire.SMSG_TIME_SYNC_REQ)
+        r.tick(now) { conn, data, after => if conn == p.conn { p.hear(data, after) } }
+        if good && p.after == .Keep {
+            // Junk has a time sync of three bytes, which is no question.
+            if p.count(wire.SMSG_TIME_SYNC_REQ) > asked && p.last(wire.SMSG_TIME_SYNC_REQ) is .Some(b) && b.len() == 4 { p.sync(mut r, now) }
+            if now - p.pinged >= 30_000 {
+                p.pings = p.pings + 1
+                p.pinged = now
+                p.say(mut r, now, wire.CMSG_PING, wire.ping(p.pings, 0))
+            }
+        }
+    }
+}
+
+/// Reads everything the puppet got into a world, and says how many packets were bad.
+priv fn read(p: Puppet, mut w: world.World) -> u64 {
+    let scratch = world.Scratch.new()
+    let bad: u64 = 0
+    for g in p.seen { if w.packet(g.op, g.body, 0, mut scratch) == .Bad { bad = bad + 1 } }
+    bad
+}
+
+/// Whether the client sees what is there. `World` doesn't follow walks yet, so places aren't compared.
+priv fn agrees(r: Realm, w: world.World, me: u64) -> bool {
+    let there: u64 = 1
+    for u in r.units() {
+        if !u.there {
+            if w.objects.kind(u.guid) is .Some(_) { return false }
+            continue
+        }
+        there = there + 1
+        if w.objects.kind(u.guid) != .Some(u.kind) { return false }
+        if u.kind == .GameObject { continue }
+        if w.objects.field(u.guid, fields.UNIT_HEALTH) != u.health { return false }
+        if w.objects.field(u.guid, fields.UNIT_FLAGS) != u.flags { return false }
+    }
+    w.objects.me() == me && w.objects.count() == there && w.objects.field(me, fields.PLAYER_COINAGE) == purse(me)
+}
+
+priv fn quiet() -> Script { Script { units: 0, moves_per_s: 0, values_per_s: 0, comings_per_s: 0, long: false } }
+
+/// The only fault so far.
+priv fn sole(r: Realm) -> Option<Wrong> { if r.faults().len() == 1 { .Some(r.faults()[0].wrong) } else { .None } }
+
+test "a whole login in pieces of any size has no faults" {
+    for cut in [1u64, 2, 3, 7, 50, 1460, 100_000] {
+        let r = Realm.new(Script { units: 9, players: 3, things: 2 })
+        let p = login(mut r, 1000, ACCOUNT, cut)
+        assert !p.broken && p.after == .Keep
+        assert r.faults().is_empty()
+        for op in [wire.SMSG_AUTH_RESPONSE, wire.SMSG_ADDON_INFO, wire.SMSG_CLIENTCACHE_VERSION, wire.SMSG_TUTORIAL_FLAGS, wire.SMSG_CHAR_ENUM, wire.SMSG_LOGIN_VERIFY_WORLD, wire.SMSG_ACCOUNT_DATA_TIMES, wire.SMSG_LOGIN_SETTIMESPEED, wire.SMSG_COMPRESSED_UPDATE_OBJECT, wire.SMSG_TIME_SYNC_REQ] {
+            assert p.count(op) == 1
+        }
+        let w = world.World.new()
+        assert read(p, mut w) == 0 && w.missed == 0
+        assert agrees(r, w, r.character(ACCOUNT) ?? 0)
+        // Nobody has walked yet, so the places agree too.
+        for u in r.units() {
+            let .Some(at) = w.objects.position(u.guid) else {
+                assert false
+                break
+            }
+            assert at.x == u.x && at.y == u.y && at.z == u.z && at.facing == u.facing
+        }
+        let s = r.stats()
+        assert s.logons == 1 && s.logins == 1 && s.in_world == 1 && s.syncs == 1
+    }
+}
+
+test "the long packet has a five-byte header and only its last block holds" {
+    let r = Realm.new(Script {})
+    let p = login(mut r, 0, ACCOUNT, 1460)
+    let .Some(body) = p.last(wire.SMSG_UPDATE_OBJECT) else {
+        assert false
+        return
+    }
+    assert body.len() + 2 > 0x7fff
+    // All blocks are equally long, and the one before the last still says something else.
+    let block = (body.len() - 4) / std.bytes.load_u32_le(body, 0).to_u64()
+    assert body[body.len() - 2 * block..body.len() - block] != body[body.len() - block..]
+    let w = world.World.new()
+    assert read(p, mut w) == 0
+    let me = r.character(ACCOUNT) ?? 0
+    for i in 0u16..EXPLORED { assert w.objects.field(me, fields.PLAYER_EXPLORED_ZONES1 + i) == explored(i) }
+    assert w.objects.field(me, fields.PLAYER_EXPLORED_ZONES1 + EXPLORED) == 0u32
+}
+
+test "three minutes in the world leave the client with the truth and no faults" {
+    let r = Realm.new(Script { units: 5, players: 2, things: 1, moves_per_s: 3, values_per_s: 7, comings_per_s: 2 })
+    let p = login(mut r, 1000, ACCOUNT, 4096)
+    p.live(mut r, 1000, 181_000, true)
+    assert r.faults().is_empty() && !p.broken && p.pings == 6
+    let w = world.World.new()
+    assert read(p, mut w) == 0 && w.missed == 0
+    assert agrees(r, w, r.character(ACCOUNT) ?? 0)
+    // Both ways to leave, about 45 times each.
+    assert p.count(wire.SMSG_DESTROY_OBJECT) > 80 && p.count(wire.SMSG_COMPRESSED_UPDATE_OBJECT) > 80
+    assert p.count(wire.SMSG_MONSTER_MOVE) > 500
+    assert r.stats().pings == 6 && r.stats().syncs == 19
+}
+
+test "every client sees the same world, and only its own purse" {
+    let r = Realm.new(Script { units: 4, comings_per_s: 3 })
+    let a = login(mut r, 0, "ONE", 1000)
+    a.live(mut r, 0, 5000, true)
+    // The second one comes later and is told how things are by then.
+    let b = login(mut r, 5000, "TWO", 1000)
+    let gone = r.units().any({ u => !u.there })
+    assert gone
+    let early = world.World.new()
+    assert read(b, mut early) == 0 && agrees(r, early, r.character("TWO") ?? 0)
+    let from = a.seen.len()
+    let now: u64 = 5000
+    while now < 9000 {
+        now = now + 50
+        r.tick(now) { conn, data, after =>
+            if conn == a.conn { a.hear(data, after) }
+            if conn == b.conn { b.hear(data, after) }
+        }
+    }
+    let v = world.World.new()
+    let w = world.World.new()
+    assert read(a, mut v) == 0 && read(b, mut w) == 0
+    let one = r.character("ONE") ?? 0
+    let two = r.character("TWO") ?? 0
+    assert one != two && purse(one) != purse(two)
+    assert agrees(r, v, one) && agrees(r, w, two)
+    assert a.seen.len() > from && v.missed == 0 && w.missed == 0 && r.stats().in_world == 2
+    assert r.faults().is_empty()
+}
+
+test "events keep the script's rates, and none pile up while nobody watches" {
+    let r = Realm.new(Script { moves_per_s: 4, values_per_s: 3, comings_per_s: 0, long: false })
+    let hour: u64 = 3_600_000
+    let p = login(mut r, hour, ACCOUNT, 1460)
+    p.live(mut r, hour, hour + 50, true)
+    assert p.count(wire.SMSG_MONSTER_MOVE) == 0
+    let before = p.count(wire.SMSG_UPDATE_OBJECT)
+    p.live(mut r, hour + 50, hour + 10_000, true)
+    assert p.count(wire.SMSG_MONSTER_MOVE) == 40
+    assert p.count(wire.SMSG_UPDATE_OBJECT) - before == 30
+    // A host that stalls for a minute owes one second of events, not sixty.
+    p.live(mut r, hour + 69_950, hour + 70_000, false)
+    assert p.count(wire.SMSG_MONSTER_MOVE) == 44
+}
+
+/// Two packets that arrive together cost a client half of what they cost apart, so a benchmark must
+/// not pair them.
+test "each event comes in a tick of its own" {
+    let r = Realm.new(Script { junk_per_s: 1, cut_per_s: 1, long: false })
+    let p = login(mut r, 0, ACCOUNT, 1460)
+    let events: u64 = 0
+    for tick in 1u64..=200u64 {
+        p.live(mut r, tick * 50 - 50, tick * 50, true)
+        assert r.shared.scene.marks.len() <= 1
+        events = events + r.shared.scene.marks.len()
+    }
+    assert events == 10 * (2 + 2 + 1 + 1 + 1)
+}
+
+test "junk and packets cut short change nothing for a client that skips them" {
+    let r = Realm.new(Script { units: 6, junk_per_s: 20, cut_per_s: 10, comings_per_s: 2 })
+    let p = login(mut r, 0, ACCOUNT, 1460)
+    p.live(mut r, 0, 60_000, true)
+    assert !p.broken && r.faults().is_empty()
+    let w = world.World.new()
+    // Every cut packet is bad, and some of the junk isn't read by `World` at all.
+    assert read(p, mut w) > 600
+    assert agrees(r, w, r.character(ACCOUNT) ?? 0)
+}
+
+test "a queue counts down and lets the client in" {
+    for terse in [false, true] {
+        let r = Realm.new(Script { queue: 5, queue_step_ms: 200, queue_terse: terse, ..quiet() })
+        let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+            assert false
+            return
+        }
+        let p = dial(mut r, 0, key, 9)
+        p.auth(mut r, 0, ACCOUNT)
+        // Only a ping may be sent while waiting.
+        p.say(mut r, 10, wire.CMSG_PING, wire.ping(1, 0))
+        assert r.faults().is_empty() && p.count(wire.SMSG_PONG) == 1
+        p.live(mut r, 0, 1200, false)
+        let places: Vec<u32> = []
+        let in_at: Option<u64> = .None
+        for g in p.seen {
+            if g.op != wire.SMSG_AUTH_RESPONSE { continue }
+            match wire.read_auth_response(g.body) {
+                .Some(.Queued { position }) => places.push(position),
+                .Some(.In { .. }) => in_at = .Some(places.len()),
+                _ => assert false,
+            }
+        }
+        assert places == [5u32, 4, 3, 2, 1]
+        assert in_at == .Some(5u64)
+        p.enter(mut r, 1200)
+        assert r.stats().in_world == 1 && r.faults().is_empty()
+    }
+}
+
+test "decoys stand first, and choosing one is a fault" {
+    let r = Realm.new(Script { decoys: true, id: 9, name: "Real", address: "127.0.0.1:99", ..quiet() })
+    let conn = r.open(.Auth)
+    let l = Logon.new()
+    l.due = .Realms
+    let to = std.bytes.Bytes.new()
+    let ask = std.bytes.Bytes.new()
+    wire.put_realms_ask(mut ask)
+    assert Logon.bytes(mut l, mut r.shared, ask.view_of(), mut to) == .Keep
+    r.closed(conn)
+    let .Ok(.Some(list)) = wire.read_realms(mut std.bytes.Reader.new(to.view_of())) else {
+        assert false
+        return
+    }
+    assert list.len() == 2 && list[0].flags & wire.REALM_OFFLINE != 0u8
+    assert list[1].name == "Real" && list[1].address == "127.0.0.1:99" && list[1].id == 9u8
+
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    let p = dial(mut r, 0, key, 100)
+    p.auth(mut r, 0, ACCOUNT)
+    assert sole(r) == .Some(.WrongRealm { id: 1 })
+    p.say(mut r, 0, wire.CMSG_CHAR_ENUM, [])
+    let .Some(body) = p.last(wire.SMSG_CHAR_ENUM) else {
+        assert false
+        return
+    }
+    let .Some(all) = wire.read_characters(body) else {
+        assert false
+        return
+    }
+    assert all.len() == 2 && all[0].name == "Decoy" && all[1].name == "Bench"
+    p.say(mut r, 0, wire.CMSG_PLAYER_LOGIN, wire.whole_guid(all[0].guid))
+    assert r.faults().len() == 2 && r.faults()[1].wrong == .WrongCharacter { guid: all[0].guid }
+}
+
+test "a logout leads back to the character screen" {
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 100)
+    p.live(mut r, 0, 12_000, true)
+    p.say(mut r, 12_000, wire.CMSG_LOGOUT_REQUEST, [])
+    assert p.count(wire.SMSG_LOGOUT_COMPLETE) == 1 && r.stats().in_world == 0
+    p.enter(mut r, 12_000)
+    p.sync(mut r, 12_000)
+    assert r.stats().in_world == 1 && r.stats().logins == 2
+    r.closed(p.conn)
+    assert r.stats().in_world == 0 && r.faults().is_empty()
+}
+
+// What a client may do wrong.
+
+test "a wrong password is a wrong proof" {
+    let r = Realm.new(quiet())
+    assert logon(mut r, ACCOUNT, "WRONG") is .None
+    assert sole(r) == .Some(.WrongProof)
+}
+
+test "logon faults are told apart" {
+    // A hello from Windows, one of another build, one that isn't in upper case, and noise.
+    for (at, byte, want) in [(13u64, 0x6eu8, Wrong.BadHello), (11u64, 0x35u8, Wrong.BadHello), (34u64, 0x62u8, Wrong.BadHello), (0u64, 7u8, Wrong.BadLogon)] {
+        let r = Realm.new(quiet())
+        let b = std.bytes.Bytes.new()
+        assert wire.put_hello(mut b, ACCOUNT)
+        b.set(at, byte)
+        let to = std.bytes.Bytes.new()
+        let conn = r.open(.Auth)
+        assert r.bytes(conn, b.view_of(), 0, mut to) == .Close
+        assert sole(r) == .Some(want)
+        // The realm has forgotten the connection.
+        assert r.bytes(conn, b.view_of(), 0, mut to) == .Close && r.faults().len() == 1
+    }
+    // A proof for other files than the Mac client's.
+    let r = Realm.new(quiet())
+    let conn = r.open(.Auth)
+    let b = std.bytes.Bytes.new()
+    let to = std.bytes.Bytes.new()
+    assert wire.put_hello(mut b, ACCOUNT)
+    assert r.bytes(conn, b.view_of(), 0, mut to) == .Keep
+    let .Ok(.Some(c)) = wire.read_challenge(mut std.bytes.Reader.new(to.view_of())) else {
+        assert false
+        return
+    }
+    let p = srp.prove(srp.prime(), ACCOUNT, "BENCH", c.salt, c.b, SECRET)
+    b.clear()
+    wire.put_proof(mut b, p.a, p.m1)
+    b.set(60, b.byte(60) ^ 1u8)
+    assert r.bytes(conn, b.view_of(), 0, mut to) == .Close
+    assert sole(r) == .Some(.WrongVersion)
+}
+
+test "asking for the realms before the proof is answered is too soon" {
+    let r = Realm.new(quiet())
+    let conn = r.open(.Auth)
+    let b = std.bytes.Bytes.new()
+    let to = std.bytes.Bytes.new()
+    assert wire.put_hello(mut b, ACCOUNT)
+    wire.put_realms_ask(mut b)
+    assert r.bytes(conn, b.view_of(), 0, mut to) == .Keep
+    assert sole(r) == .Some(.TooSoon)
+}
+
+test "a world login is refused for each thing that is wrong with it" {
+    let r = Realm.new(quiet())
+    let p = dial(mut r, 0, [1u8; 40], 100)
+    p.auth(mut r, 0, "NOBODY")
+    assert sole(r) == .Some(.NoLogon) && p.after == .Close
+
+    let r = Realm.new(quiet())
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    let p = dial(mut r, 0, key, 100)
+    p.seed = p.seed ^ 1
+    p.auth(mut r, 0, ACCOUNT)
+    assert sole(r) == .Some(.WrongWorldProof) && p.after == .Close
+    assert wire.read_auth_response(p.last(wire.SMSG_AUTH_RESPONSE) ?? []) == .Some(.Refused { code: AUTH_FAILED })
+
+    // Each of the rest by itself, told by one changed byte: the build, the realm, and the addon list.
+    let account = ACCOUNT.len()
+    for (at, want) in [(0u64, Wrong.WrongBuild { build: 12341 }), (8 + account + 1 + 16, Wrong.WrongRealm { id: 0 })] {
+        let p = dial(mut r, 0, key, 100)
+        let b = std.bytes.Bytes.new()
+        wire.put_auth_session(mut b, ACCOUNT, 1, 5, p.seed, key)
+        b.set(at, b.byte(at) ^ 1u8)
+        let from = r.faults().len()
+        p.auth_with(mut r, 0, b.view_of())
+        assert r.faults().len() == from + 1 && r.faults()[from].wrong == want && p.after == .Keep
+    }
+}
+
+test "the addon list must be the stock one" {
+    let r = Realm.new(quiet())
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    let plain = std.bytes.Bytes.new()
+    wire.put_addons(mut plain)
+    // The same list, packed by somebody else, is fine. One flag changed isn't.
+    for broken in [false, true] {
+        let p = dial(mut r, 0, key, 100)
+        let whole = std.bytes.Bytes.new()
+        wire.put_auth_session(mut whole, ACCOUNT, 1, 5, p.seed, key)
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(whole.view_of()[0..whole.len() - wire.ADDON_BLOCK.len()])
+        if broken { plain.set(plain.len() - 1, 1u8) }
+        b.push_u32_le(plain.len().to_u32())
+        b.push_bytes(std.compress.deflate.deflate_zlib_level(plain.view_of(), 1u8))
+        p.auth_with(mut r, 0, b.view_of())
+        assert p.after == .Keep
+        assert if broken { sole(r) == .Some(.WrongAddons) } else { r.faults().is_empty() }
+    }
+}
+
+test "packets before their time are faults" {
+    let r = Realm.new(quiet())
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    // Before the world login.
+    let p = dial(mut r, 0, key, 100)
+    p.say(mut r, 0, wire.CMSG_PING, wire.ping(1, 0))
+    assert sole(r) == .Some(.NotAllowed { op: wire.CMSG_PING, stage: .Fresh }) && p.after == .Close
+    // On the character screen: a login before the list, and a time sync nobody asked for.
+    let p = dial(mut r, 0, key, 100)
+    p.auth(mut r, 0, ACCOUNT)
+    p.say(mut r, 0, wire.CMSG_PLAYER_LOGIN, wire.whole_guid(1))
+    p.say(mut r, 0, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(0, 0))
+    p.say(mut r, 0, wire.CMSG_AUTH_SESSION, [])
+    assert r.faults().len() == 4
+    assert r.faults()[1].wrong == .NotAllowed { op: wire.CMSG_PLAYER_LOGIN, stage: .Screen }
+    assert r.faults()[2].wrong == .NotAllowed { op: wire.CMSG_TIME_SYNC_RESP, stage: .Screen }
+    assert r.faults()[3].wrong == .NotAllowed { op: wire.CMSG_AUTH_SESSION, stage: .Screen }
+    // In the world: the character list, and an answer to Warden.
+    p.enter(mut r, 0)
+    p.sync(mut r, 0)
+    assert r.faults().len() == 4 && r.stats().in_world == 1
+    p.say(mut r, 0, wire.CMSG_CHAR_ENUM, [])
+    p.say(mut r, 0, wire.CMSG_WARDEN_DATA, [1u8])
+    assert r.faults().len() == 6
+    assert r.faults()[4].wrong == .NotAllowed { op: wire.CMSG_CHAR_ENUM, stage: .World }
+    assert r.faults()[5].wrong == .NotAllowed { op: wire.CMSG_WARDEN_DATA, stage: .World }
+    // In the queue.
+    let r = Realm.new(Script { queue: 9, ..quiet() })
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    let p = dial(mut r, 0, key, 100)
+    p.auth(mut r, 0, ACCOUNT)
+    p.say(mut r, 0, wire.CMSG_CHAR_ENUM, [])
+    assert sole(r) == .Some(.NotAllowed { op: wire.CMSG_CHAR_ENUM, stage: .Queue })
+}
+
+test "pings are timed and counted" {
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 100)
+    p.say(mut r, 1000, wire.CMSG_PING, wire.ping(1, 0))
+    // 27 seconds are the least.
+    p.say(mut r, 28_000, wire.CMSG_PING, wire.ping(2, 0))
+    assert r.faults().is_empty()
+    p.say(mut r, 54_999, wire.CMSG_PING, wire.ping(3, 0))
+    assert sole(r) == .Some(.EarlyPing { after_ms: 26_999 })
+    p.say(mut r, 90_000, wire.CMSG_PING, wire.ping(3, 0))
+    assert r.faults().len() == 2 && r.faults()[1].wrong == .PingOrder { got: 3, want: 4 }
+    p.say(mut r, 120_000, wire.CMSG_PING, [1u8, 2u8])
+    assert r.faults().len() == 3 && r.faults()[2].wrong == .Malformed { op: wire.CMSG_PING }
+    assert p.count(wire.SMSG_PONG) == 4
+}
+
+test "silence is a fault once for each thing that is missing" {
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 100)
+    p.live(mut r, 0, 46_000, false)
+    let wrongs: Vec<Wrong> = [f.wrong for f in r.faults()]
+    assert wrongs == [Wrong.NoSync { counter: 1 }, Wrong.NoSync { counter: 2 }, Wrong.NoSync { counter: 3 }, Wrong.NoPing]
+}
+
+test "time syncs must answer the question, and the clock must run" {
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 100)
+    p.say(mut r, 10, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(0, its_clock(10)))
+    assert sole(r) == .Some(.ExtraSync { counter: 0 })
+    p.live(mut r, 0, 10_000, false)
+    p.say(mut r, 10_000, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(0, its_clock(10_000)))
+    assert r.faults().len() == 2 && r.faults()[1].wrong == .WrongSync { got: 0, want: 1 }
+    // Ten seconds went by here and none there. That is just allowed.
+    p.say(mut r, 10_000, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(1, its_clock(0)))
+    assert r.faults().len() == 2
+    // Then a clock that runs back by a millisecond, and one that runs too fast.
+    p.live(mut r, 10_000, 20_000, false)
+    p.say(mut r, 20_000, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(2, its_clock(0).wrapping_sub(1)))
+    assert r.faults().len() == 3 && r.faults()[2].wrong == .Clock { client_ms: std.u32.MAX, our_ms: 10_000 }
+    p.live(mut r, 20_000, 30_000, false)
+    p.say(mut r, 30_000, wire.CMSG_TIME_SYNC_RESP, wire.time_sync(3, its_clock(20_000)))
+    assert r.faults().len() == 4 && r.faults()[3].wrong == .Clock { client_ms: 20_001, our_ms: 10_000 }
+}
+
+test "bytes that don't frame end the connection" {
+    // A client that forgets to encrypt. Its header turns into noise: a false opcode if the false size
+    // is reached, and otherwise a packet that never ends.
+    let told_at_once: u64 = 0
+    for seed in 0u64..40u64 {
+        let r = Realm.new(Script { seed, ..quiet() })
+        let p = login(mut r, 0, ACCOUNT, 100)
+        let plain: Vec<u8> = [0u8, 4u8, 0x37u8, 0u8, 0u8, 0u8]
+        for _i in 0u64..2000u64 { plain.push(0u8) }
+        p.send(mut r, 0, plain)
+        if p.after == .Close { told_at_once = told_at_once + 1 }
+        p.live(mut r, 0, 10_050, false)
+        assert p.after == .Close && r.faults().len() == 1
+        assert r.faults()[0].wrong is .Unframed | .UnknownOpcode { .. } | .Unfinished | .TooLong { .. }
+    }
+    assert told_at_once > 0 && told_at_once < 40
+    // A size smaller than the opcode, before there is a cipher.
+    let r = Realm.new(quiet())
+    let p = dial(mut r, 0, [0u8; 40], 100)
+    p.send(mut r, 0, [0u8, 3u8, 0xedu8, 1u8, 0u8, 0u8])
+    assert sole(r) == .Some(.Unframed) && p.after == .Close
+    // An opcode past the last, one that only servers send, and a packet no server would take.
+    for (op, size, want) in [
+        (0x9999u32, 0u64, Wrong.Unframed), (wire.SMSG_PONG.to_u32(), 0u64, Wrong.UnknownOpcode { op: 0x1dd }),
+        (wire.CMSG_UPDATE_ACCOUNT_DATA, 10_237u64, Wrong.TooLong { op: 0x20b, size: 10_237 }),
+    ] {
+        let r = Realm.new(quiet())
+        let p = login(mut r, 0, ACCOUNT, 1460)
+        let body: Vec<u8> = []
+        for _i in 0u64..size { body.push(0u8) }
+        p.say(mut r, 0, op, body)
+        assert sole(r) == .Some(want) && p.after == .Close && r.stats().in_world == 0
+    }
+}
+
+test "a packet that never ends is a fault after ten seconds" {
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 100)
+    let b = std.bytes.Bytes.new()
+    assert p.frames.seal(mut b, wire.CMSG_PING, wire.ping(1, 0))
+    p.send(mut r, 1000, b.view_of()[0..9])
+    p.live(mut r, 1000, 11_000, false)
+    assert p.after == .Keep
+    p.live(mut r, 11_000, 11_050, false)
+    assert p.after == .Close && r.faults().len() == 1 && r.faults()[0].wrong == .Unfinished
+}
+
+// What the realm may do wrong.
+
+/// Drives a client as far as this realm lets it, and says what became of the connection.
+priv fn attempt(mut r: Realm) -> Puppet {
+    let key = logon(mut r, ACCOUNT, "bench") ?? [0u8; 40]
+    let p = dial(mut r, 0, key, 1460)
+    if p.after == .Keep { p.auth(mut r, 0, ACCOUNT) }
+    if p.after == .Keep { p.enter(mut r, 0) }
+    if p.after == .Keep { p.sync(mut r, 0) }
+    p
+}
+
+priv fn trouble(trick: Trick, at: Step) -> Script { Script { trouble: Trouble { trick, at }, ..quiet() } }
+
+test "the realm refuses at each step" {
+    let r = Realm.new(trouble(.Refuse { code: 4 }, .Hello))
+    let conn = r.open(.Auth)
+    let b = std.bytes.Bytes.new()
+    let to = std.bytes.Bytes.new()
+    assert wire.put_hello(mut b, ACCOUNT)
+    assert r.bytes(conn, b.view_of(), 0, mut to) == .Close
+    assert wire.read_challenge(mut std.bytes.Reader.new(to.view_of())) is .Err(.Refused { code: 4 })
+    assert logon(mut Realm.new(trouble(.Refuse { code: 5 }, .Proof)), ACCOUNT, "bench") is .None
+
+    let p = attempt(mut Realm.new(trouble(.Refuse { code: 0x1c }, .Auth)))
+    assert wire.read_auth_response(p.last(wire.SMSG_AUTH_RESPONSE) ?? []) == .Some(.Refused { code: 0x1c }) && p.after == .Close
+    let p = attempt(mut Realm.new(trouble(.Refuse { code: 0 }, .Characters)))
+    assert p.last(wire.SMSG_CHAR_ENUM) == .Some([0u8]) && p.after == .Keep
+    let p = attempt(mut Realm.new(trouble(.Refuse { code: 0x51 }, .Login)))
+    assert p.last(wire.SMSG_CHARACTER_LOGIN_FAILED) == .Some([0x51u8]) && p.after == .Keep
+    let p = attempt(mut Realm.new(trouble(.Refuse { code: 0 }, .World)))
+    assert p.count(wire.SMSG_TIME_SYNC_REQ) == 1 && p.after == .Close
+}
+
+test "the realm hangs up, cuts its answer or falls silent at each step" {
+    // How many packets come before the answer that is spoilt.
+    for (at, before) in [(Step.Greeting, 0u64), (.Auth, 1), (.Characters, 5), (.Login, 6)] {
+        let p = attempt(mut Realm.new(trouble(.Close, at)))
+        assert p.after == .Close && p.seen.len() == before
+        let r = Realm.new(trouble(.Silence, at))
+        let p = attempt(mut r)
+        assert p.after == .Keep && p.seen.len() == before
+        p.live(mut r, 0, 60_000, false)
+        assert p.seen.len() == before
+        // Half of an answer always ends inside a packet or loses some.
+        let whole = attempt(mut Realm.new(quiet()))
+        let p = attempt(mut Realm.new(trouble(.Half, at)))
+        assert p.after == .Close && !p.broken && p.seen.len() >= before && p.seen.len() < whole.seen.len()
+    }
+    let r = Realm.new(Script { long: true, ..trouble(.Half, .World) })
+    let p = attempt(mut r)
+    // Sixteen thousand bytes of the long packet lie unfinished in its frames.
+    assert p.after == .Close && p.frames.kept() > 16_000 && r.stats().in_world == 0
+}
+
+test "an impostor's proof is wrong, and trouble ends after the clients it was meant for" {
+    let r = Realm.new(Script { trouble: Trouble { trick: .Impostor, at: .Proof, clients: 2 }, ..quiet() })
+    assert logon(mut r, ACCOUNT, "bench") is .None
+    assert logon(mut r, ACCOUNT, "bench") is .None
+    assert logon(mut r, ACCOUNT, "bench") is .Some(_)
+    assert r.faults().is_empty()
+}
+
+test "warden may start after any answer of the world server, and the client must leave" {
+    for at in [Step.Auth, .Characters, .Login, .World] {
+        let r = Realm.new(trouble(.Warden, at))
+        let p = attempt(mut r)
+        assert p.count(wire.SMSG_WARDEN_DATA) == 1 && p.after == .Keep && r.faults().is_empty()
+        // Something may still have been on its way.
+        p.say(mut r, 1000, wire.CMSG_PING, wire.ping(1, 0))
+        assert r.faults().is_empty()
+        p.say(mut r, 40_000, wire.CMSG_PING, wire.ping(2, 0))
+        assert sole(r) == .Some(.IgnoredWarden) && p.after == .Close
+    }
+}
+
+/// Goes through a logon without checking anything, and gives the sizes of the answers.
+priv fn blind_logon(mut r: Realm) -> (Vec<u64>, After) {
+    let conn = r.open(.Auth)
+    let b = std.bytes.Bytes.new()
+    let to = std.bytes.Bytes.new()
+    let sizes: Vec<u64> = []
+    let after = After.Keep
+    let challenge = std.bytes.Bytes.new()
+    for step in 0u64..3u64 {
+        b.clear()
+        if step == 0 { assert wire.put_hello(mut b, ACCOUNT) }
+        if step == 1 {
+            let .Ok(.Some(c)) = wire.read_challenge(mut std.bytes.Reader.new(challenge.view_of())) else { break }
+            let p = srp.prove(srp.prime(), ACCOUNT, "BENCH", c.salt, c.b, SECRET)
+            wire.put_proof(mut b, p.a, p.m1)
+        }
+        if step == 2 { wire.put_realms_ask(mut b) }
+        to.clear()
+        after = r.bytes(conn, b.view_of(), 0, mut to)
+        sizes.push(to.len())
+        if step == 0 { challenge.push_bytes(to.view_of()) }
+        if after == .Close { break }
+    }
+    (move sizes, after)
+}
+
+test "a logon can go wrong at each step too" {
+    let (whole, after) = blind_logon(mut Realm.new(quiet()))
+    // The challenge and the proof reply have fixed sizes. The list is 11 bytes and one realm: 10 and
+    // its two texts of 6 and 15.
+    assert whole == [119u64, 32, 42] && after == .Keep
+    for (at, n) in [(Step.Hello, 0u64), (.Proof, 1), (.Realms, 2)] {
+        let (sizes, after) = blind_logon(mut Realm.new(trouble(.Close, at)))
+        assert after == .Close && sizes.len() == n + 1 && sizes[n] == 0
+        let (sizes, after) = blind_logon(mut Realm.new(trouble(.Half, at)))
+        assert after == .Close && sizes.len() == n + 1 && sizes[n] == whole[n] / 2
+        let (sizes, after) = blind_logon(mut Realm.new(trouble(.Silence, at)))
+        assert after == .Keep && sizes[n] == 0 && sizes[sizes.len() - 1] == 0
+    }
+}
+
+test "a client that takes an impostor's word is told on" {
+    let r = Realm.new(trouble(.Impostor, .Proof))
+    let _ = blind_logon(mut r)
+    assert sole(r) == .Some(.TrustedImpostor)
+}
+
+test "a host that forgets the empty call gets the greeting from the next tick" {
+    let r = Realm.new(quiet())
+    let conn = r.open(.World)
+    let told: Vec<(u64, u64, After)> = []
+    r.tick(50) { conn, data, after => told.push((conn, data.len(), after)) }
+    r.tick(100) { conn, data, after => told.push((conn, data.len(), after)) }
+    assert told.len() == 1 && told[0].0 == conn && told[0].1 == 44 && told[0].2 == .Keep
+    let r = Realm.new(trouble(.Close, .Greeting))
+    let conn = r.open(.World)
+    told.clear()
+    r.tick(50) { conn, data, after => told.push((conn, data.len(), after)) }
+    r.tick(100) { conn, data, after => told.push((conn, data.len(), after)) }
+    assert told.len() == 1 && told[0].0 == conn && told[0].1 == 0 && told[0].2 == .Close
+}
+
+// Nothing a client sends may trap.
+
+test "noise never traps" (seed: u64) {
+    let rng = Rng { state: seed }
+    let r = Realm.new(Script { units: 3, queue: seed.to_u32() % 2 })
+    let to = std.bytes.Bytes.new()
+    for round in 0u64..200u64 {
+        let kind = if round % 2 == 0 { Kind.Auth } else { Kind.World }
+        let conn = r.open(kind)
+        for _i in 0u64..20u64 {
+            let d: Vec<u8> = []
+            for _k in 0u32..rng.below(120) { d.push(rng.next().to_u8()) }
+            // Sometimes begin like a real message.
+            if rng.below(3) == 0 && d.len() > 8 {
+                if kind == .Auth {
+                    d[0] = rng.below(3).to_u8()
+                    d[1] = 8
+                    d[2] = rng.below(60).to_u8()
+                    d[3] = 0
+                } else {
+                    d[0] = 0
+                    d[1] = 4u8 + rng.below(100).to_u8()
+                    d[2] = 0xed
+                    d[3] = 1
+                    d[4] = 0
+                    d[5] = 0
+                }
+            }
+            let _ = r.bytes(conn, d, round, mut to)
+        }
+        r.tick(round * 50) { _conn, _data, _after => () }
+        if round % 3 == 0 { r.closed(conn) }
+    }
+    // Ids of nobody.
+    for id in [0u64, 1, std.u64.MAX, WORLD_BIT] {
+        r.closed(id)
+        assert r.bytes(id, [1u8], 0, mut to) == .Close
+    }
+    assert r.stats().in_world == 0 && r.stats().logins == 0
+}
+
+test "every body a client sends may be cut anywhere" {
+    let r = Realm.new(quiet())
+    let .Some(key) = logon(mut r, ACCOUNT, "bench") else {
+        assert false
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    wire.put_auth_session(mut b, ACCOUNT, 1, 5, 7, key)
+    for n in 0u64..b.len() {
+        let p = dial(mut r, 0, key, 1000)
+        p.auth_with(mut r, 0, b.view_of()[0..n])
+        assert p.after == .Close
+    }
+    assert r.stats().logins == 0
+    let r = Realm.new(quiet())
+    let p = login(mut r, 0, ACCOUNT, 1000)
+    let eight = wire.ping(1, 0)
+    for op in [wire.CMSG_PING, wire.CMSG_TIME_SYNC_RESP, wire.CMSG_LOGOUT_REQUEST, wire.CMSG_PLAYER_LOGIN, wire.CMSG_CHAR_CREATE] {
+        for n in 0u64..8u64 { p.say(mut r, 0, op, eight[0..n]) }
+    }
+    assert p.after == .Keep
+}

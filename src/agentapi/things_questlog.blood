@@ -1,0 +1,474 @@
+/// The quest log.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{quest_log,wrath_quest_queries,wrath_quests_completed}.rs,
+/// quest_log/quest_watch.rs, and wrathplus-app-ui/src/{ui_quest_log,quest_rewards}.rs. Left out: time
+/// limits, since nothing here knows the server's clock, reputation rewards, and quest items as buttons.
+///
+/// The rows are those of `play.QuestLog.rows`: zones by name with their quests under them, then the
+/// quests of folded zones. They are listed anew for each question, and what is selected is a quest, not
+/// a row, so that a row that moves takes the selection with it.
+namespace agentapi
+
+fn log_rows(c: game.Call) -> Vec<play.LogRow> {
+    c.game.play.questlog.rows(c.see.tables.table(.QuestSorts), c.see, c.kit.shared)
+}
+
+fn get_num_quest_log_entries(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (shown, quests) = (0u32, 0u32)
+    for r in log_rows(c) {
+        if r.quest == 0 || !r.folded { shown += 1 }
+        if r.quest != 0 { quests += 1 }
+    }
+    vm.push(shown.to_f64())
+    vm.push(quests.to_f64())
+    2
+}
+
+/// title, level, tag, players, isHeader, isCollapsed, isComplete, isDaily, questID. Past the end nil, 0,
+/// nil, 0, four nils and 0. isComplete is -1 for a quest that failed.
+fn get_quest_log_title(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetQuestLogTitle(index)") }
+    let rows = log_rows(c)
+    if n < 1 || n.to_u64() > rows.len() {
+        vm.push_nil()
+        vm.push(0.0)
+        vm.push_nil()
+        vm.push(0.0)
+        for _ in 0..4 { vm.push_nil() }
+        vm.push(0.0)
+        return 9
+    }
+    let r = rows[(n - 1).to_u64()]
+    if r.quest == 0 {
+        vm.push_bytes(play.zone_title(r.zone, c.see.tables.table(.QuestSorts), c.see))
+        vm.push(0.0)
+        vm.push_nil()
+        vm.push(0.0)
+        vm.push(1.0)
+        push_flag(vm, r.folded)
+        vm.push_nil()
+        vm.push_nil()
+        vm.push(0.0)
+        return 9
+    }
+    let done = c.game.play.quest_state(r.quest, true, c.see, c.kit.shared) ?? 0
+    let .Some(t) = c.kit.shared.quest(r.quest) else { return 0 }
+    vm.push_bytes(t.title)
+    vm.push(r.level.to_f64())
+    let tag: [u8] = if c.see.tables.table(.QuestInfos).find(t.kind) is .Some(row) { row.local(1) } else { [] }
+    if t.kind == 0 || tag.is_empty() { vm.push_nil() } else { vm.push_bytes(tag) }
+    vm.push(t.players.to_f64())
+    vm.push_nil()
+    vm.push_nil()
+    if done == 0 { vm.push_nil() } else { vm.push(done.to_f64()) }
+    push_flag(vm, t.flags & 0x1000 != 0)
+    vm.push(r.quest.to_f64())
+    9
+}
+
+fn select_quest_log_entry(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SelectQuestLogEntry(index)") }
+    let rows = log_rows(c)
+    if n < 1 || n.to_u64() > rows.len() { m.things.quest = 0 } else if rows[(n - 1).to_u64()].quest != 0 { m.things.quest = rows[(n - 1).to_u64()].quest }
+    // What it gives is asked for now, as it is what one reads next.
+    if m.things.quest != 0 && c.kit.shared.quest(m.things.quest) is .Some(t) {
+        let ids: Vec<u32> = []
+        for x in t.rewards { ids.push(x.item) }
+        for x in t.choices { ids.push(x.item) }
+        for id in ids { let _ = has_template(mut c, id) }
+    }
+    0
+}
+
+/// The quest log for `/quests`: the quests in the order of the log, folded ones last.
+pub fn quest_log(mut c: game.Call, goods: Goods) -> port.QuestLog {
+    let all = port.QuestLog { count: 0, quests: [] }
+    if !c.game.is_here() { return all }
+    for r in log_rows(c) {
+        if r.quest == 0 { continue }
+        all.count += 1
+        let state = c.game.play.quest_state(r.quest, true, c.see, c.kit.shared) ?? 0
+        let lines: Vec<port.Objective> = []
+        for o in quest_lines(c, r.quest) {
+            let kind = match o.want { .Event => "event", .Creature => "monster", .Object => "object", .Item => "item", .Players => "player" }
+            lines.push(port.Objective { text: std.text.from_utf8_lossy(line_text(mut c, goods, r.quest, o).view_of()), kind, done: o.done() })
+        }
+        let .Some(t) = c.kit.shared.quest(r.quest) else { continue }
+        let tag: Option<str> = .None
+        if t.kind != 0 && c.see.tables.table(.QuestInfos).find(t.kind) is .Some(row) { tag = .Some(std.text.from_utf8_lossy(row.local(1))) }
+        all.quests.push(port.Quest {
+            id: r.quest, title: std.text.from_utf8_lossy(t.title), level: r.level.to_i32(), tag, group: t.players, daily: t.flags & 0x1000 != 0,
+            header: .Some(std.text.from_utf8_lossy(play.zone_title(r.zone, c.see.tables.table(.QuestSorts), c.see))),
+            complete: state > 0, failed: state < 0, objectives: move lines,
+        })
+    }
+    all
+}
+
+/// The row of a quest, counted from 1, or 0.
+fn row_of_quest(c: game.Call, quest: u32) -> u32 {
+    if quest == 0 { return 0 }
+    let rows = log_rows(c)
+    for i in 0u64..rows.len() { if rows[i].quest == quest { return (i + 1).to_u32() } }
+    0
+}
+
+fn get_quest_log_selection(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(row_of_quest(c, m.things.quest).to_f64())
+    1
+}
+
+/// The quest of the row in argument `at`, or the selected one without an argument. 0 for a header.
+fn quest_arg(c: game.Call, m: Mind, vm: luavm.Vm, at: i32) -> u32 needs { luavm.Lua } {
+    let .Some(n) = vm.num(at) else { return if play.log_slot(m.things.quest, c.see) is .Some(_) { m.things.quest } else { 0 } }
+    let i = cut_number(n)
+    let rows = log_rows(c)
+    if i < 1 || i.to_u64() > rows.len() { 0 } else { rows[(i - 1).to_u64()].quest }
+}
+
+/// The selected quest, if it is still in the log.
+fn chosen_quest(c: game.Call, m: Mind) -> u32 { if play.log_slot(m.things.quest, c.see) is .Some(_) { m.things.quest } else { 0 } }
+
+fn get_quest_log_quest_text(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    know_myself(mut c)
+    if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) {
+        vm.push_bytes(npc_words(c, t.text))
+        vm.push_bytes(npc_words(c, t.objectives))
+    } else {
+        vm.push_text("")
+        vm.push_text("")
+    }
+    2
+}
+
+/// The lines of a quest in the log. A place to find comes first, also where the quest's flags don't say so.
+fn quest_lines(c: game.Call, quest: u32) -> Vec<play.Objective> {
+    let .Some(slot) = play.log_slot(quest, c.see) else { return [] }
+    let .Some(l) = play.logged(slot, c.see) else { return [] }
+    let .Some(t) = c.kit.shared.quest(quest) else { return [] }
+    let all = play.objectives(t, l, c.see)
+    if !t.area.is_empty() && !all.any({ o => o.want is .Event }) {
+        let with: Vec<play.Objective> = [play.Objective { want: .Event, entry: 0, have: if l.state & play.STATE_DONE != 0 { 1 } else { 0 }, need: 1, goal: 0xff }]
+        for o in all { with.push(o) }
+        return with
+    }
+    all
+}
+
+fn get_num_quest_leader_boards(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(quest_lines(c, quest_arg(c, m, vm, 1)).len().to_f64())
+    1
+}
+
+/// text, type, finished
+fn get_quest_log_leader_board(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetQuestLogLeaderBoard(line[, index])") }
+    let quest = quest_arg(c, m, vm, 2)
+    let lines = quest_lines(c, quest)
+    if n < 1 || n.to_u64() > lines.len() {
+        vm.push_nil()
+        return 1
+    }
+    let o = lines[(n - 1).to_u64()]
+    vm.push_bytes(line_text(mut c, goods, quest, o))
+    vm.push_text(match o.want { .Event => "event", .Creature => "monster", .Object => "object", .Item => "item", .Players => "player" })
+    push_flag(vm, o.done())
+    3
+}
+
+/// "Kobold Vermin slain: 3/8". A name that isn't here yet is three dots, and is asked for.
+fn line_text(mut c: game.Call, goods: Goods, quest: u32, o: play.Objective) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if o.want is .Creature { let _ = c.ask(.Creature, o.entry.to_u64(), 0) }
+    if o.want is .Item { let _ = has_template(mut c, o.entry) }
+    let .Some(t) = c.kit.shared.quest(quest) else { return out }
+    let (have, need): (Fill, Fill) = (.Num(o.have.to_i64()), .Num(o.need.to_i64()))
+    match o.want {
+        .Event => {
+            out.push_bytes(t.area)
+            out
+        },
+        .Creature | .Object => {
+            let own: [u8] = if o.goal < 4 { t.goals[o.goal.to_u64()].text } else { [] }
+            if !own.is_empty() { return fill_text(goods.text("QUEST_OBJECTS_FOUND"), [.Text(own), have, need]) }
+            if o.want is .Object { return fill_text(goods.text("QUEST_OBJECTS_FOUND"), [.Text(b"..."), have, need]) }
+            let name: [u8] = if c.kit.shared.creature(o.entry) is .Some(x) { x.name } else { b"..." }
+            fill_text(goods.text("QUEST_MONSTERS_KILLED"), [.Text(name), have, need])
+        },
+        .Item => {
+            let name: [u8] = if template_of(c, o.entry) is .Some(x) { x.name } else { b"..." }
+            fill_text(goods.text("QUEST_ITEMS_NEEDED"), [.Text(name), have, need])
+        },
+        .Players => fill_text(goods.text("QUEST_PLAYERS_KILLED"), [have, need]),
+    }
+}
+
+/// What a quest pays, by the name of the function that asks.
+enum LogPay { Rewards, Choices, Money, Needs, Xp, Honor, Talents, Arena, Group }
+
+fn quest_log_pay(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, what: LogPay) -> i32 needs { luavm.Lua } {
+    let quest = if what is .Needs { quest_arg(c, m, vm, 1) } else { chosen_quest(c, m) }
+    let me = c.see.me()
+    let n = 0i64
+    if c.kit.shared.quest(quest) is .Some(t) {
+        let level = c.see.level(me)
+        let most = c.see.field(me, fields.PLAYER_MAX_LEVEL)
+        let at_top = most != 0 && level >= most
+        n = match what {
+            .Rewards => count_stacks(t.rewards),
+            .Choices => count_stacks(t.choices),
+            .Money => {
+                let paid = if t.money > 0 { t.money.to_i64() } else { 0 }
+                if at_top { std.num.max(paid, t.money_max_level.to_i32().to_i64()) } else { paid }
+            },
+            .Needs => if t.money < 0 { -t.money.to_i64() } else { 0 },
+            .Xp => if at_top { 0 } else { goods.quest_xp(t.level, t.xp_column, level).to_i64() },
+            .Honor => goods.quest_honor(t.honor, t.honor_factor, level).to_i64(),
+            .Talents => t.talents.to_i64(),
+            .Arena => t.arena.to_i64(),
+            .Group => t.players.to_i64(),
+        }
+    }
+    vm.push(n.to_f64())
+    1
+}
+
+priv fn count_stacks(all: [proto.quest.Stack]) -> i64 {
+    let n = 0i64
+    for s in all { if s.item != 0 { n += 1 } }
+    n
+}
+
+/// The `n`th thing of a list with empty places, counted from 1.
+priv fn stack_at(all: [proto.quest.Stack], n: i32) -> Option<proto.quest.Stack> {
+    let i = 0i32
+    for s in all {
+        if s.item == 0 { continue }
+        i += 1
+        if i == n { return .Some(s) }
+    }
+    .None
+}
+
+/// name, icon, count, quality, isUsable of a reward that one gets, or may choose.
+fn get_quest_log_item_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, choice: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetQuestLogRewardInfo(index)") }
+    let found: Option<proto.quest.Stack> = if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) { if choice { stack_at(t.choices, n) } else { stack_at(t.rewards, n) } } else { .None }
+    if found is .Some(s) && has_template(mut c, s.item) && template_of(c, s.item) is .Some(t) {
+        vm.push_bytes(t.name)
+        push_icon(vm, goods, t.display)
+        vm.push(s.count.to_f64())
+        vm.push(t.quality.to_f64())
+        vm.push(1.0)
+        return 5
+    }
+    vm.push_nil()
+    vm.push_nil()
+    vm.push(1.0)
+    vm.push(0.0)
+    vm.push_nil()
+    5
+}
+
+fn get_quest_log_item_link(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (kind, n) = (vm.text(1) ?? "", whole_at(vm, 2) ?? 0)
+    let entry = 0u32
+    if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) {
+        let found: Option<proto.quest.Stack> = if kind == "choice" { stack_at(t.choices, n) } else if kind == "reward" { stack_at(t.rewards, n) } else { .None }
+        if found is .Some(s) { entry = s.item }
+    }
+    push_link(vm, plain_link(mut c, entry, LinkWords {}, 0))
+    1
+}
+
+/// icon, name, isTradeskill, isLearned of a spell that a quest casts or teaches, or four nils.
+fn push_reward_spell(c: game.Call, vm: luavm.Vm, spell: u32) -> i32 needs { luavm.Lua } {
+    if c.see.spell(spell) is .Some(s) && spell != 0 {
+        push_spell_icon(c, vm, s)
+        vm.push_bytes(s.name())
+        push_flag(vm, s.attributes(0) & 0x20 != 0)
+        vm.push_nil()
+    } else { for _ in 0..4 { vm.push_nil() } }
+    4
+}
+
+/// The path of a spell's icon, or nil.
+fn push_spell_icon(c: game.Call, vm: luavm.Vm, s: gamedata.Spell) needs { luavm.Lua } {
+    if c.see.tables.table(.SpellIcons).find(s.icon()) is .Some(row) && !row.text(1).is_empty() { vm.push_bytes(row.text(1)) } else { vm.push_nil() }
+}
+
+fn get_quest_log_reward_spell(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_reward_spell(c, vm, if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) { t.spell } else { 0 })
+}
+
+/// The title one earns, or nil.
+fn get_quest_log_reward_title(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_title(mut c, vm, if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) { t.title_reward } else { 0 })
+    1
+}
+
+fn push_title(mut c: game.Call, vm: luavm.Vm, title: u32) needs { luavm.Lua } {
+    let me = c.see.me()
+    know_myself(mut c)
+    if title != 0 && c.see.tables.table(.Titles).find(title) is .Some(row) && c.kit.shared.player(me) is .Some(p) {
+        let female = (c.see.field(me, fields.UNIT_BYTES0) >> 16) & 0xff == 1
+        vm.push_bytes(fill_text(if female { row.local(19) } else { row.local(2) }, [.Text(p.name)]))
+    } else { vm.push_nil() }
+}
+
+/// What the log says once a quest is done. Without words of its own it is what was to do.
+fn get_quest_log_completion_text(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    know_myself(mut c)
+    if c.kit.shared.quest(quest_arg(c, m, vm, 1)) is .Some(t) {
+        vm.push_bytes(npc_words(c, if t.flags & 0x4_0000 == 0 && !t.ending.is_empty() { t.ending } else { t.objectives }))
+    } else { vm.push_nil() }
+    1
+}
+
+fn is_current_quest_failed(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.quest_state(chosen_quest(c, m), true, c.see, c.kit.shared) is .Some(x) && x < 0)
+    1
+}
+
+/// Folds or opens the zone in a row. Any other row means all of them.
+fn fold_quest_header(mut c: game.Call, mut m: Mind, vm: luavm.Vm, shut: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail(if shut { "Usage: CollapseQuestHeader(index)" } else { "Usage: ExpandQuestHeader(index)" }) }
+    let rows = log_rows(c)
+    let one = n >= 1 && n.to_u64() <= rows.len() && rows[(n - 1).to_u64()].quest == 0
+    for i in 0u64..rows.len() {
+        if rows[i].quest == 0 && (!one || i + 1 == n.to_u64()) { c.game.play.questlog.fold(rows[i].zone, shut) }
+    }
+    m.events.add("QUEST_LOG_UPDATE", c.now)
+    0
+}
+
+fn set_abandon_quest(mut c: game.Call, mut m: Mind) -> i32 {
+    m.things.abandoned = chosen_quest(c, m)
+    0
+}
+
+fn get_abandon_quest_name(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.things.abandoned != 0 && play.log_slot(m.things.abandoned, c.see) is .Some(_) && c.kit.shared.quest(m.things.abandoned) is .Some(t) { vm.push_bytes(t.title) } else { vm.push_text("") }
+    1
+}
+
+fn abandon_quest(mut c: game.Call, mut m: Mind) -> i32 {
+    if play.abandon(m.things.abandoned, c.see, mut c.kit.tx) is .None { m.things.abandoned = 0 }
+    0
+}
+
+/// 1 when the party can be offered the quest, else nothing.
+fn get_quest_log_pushable(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if shareable(c, m, vm) == 0 { return 0 }
+    vm.push(1.0)
+    1
+}
+
+priv fn shareable(c: game.Call, m: Mind, vm: luavm.Vm) -> u32 needs { luavm.Lua } {
+    let quest = if vm.num(1) is .Some(n) && cut_number(n) != 0 { quest_arg(c, m, vm, 1) } else { chosen_quest(c, m) }
+    if c.kit.shared.quest(quest) is .Some(t) && t.flags & 8 != 0 { quest } else { 0 }
+}
+
+fn quest_log_push_quest(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = shareable(c, m, vm)
+    if quest != 0 && !c.game.play.party.members.is_empty() { let _ = play.share_quest(quest, c.see, mut c.kit.tx) }
+    0
+}
+
+fn get_quest_link(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: GetQuestLink(questID)") }
+    let quest = quest_arg(c, m, vm, 1)
+    let .Some(t) = c.kit.shared.quest(quest) else {
+        vm.push_nil()
+        return 1
+    }
+    let mine = c.see.level(c.see.me()).to_i64()
+    let level = if t.level < 0 { mine } else { t.level.to_i64() }
+    let over = level - mine
+    let color = if over > 4 { "|cffff2020" } else if over > 2 { "|cffff8040" } else if over >= -2 { "|cffffff00" } else if -over > green_range(mine) { "|cff808080" } else { "|cff40c040" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("$color|Hquest:$quest:$level|h[")
+    b.push_bytes(t.title)
+    b.push_str("]|h|r")
+    vm.push_bytes(b)
+    1
+}
+
+/// How many levels below ours a quest may be and still be green.
+priv fn green_range(level: i64) -> i64 {
+    let by: [i64; 8] = [4, 4, 5, 5, 6, 6, 7, 7]
+    if level < 0 || level >= 40 { 8 } else { by[(level / 5).to_u64()] }
+}
+
+/// Whether a quest of this level is worth nothing to us any more.
+fn is_trivial(c: game.Call, level: i32) -> bool {
+    let mine = c.see.level(c.see.me()).to_i64()
+    mine != 0 && level != -1 && level.to_i64() + green_range(mine) < mine
+}
+
+fn query_quests_completed(mut c: game.Call) -> i32 {
+    play.ask_finished(mut c.kit.tx)
+    0
+}
+
+/// A table with true for each quest that was ever finished, as the last answer had it.
+fn get_quests_completed(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.kind(1) == .Table { vm.push_copy(1) } else { vm.push_table(0, c.game.play.quests.finished.len().to_u32()) }
+    for quest in c.game.play.quests.finished {
+        vm.push_bool(true)
+        let _ = vm.put_at(-2, quest)
+    }
+    1
+}
+
+fn get_daily_quests_completed(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = 0u32
+    for i in 0u16..25u16 { if c.see.field(c.see.me(), fields.PLAYER_DAILY_QUESTS1 + i) != 0 { n += 1 } }
+    vm.push(n.to_f64())
+    1
+}
+
+/// Nobody but us is known to be on a quest.
+fn is_unit_on_quest(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_nil()
+    1
+}
+
+// --- Watched quests -----------------------------------------------------------------------------
+
+const MOST_WATCHED: u64 = 25
+
+fn add_quest_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
+    if quest != 0 && !m.things.watched.contains(quest) && m.things.watched.len() < MOST_WATCHED { m.things.watched.push(quest) }
+    0
+}
+
+fn remove_quest_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
+    m.things.watched.retain({ q => q != quest })
+    0
+}
+
+/// Quests that left the log are no longer watched.
+priv fn prune_watched(c: game.Call, mut m: Mind) { m.things.watched.retain({ q => play.log_slot(q, c.see) is .Some(_) }) }
+
+fn get_num_quest_watches(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    prune_watched(c, mut m)
+    vm.push(m.things.watched.len().to_f64())
+    1
+}
+
+fn is_quest_watched(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
+    push_flag(vm, quest != 0 && m.things.watched.contains(quest))
+    1
+}
+
+fn get_quest_index_for_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    prune_watched(c, mut m)
+    let n = whole_at(vm, 1) ?? 0
+    let row = if n >= 1 && n.to_u64() <= m.things.watched.len() { row_of_quest(c, m.things.watched[(n - 1).to_u64()]) } else { 0u32 }
+    if row == 0 { vm.push_nil() } else { vm.push(row.to_f64()) }
+    1
+}

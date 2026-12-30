@@ -1,0 +1,157 @@
+/// What the JSON interface does.
+///
+/// ```text
+/// GET    /cameras                 all of them, as they were asked for and how they are
+/// POST   /cameras                 a new one, see spec.blood
+/// GET    /cameras/<name>
+/// PATCH  /cameras/<name>          changes what is named and leaves the rest
+/// DELETE /cameras/<name>
+/// GET    /cameras/<name>/picture  one picture: ?format=png|jpeg&quality=1..100&scale=0..1
+/// GET    /cameras/<name>/stream   where its stream is
+/// GET    /sessions                the clients there are
+/// GET    /status
+/// ```
+///
+/// A camera's answer has its spec and how it is: `watched`, how many `pictures` it has drawn, the `ms` that one
+/// takes on average, what it `waits` for if it has none, and for a recording where it `plays`.
+///
+/// Every client has a camera under its own name from the start, which is `automatic`. A PATCH makes it an
+/// ordinary one, and after a DELETE it is as it was at first.
+namespace cameras
+
+fn Program.answer(mut p: Program, q: Request, mut poller: std.sys.Poller, chain: archive.Chain, desk: feed.Desk, now: Now) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let parts: Vec<str> = []
+    for x in q.path.split("/") { if !x.is_empty() { let plain = ""; std.enc.push_percent_decode_lossy(mut plain, x); parts.push(move plain) } }
+    let name = if parts.len() >= 2 { parts[1].clone() } else { "" }
+    let i = p.cameras.find_index({ c => c.spec.name == name })
+    let b = std.bytes.Bytes.new()
+    if parts.is_empty() || parts.len() > 3 || !(parts[0] == "cameras" || parts.len() == 1 && (parts[0] == "sessions" || parts[0] == "status")) { return p.web.refuse(mut poller, q.from, 404, "there are /cameras, /sessions and /status") }
+    if parts.len() >= 2 && i is .None { return p.web.refuse(mut poller, q.from, 404, "there is no camera called $name") }
+    let method = q.method
+    if parts.len() == 1 && method == "GET" {
+        match parts[0] {
+            "cameras" => {
+                b.push_str("{\"cameras\":[")
+                for k in 0u64..p.cameras.len() { if k > 0 { b.push_byte(',') }; p.put_camera(mut b, k) }
+                b.push_str("]}")
+            },
+            "sessions" => {
+                b.push_str("{\"sessions\":[")
+                for k in 0u64..p.hosts.people.len() {
+                    if k > 0 { b.push_byte(',') }
+                    b.push_str("{\"name\":")
+                    std.json.push_str(mut b, p.hosts.people[k].name)
+                    b.push_str(",\"contract\":")
+                    std.json.push_str(mut b, p.hosts.people[k].contract)
+                    b.push_byte('}')
+                }
+                b.push_str("]}")
+            },
+            _ => p.put_status(mut b, now),
+        }
+        return p.web.answer(mut poller, q.from, 200, "application/json", "", b)
+    }
+    if parts.len() == 1 && parts[0] == "cameras" && method == "POST" {
+        let s = match try read_spec(q.body, Spec.named("")) { .Ok(s) => move s, .Err(e) => return p.web.refuse(mut poller, q.from, 400, e.why) }
+        let k = match p.add(s, desk) { .Ok(k) => k, .Err(why) => return p.web.refuse(mut poller, q.from, 409, why) }
+        p.put_camera(mut b, k)
+        return p.web.answer(mut poller, q.from, 201, "application/json", "", b)
+    }
+    let .Some(i) = i else { return p.web.refuse(mut poller, q.from, 405, "not with $method") }
+    if parts.len() == 3 {
+        if method != "GET" { return p.web.refuse(mut poller, q.from, 405, "only with GET") }
+        match parts[2] {
+            "picture" => p.cameras[i].wants.push(Wanted { how: feed.Still.of(std.bytes.of_str(q.query)), whom: .Web(q.from), since: now.seconds }),
+            "stream" => {
+                let to = feed.moved(p.stream_port, name, std.bytes.of_str(q.query))
+                b.push_str("{\"stream\":")
+                std.json.push_str(mut b, to)
+                b.push_byte('}')
+                p.web.answer(mut poller, q.from, 307, "application/json", "Location: $to\r\n", b)
+            },
+            _ => p.web.refuse(mut poller, q.from, 404, "a camera has a picture and a stream"),
+        }
+        return
+    }
+    match method {
+        "GET" => p.put_camera(mut b, i),
+        "PATCH" => {
+            let s = match try read_spec(q.body, p.cameras[i].spec) { .Ok(s) => move s, .Err(e) => return p.web.refuse(mut poller, q.from, 400, e.why) }
+            if s.name != name { return p.web.refuse(mut poller, q.from, 400, "a camera keeps its name") }
+            // Naming a moment means going there, also when it is the one from before.
+            let at: Option<Option<f64>> = try std.json.Cursor.new(q.body).opt_f64("at")
+            p.change(i, s, at is .Some(.Some(_)), chain, desk, now)?
+            p.put_camera(mut b, i)
+        },
+        "DELETE" => {
+            if p.cameras[i].implied { return p.web.refuse(mut poller, q.from, 409, "$name is there as long as the client is. It costs nothing while nobody watches") }
+            p.take_away(i, desk)
+            // A client's own comes back.
+            p.edition = std.u64.MAX
+            b.push_str("{}")
+        },
+        _ => return p.web.refuse(mut poller, q.from, 405, "GET, PATCH or DELETE"),
+    }
+    p.web.answer(mut poller, q.from, 200, "application/json", "", b)
+}
+
+/// A new camera. The error says why not.
+fn Program.add(mut p: Program, s: Spec, desk: feed.Desk) -> Result<u64, str> needs { gfx.Gpu } {
+    if p.cameras.find_index({ c => c.spec.name == s.name }) is .Some(k) {
+        if !p.cameras[k].implied { return .Err("there is a camera called ${s.name} already") }
+        p.take_away(k, desk)
+    }
+    p.made += 1
+    p.cameras.push(Camera.new(s, p.made, false))
+    let k = p.cameras.len() - 1
+    p.let_in(k, desk)
+    p.pipe(k)
+    .Ok(k)
+}
+
+priv fn Program.change(mut p: Program, i: u64, s: Spec, jumps: bool, chain: archive.Chain, desk: feed.Desk, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let old = p.cameras[i].spec.clone()
+    let c = std.mem.replace(mut p.cameras[i], Camera.new(p.base, 0, true))
+    c.implied = false
+    c.change(s, jumps, p.everyone, mut p.stage, chain, mut p.hosts, mut p.tapes, now)?
+    let pours = s.pipe != old.pipe || s.bare != old.bare || !s.pipe.is_empty() && (s.fps, s.w, s.h) != (old.fps, old.w, old.h)
+    if pours {
+        // A pipe ends with its camera's number, and so do the streams.
+        desk.end(c.number)
+        p.made += 1
+        c.number = p.made
+    }
+    p.cameras[i] = move c
+    p.let_in(i, desk)
+    if pours { p.pipe(i) }
+}
+
+priv fn Program.put_camera(p: Program, mut b: std.bytes.Bytes, i: u64) needs { std.sys.Clock } {
+    put_spec(mut b, p.cameras[i].spec)
+    // What it is asked for, and then how it is.
+    b.truncate(b.len() - 1)
+    b.push_str(",\"automatic\":${p.cameras[i].implied},\"watched\":${!p.cameras[i].is_resting()},\"pictures\":${p.cameras[i].drawn},\"ms\":")
+    put_number(mut b, if p.cameras[i].drawn == 0 { 0.0 } else { (p.cameras[i].spent / p.cameras[i].drawn.to_f64()).to_f32() })
+    b.push_str(",\"waits\":")
+    std.json.push_str(mut b, p.cameras[i].why())
+    if p.cameras[i].shots.len() == 1 && p.tapes.place(p.cameras[i].shots[0].tape, std.sys.Clock.now()) is .Some((at, end)) {
+        b.push_str(",\"plays\":{\"at\":")
+        put_number(mut b, at.to_f32() / 1000.0)
+        b.push_str(",\"of\":")
+        put_number(mut b, end.to_f32() / 1000.0)
+        b.push_byte('}')
+    }
+    b.push_byte('}')
+}
+
+priv fn Program.put_status(p: Program, mut b: std.bytes.Bytes, now: Now) {
+    b.push_str("{\"streams\":${p.stream_port},\"seconds\":${(now.seconds - FIRST_SECOND).to_u64()},\"hosts\":${p.hosts.count()},\"sessions\":${p.hosts.people.len()},\"seats\":${p.hosts.seats.filter({ s => s.by > 0 }).len()},\"journeys\":${p.stage.turns},\"skies\":${p.stage.skies.len()},\"patches\":[")
+    for i in 0u64..p.stage.patches.len() {
+        if i > 0 { b.push_byte(',') }
+        let q = p.stage.patches[i]
+        b.push_str("{\"map\":${q.map ?? 0},\"at\":[${q.at[0]},${q.at[1]}],\"here\":${q.here},\"since\":${(now.seconds - q.used).to_u64()}}")
+    }
+    b.push_str("],\"bad\":[")
+    for i in 0u64..p.stage.bad.len() { if i > 0 { b.push_byte(',') }; std.json.push_str(mut b, p.stage.bad[i]) }
+    b.push_str("]}")
+}

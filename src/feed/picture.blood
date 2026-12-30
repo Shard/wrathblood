@@ -1,0 +1,150 @@
+/// Pictures on their way out: smaller, as JPEG, or as PNG.
+///
+/// From `encode` in wrathplus-agent/src/stream.rs, and `encode` and `scaled` in look.rs. The JPEG
+/// encoder is that of Blood's own `image` package: baseline, with a quarter of the colour samples
+/// (4:2:0), where WrathPlus's keeps them all. On an M5 Ultra a drawn picture takes it 2 ms at 1280x720
+/// and 4 ms at 1920x1080.
+namespace feed
+
+/// A finished picture.
+pub struct Picture {
+    pub w: u32,
+    pub h: u32,
+    /// Blue comes first, as in `gfx.Format.Bgra8Srgb`. Else red does.
+    pub bgra: bool,
+    /// 4 bytes a pixel, rows packed, the top one first. The fourth byte is ignored.
+    pub pixels: Vec<u8>,
+    /// When it was drawn, on the clock of `Gate.opened_ms`.
+    pub at_ms: u64,
+}
+
+/// JPEG can't be larger to a side.
+const SIDE_MAX: u32 = 65_535
+
+/// Whether there is something to see and `pixels` holds all of it.
+fn Picture.whole(p: Picture) -> bool {
+    p.w > 0 && p.h > 0 && p.w <= SIDE_MAX && p.h <= SIDE_MAX && p.pixels.len() == p.w.to_u64() * p.h.to_u64() * 4
+}
+
+/// The size after scaling, with WrathPlus's rounding.
+fn scaled(w: u32, h: u32, scale: f32) -> (u32, u32) {
+    if scale >= 1.0 { return (w, h) }
+    (std.num.max((w.to_f32() * scale).round().to_u32(), 1), std.num.max((h.to_f32() * scale).round().to_u32(), 1))
+}
+
+/// An opaque copy, smaller by `scale`, and with red and blue swapped if `swap`. It uses the memory
+/// of `room`. Half the size or less starts from the average of 2x2 pixels, which costs a fraction of
+/// a general resize.
+fn shrink(pixels: [u8], w: u32, h: u32, scale: f32, swap: bool, move room: Vec<u8>) -> image.Image fails { image.Error } {
+    let halve = scale <= 0.5 && w >= 2 && h >= 2
+    let (cw, ch) = if halve { (w / 2, h / 2) } else { (w, h) }
+    let size = cw.to_u64() * ch.to_u64() * 4
+    if room.len() != size { room = Vec.filled(size, 0u8) }
+    let from = w.to_u64() * 4
+    let to = cw.to_u64() * 4
+    for y in 0..ch.to_u64() {
+        let row = room.slice_mut(y * to, y * to + to)
+        if halve {
+            halve_row(pixels[2 * y * from..(2 * y + 1) * from], pixels[(2 * y + 1) * from..(2 * y + 2) * from], mut row, swap)
+        } else {
+            copy_row(pixels[y * from..(y + 1) * from], mut row, swap)
+        }
+    }
+    let all = image.Image { w: cw, h: ch, pixels: move room }
+    let (tw, th) = scaled(w, h, scale)
+    if tw == cw && th == ch { all } else { image.resample(all, tw, th, .Bilinear)? }
+}
+
+@overflow(wrap)
+priv fn copy_row(from: [u8], mut to: [u8], swap: bool) {
+    let n = to.len()
+    let at: u64 = 0
+    let low = std.simd.i32x8.splat(0xff)
+    let green = std.simd.i32x8.splat(0xff00)
+    let full = std.simd.i32x8.splat(0xff00_0000u32.to_i32())
+    let by = std.simd.i32x8.splat(16)
+    while at + 32 <= n {
+        let x = std.simd.i32x8.load(from, at)
+        let y = if swap { ((x >> by) & low) | (x & green) | ((x & low) << by) | full } else { x | full }
+        std.simd.i32x8.store(y, mut to, at)
+        at += 32
+    }
+    while at + 4 <= n {
+        let x = std.bytes.load_u32_le(from, at)
+        let y = if swap { ((x >> 16) & 0xff) | (x & 0xff00) | ((x & 0xff) << 16) } else { x }
+        std.bytes.store_u32_le_slice(mut to, at, y | 0xff00_0000)
+        at += 4
+    }
+}
+
+/// Averages 2x2 pixels, two bytes to a lane so that sums have room.
+@overflow(wrap)
+priv fn halve_row(top: [u8], bottom: [u8], mut to: [u8], swap: bool) {
+    let mask: u64 = 0x00ff_00ff_00ff_00ff
+    let at: u64 = 0
+    while at + 4 <= to.len() {
+        let a = std.bytes.load_u64_le(top, at * 2)
+        let b = std.bytes.load_u64_le(bottom, at * 2)
+        // The first and third byte of both pixels, then the second and the fourth.
+        let even = (a & mask) + (b & mask)
+        let odd = ((a >> 8) & mask) + ((b >> 8) & mask)
+        let e = ((((even + (even >> 32)) & 0xffff_ffff) + 0x0002_0002) >> 2) & 0x00ff_00ff
+        let o = ((((odd + (odd >> 32)) & 0xffff_ffff) + 0x0002_0002) >> 2) & 0xff
+        if swap { e = (e >> 16) | ((e & 0xff) << 16) }
+        std.bytes.store_u32_le_slice(mut to, at, (e | (o << 8)).to_u32() | 0xff00_0000)
+        at += 4
+    }
+}
+
+/// How `GET /screenshot` wants its picture.
+@derive(Copy, Eq, Show)
+pub struct Still { pub scale: f32, pub kind: Kind }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Png, Jpeg { quality: u8 } }
+
+/// From the values in the request's address: PNG unless `format` is `jpeg` or `jpg`, with a quality
+/// of 85 unless it names one.
+pub fn Still.parse(format: Option<[u8]>, quality: Option<[u8]>, scale: Option<[u8]>) -> Still {
+    let jpeg = if format is .Some(f) { f == b"jpeg" || f == b"jpg" } else { false }
+    Still { scale: scale_of(scale), kind: if jpeg { .Jpeg { quality: quality_of(quality, 85) } } else { .Png } }
+}
+
+/// The same from the whole query of a request.
+pub fn Still.of(query: [u8]) -> Still { Still.parse(param(query, "format"), param(query, "quality"), param(query, "scale")) }
+
+pub fn Still.mime(s: Still) -> str { match s.kind { .Png => "image/png", .Jpeg { .. } => "image/jpeg" } }
+
+/// Its size, for the answer's `X-Agent-Frame`.
+pub fn Still.size(s: Still, w: u32, h: u32) -> (u32, u32) { scaled(w, h, s.scale) }
+
+/// One picture as a file. The error is in words.
+pub fn still(p: Picture, s: Still) -> Result<Vec<u8>, str> {
+    if !p.whole() { return .Err("${p.pixels.len()} bytes are no picture of ${p.w}x${p.h}") }
+    match s.kind {
+        .Jpeg { quality } => match try jpeg(p.pixels, p.w, p.h, p.bgra, s.scale, quality, []) {
+            .Ok((bytes, _)) => .Ok(move bytes),
+            .Err(e) => .Err("jpeg: $e"),
+        },
+        .Png => {
+            let format: gfx.Format = if p.bgra { .Bgra8 } else { .Rgba8 }
+            if s.scale >= 1.0 { return gfx.png(p.w, p.h, format, p.pixels, false, 1) }
+            match try shrink(p.pixels, p.w, p.h, s.scale, false, []) {
+                .Ok(small) => gfx.png(small.w, small.h, format, small.pixels, false, 1),
+                .Err(e) => .Err("scaling: $e"),
+            }
+        },
+    }
+}
+
+/// A picture as JPEG. It works in the memory of `room` and gives it back.
+fn jpeg(pixels: [u8], w: u32, h: u32, bgra: bool, scale: f32, quality: u8, move room: Vec<u8>) -> (Vec<u8>, Vec<u8>) fails { image.Error } {
+    let small = shrink(pixels, w, h, scale, bgra, move room)?
+    let out = image.jpeg_encode_420(small, quality.to_u32())?
+    (move out, pixels_of(move small))
+}
+
+fn pixels_of(move i: image.Image) -> Vec<u8> {
+    let image.Image { pixels, .. } = move i
+    move pixels
+}

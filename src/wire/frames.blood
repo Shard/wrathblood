@@ -1,0 +1,183 @@
+/// World framing, the client's side: 4- or 5-byte server headers in, 6-byte client headers out.
+///
+/// From wrathplus-protocol/src/wrath_world.rs (`recv_raw`, `send_raw` and their fail-closed forms).
+/// Left out: sockets, deadlines and the Warden refusal, which belong to the session. A late packet
+/// needs no poisoning here because the unfinished one is kept, not lost.
+///
+/// Headers are encrypted, bodies never. RC4 can't step back, so each header byte goes through the
+/// cipher once, as it arrives.
+namespace wire
+
+/// The most body bytes one client packet can carry: its size field has 16 bits and counts the opcode.
+pub const CLIENT_BODY_MAX: u64 = 65531
+
+/// The stream is broken and stays broken: we no longer know where packets start.
+@derive(Copy, Eq, Show)
+pub enum FrameErr {
+    /// A header gives a size too small for its own opcode.
+    Small { size: u32 },
+}
+
+/// What `Frames.next` found.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// All bytes are used up. An unfinished packet is kept for the next read.
+    More,
+    /// A packet that lies whole in the read buffer: its body is `d[from..to]`.
+    Here { op: u16, from: u64, to: u64 },
+    /// A packet pieced together from several reads. Fetch its body with `Frames.take`.
+    Kept { op: u16 },
+}
+
+/// Stands in for a cipher until there is one. Never applied.
+const BLANK: srp.Rc4 = srp.client_in([0u8; 40])
+
+/// One connection's framing. Besides the cipher it holds an unfinished packet, only while there is one.
+pub struct Frames {
+    send: srp.Rc4,
+    receive: srp.Rc4,
+    secret: bool,
+    /// Header bytes read so far, decrypted.
+    head: [u8; 5],
+    have: u8,
+    /// Whether the header is complete. Then `op` and `size` hold.
+    open: bool,
+    op: u16,
+    size: u32,
+    part: Vec<u8>,
+    bad: Option<FrameErr>,
+}
+
+/// A fresh connection. Nothing is encrypted until `Frames.encrypt`.
+pub fn Frames.new() -> Frames {
+    Frames { send: BLANK, receive: BLANK, secret: false, head: [0u8; 5], have: 0, open: false, op: 0, size: 0, part: [], bad: .None }
+}
+
+/// Encrypts every later header. Call it right after sealing CMSG_AUTH_SESSION, which goes out plain.
+pub fn Frames.encrypt(mut f: Frames, send: srp.Rc4, receive: srp.Rc4) {
+    f.send = send
+    f.receive = receive
+    f.secret = true
+}
+
+/// Finds the next packet in `d` from `at` on and moves `at` past it. Call it until `.More`.
+///
+/// Between two calls `f` is free, so a handler may seal an answer or turn encryption on.
+pub fn Frames.next(mut f: Frames, d: [u8], mut at: u64) -> Result<Step, FrameErr> {
+    if f.bad is .Some(e) { return .Err(e) }
+    if !f.open {
+        if !f.header(d, mut at) { return .Ok(.More) }
+        if f.bad is .Some(e) { return .Err(e) }
+        // A body nobody took must not run into the next one.
+        if !f.part.is_empty() { f.part = [] }
+        f.open = true
+    }
+    let need = f.size.to_u64() - f.part.len()
+    let left = d.len() - at
+    if left < need {
+        if left > 0 { f.keep(d[at..], need) }
+        at = d.len()
+        return .Ok(.More)
+    }
+    let from = at
+    at = at + need
+    f.open = false
+    if f.part.is_empty() { return .Ok(.Here { op: f.op, from, to: at }) }
+    f.part.push_bytes(d[from..at])
+    .Ok(.Kept { op: f.op })
+}
+
+/// The body of the packet just reported as `.Kept`. It leaves nothing behind in `f`.
+pub fn Frames.take(mut f: Frames) -> Vec<u8> { std.mem.take(mut f.part) }
+
+/// Calls `on` with each whole packet in `d`, in order, until it returns false. The rest of `d` is
+/// dropped then. `on` can't use `f`, so to answer from inside a handler use `Frames.next`.
+pub fn Frames.feed(mut f: Frames, d: [u8], on: |u16, [u8]| -> bool) -> Result<(), FrameErr> {
+    let at: u64 = 0
+    while true {
+        match f.next(d, mut at)? {
+            .More => break,
+            .Here { op, from, to } => { if !on(op, d[from..to]) { break } },
+            .Kept { op } => {
+                let body = f.take()
+                if !on(op, body) { break }
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Appends one client packet to `to`. False, with nothing written, when the body is too long.
+pub fn Frames.seal(mut f: Frames, mut to: std.bytes.Bytes, op: u32, body: [u8]) -> bool {
+    if body.len() > CLIENT_BODY_MAX { return false }
+    let at = f.begin(mut to)
+    to.push_bytes(body)
+    f.finish(mut to, at, op)
+}
+
+/// Starts a packet whose body is then written straight into `to`. Give the result to `Frames.finish`.
+pub fn Frames.begin(_f: Frames, mut to: std.bytes.Bytes) -> u64 {
+    let at = to.len()
+    to.push_bytes([0u8; 6])
+    at
+}
+
+/// Ends the packet begun at `at`. False, with the packet taken back, when its body is too long.
+pub fn Frames.finish(mut f: Frames, mut to: std.bytes.Bytes, at: u64, op: u32) -> bool {
+    let body = to.len() - at - 6
+    if body > CLIENT_BODY_MAX {
+        to.truncate(at)
+        return false
+    }
+    to.put_u16_be(at, (body + 4).to_u16())
+    to.put_u32_le(at + 2, op)
+    if f.secret { f.send.apply(mut to.slice_mut(at, at + 6)) }
+    true
+}
+
+/// Bytes held for an unfinished packet, to account for a session's memory.
+pub fn Frames.kept(f: Frames) -> u64 { f.part.cap() }
+
+/// Reads header bytes. True once the header is whole.
+priv fn Frames.header(mut f: Frames, d: [u8], mut at: u64) -> bool {
+    f.more(d, mut at, 4)
+    if f.have < 4u8 { return false }
+    // Only the first four bytes, decrypted, say whether there is a fifth.
+    let big = (f.head[0] & 0x80u8) != 0u8
+    if big {
+        f.more(d, mut at, 5)
+        if f.have < 5u8 { return false }
+    }
+    let h = f.head
+    let size: u32 = 0
+    if big {
+        size = ((h[0] & 0x7fu8).to_u32() << 16) | (h[1].to_u32() << 8) | h[2].to_u32()
+        f.op = h[3].to_u16() | (h[4].to_u16() << 8)
+    } else {
+        size = (h[0].to_u32() << 8) | h[1].to_u32()
+        f.op = h[2].to_u16() | (h[3].to_u16() << 8)
+    }
+    f.have = 0
+    // The size counts the opcode.
+    if size < 2 { f.bad = .Some(.Small { size }) } else { f.size = size - 2 }
+    true
+}
+
+/// Takes header bytes until there are `want`, and decrypts just those.
+@inline
+priv fn Frames.more(mut f: Frames, d: [u8], mut at: u64, want: u8) {
+    let from = f.have.to_u64()
+    let to = std.num.min(want.to_u64(), from + (d.len() - at))
+    for i in from..to { f.head[i] = d[at + i - from] }
+    if to > from {
+        at = at + to - from
+        f.have = to.to_u8()
+        if f.secret { f.receive.apply(mut f.head[from..to]) }
+    }
+}
+
+/// Keeps the start of a body. Reserves its whole length at once unless that is a lot to promise.
+priv fn Frames.keep(mut f: Frames, d: [u8], need: u64) {
+    if f.part.is_empty() { f.part = Vec.with_capacity(std.num.min(need, 65536)) }
+    f.part.push_bytes(d)
+}

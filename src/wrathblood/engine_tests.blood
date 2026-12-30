@@ -1,0 +1,211 @@
+/// The program's own turn against the fake realm, with clients at its ports, on a simulated network with
+/// a virtual clock and a simulated disk. No game files are needed: the tables are empty.
+namespace wrathblood
+
+const TOKEN: str = "0123456789abcdef-a"
+const OTHER: str = "0123456789abcdef-b"
+
+priv fn gear_for_tests() -> Gear needs { luavm.Lua, std.sys.Fs } fails { Refused } { Gear.new(agentapi.Names.new(), Limits { lua_bytes: 8 << 20, chunk: 3_000_000, handler: 60_000, log_bytes: 65_536 }, "/maps")? }
+
+priv fn newcomer(name: str, token: str, character: str) -> Newcomer {
+    Newcomer {
+        name: name.clone(), token: token.clone(), port: 0, folder: "/home/$name", contract: .None, character: character.clone(),
+        login: session.Login { account: name.clone(), password: "bench", realm: "", character: character.clone(), choose: true, seed: [5u8; 32], unattended: true },
+    }
+}
+
+/// Lets the realm and the program run for `ms`.
+priv fn pass(mut h: Host, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sim.ClockCtrl, luavm.Lua } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        h.step(0)?
+        let _ = turn(mut s, mut crew, mut seats, mut desk, w, 5_000_000)?
+        std.sim.ClockCtrl.advance(10_000)
+    }
+}
+
+/// Sends a request to a port, lets everything run until it is answered, and returns the answer's status
+/// and body.
+priv fn ask(port: u16, token: str, what: str, body: str, mut h: Host, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning) -> (u64, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sim.ClockCtrl, luavm.Lua } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let text = "$what HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $token\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let sent = std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(bytes_of(text)), 0)?
+    assert sent == text.len()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    for _i in 0u32..20_000u32 {
+        let before = got.len()
+        match try std.sys.Net.recv_upto(fd, mut got, 65_536) { .Ok(0) => break, .Ok(_) => continue(), .Err(e) => if !(e.kind is .WouldBlock) { break } }
+        assert got.len() == before
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 1)?
+    }
+    let all = std.text.from_utf8_lossy(got)
+    let status: Option<u64> = if all.len() > 12 { try std.num.parse_u64(all[9..12]) } else { .None }
+    let head = (try all.find("\r\n\r\n")).ok() ?? 0
+    (status ?? 0, if head == 0 { "" } else { all[head + 4..].clone() })
+}
+
+const AUTOEXEC: str = """
+    ticks, logins = 0, 0
+    local f = CreateFrame('Frame')
+    f:RegisterEvent('PLAYER_ENTERING_WORLD')
+    f:SetScript('OnEvent', function() logins = logins + 1 end)
+    f:SetScript('OnUpdate', function() ticks = ticks + 1 if spin then while true do end end end)
+    """
+
+const WALK: str = "local p = AgentPosition() return AgentMoveTo(p.x + 30, p.y, p.z)"
+
+test "a session from its login to its end, asked at its own port" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, luavm.Lua } {
+        // Nobody reads the maps: this test plays the thread that would.
+        std.sys.Fs.make_dir_all("/maps")?
+        let gear = gear_for_tests()?
+        defer gear.image.free()
+        let asked = std.sync.Channel.unbounded<game.Wish>()
+        defer std.sync.Channel.release(move asked)
+        let flown = std.sync.Channel.unbounded<Flown>()
+        defer std.sync.Channel.release(move flown)
+        let l = shard.Limiter.new(4)
+        let h = realm_up(realm.Script { units: 5 })?
+        defer { let _ = Host.close(move h) }
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move d)
+        let crew = game.Crew.new(tables)
+        let seats = Seats.new(1)
+        let desk = Desk.new("operator-0123456789")?
+        defer desk.close()
+        let w = Turning { gear, limit: l, asked, flown }
+        assert save_module("/home/one", "autoexec", bytes_of(AUTOEXEC)) is .None
+        let one = admit(newcomer("one", TOKEN, "bench"), mut s, mut seats, mut desk, gear)?
+        let two = admit(newcomer("two", OTHER, ""), mut s, mut seats, mut desk, gear)?
+        let (p1, p2) = (seats.at(one).port, seats.at(two).port)
+        assert p1 != p2
+        // The same name, and a port that is taken.
+        assert (try admit(newcomer("two", TOKEN, ""), mut s, mut seats, mut desk, gear)) is .Err(_)
+        let third = newcomer("three", TOKEN, "")
+        third.port = p1
+        assert (try admit(third, mut s, mut seats, mut desk, gear)) is .Err(e) && e.why.contains("can't open port $p1")
+
+        // Before it has logged in there is an answer too.
+        let (code, body) = ask(p1, TOKEN, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert code == 200 && body.contains("\"in_world\":")
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 3_000)?
+        // One went into the world by its name, whatever its case. The other waits at the character screen.
+        assert s.session(one).stage() is .InWorld && s.session(two).stage() is .Choosing
+        let (code, body) = ask(p1, TOKEN, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert code == 200 && body.contains("\"state\":\"InWorld\"") && body.contains("\"x\":-8949.95")
+        let (_, body) = ask(p2, OTHER, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("\"state\":\"CharSelect\"")
+        // Nobody opens another's door.
+        let (code, _) = ask(p1, OTHER, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert code == 401
+        let (_, body) = ask(p1, TOKEN, "GET /nearby?yards=500", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("\"kind\":\"unit\"")
+
+        // `autoexec` ran at the login and hears what happened then. Its frame moves ten times a second.
+        let (_, body) = ask(p1, TOKEN, "POST /lua", "local n = ticks ticks = 0 return n > 20 and n < 40, logins", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body == "{\"ok\":true,\"output\":[],\"values\":[true,1]}"
+        // Its modules are files that only its own Lua finds.
+        let (code, _) = ask(p1, TOKEN, "PUT /files/a.b", "return 'mine'", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert code == 200 && list_modules("/home/one") == ["a.b", "autoexec"] && list_modules("/home/two").is_empty()
+        let (_, body) = ask(p1, TOKEN, "POST /lua", "return require('a.b')", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[\"mine\"]")
+        let (_, body) = ask(p2, OTHER, "POST /lua", "return pcall(require, 'a.b')", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[false,") && body.contains("module a.b not found")
+        let (_, body) = ask(p2, OTHER, "POST /lua", "return pcall(require, '../one/autoexec')", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[false,") && body.contains("bad module name")
+
+        // Two goes in as well, with a Lua state that knows nothing of the character screen's.
+        let _ = ask(p2, OTHER, "POST /lua", "marker = true", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        seats.lend(two, mut s, mut crew, l, { mut c, _ => c.wants.push(.Enter { guid: c.session.roster()[0].guid }) })
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 1_000)?
+        assert s.session(two).stage() is .InWorld
+        let (_, body) = ask(p2, OTHER, "POST /lua", "return marker", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("\"values\":[null]")
+
+        // A frame that never ends is stopped each time, and comes less and less often.
+        let _ = ask(p1, TOKEN, "POST /lua", "ticks = 0 spin = true", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 30_000)?
+        assert seats.at(one).pace == SLOWEST
+        let (_, body) = ask(p1, TOKEN, "POST /lua", "local n = ticks spin = false ticks = 0 return n < 12 and n > 5", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[true]")
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 30_000)?
+        assert seats.at(one).pace == PACE
+
+        // The connection breaks: the same character goes in again, with a new Lua state.
+        let _ = ask(p1, TOKEN, "POST /lua", "marker = true", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        let assert .Some(fd) = s.socket(one)
+        std.sim.NetCtrl.reset_socket(fd)?
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 200)?
+        assert !(s.session(one).stage() is .InWorld)
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 60_000)?
+        assert s.session(one).stage() is .InWorld && s.session(one).stats().logons == 2
+        let (_, body) = ask(p1, TOKEN, "POST /lua", "return marker, logins", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[null,1]")
+
+        // It asks for a way, and leaves before the thread has answered.
+        let (_, body) = ask(p1, TOKEN, "POST /lua", WALK, mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("\"pending\":true")
+        let assert .Ok(old) = asked.try_recv()
+        assert old.who.to_u64() == one
+
+        // One leaves. Its place goes to another, whom its token doesn't open, and its name is free.
+        dismiss(one, mut s, mut crew, mut seats, mut desk, w)
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 100)?
+        assert !seats.has(one)
+        let open = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(p1), .None) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                true
+            },
+            .Err(_) => false,
+        }
+        assert !open
+        let next = newcomer("one", OTHER, "Bench")
+        next.port = p1
+        assert admit(next, mut s, mut seats, mut desk, gear)? == one
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 3_000)?
+        assert s.session(one).stage() is .InWorld
+        let (code, _) = ask(p1, TOKEN, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        let (good, _) = ask(p1, OTHER, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert code == 401 && good == 200
+        // The other asks as well. That waits until the old question is answered, and nobody hears that.
+        let _ = ask(p1, OTHER, "POST /lua", WALK, mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert asked.try_recv() is .Err(_)
+        let _ = flown.send(Flown { who: old.who, ticket: old.ticket, answer: .NoRoute(.NoMap) })
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 50)?
+        let assert .Ok(new) = asked.try_recv()
+        assert new.who == old.who && new.ticket != old.ticket
+        let stray = false
+        seats.lend(one, mut s, mut crew, l, { mut c, _ => stray = c.take_route(old.ticket) is .Some(_) })
+        assert !stray
+        let (_, body) = ask(p1, OTHER, "GET /events?since=0&names=AGENT_WALK_DONE", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("\"events\":[]")
+        let _ = flown.send(Flown { who: new.who, ticket: new.ticket, answer: .NoRoute(.NoMap) })
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 50)?
+        let (_, body) = ask(p1, OTHER, "GET /events?since=0&names=AGENT_WALK_DONE", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("AGENT_WALK_DONE")
+        // After a logout it stays at the character screen, also the one that was told whom to play.
+        seats.lend(one, mut s, mut crew, l, { mut c, _ => c.wants.push(.Characters) })
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 25_000)?
+        assert s.session(one).stage() is .Choosing
+        for i in [one, two] { dismiss(i, mut s, mut crew, mut seats, mut desk, w) }
+    }
+}
+
+test "module files: names stay in the folder, and a file is replaced at once" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert list_modules("/m").is_empty() && read_module("/m", "x") is .Err(why) && why == "No such file or directory (os error 2)"
+        assert save_module("/m", "x", b"1") is .None && save_module("/m", "deep.er.y", b"2") is .None && save_module("/m", "x", b"3") is .None
+        // Other files are no modules.
+        std.sys.Fs.write("/m/notes.txt", b"n")?
+        std.sys.Fs.write("/m/bad name.lua", b"n")?
+        assert list_modules("/m") == ["deep.er.y", "x"] && read_module("/m", "x") is .Ok(b) && b == b"3"
+        assert drop_module("/m", "x") && !drop_module("/m", "x") && list_modules("/m") == ["deep.er.y"]
+    }
+}

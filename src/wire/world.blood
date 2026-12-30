@@ -1,0 +1,285 @@
+/// The world server's handshake, character screen and session upkeep, the client's half.
+///
+/// From wrathplus-protocol/src/wrath_world.rs, wrath_logout.rs, wrath_session_meta.rs (the packets
+/// sent at login) and wrath_events.rs (ping, time sync). Left out: the login loops and their limits,
+/// which are the session's; character rename, customise and race change; account data itself.
+///
+/// Bodies of a fixed size are plain arrays, so sending one allocates nothing:
+/// `frames.seal(mut to, wire.CMSG_PING, wire.ping(1, 0))`.
+namespace wire
+
+/// Results of SMSG_CHAR_CREATE and SMSG_CHAR_DELETE. Any other code is a refusal.
+pub const CREATE_OK: u8 = 0x2f
+pub const DELETE_OK: u8 = 0x47
+
+const AUTH_OK: u8 = 0x0c
+const AUTH_QUEUE: u8 = 0x1b
+
+/// More characters than an account can have.
+const CHARACTERS_MAX: u8 = 50
+const NAME_BYTES_MAX: u64 = 63
+
+/// The server's answer to CMSG_AUTH_SESSION.
+@derive(Copy, Eq, Show)
+pub enum Admission {
+    /// We are in. `expansion` is the account's, when the server says.
+    In { expansion: Option<u8> },
+    /// Wait: more answers follow.
+    Queued { position: u32 },
+    Refused { code: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Gear { pub display: u32, pub slot: u8, pub glow: u32 }
+
+/// One row of the character screen.
+pub struct Character {
+    pub guid: u64,
+    pub name: str,
+    pub race: u8,
+    pub class: u8,
+    pub gender: u8,
+    pub skin: u8,
+    pub face: u8,
+    pub hair: u8,
+    pub hair_color: u8,
+    pub beard: u8,
+    pub level: u8,
+    pub zone: u32,
+    pub map: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub guild: u32,
+    pub flags: u32,
+    /// What the player may change for a fee; not the same as `flags`.
+    pub customise: u32,
+    pub first_login: bool,
+    pub pet_display: u32,
+    pub pet_level: u32,
+    pub pet_family: u32,
+    /// 19 worn items, then four bags.
+    pub gear: [Gear; 23],
+}
+
+/// A request for a new character. The server judges the name.
+pub struct Create {
+    pub name: str,
+    pub race: u8,
+    pub class: u8,
+    pub gender: u8,
+    pub skin: u8 = 0,
+    pub face: u8 = 0,
+    pub hair: u8 = 0,
+    pub hair_color: u8 = 0,
+    pub beard: u8 = 0,
+}
+
+/// A place in the world, as SMSG_LOGIN_VERIFY_WORLD gives it.
+@derive(Copy)
+pub struct Place { pub map: u32, pub x: f32, pub y: f32, pub z: f32, pub o: f32 }
+
+/// The game clock: a packed date and how many game minutes pass per real second.
+@derive(Copy)
+pub struct GameTime { pub packed: u32, pub speed: f32 }
+
+/// The answer to a logout request. Only a `reason` of 0 is a yes.
+@derive(Copy, Eq, Show)
+pub struct Logout { pub reason: u32, pub instant: bool }
+
+// The handshake.
+
+/// Reads the server's seed from SMSG_AUTH_CHALLENGE.
+pub fn read_auth_challenge(body: [u8]) -> Option<u32> {
+    if body.len() != 40 { return .None }
+    let r = std.bytes.Reader.new(body)
+    r.skip(4)?
+    r.u32_le()
+}
+
+/// Proves to the world server that we logged on: SHA1(ACCOUNT | 0 | our seed | its seed | K).
+pub fn world_proof(account: [u8], client_seed: u32, server_seed: u32, key: [u8; 40]) -> [u8; 20] {
+    let b = std.bytes.Bytes.with_capacity(account.len() + 52)
+    put_upper(mut b, account)
+    b.push_u32_le(0)
+    b.push_u32_le(client_seed)
+    b.push_u32_le(server_seed)
+    b.push_bytes(key)
+    std.crypto.sha1(b.view_of())
+}
+
+/// Writes the body of CMSG_AUTH_SESSION, addon list included. `realm` is the id from the realm list.
+/// This packet goes out plain; turn encryption on right after it.
+pub fn put_auth_session(mut b: std.bytes.Bytes, account: [u8], realm: u32, client_seed: u32, server_seed: u32, key: [u8; 40]) {
+    b.push_u32_le(BUILD.to_u32())
+    // Login server id.
+    b.push_u32_le(0)
+    put_upper(mut b, account)
+    b.push_byte(0u8)
+    // Login server type.
+    b.push_u32_le(0)
+    b.push_u32_le(client_seed)
+    // Region and battlegroup.
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(realm)
+    // Reserved for a puzzle no server sets.
+    b.push_u64_le(0)
+    b.push_bytes(world_proof(account, client_seed, server_seed, key))
+    b.push_bytes(ADDON_BLOCK)
+}
+
+/// Reads SMSG_AUTH_RESPONSE. Servers send a queue place alone or behind the billing fields, and may
+/// let us in from the queue with the bare result.
+pub fn read_auth_response(body: [u8]) -> Option<Admission> {
+    let r = std.bytes.Reader.new(body)
+    match r.u8()? {
+        AUTH_OK => {
+            if body.len() == 1 { return .Some(.In { expansion: .None }) }
+            if body.len() != 11 { return .None }
+            .Some(.In { expansion: .Some(body[10]) })
+        },
+        AUTH_QUEUE => {
+            // Billing takes 10 bytes: time left, flags, rested time, expansion.
+            if body.len() >= 16 { r.skip(10)? } else if body.len() != 6 { return .None }
+            .Some(.Queued { position: r.u32_le()? })
+        },
+        code => .Some(.Refused { code }),
+    }
+}
+
+/// Reads SMSG_CLIENTCACHE_VERSION.
+pub fn read_cache_version(body: [u8]) -> Option<u32> { word(body) }
+
+// The character screen.
+
+/// Reads SMSG_CHAR_ENUM.
+pub fn read_characters(body: [u8]) -> Option<Vec<Character>> {
+    let r = std.bytes.Reader.new(body)
+    let count = r.u8()?
+    if count > CHARACTERS_MAX { return .None }
+    let all: Vec<Character> = []
+    for _i in 0u8..count { all.push(character(mut r)?) }
+    done(r, move all)
+}
+
+priv fn character(mut r: std.bytes.Reader) -> Option<Character> {
+    let c = Character {
+        guid: r.u64_le()?,
+        name: text(mut r, NAME_BYTES_MAX)?,
+        race: r.u8()?,
+        class: r.u8()?,
+        gender: r.u8()?,
+        skin: r.u8()?,
+        face: r.u8()?,
+        hair: r.u8()?,
+        hair_color: r.u8()?,
+        beard: r.u8()?,
+        level: r.u8()?,
+        zone: r.u32_le()?,
+        map: r.u32_le()?,
+        x: f32_le(mut r)?,
+        y: f32_le(mut r)?,
+        z: f32_le(mut r)?,
+        guild: r.u32_le()?,
+        flags: r.u32_le()?,
+        customise: r.u32_le()?,
+        first_login: r.u8()? != 0u8,
+        pet_display: r.u32_le()?,
+        pet_level: r.u32_le()?,
+        pet_family: r.u32_le()?,
+        gear: [Gear { display: 0, slot: 0, glow: 0 }; 23],
+    }
+    for i in 0u64..23u64 { c.gear[i] = Gear { display: r.u32_le()?, slot: r.u8()?, glow: r.u32_le()? } }
+    .Some(c)
+}
+
+/// Writes the body of CMSG_CHAR_CREATE. False, with nothing written, for a race, class or gender
+/// that no player can have.
+pub fn put_create(mut b: std.bytes.Bytes, c: Create) -> bool {
+    let race = (c.race >= 1u8 && c.race <= 8u8) || c.race == 10u8 || c.race == 11u8
+    let class = (c.class >= 1u8 && c.class <= 9u8) || c.class == 11u8
+    if !race || !class || c.gender > 1u8 { return false }
+    put_text(mut b, c.name)
+    // The last byte is the outfit, always 0.
+    b.push_bytes([c.race, c.class, c.gender, c.skin, c.face, c.hair, c.hair_color, c.beard, 0u8])
+    true
+}
+
+/// Reads a body that is one result byte: character create, character delete and refused login.
+pub fn read_result(body: [u8]) -> Option<u8> { if body.len() == 1 { .Some(body[0]) } else { .None } }
+
+/// The body of CMSG_PLAYER_LOGIN and CMSG_CHAR_DELETE: a whole GUID, not a packed one.
+pub fn whole_guid(g: u64) -> [u8; 8] { two(g.to_u32(), (g >> 32).to_u32()) }
+
+// Entering the world.
+
+/// Reads SMSG_LOGIN_VERIFY_WORLD.
+pub fn read_verify_world(body: [u8]) -> Option<Place> {
+    let r = std.bytes.Reader.new(body)
+    let p = Place { map: r.u32_le()?, x: f32_le(mut r)?, y: f32_le(mut r)?, z: f32_le(mut r)?, o: f32_le(mut r)? }
+    done(r, p)
+}
+
+/// Reads SMSG_LOGIN_SETTIMESPEED, the last packet of a login.
+pub fn read_time_speed(body: [u8]) -> Option<GameTime> {
+    let r = std.bytes.Reader.new(body)
+    let t = GameTime { packed: r.u32_le()?, speed: f32_le(mut r)? }
+    r.skip(4)?
+    done(r, t)
+}
+
+/// Checks SMSG_ACCOUNT_DATA_TIMES and gives the server's clock: one time follows for each of up to
+/// eight kinds in its mask.
+pub fn read_account_times(body: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(body)
+    let now = r.u32_le()?
+    r.skip(1)?
+    let mask = r.u32_le()?
+    if mask > 0xffu32 { return .None }
+    r.skip(mask.popcount().to_u64() * 4)?
+    done(r, now)
+}
+
+/// Reads SMSG_TUTORIAL_FLAGS.
+pub fn read_tutorial_flags(body: [u8]) -> Option<[u8; 32]> {
+    let r = std.bytes.Reader.new(body)
+    let flags = take32(mut r)?
+    done(r, flags)
+}
+
+// Upkeep.
+
+/// The body of CMSG_PING. Count pings from 1, and send one every 30 seconds and no sooner than 27:
+/// servers kick those who hurry.
+pub fn ping(sequence: u32, last_latency_ms: u32) -> [u8; 8] { two(sequence, last_latency_ms) }
+
+/// Reads the sequence number from SMSG_PONG.
+pub fn read_pong(body: [u8]) -> Option<u32> { word(body) }
+
+/// Reads the counter from SMSG_TIME_SYNC_REQ.
+pub fn read_time_sync(body: [u8]) -> Option<u32> { word(body) }
+
+/// The body of CMSG_TIME_SYNC_RESP. `client_ms` is the clock that also stamps our movement.
+pub fn time_sync(counter: u32, client_ms: u32) -> [u8; 8] { two(counter, client_ms) }
+
+/// Reads SMSG_LOGOUT_RESPONSE. CMSG_LOGOUT_REQUEST, CMSG_LOGOUT_CANCEL, SMSG_LOGOUT_COMPLETE and
+/// SMSG_LOGOUT_CANCEL_ACK have no body.
+pub fn read_logout(body: [u8]) -> Option<Logout> {
+    let r = std.bytes.Reader.new(body)
+    let l = Logout { reason: r.u32_le()?, instant: r.u8()? != 0u8 }
+    done(r, l)
+}
+
+priv fn word(body: [u8]) -> Option<u32> {
+    let r = std.bytes.Reader.new(body)
+    let x = r.u32_le()?
+    done(r, x)
+}
+
+priv fn two(a: u32, b: u32) -> [u8; 8] {
+    let o: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut o, 0, a)
+    std.bytes.store_u32_le_slice(mut o, 4, b)
+    o
+}

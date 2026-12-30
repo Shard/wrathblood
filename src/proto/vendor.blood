@@ -1,0 +1,172 @@
+/// Buying, selling and repairs.
+///
+/// From wrathplus-protocol/src/wrath_vendor.rs. Two things differ:
+/// - `put_buy` takes the ware's slot from the caller. There one global remembers the open vendor's
+///   list, which many sessions in one process can't share.
+/// - The extra number of a refusal is kept.
+///
+/// CMSG_LIST_INVENTORY is the vendor's whole GUID: send `wire.whole_guid(vendor)`. A sale that works
+/// has no answer of its own; money and bags change by updates.
+namespace proto.vendor
+
+/// `Ware.left` when a vendor never runs out.
+pub const ENDLESS: u32 = 0xffff_ffff
+
+// Why a purchase failed.
+pub const BUY_NO_ITEM: u8 = 0
+pub const BUY_ALREADY_SOLD: u8 = 1
+pub const BUY_NO_MONEY: u8 = 2
+pub const BUY_DISLIKED: u8 = 4
+pub const BUY_TOO_FAR: u8 = 5
+pub const BUY_SOLD_OUT: u8 = 7
+pub const BUY_BAGS_FULL: u8 = 8
+pub const BUY_NEEDS_RANK: u8 = 11
+pub const BUY_NEEDS_REPUTATION: u8 = 12
+
+// Why a sale failed.
+pub const SELL_NO_ITEM: u8 = 1
+pub const SELL_UNWANTED: u8 = 2
+pub const SELL_NO_VENDOR: u8 = 3
+pub const SELL_NOT_OWNED: u8 = 4
+pub const SELL_BAG_NOT_EMPTY: u8 = 6
+
+/// What a vendor has.
+@derive(Copy)
+pub struct Stock {
+    pub vendor: u64,
+    pub wares: proto.npc.Rows<Ware>,
+    /// Some servers say why there are no wares. 0 otherwise.
+    pub why: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ware {
+    /// Names the ware when buying. It counts from 1.
+    pub slot: u32,
+    pub item: u32,
+    pub display: u32,
+    /// How many the vendor has, or `ENDLESS`.
+    pub left: u32,
+    /// In copper for `stack` of them, reputation counted in.
+    pub price: u32,
+    pub durability: u32,
+    pub stack: u32,
+    /// A row of ItemExtendedCost: honor, arena points or other items. 0 for money only.
+    pub extra_cost: u32,
+}
+
+impl proto.npc.Row for Ware {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Ware {
+            slot: r.u32_le()?, item: r.u32_le()?, display: r.u32_le()?, left: r.u32_le()?, price: r.u32_le()?,
+            durability: r.u32_le()?, stack: r.u32_le()?, extra_cost: r.u32_le()?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_LIST_INVENTORY.
+pub fn stock(d: [u8]) -> Option<Stock> {
+    let r = std.bytes.Reader.new(d)
+    let vendor = r.u64_le()?
+    let count = r.u8()?.to_u32()
+    let at = r.pos()
+    let wares = proto.npc.rows<Ware>(d, mut at, count)?
+    let why = 0u8
+    if count == 0u32 && !r.is_empty() {
+        why = r.u8()?
+        at = r.pos()
+    }
+    if at != d.len() { return .None }
+    .Some(Stock { vendor, wares, why })
+}
+
+/// A purchase that worked. `left` is what the vendor still has, or `ENDLESS`.
+@derive(Copy, Eq, Show)
+pub struct Bought { pub vendor: u64, pub slot: u32, pub left: u32, pub count: u32 }
+
+/// Reads SMSG_BUY_ITEM.
+pub fn bought(d: [u8]) -> Option<Bought> {
+    let r = std.bytes.Reader.new(d)
+    let b = Bought { vendor: r.u64_le()?, slot: r.u32_le()?, left: r.u32_le()?, count: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(b)
+}
+
+/// A refused purchase, or a refused sale.
+@derive(Copy, Eq, Show)
+pub struct Refusal {
+    pub vendor: u64,
+    /// The entry we wanted to buy, or the GUID of the item we wanted to sell.
+    pub item: u64,
+    /// `BUY_*` or `SELL_*`.
+    pub reason: u8,
+    /// Sent with some reasons only, 0 otherwise.
+    pub extra: u32,
+}
+
+/// Reads SMSG_BUY_FAILED.
+pub fn not_bought(d: [u8]) -> Option<Refusal> {
+    let r = std.bytes.Reader.new(d)
+    let vendor = r.u64_le()?
+    let item = r.u32_le()?.to_u64()
+    refusal(mut r, vendor, item)
+}
+
+/// Reads SMSG_SELL_ITEM, which comes only when a sale fails.
+pub fn not_sold(d: [u8]) -> Option<Refusal> {
+    let r = std.bytes.Reader.new(d)
+    let vendor = r.u64_le()?
+    let item = r.u64_le()?
+    refusal(mut r, vendor, item)
+}
+
+priv fn refusal(mut r: std.bytes.Reader, vendor: u64, item: u64) -> Option<Refusal> {
+    let extra: u32 = 0
+    if r.remaining() == 5 { extra = r.u32_le()? }
+    let reason = r.u8()?
+    if !r.is_empty() { return .None }
+    .Some(Refusal { vendor, item, reason, extra })
+}
+
+/// Writes CMSG_BUY_ITEM: `count` stacks of a ware, wherever they fit.
+pub fn put_buy(mut b: std.bytes.Bytes, vendor: u64, item: u32, slot: u32, count: u32) {
+    b.push_u64_le(vendor)
+    b.push_u32_le(item)
+    b.push_u32_le(slot)
+    b.push_u32_le(count)
+    b.push_byte(0u8)
+}
+
+/// Writes CMSG_BUY_ITEM_IN_SLOT. `bag` is a bag's GUID, or our own for the backpack.
+pub fn put_buy_into(mut b: std.bytes.Bytes, vendor: u64, item: u32, slot: u32, bag: u64, bag_slot: u8, count: u32) {
+    b.push_u64_le(vendor)
+    b.push_u32_le(item)
+    b.push_u32_le(slot)
+    b.push_u64_le(bag)
+    b.push_byte(bag_slot)
+    b.push_u32_le(count)
+}
+
+/// Writes CMSG_SELL_ITEM. A count of 0 sells the whole stack.
+pub fn put_sell(mut b: std.bytes.Bytes, vendor: u64, item: u64, count: u32) {
+    b.push_u64_le(vendor)
+    b.push_u64_le(item)
+    b.push_u32_le(count)
+}
+
+/// Writes CMSG_BUYBACK_ITEM. The twelve places for sold items are 74 to 85.
+pub fn put_buy_back(mut b: std.bytes.Bytes, vendor: u64, slot: u32) {
+    b.push_u64_le(vendor)
+    b.push_u32_le(slot)
+}
+
+/// Writes CMSG_REPAIR_ITEM. Item 0 is everything we carry. `guild` pays from the guild bank: ask
+/// whether we may before you set it.
+pub fn put_repair(mut b: std.bytes.Bytes, vendor: u64, item: u64, guild: bool) {
+    b.push_u64_le(vendor)
+    b.push_u64_le(item)
+    b.push_byte(if guild { 1u8 } else { 0u8 })
+}

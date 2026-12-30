@@ -1,0 +1,381 @@
+/// Our pet: its bar, orders, mood and food; the stable; and companions and mounts.
+///
+/// From wrathplus-ui/src/script/{pet,stable,wrath_companions,wrath_pet_stable}.rs and
+/// wrathplus-app-ui/src/{ui_pet/bar,ui_pet_stats,ui_companions,ui_stable}.rs. `play.Pets` and `play.Stable` have the rules.
+///
+/// Left out: the names of what a pet eats, for which nobody loads ItemPetFood.dbc, and carrying pets with
+/// the cursor between stable places. The order of companions is that of their numbers and not of
+/// learning them, which only WrathPlus notices.
+namespace agentapi
+
+/// The words of a command and of a stance: their name and picture, both keys of the interface.
+const COMMANDS: [(str, str); 4] = [("PET_ACTION_WAIT", "PET_WAIT_TEXTURE"), ("PET_ACTION_FOLLOW", "PET_FOLLOW_TEXTURE"), ("PET_ACTION_ATTACK", "PET_ATTACK_TEXTURE"), ("PET_ACTION_DISMISS", "PET_DISMISS_TEXTURE")]
+const STANCES: [(str, str); 3] = [("PET_MODE_PASSIVE", "PET_PASSIVE_TEXTURE"), ("PET_MODE_DEFENSIVE", "PET_DEFENSIVE_TEXTURE"), ("PET_MODE_AGGRESSIVE", "PET_AGGRESSIVE_TEXTURE")]
+
+/// The word on button `n` from 1, 0 for none.
+priv fn pet_button(c: game.Call, n: i64) -> u32 {
+    if n < 1 || n > 10 { return 0 }
+    for b in c.game.play.pets.bar() { return b.words[(n - 1).to_u64()] }
+    0
+}
+
+priv fn seven_nils(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    for _ in 0u64..7u64 { vm.push_nil() }
+    7
+}
+
+/// `GetPetActionInfo(1 .. 10) -> name, rank, picture, is a key, active, may cast by itself, does so`
+fn get_pet_action_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetPetActionInfo(index)") }
+    let w = pet_button(c, n)
+    let (kind, id) = ((w >> 24) & 0x3f, (w & SPELL_BITS))
+    if kind == 7 && id < 4 { return push_order(vm, COMMANDS[id.to_u64()], pet_does(c, id)) }
+    if kind == 6 && id < 3 {
+        let stance: u8 = 0
+        for b in c.game.play.pets.bar() { stance = b.stance() }
+        return push_order(vm, STANCES[id.to_u64()], stance.to_u32() == id)
+    }
+    let .Some(s) = c.see.spell(id) else { return seven_nils(vm) }
+    if !(kind == 1 || (kind >= 8 && kind <= 17)) { return seven_nils(vm) }
+    vm.push_bytes(s.name())
+    if s.rank().is_empty() { vm.push_nil() } else { vm.push_bytes(s.rank()) }
+    let lit = s.active_icon() != 0 && c.game.play.auras.find(my_pet_of(c, c.see.me()), id, c.now) is .Some(a) && a.flags & 0x10 != 0
+    put_icon(c, vm, if lit { s.active_icon() } else { s.icon() })
+    vm.push_nil()
+    vm.push_nil()
+    put_flag(vm, w & 0x8000_0000 != 0)
+    put_flag(vm, w & 0x4000_0000 != 0)
+    7
+}
+
+/// Whether the pet does this command now.
+priv fn pet_does(c: game.Call, command: u32) -> bool {
+    for b in c.game.play.pets.bar() { return (b.command() is .Some(k) && k.to_u32() == command) || (command == 2 && b.attacking) }
+    false
+}
+
+priv fn push_order(vm: luavm.Vm, words: (str, str), active: bool) -> i32 needs { luavm.Lua } {
+    vm.push_text(words.0)
+    vm.push_nil()
+    vm.push_text(words.1)
+    vm.push(1.0)
+    put_flag(vm, active)
+    vm.push_nil()
+    vm.push_nil()
+    7
+}
+
+/// `GetPetActionCooldown(1 .. 10) -> start, duration, enabled`
+fn get_pet_action_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetPetActionCooldown(index)") }
+    let w = pet_button(c, n)
+    let kind = (w >> 24) & 0x3f
+    if !(kind == 1 || (kind >= 8 && kind <= 17)) {
+        for _ in 0u64..3u64 { vm.push(0.0) }
+        return 3
+    }
+    let wait = c.game.play.pets.wait(w & SPELL_BITS, c.now, c.see)
+    if !wait.running {
+        vm.push(c.now.to_f64() / 1000.0)
+        vm.push(0.001)
+        vm.push(0.0)
+        return 3
+    }
+    put_wait(vm, wait)
+    3
+}
+
+/// `GetPetActionSlotUsable(1 .. 10) -> 1 | nil`
+fn get_pet_slot_usable(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetPetActionSlotUsable(index)") }
+    let w = pet_button(c, n)
+    let kind = (w >> 24) & 0x3f
+    if !c.game.play.pets.obeys(c.see) { return flag(vm, false) }
+    if kind != 1 || w & SPELL_BITS == 0 { return flag(vm, true) }
+    let .Some(s) = c.see.spell(w & SPELL_BITS) else { return flag(vm, true) }
+    // What it costs is the pet's to pay.
+    let pet = my_pet_of(c, c.see.me())
+    let cost = s.mana_cost()
+    if s.mana_cost_percent() != 0 { cost = cost.saturating_add(std.num.min(c.see.field(pet, fields.UNIT_BASE_MANA).to_u64() * s.mana_cost_percent().to_u64() / 100, 0xffff_ffff).to_u32()) }
+    flag(vm, s.power_type() > 6 || c.see.field(pet, fields.UNIT_POWER + s.power_type().to_u16()) >= cost)
+}
+
+/// `CastPetAction(1 .. 10[, unit])`
+fn cast_pet_action(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "CastPetAction(index, target)") }
+    if n < 1 || n > 10 { return vm.fail("Invalid slot in CastPetAction") }
+    let whom: u64 = 0
+    if vm.bytes(2) is .Some(t) && !t.is_empty() {
+        let x = resolve(c, m, t)
+        if !x.ok { return 0 }
+        whom = x.unit()
+    }
+    let _ = c.game.play.press_pet((n - 1).to_u64(), whom, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+fn toggle_pet_autocast(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "TogglePetAutocast(index)") }
+    if n < 1 || n > 10 { return vm.fail("Invalid slot in TogglePetAutocast") }
+    let _ = c.game.play.pets.toggle_auto((n - 1).to_u64(), c.see, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+/// `PetAttack`, `PetFollow`, `PetWait` and the three stances.
+fn order_my_pet(mut c: game.Call, word: u32) -> i32 {
+    let _ = c.game.play.order_pet(word, 0, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+/// `PetStopAttack()`
+fn pet_stop_attack(mut c: game.Call) -> i32 {
+    let _ = c.game.play.pets.stop_attack(mut c.kit.tx)
+    0
+}
+
+/// `HasPetUI() -> 1 | nil, is a hunter's`
+fn has_pet_ui(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let pet = my_pet_of(c, c.see.me())
+    let there = pet != 0 && c.see.is_unit(pet) && c.see.field(pet, fields.UNIT_PETNUMBER) != 0
+    put_flag(vm, there)
+    put_flag(vm, there && c.see.class(c.see.me()) == 3)
+    2
+}
+
+/// `PetHasActionBar()`, `GetPetActionsUsable()`, `PetCanBeAbandoned()`, `PetCanBeRenamed()`
+@derive(Copy, Eq)
+enum PetAsk { Bar, Obeys, MayLeave, MayBeNamed }
+
+fn pet_question(mut c: game.Call, vm: luavm.Vm, ask: PetAsk) -> i32 needs { luavm.Lua } {
+    let (named, left) = c.game.play.pets.allows(c.see)
+    flag(vm, match ask { .Bar => !c.game.play.pets.bar().is_empty(), .Obeys => c.game.play.pets.obeys(c.see), .MayBeNamed => named, .MayLeave => left })
+}
+
+fn is_pet_attacking(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let yes = false
+    for b in c.game.play.pets.bar() { yes = b.attacking }
+    vm.push_bool(yes)
+    1
+}
+
+/// `GetPetHappiness() -> 1 .. 3 | nil, damage in per cent`
+fn get_pet_mood(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (mood, share) = play.pet_mood(my_pet_of(c, c.see.me()), c.see)
+    if mood == 0u8 { vm.push_nil() } else { vm.push(mood.to_f64()) }
+    vm.push(share.to_f64())
+    2
+}
+
+/// `GetPetExperience() -> has, needs`
+fn get_pet_xp(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let pet = my_pet_of(c, c.see.me())
+    let ours = c.see.class(c.see.me()) == 3 && c.see.field(pet, fields.UNIT_PETNUMBER) != 0
+    vm.push(if ours { c.see.field(pet, fields.UNIT_PETEXPERIENCE).to_f64() } else { 0.0 })
+    vm.push(if ours { c.see.field(pet, fields.UNIT_PETNEXTLEVELEXP).to_f64() } else { 0.0 })
+    2
+}
+
+/// `GetPetIcon() -> picture | nil`: that of a hunter's pet, by its family
+fn get_pet_icon(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let pet = my_pet_of(c, c.see.me())
+    let family = if c.see.class(c.see.me()) == 3 { play.pet_family(pet, c.see, c.kit.shared) } else { 0 }
+    if family != 0 && c.see.tables.table(.CreatureFamilies).find(family) is .Some(r) && !r.text(27).is_empty() { vm.push_bytes(r.text(27)) } else { vm.push_nil() }
+    1
+}
+
+/// `GetPetTimeRemaining() -> milliseconds | nil`
+@overflow(wrap)
+fn get_pet_time(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let until: u64 = 0
+    for b in c.game.play.pets.bar() { until = b.until }
+    if until == 0 { vm.push_nil() } else { vm.push(((until - c.now) & 0xffff_ffff).to_f64()) }
+    1
+}
+
+/// `PetRename(name)`
+fn pet_rename(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.bytes(1) is .Some(name) { let _ = c.game.play.pets.rename(name, c.see, mut c.kit.tx) }
+    0
+}
+
+fn pet_leaves(mut c: game.Call, for_good: bool) -> i32 {
+    if for_good { let _ = c.game.play.pets.abandon(c.see, mut c.kit.tx) } else { let _ = c.game.play.pets.dismiss(c.see, mut c.kit.tx) }
+    0
+}
+
+/// `GetPetTalentTree() -> name | nil`
+fn get_pet_tree(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let family = if c.see.class(c.see.me()) == 3 { play.pet_family(my_pet_of(c, c.see.me()), c.see, c.kit.shared) } else { 0 }
+    let tab = if family != 0 { c.see.tables.family_tree(family) } else { 0 }
+    if tab != 0 && c.see.tables.table(.TalentTabs).find(tab) is .Some(r) { vm.push_bytes(r.local(1)) } else { vm.push_nil() }
+    1
+}
+
+// --- The stable ---------------------------------------------------------------------------------
+
+/// The pet in a place of the stable: its number, creature, level and name. 0 is the one with us.
+priv fn stabled_at(c: game.Call, place: i64) -> Option<(u32, u32, u32, std.bytes.Bytes)> {
+    if place < 0 || place > 4 { return .None }
+    let number = c.game.play.stable.pet_at(place.to_u64())
+    if number == 0 { return .None }
+    let s = c.game.play.stable.shown()?
+    let found: Option<(u32, u32, u32, std.bytes.Bytes)> = .None
+    s.each({ p =>
+        if p.number == number {
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(p.name)
+            found = .Some((p.number, p.entry, p.level, name))
+        }
+    })
+    found
+}
+
+/// `GetStablePetInfo(0 .. 4) -> picture, name, level, family[, talents]`
+fn get_stable_pet(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetStablePetInfo(index)") }
+    if stabled_at(c, if n < 1 { 0 } else { n }) is .Some(p) && c.ask(.Creature, p.1.to_u64(), 0) && c.kit.shared.creature(p.1) is .Some(k) {
+        if c.see.tables.table(.CreatureFamilies).find(k.family) is .Some(r) {
+            if r.text(27).is_empty() { vm.push_nil() } else { vm.push_bytes(r.text(27)) }
+            vm.push_bytes(p.3)
+            vm.push(p.2.to_f64())
+            vm.push_bytes(r.local(10))
+            let tab = c.see.tables.family_tree(k.family)
+            if tab != 0 && c.see.tables.table(.TalentTabs).find(tab) is .Some(t) {
+                vm.push_bytes(t.local(1))
+                return 5
+            }
+            return 4
+        }
+    }
+    vm.push_nil()
+    vm.push_nil()
+    vm.push(0.0)
+    3
+}
+
+fn get_stable_slots(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } { number(vm, if c.game.play.stable.shown() is .Some(s) { s.places.to_f64() } else { 0.0 }) }
+
+fn get_stable_pets(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n: u64 = 0
+    for i in 1u64..5u64 { if c.game.play.stable.pet_at(i) != 0 { n += 1 } }
+    number(vm, n.to_f64())
+}
+
+fn get_stable_price(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } { number(vm, c.game.play.stable.next_price(c.see).to_f64()) }
+
+fn at_stable_master(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_bool(c.game.play.stable.master() != 0)
+    1
+}
+
+fn close_stable(mut c: game.Call) -> i32 {
+    c.game.play.stable.close(mut c.kit.notes)
+    0
+}
+
+fn buy_stable_slot(mut c: game.Call) -> i32 {
+    let _ = c.game.play.stable.buy_place(c.see, mut c.kit.tx)
+    0
+}
+
+/// `StablePet()`: our pet goes in.
+fn stable_pet(mut c: game.Call) -> i32 {
+    let _ = c.game.play.stable.leave_pet(mut c.kit.tx)
+    0
+}
+
+/// `UnstablePet(1 .. 4)`: out it comes, in exchange for the one with us.
+fn unstable_pet(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "UnstablePet(index)") }
+    if stabled_at(c, n) is .Some(p) { let _ = c.game.play.stable.take_pet(p.0, c.game.play.stable.pet_at(0) != 0, mut c.kit.tx) }
+    0
+}
+
+// --- Companions ---------------------------------------------------------------------------------
+
+/// Whether a spell calls a small companion (0) or a mount (1).
+priv fn companion_kind(c: game.Call, s: gamedata.Spell) -> Option<u32> {
+    let e = s.effect(0)?
+    if e.kind() == 28 && c.see.tables.table(.Summons).find(e.misc_b().to_u32()) is .Some(r) && r.u32(4) == 5 { return .Some(0) }
+    if e.aura() == 78 { .Some(1) } else { .None }
+}
+
+/// "CRITTER" is 0 and "MOUNT" is 1, in any case.
+priv fn companion_word(vm: luavm.Vm) -> Option<u32> needs { luavm.Lua } {
+    let t = vm.bytes(1)?
+    if same_text(t, std.bytes.of_str("CRITTER")) { .Some(0) } else if same_text(t, std.bytes.of_str("MOUNT")) { .Some(1) } else { .None }
+}
+
+/// The spells of one kind.
+priv fn companions(c: game.Call, kind: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in c.game.play.spells.all() { if c.see.spell(id) is .Some(s) && companion_kind(c, s) is .Some(k) && k == kind { out.push(id) } }
+    out
+}
+
+/// Whether a companion is out, or a mount under us.
+priv fn is_out(c: game.Call, id: u32, kind: u32) -> bool {
+    if kind == 1 { return c.game.play.auras.find(c.see.me(), id, c.now) is .Some(_) }
+    let critter = c.see.guid(c.see.me(), fields.UNIT_CRITTER)
+    critter != 0 && c.see.spell(id) is .Some(s) && s.effect(0) is .Some(e) && ((critter >> 24) & 0xff_ffff).to_i64() == e.misc().to_i64()
+}
+
+fn get_num_companions(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(kind) = companion_word(vm) else { return usage(vm, "GetNumCompanions(type)") }
+    number(vm, companions(c, kind).len().to_f64())
+}
+
+/// The companion that the two arguments name. The outer `.None` is for wrong ones.
+priv fn companion_at(c: game.Call, vm: luavm.Vm) -> Option<(u32, u32)> needs { luavm.Lua } {
+    let kind = companion_word(vm)?
+    let n = whole(vm.num(2))?
+    if vm.num(2) is .Some(x) && x == 0.0 { return .None }
+    let list = companions(c, kind)
+    .Some((kind, if n >= 1 && n.to_u64() <= list.len() { list[n.to_u64() - 1] } else { 0 }))
+}
+
+/// `GetCompanionInfo("CRITTER" | "MOUNT", n) -> creature, name, spell, picture, is out`
+fn get_companion_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some((kind, id)) = companion_at(c, vm) else { return usage(vm, "GetCompanionInfo(type, index)") }
+    let out = is_out(c, id, kind)
+    let (creature, icon): (u32, u32) = (0, 0)
+    if c.see.spell(id) is .Some(s) {
+        if s.effect(0) is .Some(e) { creature = std.num.max(e.misc(), 0).to_u32() }
+        icon = if out && s.active_icon() != 0 { s.active_icon() } else { s.icon() }
+    } else { return 0 }
+    let _ = creature == 0 || c.ask(.Creature, creature.to_u64(), 0)
+    vm.push(creature.to_f64())
+    if c.kit.shared.creature(creature) is .Some(k) { vm.push_bytes(k.name) } else { vm.push_nil() }
+    vm.push(id.to_f64())
+    put_icon(c, vm, icon)
+    put_flag(vm, out)
+    5
+}
+
+fn get_companion_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some((_, id)) = companion_at(c, vm) else { return usage(vm, "GetCompanionCooldown(type, index)") }
+    if id == 0 { return 0 }
+    put_wait(vm, c.game.play.cooldowns.of(id, 0, 0, c.now, c.see))
+    3
+}
+
+fn call_companion(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some((_, id)) = companion_at(c, vm) else { return usage(vm, "CallCompanion(type, index)") }
+    if id != 0 { cast_here(mut c, mut m, id, .Selected) }
+    0
+}
+
+/// `DismissCompanion("CRITTER" | "MOUNT")`
+fn dismiss_companion(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(kind) = companion_word(vm) else { return usage(vm, "DismissCompanion(type)") }
+    if kind == 1 { return dismount(mut c) }
+    let _ = play.dismiss_critter(c.see, mut c.kit.tx)
+    0
+}
+
+/// `Dismount()`
+fn dismount(mut c: game.Call) -> i32 {
+    let me = c.see.me()
+    if c.see.field(me, fields.UNIT_MOUNT_DISPLAY_ID) != 0 && c.see.unit_flags(me) & 0x0010_0000 == 0 { c.send(wire.CMSG_CANCEL_MOUNT_AURA, []) }
+    0
+}

@@ -1,0 +1,361 @@
+/// Just enough HTTP/1.1 for the port: request heads, bodies by length or in chunks, answer heads.
+///
+/// WrathPlus uses the tiny_http crate here. Its answers to well-formed requests are kept. Broken
+/// ones get a JSON error where tiny_http sends an empty body or, for a head of its size, waits.
+///
+/// Everything takes whatever bytes there are and says when it needs more. Lines must end in CRLF,
+/// and a request whose length could be read in two ways is refused.
+namespace port
+
+/// The longest request head: its first line and all its headers.
+pub const HEAD_MAX: u64 = 16_384
+/// The most bytes of chunk extensions and trailers one body may bring.
+const FUSS_MAX: u32 = 8_192
+
+@derive(Copy, Eq, Show)
+enum Method { Get, Post, Put, Delete, Head, Other }
+
+/// A place in the bytes of a head.
+@derive(Copy)
+struct Span { from: u32, to: u32 }
+
+const NOWHERE: Span = Span { from: 0, to: 0 }
+
+fn Span.of(s: Span, d: [u8]) -> [u8] from { d } { d[s.from.to_u64()..s.to.to_u64()] }
+
+/// One request's head.
+@derive(Copy)
+struct Head {
+    method: Method,
+    /// The address up to `?`, and what comes after it.
+    path: Span,
+    query: Span,
+    /// The value of `Authorization`.
+    auth: Span,
+    /// The value of `X-Agent-Contract`, if there is one.
+    contract: Option<Span>,
+    /// The connection ends after the answer.
+    close: bool,
+    /// The client waits for `100 Continue` before it sends the body.
+    expect: bool,
+    body: Framing,
+}
+
+/// Why a request can't be read. After any of these we no longer know where the next one starts.
+@derive(Copy, Eq, Show)
+enum Broken { Line, Header, Auth, Length, Coding, Version, Long, Chunk }
+
+fn Broken.status(b: Broken) -> u16 {
+    match b {
+        .Coding => 501,
+        .Version => 505,
+        .Long => 431,
+        .Line | .Header | .Auth | .Length | .Chunk => 400,
+    }
+}
+
+fn Broken.why(b: Broken) -> str {
+    match b {
+        .Line => "malformed request line",
+        .Header => "malformed header",
+        .Auth => "more than one Authorization header",
+        .Length => "malformed or ambiguous body length",
+        .Coding => "bodies come plain or chunked, in no other encoding",
+        .Version => "this port speaks HTTP/1.1",
+        .Long => "request head larger than 16 KiB",
+        .Chunk => "malformed chunked body",
+    }
+}
+
+/// How far the search for the end of a head has come, so no byte is looked at twice.
+@derive(Copy)
+struct Search { first: u32, line: u32, at: u32 }
+
+fn Search.new() -> Search { Search { first: 0, line: 0, at: 0 } }
+
+@derive(Copy)
+enum Found {
+    More,
+    Bad { why: Broken },
+    /// The head is `d[from..to]`, each line with its CRLF. The body starts at `next`.
+    Here { from: u64, to: u64, next: u64 },
+}
+
+/// Looks for the empty line after a head. `d` starts where it did on the last call.
+fn Search.run(mut s: Search, d: [u8]) -> Found {
+    while true {
+        let i = std.bytes.find_byte(d, s.at.to_u64(), d.len(), '\n')
+        if i >= HEAD_MAX { return .Bad { why: .Long } }
+        if i == d.len() {
+            s.at = i.to_u32()
+            return .More
+        }
+        if i == 0 || d[i - 1] != '\r' { return .Bad { why: .Line } }
+        if i - 1 == s.line.to_u64() {
+            // Empty lines before a request are allowed.
+            if s.line != s.first { return .Here { from: s.first.to_u64(), to: s.line.to_u64(), next: i + 1 } }
+            s.first = (i + 1).to_u32()
+        }
+        s.line = (i + 1).to_u32()
+        s.at = s.line
+    }
+    .More
+}
+
+/// Reads a head that `Search` found.
+fn parse_head(d: [u8]) -> Result<Head, Broken> {
+    let end = std.bytes.find_byte(d, 0, d.len(), '\r')
+    let a = std.bytes.find_byte(d, 0, end, ' ')
+    if a == end { return .Err(.Line) }
+    let b = std.bytes.find_byte(d, a + 1, end, ' ')
+    if b == end || a == 0 || b == a + 1 { return .Err(.Line) }
+    for c in d[0..a] { if !is_token(c) { return .Err(.Line) } }
+    for c in d[a + 1..b] { if c <= ' ' || c >= 0x7fu8 { return .Err(.Line) } }
+    let version = d[b + 1..end]
+    let old = version == b"HTTP/1.0"
+    if !old && version != b"HTTP/1.1" { return .Err(if is_version(version) { .Version } else { .Line }) }
+    let q = std.bytes.find_byte(d, a + 1, b, '?')
+    let h = Head {
+        method: method_of(d[0..a]), path: span(a + 1, q), query: if q < b { span(q + 1, b) } else { NOWHERE },
+        auth: NOWHERE, contract: .None, close: old, expect: false, body: Framing.length(0),
+    }
+    let authorized = false
+    let length: Option<u64> = .None
+    let chunked = false
+    let at = end + 2
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\r')
+        // A CR in the middle of a line is as bad as any other control character.
+        if end + 1 >= d.len() || d[end + 1] != '\n' { return .Err(.Header) }
+        let colon = std.bytes.find_byte(d, at, end, ':')
+        if colon == end || colon == at { return .Err(.Header) }
+        for c in d[at..colon] { if !is_token(c) { return .Err(.Header) } }
+        let from = colon + 1
+        let to = end
+        while from < to && is_blank(d[from]) { from = from + 1 }
+        while to > from && is_blank(d[to - 1]) { to = to - 1 }
+        let value = d[from..to]
+        for c in value { if c < ' ' && c != '\t' || c == 0x7fu8 { return .Err(.Header) } }
+        let name = d[at..colon]
+        if same_name(name, "authorization") {
+            if authorized { return .Err(.Auth) }
+            authorized = true
+            h.auth = span(from, to)
+        } else if same_name(name, "x-agent-contract") {
+            if h.contract is .None { h.contract = .Some(span(from, to)) }
+        } else if same_name(name, "content-length") {
+            let n = digits(value)
+            if n is .None || length is .Some(_) && length != n { return .Err(.Length) }
+            length = n
+        } else if same_name(name, "transfer-encoding") {
+            if chunked { return .Err(.Length) }
+            if !same_name(value, "chunked") { return .Err(.Coding) }
+            chunked = true
+        } else if same_name(name, "connection") {
+            if lists(value, "close") { h.close = true }
+        } else if same_name(name, "expect") {
+            h.expect = same_name(value, "100-continue")
+        }
+        at = end + 2
+    }
+    if chunked {
+        // Both at once is how one request is smuggled inside another.
+        if length is .Some(_) || old { return .Err(.Length) }
+        h.body = Framing { mode: .Size, left: 0, digits: 0, fuss: 0 }
+    } else if length is .Some(n) {
+        h.body = Framing.length(n)
+    }
+    .Ok(h)
+}
+
+priv fn span(from: u64, to: u64) -> Span { Span { from: from.to_u32(), to: to.to_u32() } }
+
+priv fn method_of(m: [u8]) -> Method {
+    if m == b"GET" { return .Get }
+    if m == b"POST" { return .Post }
+    if m == b"PUT" { return .Put }
+    if m == b"DELETE" { return .Delete }
+    if m == b"HEAD" { .Head } else { .Other }
+}
+
+priv fn is_version(v: [u8]) -> bool {
+    v.len() == 8 && v.starts_with(b"HTTP/") && std.text.is_ascii_digit(v[5]) && v[6] == '.' && std.text.is_ascii_digit(v[7])
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// The characters of methods and header names.
+priv fn is_token(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
+}
+
+/// Compares in any case with a name in lower case.
+fn same_name(a: [u8], lower: str) -> bool {
+    let b: [u8] = lower
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if std.text.ascii_lower(a[i]) != b[i] { return false } }
+    true
+}
+
+/// Whether a comma-separated header value has this word.
+fn lists(v: [u8], word: str) -> bool {
+    let at: u64 = 0
+    while at <= v.len() {
+        let end = std.bytes.find_byte(v, at, v.len(), ',')
+        let from = at
+        let to = end
+        while from < to && is_blank(v[from]) { from = from + 1 }
+        while to > from && is_blank(v[to - 1]) { to = to - 1 }
+        if same_name(v[from..to], word) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Digits only, unlike `whole`, which takes a sign.
+fn digits(v: [u8]) -> Option<u64> { if v.len() > 0 && v[0] == '+' { .None } else { whole(v) } }
+
+/// Where a body is. It says which of the arriving bytes are the body's.
+@derive(Copy)
+struct Framing { mode: Mode, left: u64, digits: u8, fuss: u32 }
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// `left` more bytes, plain.
+    Plain,
+    /// In a chunk's size, in the extension after it, and before its LF.
+    Size, Extension, SizeEnd,
+    /// In a chunk, and in the CRLF after it.
+    Data, DataCr, DataLf,
+    /// At the start of a trailer line, in it, and before its LF.
+    Trailer, TrailerText, TrailerEnd,
+    /// Before the very last LF.
+    End,
+}
+
+@derive(Copy)
+enum Piece {
+    More,
+    Bad,
+    Done,
+    /// `d[from..to]` belongs to the body.
+    Data { from: u64, to: u64 },
+}
+
+fn Framing.length(n: u64) -> Framing { Framing { mode: .Plain, left: n, digits: 0, fuss: 0 } }
+
+/// Whether nothing of the body is still to come.
+fn Framing.done(f: Framing) -> bool { f.mode == .Plain && f.left == 0 }
+
+/// The length the body has said it has, unless it comes in chunks.
+fn Framing.announced(f: Framing) -> Option<u64> { if f.mode == .Plain { .Some(f.left) } else { .None } }
+
+/// The next piece of the body in `d` from `at` on. It moves `at` past what it read.
+fn Framing.next(mut f: Framing, d: [u8], mut at: u64) -> Piece {
+    while true {
+        if f.done() { return .Done }
+        if at >= d.len() { return .More }
+        if f.mode == .Plain || f.mode == .Data {
+            let from = at
+            at = at + std.num.min(f.left, d.len() - at)
+            f.left = f.left - (at - from)
+            if f.left == 0 && f.mode == .Data { f.mode = .DataCr }
+            return .Data { from, to: at }
+        }
+        let c = d[at]
+        at = at + 1
+        match f.mode {
+            .Size => {
+                if hex(c) is .Some(v) {
+                    // Eight digits are 4 GiB, more than any body here may have.
+                    if f.digits == 8u8 { return .Bad }
+                    f.digits = f.digits + 1u8
+                    f.left = (f.left << 4) | v.to_u64()
+                } else if f.digits == 0u8 {
+                    return .Bad
+                } else if c == '\r' {
+                    f.mode = .SizeEnd
+                } else if c == ';' {
+                    f.mode = .Extension
+                } else {
+                    return .Bad
+                }
+            },
+            .Extension => {
+                if c == '\r' { f.mode = .SizeEnd } else if c == '\n' || !f.bear() { return .Bad }
+            },
+            .SizeEnd => {
+                if c != '\n' { return .Bad }
+                f.digits = 0
+                f.mode = if f.left == 0 { .Trailer } else { .Data }
+            },
+            .DataCr => {
+                if c != '\r' { return .Bad }
+                f.mode = .DataLf
+            },
+            .DataLf => {
+                if c != '\n' { return .Bad }
+                f.mode = .Size
+            },
+            .Trailer => {
+                if c == '\r' { f.mode = .End } else if c == '\n' || !f.bear() { return .Bad } else { f.mode = .TrailerText }
+            },
+            .TrailerText => {
+                if c == '\r' { f.mode = .TrailerEnd } else if c == '\n' || !f.bear() { return .Bad }
+            },
+            .TrailerEnd => {
+                if c != '\n' { return .Bad }
+                f.mode = .Trailer
+            },
+            .End => {
+                if c != '\n' { return .Bad }
+                f = Framing.length(0)
+            },
+            .Plain | .Data => {},
+        }
+    }
+    .More
+}
+
+/// Counts a byte that nobody wants. False when there were too many.
+priv fn Framing.bear(mut f: Framing) -> bool {
+    f.fuss = f.fuss + 1
+    f.fuss <= FUSS_MAX
+}
+
+fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+/// Appends an answer's head. There is no `Date`, since nothing here has a calendar.
+fn put_head(mut to: std.bytes.Bytes, status: u16, kind: str, length: u64, close: bool, page: bool) {
+    to.push_str("HTTP/1.1 ")
+    to.push_u64(status.to_u64())
+    to.push_byte(' ')
+    to.push_str(reason(status))
+    to.push_str("\r\nContent-Type: ")
+    to.push_str(kind)
+    if page { to.push_str("\r\nCache-Control: no-store") }
+    if close { to.push_str("\r\nConnection: close") }
+    to.push_str("\r\nContent-Length: ")
+    to.push_u64(length)
+    to.push_str("\r\n\r\n")
+}

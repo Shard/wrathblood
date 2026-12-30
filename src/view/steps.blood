@@ -1,0 +1,262 @@
+/// How things move on the side that draws: from step to step, each a formula of time.
+///
+/// A path of the server's is followed exactly. Another player's moves are shown as WrathPlus and the
+/// original client do it: at the pace at which he sent them, and between two of them he walks on by
+/// his flags and is drawn to where the next one begins.
+///
+/// From wrathplus-app-world/src/motion/relay.rs and remote.rs. Four things differ:
+/// - Nothing adds up frames. The way to the next move is spread evenly over the time that is left, as
+///   it comes out there for one who stands. There one who walks is drawn along twice as fast at first.
+/// - Heights are always drawn along. There the ground has them.
+/// - Someone who hasn't been heard of for two seconds stops, as in `world`.
+/// - Left out: collision, and the turn of the body for steps to the side, which `scene` does.
+namespace view
+
+/// When the moves of another player are shown: `RelayChain`.
+@derive(Copy)
+struct Chain {
+    begun: bool = false
+    /// When the last one was shown, and the sender's clock then.
+    shown: i64 = 0
+    stamp: u32 = 0
+    /// How late the last 32 were.
+    late: [i64; 32] = [0; 32]
+    next: u64 = 0
+    /// How much time is held back.
+    held: i64 = 0
+}
+
+/// One who moves, turns or falls. Only one who doesn't may get another delay.
+const BUSY: u32 = proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.TURN | proto.movement.PITCH | proto.movement.FALLING
+
+/// Any longer delay counts as this one, so sums stay small whatever a message says.
+const LATEST: i64 = 100_000
+
+/// When to show a move that came at `now` with the sender's clock at `stamp`. `flags` are those the
+/// player has now, and `idle` says that no other move of his waits.
+fn Chain.time(mut c: Chain, stamp: u32, now: i64, flags: u32, idle: bool) -> i64 {
+    if !c.begun {
+        c.begun = true
+        c.stamp = stamp
+        c.shown = now
+    }
+    let step: i64 = stamp.wrapping_sub(c.stamp).to_i32().to_i64()
+    if step > 0 { c.stamp = stamp } else { step = 0 }
+    let since = now - c.shown
+    let skew = step - since
+    c.late[c.next] = std.num.clamp(c.held + since - step, -LATEST, LATEST)
+    c.next = (c.next + 1) % 32
+    if flags & BUSY == 0 && idle {
+        let worst = c.late[0]
+        for x in c.late { worst = std.num.max(worst, x) }
+        skew = std.num.max(std.num.clamp(skew + worst - c.held, -500, 1000), c.shown - now)
+        c.held = worst
+    }
+    c.shown = now + std.num.clamp(skew, -500, 1000)
+    c.shown
+}
+
+/// The player says that his clock ran ahead.
+fn Chain.skip(mut c: Chain, ms: u32) { if c.begun { c.stamp = c.stamp.wrapping_add(ms) } }
+
+enum How {
+    Stand { at: [f32; 3], facing: f32, flags: u32 }
+    /// By the flags.
+    Go(proto.movement.Info)
+    Path(motion.path.Track)
+}
+
+/// What a thing does from a moment on.
+struct Step {
+    how: How
+    from: u64 = 0
+    /// Since when it was known to come. From then on the thing is drawn to where it begins.
+    known: u64 = 0
+    /// False: it is somewhere else, and jumps there.
+    blends: bool = false
+    /// Someone else's move: he stops if nothing more is heard. Our own goes on until the view ends.
+    relayed: bool = false
+    /// The facing it came with, for ways that have none.
+    facing: f32 = 0.0
+    /// Its nine speeds from then on, as `motion.SPEEDS` has them.
+    speeds: [f32; 9] = motion.SPEEDS
+}
+
+/// Where something is and how it moves at one moment.
+@derive(Copy)
+struct Stance {
+    at: [f32; 3] = [0.0; 3]
+    facing: f32 = 0.0
+    pitch: f32 = 0.0
+    flags: u32 = 0
+    speed: f32 = 0.0
+    rise: f32 = 0.0
+    on_wing: bool = false
+    on_ground: bool = false
+    /// It has come to the end of a path, and looks at this one.
+    looks_at: u64 = 0
+}
+
+/// Someone we have heard nothing from for this long has stopped.
+const SILENCE_MS: u64 = 2000
+
+/// `heard` is the time of the last message, and where our own way ends.
+fn Step.stance(s: Step, now: u64, heard: u64) -> Stance {
+    match s.how {
+        .Stand { at, facing, flags } => Stance { at, facing, flags },
+        .Go(i) => {
+            let end = if s.relayed { s.from + SILENCE_MS } else { heard + SILENCE_MS }
+            let n = motion.glide(i, s.speeds, std.num.min(now, end).saturating_sub(s.from))
+            let afloat = n.has(proto.movement.AFLOAT)
+            let a = Stance { at: [n.x, n.y, n.z], facing: n.facing, pitch: if afloat { n.pitch } else { 0.0 }, flags: n.flags }
+            // Between two of his packets nobody but the ground knows his height.
+            a.on_ground = s.relayed && !afloat && n.has(proto.movement.AHEAD | proto.movement.STRAFE) && !n.has(proto.movement.FALLING)
+            if now >= end { a.flags = a.flags & ~(proto.movement.MOVING | proto.movement.TURN) } else if n.has(proto.movement.FALLING) {
+                a.speed = n.arc.speed
+                a.rise = motion.fall.velocity(n.arc.up, n.fall_ms.to_u64(), n.has(proto.movement.FEATHER_FALL))
+            } else if !n.has(proto.movement.ROOT) { a.speed = motion.speed(n.flags, s.speeds) }
+            a
+        },
+        .Path(t) => {
+            let p = t.at(now)
+            let a = Stance { at: p.at, facing: p.facing ?? s.facing, on_ground: !t.flying }
+            if now < t.ends() {
+                a.speed = t.speed()
+                a.flags = proto.movement.FORWARD
+                if t.flying {
+                    a.flags = a.flags | proto.movement.FLYING
+                    a.pitch = p.pitch
+                    a.on_wing = true
+                }
+            } else if t.ending is .Target { guid } { a.looks_at = guid } else { a.facing = t.last_facing(.None) ?? a.facing }
+            a
+        },
+    }
+}
+
+/// Yards, squared, that a player may be off without being drawn anywhere.
+const NEAR_ENOUGH: f32 = 0.0007716
+
+/// The short way from one facing to another.
+fn turn_between(from: f32, to: f32) -> f32 {
+    let d = (to - from).rem_euclid(std.f32.TAU)
+    if d > std.f32.PI { d - std.f32.TAU } else { d }
+}
+
+/// Where someone is who does `a` now and `b` next.
+fn between(a: Step, b: Step, now: u64, heard: u64) -> Stance {
+    let s = a.stance(now, heard)
+    let begin = std.num.max(a.from, b.known)
+    if !b.blends || a.how is .Path(_) || now <= begin || b.from <= begin { return s }
+    let there = a.stance(b.from, heard)
+    let next = b.stance(b.from, heard)
+    let part = ((now - begin).to_f32() / (b.from - begin).to_f32()).min(1.0)
+    let d = [next.at[0] - there.at[0], next.at[1] - there.at[1], next.at[2] - there.at[2]]
+    if d[0] * d[0] + d[1] * d[1] >= NEAR_ENOUGH {
+        s.at[0] = s.at[0] + d[0] * part
+        s.at[1] = s.at[1] + d[1] * part
+    }
+    // Uphill it is only the height that is off.
+    s.at[2] = s.at[2] + d[2] * part
+    let turn = turn_between(there.facing, next.facing)
+    s.facing = motion.facing(s.facing + turn * part)
+    // Who turns with the mouse says no more than where he looks now. On his feet he shuffles round.
+    if turn.abs() > 0.01 && s.flags & (proto.movement.MOVING | proto.movement.TURN | proto.movement.AFLOAT) == 0 {
+        s.flags = s.flags | (if turn > 0.0 { proto.movement.TURN_LEFT } else { proto.movement.TURN_RIGHT })
+    }
+    s
+}
+
+// ---- in messages ----
+
+// Kinds of steps.
+const STAND: u8 = 0
+/// Our own movement, which is known exactly.
+const GO: u8 = 1
+/// Someone else's, paced by the sender's clock. `JUMP` is a teleport.
+const RELAYED: u8 = 2
+const JUMP: u8 = 3
+/// Someone is already on his way when we begin to watch.
+const JOINED: u8 = 4
+const PATH: u8 = 5
+const SKIP: u8 = 6
+
+/// Points of a path. A longer one isn't sent, and its unit shows where it is ten times a second.
+const MAX_POINTS: u64 = 4096
+/// The fastest that anything moves, in yards a second.
+const FASTEST_MOVE: f32 = 1000.0
+
+fn put_stand(mut b: std.bytes.Bytes, p: world.Pose, flags: u32) {
+    b.push_byte(STAND)
+    put_place(mut b, [p.x, p.y, p.z])
+    put_f(mut b, p.facing)
+    put_n(mut b, flags.to_u64())
+}
+
+/// `age`: how long ago it was when the message was made.
+fn put_go(mut b: std.bytes.Bytes, kind: u8, age: u64, i: proto.movement.Info) {
+    b.push_byte(kind)
+    put_n(mut b, age)
+    // Nobody who looks needs to know the ship, only the place in the world.
+    let seen = i
+    seen.flags = i.flags & ~(proto.movement.ON_TRANSPORT | proto.movement.SPLINE_ELEVATION | proto.movement.UNUSED)
+    proto.movement.put(mut b, seen)
+}
+
+fn put_path(mut b: std.bytes.Bytes, age: u64, t: motion.path.Track) {
+    b.push_byte(PATH)
+    put_n(mut b, age)
+    b.push_byte((if t.flying { 1 } else { 0 }) | (if t.smooth { 2 } else { 0 }))
+    match t.ending {
+        .Ahead => b.push_byte(0),
+        .Spot { at } => { b.push_byte(1); put_place(mut b, at) },
+        .Target { guid } => { b.push_byte(2); wire.put_packed(mut b, guid) },
+        .Angle { facing } => { b.push_byte(3); put_f(mut b, facing) },
+    }
+    put_n(mut b, t.duration_ms.to_u64())
+    put_n(mut b, t.passed_ms.to_u64())
+    put_n(mut b, t.points.len())
+    for p in t.points { put_place(mut b, p) }
+}
+
+/// Whether a path can be sent.
+fn can_send(t: motion.path.Track) -> bool {
+    if t.points.is_empty() || t.points.len() > MAX_POINTS || t.passed_ms >= t.duration_ms { return false }
+    for p in t.points { if !is_place(p) { return false } }
+    match t.ending { .Spot { at } => is_place(at), .Angle { facing } => facing.abs() <= EDGE, _ => true }
+}
+
+/// Whether a movement can be sent. The server's word is not taken for it.
+fn can_go(i: proto.movement.Info) -> bool {
+    if !is_place([i.x, i.y, i.z]) || !(i.facing.abs() <= EDGE) || !(i.pitch.abs() <= 10.0) { return false }
+    i.arc.up.abs() <= FASTEST_MOVE && i.arc.speed.abs() <= FASTEST_MOVE && i.arc.sin.abs() <= 2.0 && i.arc.cos.abs() <= 2.0
+}
+
+fn read_go(mut r: std.bytes.Reader) -> Option<proto.movement.Info> {
+    let i = proto.movement.read(mut r)?
+    if can_go(i) { .Some(i) } else { .None }
+}
+
+fn read_path(mut r: std.bytes.Reader, since: u64) -> Option<motion.path.Track> {
+    let how = r.u8()?
+    if how > 3 { return .None }
+    let ending: proto.monster_move.Ending = match r.u8()? {
+        0 => .Ahead,
+        1 => .Spot { at: read_place(mut r)? },
+        2 => .Target { guid: wire.packed(mut r)? },
+        3 => .Angle { facing: read_f(mut r, EDGE)? },
+        _ => return .None,
+    }
+    let (duration_ms, passed_ms) = (read_n32(mut r)?, read_n32(mut r)?)
+    if passed_ms >= duration_ms { return .None }
+    let n = read_n(mut r)?
+    if n == 0 || n > MAX_POINTS || n * 12 > r.remaining() { return .None }
+    let points: Vec<[f32; 3]> = Vec.with_capacity(n)
+    let length: f32 = 0.0
+    for i in 0u64..n {
+        let p = read_place(mut r)?
+        if i > 0 { length = length + motion.distance(points[i - 1], p) }
+        points.push(p)
+    }
+    .Some(motion.path.Track { points: move points, length, since_ms: since, passed_ms, duration_ms, flying: how & 1 != 0, smooth: how & 2 != 0, ending })
+}

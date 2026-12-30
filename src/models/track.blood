@@ -1,0 +1,316 @@
+/// Tracks: values that change while a model plays. A track belongs to a bone, a colour, a light and
+/// so on, and has keys of its own in each sequence; or it runs on a clock of the scene and plays the
+/// same whatever the model does.
+///
+/// A model numbers all its tracks in one row. `Keys` holds the keys of some sequences: of all that
+/// the model's own file has, or of the one that an `.anim` file has.
+///
+/// From wrathplus-m2/src/wrath.rs (nested_track and its siblings), and from
+/// wrathplus-formats/src/{value_track.rs, models/key_anim.rs, models/wrath.rs}.
+namespace models
+
+/// How the values of a track are stored.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    /// Three floats.
+    Point,
+    /// A turn in four shorts.
+    Turn,
+    /// A share of 1 in a short, -1 to 1.
+    Share,
+    Float,
+    Byte,
+    Short,
+    /// The times alone matter.
+    Moment,
+}
+
+/// How many numbers a value has.
+@inline
+priv fn Kind.numbers(k: Kind) -> u64 { match k { .Point => 3, .Turn => 4, .Moment => 0, _ => 1 } }
+@inline
+priv fn Kind.bytes(k: Kind) -> u64 { k.numbers() * (match k { .Point | .Float => 4u64, .Byte => 1, _ => 2 }) }
+
+/// Between two keys, a track holds the first (0), goes straight (1), or bends (2 Bézier, 3 Hermite).
+/// A bending one stores three values for each key: the value, how it comes in and how it goes out.
+@derive(Copy)
+priv struct Track {
+    kind: Kind,
+    mode: u8,
+    /// A row of `Model.clocks`, or NONE for a track that plays with the sequence.
+    clock: u16,
+    /// For how many sequences the file has a place for keys.
+    sequences: u32,
+    /// Some sequence has keys. If none does, a track may mean something else than at rest.
+    keyed: bool,
+}
+
+/// Numbers in one key.
+@inline
+priv fn numbers_of(t: Track) -> u64 { if t.mode > 1 { t.kind.numbers() * 3 } else { t.kind.numbers() } }
+/// Bytes of one key in the file.
+@inline
+priv fn Track.bytes(t: Track) -> u64 { if t.mode > 1 { t.kind.bytes() * 3 } else { t.kind.bytes() } }
+
+/// Where a file has the keys of one track in one sequence.
+@derive(Copy)
+priv struct Place { sequence: u32, track: u32, times: u32, values: u32, count: u32 }
+
+/// The keys of one track in one sequence: `count` rows of `Keys.times` from `at` on, and as many
+/// values of the track's kind.
+@derive(Copy)
+priv struct Run { track: u32, at: u32, values: u32, count: u32 }
+
+/// The keys of some sequences in a row. The clocks of the scene follow behind the last sequence.
+pub struct Keys {
+    priv sequence: u32,
+    /// Where in `runs` each sequence starts, and one more for the end. Within it, runs are in the
+    /// order of their tracks.
+    priv starts: Vec<u32>,
+    priv runs: Vec<Run>,
+    /// Milliseconds from the start of the sequence, never falling within a run.
+    priv times: Vec<u32>,
+    priv floats: Vec<f32>,
+    priv shorts: Vec<i16>,
+}
+
+/// Without any key, every track answers with what it has at rest.
+pub fn Keys.none() -> Keys { Keys { sequence: 0, starts: [0], runs: [], times: [], floats: [], shorts: [] } }
+
+/// How much memory the keys take.
+pub fn Keys.bytes(k: Keys) -> u64 {
+    k.starts.len() * 4 + k.runs.len() * 16 + k.times.len() * 4 + k.floats.len() * 4 + k.shorts.len() * 2
+}
+
+priv fn runs_of(k: Keys, sequence: u32) -> [Run] {
+    if sequence < k.sequence { return k.runs[0..0] }
+    let i: u64 = (sequence - k.sequence).to_u64()
+    if i + 1 >= k.starts.len() { return k.runs[0..0] }
+    k.runs[k.starts[i].to_u64()..k.starts[i + 1].to_u64()]
+}
+
+priv fn find_run(k: Keys, sequence: u32, track: u32) -> Option<Run> {
+    let runs = runs_of(k, sequence)
+    let low = 0u64
+    let high: u64 = runs.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if runs[mid].track < track { low = mid + 1 } else { high = mid }
+    }
+    if low < runs.len() && runs[low].track == track { .Some(runs[low]) } else { .None }
+}
+
+/// The key before a moment, and how far the moment is on the way to the next: 0 on the key itself,
+/// before the first one and after the last.
+@inline
+priv fn Keys.seek(k: Keys, r: Run, ms: f32) -> (u64, f32) {
+    let at: u64 = r.at.to_u64()
+    let times: [u32] = k.times[at..at + r.count.to_u64()]
+    // Keys lie at whole milliseconds, so the fraction can't pass one.
+    let whole: u32 = ms.to_u32()
+    let low = 0u64
+    let high: u64 = times.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if times[mid] <= whole { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return (0, 0.0) }
+    if low == times.len() { return (low - 1, 0.0) }
+    let from: f32 = times[low - 1].to_f32()
+    let share: f32 = (ms - from) / (times[low].to_f32() - from)
+    (low - 1, share)
+}
+
+@inline
+priv fn Keys.point_at(k: Keys, i: u64) -> Vec3 { Vec3 { x: k.floats[i], y: k.floats[i + 1], z: k.floats[i + 2] } }
+
+/// A turn as it is stored: a short of 32767 means 0, and both ways from there lead to 1 and -1.
+@inline
+priv fn unpack(v: i16) -> f32 { (if v < 0 { v.to_i32() + 32768 } else { v.to_i32() - 32767 }).to_f32() / 32767.0 }
+
+@inline
+priv fn turn_at(k: Keys, i: u64) -> Quat {
+    Quat { x: unpack(k.shorts[i]), y: unpack(k.shorts[i + 1]), z: unpack(k.shorts[i + 2]), w: unpack(k.shorts[i + 3]) }
+}
+
+priv fn point_in(k: Keys, r: Run, mode: u8, ms: f32) -> Vec3 {
+    let (i, t) = k.seek(r, ms)
+    if mode >= 2 {
+        let a: u64 = r.values.to_u64() + i * 9
+        if t == 0.0 { return k.point_at(a) }
+        let w = bend(mode, t)
+        return k.point_at(a).times(w[0]).add(k.point_at(a + 6).times(w[1])).add(k.point_at(a + 9 + 3).times(w[2])).add(k.point_at(a + 9).times(w[3]))
+    }
+    let a: u64 = r.values.to_u64() + i * 3
+    if t == 0.0 || mode == 0 { return k.point_at(a) }
+    k.point_at(a).mix(k.point_at(a + 3), t)
+}
+
+/// A turn on the shortest way, as bones turn.
+@inline
+priv fn turn_in(k: Keys, r: Run, mode: u8, ms: f32) -> Quat {
+    let (i, t) = k.seek(r, ms)
+    let a: u64 = r.values.to_u64() + i * 4
+    if t == 0.0 || mode == 0 { return turn_at(k, a) }
+    turn_at(k, a).mix(turn_at(k, a + 4), t)
+}
+
+/// A turn whose four numbers go straight, as the client turns textures. It is shorter than 1 on the
+/// way, so the picture shrinks a little.
+priv fn straight_turn_in(k: Keys, r: Run, mode: u8, ms: f32) -> Quat {
+    let (i, t) = k.seek(r, ms)
+    let a: u64 = r.values.to_u64() + i * 4
+    if t == 0.0 || mode == 0 { return turn_at(k, a) }
+    weigh(turn_at(k, a), 1.0 - t, turn_at(k, a + 4), t)
+}
+
+@inline
+priv fn number_at(k: Keys, kind: Kind, i: u64) -> f32 {
+    match kind {
+        .Float => k.floats[i],
+        .Share => k.shorts[i].to_f32() / 32767.0,
+        _ => k.shorts[i].to_f32(),
+    }
+}
+
+priv fn number_in(k: Keys, r: Run, t: Track, ms: f32) -> f32 {
+    let (i, share) = k.seek(r, ms)
+    if t.mode >= 2 && !(t.kind is .Byte) {
+        let a: u64 = r.values.to_u64() + i * 3
+        if share == 0.0 { return number_at(k, t.kind, a) }
+        let w = bend(t.mode, share)
+        return number_at(k, t.kind, a) * w[0] + number_at(k, t.kind, a + 2) * w[1] + number_at(k, t.kind, a + 3 + 1) * w[2] + number_at(k, t.kind, a + 3) * w[3]
+    }
+    let a: u64 = r.values.to_u64() + i * numbers_of(t)
+    let v = number_at(k, t.kind, a)
+    // A byte is a switch, on or off, and never half way.
+    if share == 0.0 || t.mode == 0 || t.kind is .Byte { return v }
+    v + (number_at(k, t.kind, a + 1) - v) * share
+}
+
+/// The weights of a key, of the way out of it, of the way into the next key, and of that key.
+priv fn bend(mode: u8, t: f32) -> [f32; 4] {
+    let u: f32 = 1.0 - t
+    let t2: f32 = t * t
+    let t3: f32 = t2 * t
+    if mode == 2 { return [u * u * u, 3.0 * u * u * t, 3.0 * u * t2, t3] }
+    [2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, t3 - t2, 3.0 * t2 - 2.0 * t3]
+}
+
+/// Collects the tracks of a file, and where it says their keys are.
+priv struct Gather {
+    tracks: Vec<Track>,
+    places: Vec<Place>,
+}
+
+/// Adds the track that is described at `at` and gives its number. A bone or a colour with a broken
+/// track is no use, so that fails.
+priv fn add_track(mut g: Gather, b: [u8], at: u64, kind: Kind, sequences: [Sequence]) -> u32 fails { Fault } {
+    let mode: u16 = if kind is .Moment { 0 } else { half(b, at) }
+    if mode > 3 || (mode > 1 && kind is .Turn) { fail .Bad { part: .Tracks } }
+    let clock = half(b, at + 2)
+    let times = list(b, at + 4)
+    let descriptions = rows(b, times, 8, .Tracks)?
+    let values = if kind is .Moment { descriptions } else {
+        let l = list(b, at + 12)
+        if l.count != times.count { fail .Bad { part: .Tracks } }
+        rows(b, l, 8, .Tracks)?
+    }
+    let id: u32 = g.tracks.len().to_u32()
+    let track = Track { kind, mode: mode.to_u8(), clock, sequences: times.count.to_u32(), keyed: false }
+    if g.places.len() > MANY { fail .Bad { part: .Tracks } }
+    for s in 0u64..(if clock != NONE { std.num.min(times.count, 1) } else { std.num.min(times.count, sequences.len()) }) {
+        // A clock of the scene has one set of keys. A sequence that borrows another's has none.
+        let here = if clock != NONE { true } else {
+            if sequences[s].source.to_u64() != s { continue }
+            sequences[s].is_inside()
+        }
+        let t = list(descriptions, s * 8)
+        let v = list(values, s * 8)
+        if t.count != v.count { fail .Bad { part: .Tracks } }
+        if t.count > 0 {
+            if here {
+                let _ = rows(b, t, 4, .Keys)?
+                if !(kind is .Moment) { let _ = rows(b, v, track.bytes(), .Keys)? }
+            }
+            track.keyed = true
+            let sequence: u64 = if clock != NONE { sequences.len() } else { s }
+            g.places.push(Place { sequence: sequence.to_u32(), track: id, times: t.at.to_u32(), values: v.at.to_u32(), count: t.count.to_u32() })
+        }
+    }
+    g.tracks.push(track)
+    id
+}
+
+/// The keys of the sequences from `first` on, `count` of them, out of the file that has them.
+/// `places` are sorted by sequence and track.
+priv fn load_keys(b: [u8], tracks: [Track], places: [Place], first: u32, count: u64) -> Keys fails { Fault } {
+    let k = Keys { sequence: first, starts: Vec.with_capacity<u32>(count + 1), runs: Vec.with_capacity<Run>(places.len()), times: [], floats: [], shorts: [] }
+    // Counted beforehand, so that the buffers are as large as they must be and no larger.
+    let times = 0u64
+    let floats = 0u64
+    let shorts = 0u64
+    for p in places {
+        let t = tracks[p.track.to_u64()]
+        let n: u64 = p.count.to_u64()
+        let _ = rows(b, List { count: n, at: p.times.to_u64() }, 4, .Keys)?
+        if t.kind is .Moment { times += n; continue }
+        let _ = rows(b, List { count: n, at: p.values.to_u64() }, t.bytes(), .Keys)?
+        times += n
+        if t.kind is .Point | .Float { floats += n * numbers_of(t) } else { shorts += n * numbers_of(t) }
+    }
+    if times > MANY || floats > MANY || shorts > MANY { fail .Bad { part: .Keys } }
+    k.times.reserve(times)
+    k.floats.reserve(floats)
+    k.shorts.reserve(shorts)
+    for p in places {
+        while k.starts.len() <= (p.sequence - first).to_u64() { k.starts.push(k.runs.len().to_u32()) }
+        let t = tracks[p.track.to_u64()]
+        k.take(b, t, p)
+    }
+    while k.starts.len() <= count { k.starts.push(k.runs.len().to_u32()) }
+    move k
+}
+
+/// Far more keys than any model has. A broken file could name the same ones again and again.
+priv const MANY: u64 = 0x100_0000
+
+priv fn Keys.take(mut k: Keys, b: [u8], t: Track, p: Place) {
+    let n: u64 = p.count.to_u64()
+    let at: u64 = p.values.to_u64()
+    let from: u64 = p.times.to_u64()
+    let first: u64 = k.times.len()
+    let falls = false
+    for i in 0u64..n {
+        let time = std.bytes.load_u32_le(b, from + i * 4)
+        if i > 0 && time < k.times[first + i - 1] { falls = true }
+        k.times.push(time)
+    }
+    let many: u64 = n * numbers_of(t)
+    let floating = t.kind is .Point | .Float
+    let values: u64 = if floating { k.floats.len() } else { k.shorts.len() }
+    if floating {
+        for i in 0u64..many { k.floats.push(float(b, at + i * 4)) }
+    } else if t.kind is .Byte {
+        for i in 0u64..many { k.shorts.push(b[at + i].to_i16()) }
+    } else {
+        for i in 0u64..many { k.shorts.push(std.bytes.load_u16_le(b, at + i * 2).to_i16()) }
+    }
+    if falls {
+        // One model of the game needs its keys put in the order of their times.
+        for i in 1u64..n {
+            let j = i
+            while j > 0 && k.times[first + j - 1] > k.times[first + j] {
+                swap(mut k.times, first + j - 1, first + j, 1)
+                let (x, y) = (values + (j - 1) * numbers_of(t), values + j * numbers_of(t))
+                if floating { swap(mut k.floats, x, y, numbers_of(t)) } else { swap(mut k.shorts, x, y, numbers_of(t)) }
+                j -= 1
+            }
+        }
+    }
+    k.runs.push(Run { track: p.track, at: first.to_u32(), values: values.to_u32(), count: p.count })
+}
+
+priv fn swap<T>(mut v: Vec<T>, a: u64, b: u64, n: u64) {
+    for i in 0u64..n { v.swap(a + i, b + i) }
+}

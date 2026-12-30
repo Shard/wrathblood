@@ -1,0 +1,221 @@
+/// Draws rain, splashes, snow and mist. What falls where is weather.blood's.
+///
+/// All of it is made anew for each picture, in one buffer: a triangle for each drop, splash and
+/// flake's half.
+///
+/// From wrathplus-world/src/weather/precip/{mod,render,mist}.rs. Left out: other pictures of drops
+/// that Weather.dbc names for a few rare weathers.
+namespace scene
+
+/// One for each `Painter`.
+pub struct WeatherArt {
+    /// Files of the game that were missing or broken. What they show stays away.
+    pub missing: Vec<str>
+    /// Rain, splashes, flakes, mist.
+    priv groups: [Option<gfx.Group>; 4]
+    priv mesh: Quads
+    priv words: Vec<u32>
+}
+
+priv const WEATHER_FILES: [str; 4] = [
+    "Textures\\Weather\\RainDrop01.blp", "Textures\\Weather\\RainDropSplash01.blp", "Textures\\Weather\\SnowFlake01.blp", "Textures\\Weather\\SnowMist01.blp",
+]
+
+pub fn WeatherArt.open(mut p: Painter, read: (str, mut Vec<u8>) -> bool) -> WeatherArt needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    learn_effects(mut p)?
+    let missing: Vec<str> = []
+    let groups: [Option<gfx.Group>; 4] = [.None, .None, .None, .None]
+    for i in 0u64..4 {
+        // Splashes and mist would melt away in their smaller pictures.
+        let .Some(t) = sky_texture(p.dev, WEATHER_FILES[i], false, i == 0 || i == 2, read)? else { missing.push(WEATHER_FILES[i].clone()); continue }
+        // Rain fades into grey, which changes nothing, between 70 and 75 yards. Snow takes no fog.
+        groups[i] = .Some(if i < 2 { effect_group(p, "effect mod2x", t, [0.0, 1.0, 70.0, 75.0])? } else { effect_group(p, "effect alpha", t, [0.0, 0.0, 0.0, 0.0])? })
+    }
+    WeatherArt { missing: move missing, groups, mesh: no_quads(), words: [] }
+}
+
+/// Adds what falls to a picture. Call it after `Sky.add`, whose fog colours the mist.
+pub fn WeatherArt.add(mut a: WeatherArt, mut p: Painter, w: Weather) needs { gfx.Gpu } fails { gfx.Failed } {
+    if w.hidden { return }
+    let (rows, s, eye) = (std.mem.replace(mut a.words, []), p.sight, p.eye.at)
+    rows.clear()
+    let from: [u64; 5] = [0; 5]
+    add_streaks(mut rows, w.rain.falling, w.wind, s, eye)
+    from[1] = rows.len() / 6
+    add_splashes(mut rows, w.rain.splashes, s, eye)
+    from[2] = rows.len() / 6
+    add_flakes(mut rows, w.snow.falling, w.snow.splashes, s, eye, (p.eye.fovy * 0.5).tan() / 800.0)
+    from[3] = rows.len() / 6
+    add_mist(mut rows, w.mist.puffs, s, eye, p.light.fog)
+    from[4] = rows.len() / 6
+    if from[4] > 0 {
+        fill_quads(mut a.mesh, p.dev, rows)?
+        for i in 0u64..4 {
+            let n: u64 = from[i + 1] - from[i]
+            if n == 0 { continue }
+            let .Some(group) = a.groups[i] else { continue }
+            // The last of the world, and before the glare of the sun.
+            if i < 2 { draw_triangles(a.mesh, mut p, .World, -7000.0, p.look("effect mod2x")?, group, from[i], n / 3) }
+            else { draw_quads(a.mesh, mut p, .World, -7000.0, p.look("effect alpha")?, group, from[i], n / 4) }
+        }
+    }
+    a.words = move rows
+}
+
+/// Takes its buffers off the card.
+pub fn WeatherArt.close(move a: WeatherArt, d: gfx.Device) needs { gfx.Gpu } {
+    for g in a.groups { if g is .Some(g) { d.release_group(g) } }
+    release_quads(a.mesh, d)
+}
+
+// ---- meshes that are made anew for each picture ----
+
+/// Several parts draw with these.
+priv fn learn_effects(mut p: Painter) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    if !p.styles.contains("effect alpha") { p.learn([effect_style("effect mod2x", "BLEND_MOD2X", gfx.MOD2X), effect_style("effect alpha", "BLEND_ALPHA", gfx.ALPHA)])? }
+}
+priv fn effect_style(name: str, how: str, blend: gfx.Blend) -> Style {
+    Style { name: name.clone(), files: ["wow_effect"], defines: [how.clone()], vertices: gfx.vertices(.Effect), blend: .Some(blend), depth: gfx.Depth { write: false } }
+}
+
+/// A picture and its fog for a style of `effect_style`: which colour the fog has, 0 for none and 1
+/// for the world's, and rain's own.
+priv fn effect_group(p: Painter, style: str, t: gfx.Texture, fog: [f32; 4]) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } {
+    let layout = p.look(style)?.things ?? fail gfx.Failed { call: "layout", label: style.clone(), why: "the shader reads no texture" }
+    let numbers = p.dev.buffer_of_floats(style, [fog[0], fog[1], fog[2], fog[3], 0.0, 0.0, 0.0, 0.0], gfx.UNIFORM)?
+    p.dev.group(style, layout, [(0, .Texture(t)), (1, .Sampler(p.sampler(false, false))), (3, .Buffer(numbers))])?
+}
+
+/// Room on the card for points of `gfx.Mesh.Effect`, 24 bytes each. It grows as needed.
+priv struct Quads {
+    vertices: Option<gfx.Buffer>, indices: Option<gfx.Buffer>,
+    /// How many points and squares fit.
+    room: u64, squares: u64,
+}
+priv fn no_quads() -> Quads { Quads { vertices: .None, indices: .None, room: 0, squares: 0 } }
+
+priv fn fill_quads(mut q: Quads, d: gfx.Device, words: [u32]) needs { gfx.Gpu } fails { gfx.Failed } {
+    let points = words.len() / 6
+    if points > q.room {
+        let room: u64 = std.num.max(points * 3 / 2, 2048)
+        let squares: u64 = room / 4 + 1
+        // Indices of loose triangles lie behind those of squares.
+        let list = Vec.with_capacity<u32>(squares * 6 + room)
+        for i in 0u32..squares.to_u32() { for k in [0u32, 1, 2, 0, 2, 3] { list.push(i * 4 + k) } }
+        for i in 0u32..room.to_u32() { list.push(i) }
+        let vertices = d.buffer("effects", room * 24, gfx.VERTICES)?
+        errdefer d.release_buffer(vertices)
+        let indices = d.buffer_of_words("effects", list, gfx.INDICES)?
+        release_quads(q, d)
+        q.vertices = .Some(vertices)
+        q.indices = .Some(indices)
+        q.room = room
+        q.squares = squares
+    }
+    if q.vertices is .Some(b) { d.write_words(b, 0, words)? }
+}
+
+/// Draws squares of four points each, from the point `from` on.
+priv fn draw_quads(q: Quads, mut p: Painter, rung: Rung, far: f32, look: Look, group: gfx.Group, from: u64, squares: u64) {
+    if q.vertices is .Some(vertices) && q.indices is .Some(indices) {
+        p.mixed(rung, far, Draw { look, things: .Some(group), vertices, indices, wide: true, what: gfx.Indexed { first: 0, count: (squares * 6).to_u32(), base: from.to_i32() } })
+    }
+}
+priv fn draw_triangles(q: Quads, mut p: Painter, rung: Rung, far: f32, look: Look, group: gfx.Group, from: u64, triangles: u64) {
+    if q.vertices is .Some(vertices) && q.indices is .Some(indices) {
+        p.mixed(rung, far, Draw { look, things: .Some(group), vertices, indices, wide: true, what: gfx.Indexed { first: (q.squares * 6).to_u32(), count: (triangles * 3).to_u32(), base: from.to_i32() } })
+    }
+}
+priv fn release_quads(q: Quads, d: gfx.Device) needs { gfx.Gpu } {
+    if q.vertices is .Some(b) { d.release_buffer(b) }
+    if q.indices is .Some(b) { d.release_buffer(b) }
+}
+
+/// A point of `gfx.Mesh.Effect`, in yards from the eye.
+@inline
+priv fn weather_point(mut out: Vec<u32>, at: [f32; 3], u: f32, v: f32, colour: u32) {
+    let c = to_card(at)
+    out.push(c[0].to_bits())
+    out.push(c[1].to_bits())
+    out.push(c[2].to_bits())
+    out.push(u.to_bits())
+    out.push(v.to_bits())
+    out.push(colour)
+}
+@inline
+priv fn moved(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k] }
+@inline
+priv fn crossed(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+@inline
+priv fn seen_white(alpha: f32) -> u32 { (alpha.clamp(0.0, 1.0) * 255.0).round().to_u32() << 24 | 0xFF_FFFF }
+
+/// A drop is a thin triangle, two yards long, whose tail leans the way the player goes.
+priv fn add_streaks(mut out: Vec<u32>, drops: [Drop], w: Wind, s: Sight, eye: [f32; 3]) {
+    for d in drops {
+        if !s.sees(d.at, 2.0) { continue }
+        let at = [d.at[0] - eye[0], d.at[1] - eye[1], d.at[2] - eye[2]]
+        let back = unit([-d.speed[0], -d.speed[1], -d.speed[2]])
+        let right = unit(crossed(unit([-at[0], -at[1], -at[2]]), back))
+        weather_point(mut out, moved(at, right, -0.05), 0.0, 1.0, 0xFFFF_FFFF)
+        weather_point(mut out, moved(at, right, 0.05), 1.0, 1.0, 0xFFFF_FFFF)
+        weather_point(mut out, moved(at, tipped(back, w.way, w.tail), 2.0), 0.5, 0.0, 0xFFFF_FFFF)
+    }
+}
+
+/// Four pictures in a row for the quarter of a second it lasts, and four rows to choose from.
+priv fn add_splashes(mut out: Vec<u32>, splashes: [Splash], s: Sight, eye: [f32; 3]) {
+    for q in splashes {
+        if !s.sees(q.at, 0.2) { continue }
+        let at = [q.at[0] - eye[0], q.at[1] - eye[1], q.at[2] - eye[2]]
+        let step: f32 = ((q.age / SPLASH_SECONDS).clamp(0.0, 1.0) * 4.0).floor().min(3.0)
+        let (u, v): (f32, f32) = (step * 0.25, q.kind.to_f32() * 0.25)
+        weather_point(mut out, moved(at, s.right, -1.0 / 12.0), u, v + 0.25, 0xFFFF_FFFF)
+        weather_point(mut out, moved(at, s.up, 1.0 / 6.0), u + 0.125, v + 0.043, 0xFFFF_FFFF)
+        weather_point(mut out, moved(at, s.right, 1.0 / 12.0), u + 0.25, v + 0.25, 0xFFFF_FFFF)
+    }
+}
+
+/// How large a flake is, in pixels of a picture 800 high: 14 at the eye, and 1 from 46 yards on.
+@inline
+priv fn flake_pixels(far: f32) -> f32 { (14.0 * (1.0 - 0.02 * far).clamp(0.0, 1.0)).max(1.0) }
+
+/// Flakes appear in their first second, and fade once they lie. `scale` is the size of such a pixel
+/// at one yard.
+priv fn add_flakes(mut out: Vec<u32>, falling: [Drop], lying: [Splash], s: Sight, eye: [f32; 3], scale: f32) {
+    for d in falling { if s.sees(d.at, 0.3) { add_flake(mut out, [d.at[0] - eye[0], d.at[1] - eye[1], d.at[2] - eye[2]], d.age, s, scale) } }
+    for q in lying { if s.sees(q.at, 0.3) { add_flake(mut out, [q.at[0] - eye[0], q.at[1] - eye[1], q.at[2] - eye[2]], 1.0 - q.age / SPLASH_SECONDS, s, scale) } }
+}
+@inline
+priv fn add_flake(mut out: Vec<u32>, at: [f32; 3], alpha: f32, s: Sight, scale: f32) {
+    let ahead: f32 = along(s.ahead, at)
+    add_square(mut out, at, flake_pixels(along(at, at).sqrt()) * ahead * scale, s, [seen_white(alpha); 4])
+}
+
+/// A square that faces the picture. Its colours go round from the lower left. `part` is the corner
+/// and the side of what it shows of its texture.
+@inline
+priv fn add_square(mut out: Vec<u32>, at: [f32; 3], half: f32, s: Sight, colour: [u32; 4], part: [f32; 3] = [0.0, 0.0, 1.0]) {
+    let (left, right) = (moved(at, s.right, -half), moved(at, s.right, half))
+    let (u, v) = (part[0], part[1])
+    weather_point(mut out, moved(left, s.up, -half), u, v + part[2], colour[0])
+    weather_point(mut out, moved(right, s.up, -half), u + part[2], v + part[2], colour[1])
+    weather_point(mut out, moved(right, s.up, half), u + part[2], v, colour[2])
+    weather_point(mut out, moved(left, s.up, half), u, v, colour[3])
+}
+
+/// Puffs have the colour of the fog, and are clear close to the eye.
+priv fn add_mist(mut out: Vec<u32>, puffs: [Puff], s: Sight, eye: [f32; 3], fog: [f32; 3]) {
+    let colour: u32 = 0
+    for k in 0u64..3 { colour |= (fog[k].clamp(0.0, 1.0) * 255.0).round().to_u32() << (k.to_u32() * 8) }
+    for q in puffs {
+        if !s.sees(q.at, 9.0) { continue }
+        let at = [q.at[0] - eye[0], q.at[1] - eye[1], q.at[2] - eye[2]]
+        let shows = puff_shows(q)
+        let corners = [colour; 4]
+        for (k, x, y) in [(0u64, -PUFF_HEIGHT, -PUFF_HEIGHT), (1, PUFF_HEIGHT, -PUFF_HEIGHT), (2, PUFF_HEIGHT, PUFF_HEIGHT), (3, -PUFF_HEIGHT, PUFF_HEIGHT)] {
+            let c = moved(moved(at, s.right, x), s.up, y)
+            corners[k] |= (((along(c, c).sqrt() - 6.0) / 12.0).clamp(0.0, 1.0) * shows * 255.0).round().to_u32() << 24
+        }
+        add_square(mut out, at, PUFF_HEIGHT, s, corners)
+    }
+}

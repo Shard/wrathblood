@@ -1,0 +1,110 @@
+/// A recording that is there to be read: where its blocks are and what lies in them.
+namespace record
+
+/// A stretch of a recording. Marks follow each other without a gap, some ten seconds each.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    /// The times of its first and its last record, from the start of the recording.
+    pub from_ms: u64,
+    pub until_ms: u64,
+    pub count: u32,
+    /// A state of the world begins here, so one can begin to play here.
+    pub begins: bool,
+    /// Where in the file it is, and whether it is packed.
+    at: u64,
+    to: u64,
+    packed: bool,
+}
+
+pub struct Recording {
+    d: Vec<u8>,
+    /// Never empty, and the first one begins a state.
+    pub marks: Vec<Mark>,
+    /// The file ends in the middle of a block, or in one that is damaged: whoever wrote it was killed.
+    /// Everything before that is here.
+    pub torn: bool,
+}
+
+/// Takes the bytes of a file. Every block is unpacked once to see that it is whole, at more than
+/// 1 GB/s. `.None` when it isn't a recording or has not one whole record.
+pub fn Recording.open(move d: Vec<u8>) -> Option<Recording> {
+    if d.len() < HEADER.len() || d[0..HEADER.len()] != HEADER { return .None }
+    let marks: Vec<Mark> = []
+    let torn = false
+    let (plain, scratch): (Vec<u8>, std.compress.zstd.DecompressScratch) = ([], std.compress.zstd.DecompressScratch.new())
+    let at = HEADER.len()
+    let late = 0u64
+    while at < d.len() {
+        let from = at
+        let r = next_record(d, mut at)
+        // After a crash of the whole machine a file may end in zeros.
+        let .Some(x) = r else { torn = true; break }
+        if x.op == 0 { torn = true; break }
+        let m = Mark { from_ms: x.us / 1000, until_ms: x.us / 1000, count: 1, begins: marks.is_empty(), at: from, to: at, packed: false }
+        if x.op == BLOCK {
+            let h = std.bytes.Reader.new(d[x.from..x.to])
+            let (Some(until_us), Some(count), Some(flags)) = (h.u64_le(), h.u32_le(), h.u32_le()) else { torn = true; break }
+            plain.clear()
+            if (try std.compress.zstd.decompress_with_scratch_into(d[x.from + HEAD..x.to], MAX_BLOCK, mut scratch, mut plain)) is .Err(_) { torn = true; break }
+            m = Mark { until_ms: until_us / 1000, count, begins: marks.is_empty() || flags & 1 != 0, at: x.from + HEAD, to: x.to, packed: true, ..m }
+        } else if marks.len() > 0 && !marks[marks.len() - 1].packed && from - marks[marks.len() - 1].at < FULL {
+            // WrathPlus's have no blocks. Here a run of packets is one.
+            let k = marks.len() - 1
+            marks[k].until_ms = std.num.max(marks[k].until_ms, m.until_ms)
+            marks[k].count += 1
+            marks[k].to = at
+            continue
+        }
+        // Time never goes back, whatever a file says.
+        m.from_ms = std.num.max(m.from_ms, late)
+        m.until_ms = std.num.max(m.until_ms, m.from_ms)
+        late = m.until_ms
+        marks.push(m)
+    }
+    if marks.is_empty() { return .None }
+    .Some(Recording { d: move d, marks: move marks, torn })
+}
+
+/// How long it is.
+pub fn Recording.length_ms(r: Recording) -> u64 { r.marks[r.marks.len() - 1].until_ms }
+
+/// Unpacks what lies at mark `i`: records, one behind the other.
+fn Recording.unpack(r: Recording, i: u64, mut scratch: std.compress.zstd.DecompressScratch, mut into: Vec<u8>) {
+    into.clear()
+    let m = r.marks[i]
+    if m.packed { let _ = try std.compress.zstd.decompress_with_scratch_into(r.d[m.at..m.to], MAX_BLOCK, mut scratch, mut into) } else { into.push_bytes(r.d[m.at..m.to]) }
+}
+
+/// Hands every packet to `on`, in order: when it came, its opcode, whether the client sent it, and its
+/// body. For whoever wants to count or to search.
+pub fn Recording.each(r: Recording, on: |u64, u16, bool, [u8]| -> ()) {
+    let (plain, scratch): (Vec<u8>, std.compress.zstd.DecompressScratch) = ([], std.compress.zstd.DecompressScratch.new())
+    for i in 0u64..r.marks.len() {
+        r.unpack(i, mut scratch, mut plain)
+        let at: u64 = 0
+        while next_record(plain, mut at) is .Some(x) { if x.op < BLOCK { on(x.us, x.op, x.sent, plain[x.from..x.to]) } }
+    }
+}
+
+/// How the state at mark `i` began, if the recording says.
+pub fn Recording.begin(r: Recording, i: u64) -> Option<Begin> {
+    if i >= r.marks.len() || !r.marks[i].begins { return .None }
+    let (plain, scratch): (Vec<u8>, std.compress.zstd.DecompressScratch) = ([], std.compress.zstd.DecompressScratch.new())
+    r.unpack(i, mut scratch, mut plain)
+    let at: u64 = 0
+    let x = next_record(plain, mut at)?
+    if x.op == BEGIN { read_begin(plain[x.from..x.to]) } else { .None }
+}
+
+/// Writes it as WrathPlus does: only what the server sent, unpacked.
+pub fn Recording.plain(r: Recording, mut to: std.bytes.Bytes) {
+    to.push_bytes(HEADER)
+    r.each({ us, op, sent, body => if !sent { put_record(mut to, us, op, body) } })
+}
+
+/// Whose recording it is, for one that doesn't say so: the first own character that comes into view.
+fn Recording.whose(r: Recording) -> u64 {
+    let (w, scratch) = (world.World.new(), world.Scratch.new())
+    r.each({ _, op, sent, body => if !sent && w.objects.me() == 0 { let _ = w.packet(op, body, 0, mut scratch) } })
+    w.objects.me()
+}

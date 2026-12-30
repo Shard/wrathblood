@@ -1,0 +1,228 @@
+/// What shows by a unit beside itself: the mark over a quest giver's head, the ring on the ground
+/// under a target, and the sparkle over a corpse that holds something for us. A `Unit` says which,
+/// and one that says nothing costs nothing.
+///
+/// From wrathplus-app-world/src/quest_markers/mod.rs, target/{ring,flash}.rs, entities/spell_fx/mod.rs
+/// and creature_anim/spell_visual.rs (`arm_loot_fx`), wrathplus-world/src/decal.rs and
+/// wrathplus-formats/src/spell_visual/effect_names.rs. Differences:
+/// - The blue "!" (7) shows, which WrathPlus turns into the yellow one.
+/// - The flash goes by the clock of the pictures alone, not from when the attack began.
+/// - A mark is as solid as its unit while that fades.
+/// Left out: the ring under a unit that has no model, and that a chat bubble lowers the mark.
+namespace scene
+
+/// The point over the head of somebody who rides, on his own model.
+priv const OVERHEAD_RIDING: u16 = 29
+/// Where the sparkle sits: at the feet, else in the chest, else where the unit stands.
+priv const AT_FEET: u16 = 19
+priv const AT_CHEST: u16 = 15
+
+/// The two ways a mark bobs, as animations of its model: low, and above a name.
+priv const BOBS_LOW: u16 = 0
+priv const BOBS_HIGH: u16 = 190
+
+/// The model of `Unit.sign`, or "" for one that shows nothing.
+priv fn sign_model(sign: u8) -> str {
+    match sign {
+        1 => "interface\\buttons\\talktomegrey.m2",
+        3 | 6 => "interface\\buttons\\talktomequestion_ltblue.m2",
+        5 => "interface\\buttons\\talktomequestion_grey.m2",
+        7 => "interface\\buttons\\talktomeblue.m2",
+        8 => "interface\\buttons\\talktome.m2",
+        9 | 10 => "interface\\buttons\\talktomequestionmark.m2",
+        11 => "interface\\buttons\\talktomegreen.m2",
+        _ => "",
+    }
+}
+
+/// Row 14 of SpellVisualEffectName, "HARDCODED Loot Art": its model, its size, and between which
+/// sizes it stays in the world.
+priv const LOOT_MODEL: str = "particles\\lootfx.m2"
+priv const LOOT_SIZE: [f32; 3] = [1.0, 0.01, 100.0]
+
+/// The size of an effect on a point that has the size `point` in the world: `own` times that of its
+/// row, but within the row's bounds in the world.
+priv fn effect_size(row: [f32; 3], own: f32, point: f32) -> f32 {
+    let size = own * row[0]
+    let there = size * point
+    if !(there > 1.0e-6) { size } else if there > row[2] { size * (row[2] / there) } else if there < row[1] { size * (row[1] / there) } else { size }
+}
+
+/// A mark that hangs over somebody.
+@derive(Copy)
+priv struct Hanging {
+    who: u64, sign: u8, point: u16, high: bool
+    /// When it began to bob, in milliseconds.
+    since: f64
+    /// By how much it is smaller than what it hangs on. It was found out when it was hung there, so
+    /// it grows with a unit that grows afterwards.
+    size: f32
+    turn: u64
+}
+priv struct Circle { at: [f32; 3], reach: f32, colour: u32 }
+
+/// What a `Cast` keeps for all this.
+struct SignKit {
+    hanging: Vec<Hanging>
+    circles: Vec<Circle>
+    ring: Option<Blob>
+    is_open: bool
+    /// How the ring is turned. It keeps that while the eye looks straight down.
+    turned: f32
+    words: Vec<u32>
+    faces: Vec<[[f32; 3]; 3]>
+}
+fn no_signs() -> SignKit { SignKit { hanging: [], circles: [], ring: .None, is_open: false, turned: 0.0, words: [], faces: [] } }
+fn SignKit.release(mut k: SignKit, d: gfx.Device) needs { gfx.Gpu } {
+    if k.ring.take() is .Some(b) { b.release(d) }
+    k.is_open = false
+    k.hanging.clear()
+    k.circles.clear()
+}
+
+/// Begins a picture. The picture of the ring is read when the first one is wanted.
+fn SignKit.start(mut k: SignKit, mut p: Painter, chain: archive.Chain, units: [Unit], turn: u64) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    k.circles.clear()
+    if !k.hanging.is_empty() { k.hanging.retain({ h => h.turn + 1 >= turn }) }
+    if !k.is_open && units.any({ u => u.ring != 0 }) { k.is_open = true; k.ring = open_ring(mut p, chain)? }
+}
+
+/// Adds all that member `i` has, after its body was drawn. `t.rider` has its pose, and `stands` is
+/// where that model stands, measured from the rig's place. `reach` is the size of its ring.
+fn Cast.adorn(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, i: u64, model: u32, stands: models.Mat, rides: bool, reach: f32, rig: RigDesc, air: Around, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let u = t.members[i].unit
+    if u.ring != 0 { t.signs.circles.push(Circle { at: u.at, reach, colour: if u.flashes { flash_colour(now) } else { u.ring } }) }
+    // Neither takes the colour of the body.
+    let rig = RigDesc { tint: 0, ..rig }
+    if u.glitters { t.glitter(mut c, mut p, chain, u.display, model, stands, rig, air)? }
+    let file = sign_model(u.sign)
+    if !file.is_empty() { t.hang_sign(mut c, mut p, chain, u, file, model, stands, rides, rig, air, now)? }
+}
+
+priv fn Cast.hang_sign(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, u: Unit, file: str, on: u32, stands: models.Mat, rides: bool, rig: RigDesc, air: Around, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    // A body without either point shows no mark.
+    let point = if rides && c.shelf[on.to_u64()].m.attachment(OVERHEAD_RIDING).is_some() { OVERHEAD_RIDING } else { OVERHEAD }
+    let .Some(at) = t.rider.point(c.shelf[on.to_u64()].m, point) else { return }
+    let there = stands.after(at)
+    let costume = c.prop(Hung { point: 0, model: file.clone() })
+    if !c.is_whole(costume) { t.waits += 1; return }
+    let .Some(model) = c.made[costume.to_u64()].model else { return }
+
+    let k = t.signs.hanging.find_index({ h => h.who == u.guid }) ?? t.signs.hanging.len()
+    if k == t.signs.hanging.len() || t.signs.hanging[k].sign != u.sign || t.signs.hanging[k].point != point {
+        let l = there.x.length()
+        let h = Hanging { who: u.guid, sign: u.sign, point, high: u.is_named, since: now, size: if l > 0.0 { 1.0 / l } else { 1.0 }, turn: t.turn }
+        if k == t.signs.hanging.len() { t.signs.hanging.push(h) } else { t.signs.hanging[k] = h }
+    }
+    if t.signs.hanging[k].high != u.is_named { t.signs.hanging[k].high = u.is_named; t.signs.hanging[k].since = now }
+    t.signs.hanging[k].turn = t.turn
+    let h = t.signs.hanging[k]
+
+    t.layers.clear()
+    let m = c.shelf[model.to_u64()].m
+    let row = head_of(m, if h.high { BOBS_HIGH } else { BOBS_LOW })
+    if row is .None { row = head_of(m, BOBS_LOW) }
+    if row is .Some(r) {
+        let long: f64 = m.sequences[r].ms.to_f64()
+        t.layers.push(Strand { row: r.to_u32(), ms: if long > 0.0 { (now - h.since).rem_euclid(long).to_f32() } else { 0.0 }, share: 1.0 })
+    }
+    let _ = t.body(mut c, mut p, chain, costume, model, resized(there, h.size), (0.0, 0.0), rig, air, false)?
+}
+
+@inline
+priv fn resized(m: models.Mat, k: f32) -> models.Mat { models.Mat { x: m.x.times(k), y: m.y.times(k), z: m.z.times(k), at: m.at } }
+
+priv fn Cast.glitter(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, display: u32, on: u32, stands: models.Mat, rig: RigDesc, air: Around) needs { gfx.Gpu } fails { gfx.Failed } {
+    let there = stands
+    for point in [AT_FEET, AT_CHEST] { if t.rider.point(c.shelf[on.to_u64()].m, point) is .Some(at) { there = stands.after(at); break } }
+    let costume = c.prop(Hung { point: 0, model: LOOT_MODEL.clone() })
+    let k = effect_size(LOOT_SIZE, c.wardrobe.effects_on(display), stands.x.length())
+    t.thing(mut c, mut p, chain, costume, resized(there, k), rig, air)?
+}
+
+/// How large effects are on this display, a column of its model.
+priv fn Wardrobe.effects_on(w: Wardrobe, display: u32) -> f32 {
+    let .Some(d) = w.row(DISPLAYS, display) else { return 1.0 }
+    let .Some(m) = w.row(MODELS, d.u32(1)) else { return 1.0 }
+    size_or_one(m.f32(24))
+}
+
+// ---- the ring ----
+
+/// From red to orange and back, once a second.
+priv fn flash_colour(now: f64) -> u32 {
+    let ms: f32 = now.rem_euclid(1000.0).to_f32()
+    let part: f32 = if ms < 500.0 { 1.0 - ms / 500.0 } else { ms / 500.0 - 1.0 }
+    0xFFFF_0000 | ((128.0 * part.clamp(0.0, 1.0)).to_u32() << 8)
+}
+
+/// How the ring is turned about its middle, so that its bright side is near the eye. `.None` for an
+/// eye that looks straight down.
+priv fn ring_turn(ahead: [f32; 3]) -> Option<f32> {
+    if ahead[0] * ahead[0] + ahead[1] * ahead[1] < 1.0e-6 { return .None }
+    .Some(-1.5707964 - (-ahead[0]).atan2(-ahead[1]))
+}
+
+/// Lays a ring on triangles: squares for `Painter.squares`, but in the world's own places. It is a
+/// square of ground with the picture on it, and reaches twice as far up and down as to its sides.
+/// On walls and ledges it gets fainter from half its reach on.
+priv fn lay_ring(mut out: Vec<u32>, feet: [f32; 3], reach: f32, turn: f32, colour: u32, faces: [[[f32; 3]; 3]]) {
+    if !(reach > 0.0) { return }
+    let (s, c) = (turn.sin(), turn.cos())
+    let (up, lo, hi) = (2.0 * reach, [-reach, -reach, -2.0 * reach], [reach, reach, 2.0 * reach])
+    // 0xAARRGGBB, but the card wants red in the lowest byte.
+    let bytes = (colour >> 16 & 0xff) | (colour & 0xff00) | (colour & 0xff) << 16
+    for f in faces {
+        // In the picture's own axes, from the feet.
+        let t = f
+        for i in 0u64..3 {
+            let (e, n) = (feet[1] - f[i][1], feet[0] - f[i][0])
+            t[i] = [e * c - n * s, n * c + e * s, f[i][2] - feet[2]]
+        }
+        let (poly, n) = cut_to_box(t, lo, hi)
+        // Two triangles of the fan make a square.
+        let k = 1u64
+        while k + 1 < n {
+            for i in [0u64, k, k + 1, std.num.min(k + 2, n - 1)] {
+                let q = poly[i]
+                let (e, north) = (q[0] * c + q[1] * s, q[1] * c - q[0] * s)
+                let alpha: f32 = ((up - q[2].abs()) / (1.5 * reach)).clamp(0.0, 1.0)
+                weather_point(mut out, [feet[0] - north, feet[1] - e, feet[2] + q[2]], (q[0] + reach) / up, (q[1] + reach) / up, bytes | (alpha * 255.0).round().to_u32() << 24)
+            }
+            k += 2
+        }
+    }
+}
+
+/// Lays the rings of the units that the last `add` drew. Where there is no ground there is no ring.
+fn Cast.encircle(mut t: Cast, mut p: Painter, map: u32, l: ground.Land) needs { gfx.Gpu } fails { gfx.Failed } {
+    if t.signs.circles.is_empty() { return }
+    let .Some(art) = t.signs.ring else { return }
+    let group = art.group
+    let look = p.look("ring")?
+    t.signs.turned = ring_turn(p.sight.ahead) ?? t.signs.turned
+    t.signs.words.clear()
+    for o in t.signs.circles {
+        // The square lies askew in its box.
+        let r: f32 = o.reach * 1.4142136
+        if !r.is_finite() || r > 100.0 { continue }
+        t.signs.faces.clear()
+        l.faces_in(map, [o.at[0] - r, o.at[1] - r, o.at[2] - 2.0 * o.reach], [o.at[0] + r, o.at[1] + r, o.at[2] + 2.0 * o.reach], mut t.near, mut t.signs.faces)
+        lay_ring(mut t.signs.words, o.at, o.reach, t.signs.turned, o.colour, t.signs.faces)
+    }
+    p.squares(t.signs.words, .Ring, 0.0, look, group)
+}
+
+priv fn open_ring(mut p: Painter, chain: archive.Chain) -> Option<Blob> needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    if !p.styles.contains("ring") {
+        p.learn([Style {
+            name: "ring", files: ["wow_effect"], defines: ["BLEND_ADD", "DECAL_WORLD_CLIP"], vertices: gfx.vertices(.Effect), blend: .Some(gfx.PREMULTIPLIED),
+            depth: gfx.Depth { write: false, bias: 8192 },
+        }])?
+    }
+    let .Some(layout) = p.look("ring")?.things else { return .None }
+    let .Some(picture) = sky_texture(p.dev, "Textures\\UnitSelectTexture.blp", false, true, { path, mut out => read_file(chain, path, mut out) })? else { return .None }
+    let numbers = p.dev.buffer_of_floats("ring", [0.0; 8], gfx.UNIFORM)?
+    let group = p.dev.group("ring", layout, [(0, .Texture(picture)), (1, .Sampler(p.sampler(false, false))), (3, .Buffer(numbers))])?
+    .Some(Blob { group, picture, numbers })
+}

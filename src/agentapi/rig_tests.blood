@@ -1,0 +1,351 @@
+/// A game without a server, and Lua to try on it. All tests of this package use it.
+///
+/// ```blood
+/// test "a wolf has health" {
+///     provide { luavm.Lua } {
+///         let tables = no_tables()
+///         let crew = game.Crew.new(tables)
+///         let r = rig()                              // Thrall at 10, 20, 30, and a wolf beside him
+///         r.arrive(mut crew)
+///         r.fields(mut crew, WOLF, [(fields.UNIT_HEALTH, 42)])
+///         assert r.lua(mut crew, "UnitHealth('target')") == "[0]"
+///         r.shut()
+///     }
+/// }
+/// ```
+///
+/// `replay` feeds it a recording of a real server instead: see the last test.
+namespace agentapi
+
+const ME: u64 = 7
+const WOLF: u64 = 0xf130_0001_2b00_0008
+const WOLF_ENTRY: u32 = 299
+
+/// Two halves, since Blood lets one be lent to the game while Lua holds the other.
+struct Rig { pub b: Board, pub v: Voice }
+
+/// The world, without a server.
+struct Board {
+    pub w: world.World,
+    pub s: session.Session,
+    pub scratch: world.Scratch,
+    pub now: u64,
+    /// What went to the server, as `play.each_sent` reads it.
+    pub sent: std.bytes.Bytes,
+    /// How often the game thought that the stream can't be trusted.
+    pub refused: u32 = 0,
+}
+
+/// Lua, and what it said.
+struct Voice { pub image: luavm.Image, pub names: Names, pub agent: Agent, pub log: port.Batch }
+
+/// Tables in which nothing is found.
+fn no_tables() -> play.Tables {
+    let assert .Some(d) = gamedata.Data.new("enUS")
+    play.Tables.new(move d)
+}
+
+fn rig() -> Rig needs { luavm.Lua } {
+    let names = Names.new()
+    let assert .Ok(image) = luavm.Image.new(names.all(), [])
+    let assert .Some(agent) = Agent.new(image, 8_000_000, 1, 1_000_000)
+    agent.mind.setting.routes = true
+    let login = session.Login { account: "A", password: "b", realm: "", character: "", seed: [1u8; 32] }
+    Rig {
+        b: Board { w: world.World.new(), s: session.Session.new(move login), scratch: world.Scratch.new(), now: 1_000_000, sent: std.bytes.Bytes.new() },
+        v: Voice { image, names: move names, agent: move agent, log: port.Batch.new() },
+    }
+}
+
+fn Rig.shut(r: Rig) needs { luavm.Lua } {
+    r.v.agent.close()
+    r.v.image.free()
+}
+
+/// One packet from the server, and the turn after it.
+fn Rig.feed(mut r: Rig, mut crew: game.Crew, op: u16, body: [u8]) {
+    let _ = r.b.w.packet(op, body, r.b.now.to_u32(), mut r.b.scratch)
+    if !session.Ear.hear(mut crew, 0, op, body, mut r.b.w, r.b.now, mut r.b.sent) { r.b.refused += 1 }
+    session.Ear.turn(mut crew, 0, mut r.b.w, r.b.now, mut r.b.sent)
+}
+
+/// Lets time pass. The game gets a turn whenever it wants one.
+fn Rig.wait(mut r: Rig, mut crew: game.Crew, ms: u64) {
+    let end = r.b.now + ms
+    while session.Ear.due(crew, 0) is .Some(at) && at <= end {
+        r.b.now = std.num.max(r.b.now, at)
+        session.Ear.turn(mut crew, 0, mut r.b.w, r.b.now, mut r.b.sent)
+    }
+    r.b.now = end
+}
+
+/// Runs Lua and gives back its values as JSON, or the whole reply when it failed or printed.
+fn Rig.lua(mut r: Rig, mut crew: game.Crew, code: str) -> str needs { luavm.Lua } {
+    speak(mut r.b, mut r.v, mut crew, code)
+    let said = r.v.agent.vm.reply().to_str() ?? "not UTF-8"
+    let head = r#"{"ok":true,"output":[],"values":"#
+    r.hear(mut crew)
+    if said.starts_with(head) { said[head.len()..said.len() - 1].clone() } else { said.clone() }
+}
+
+priv fn speak(mut b: Board, mut v: Voice, mut crew: game.Crew, code: str) needs { luavm.Lua } {
+    let _ = crew.lend_beside(0, mut b.w, b.s, b.now, mut b.sent, { mut c =>
+        let _ = v.agent.run(v.names, mut c, .Eval, code, 50_000_000, 1_700_000_000)
+        true
+    })
+}
+
+/// Makes events of all news, and hands them to Lua and into `log`, as a host does.
+fn Rig.hear(mut r: Rig, mut crew: game.Crew) needs { luavm.Lua } { listen(mut r.b, mut r.v, mut crew) }
+
+priv fn listen(mut b: Board, mut v: Voice, mut crew: game.Crew) needs { luavm.Lua } {
+    let news = crew.take_news()
+    let _ = crew.lend_beside(0, mut b.w, b.s, b.now, mut b.sent, { mut c =>
+        for n in news { v.agent.hear(mut c, n.1) }
+        v.agent.deliver(v.names, mut c, 10_000_000, 1_700_000_000, mut v.log)
+        true
+    })
+}
+
+/// A create or a change of an object, as SMSG_UPDATE_OBJECT has it.
+priv fn put_words(mut b: std.bytes.Bytes, words: [(u16, u32)]) {
+    let blocks: u16 = 0
+    for w in words { blocks = std.num.max(blocks, w.0 / 32 + 1) }
+    b.push_byte(blocks.to_u8())
+    for i in 0u16..blocks {
+        let mask: u32 = 0
+        for w in words { if w.0 / 32 == i { mask = mask | (1u32 << (w.0 % 32).to_u32()) } }
+        b.push_u32_le(mask)
+    }
+    for w in words { b.push_u32_le(w.1) }
+}
+
+/// Puts a player or a creature into view. `words` are its fields, by rising number.
+fn Rig.create(mut r: Rig, mut crew: game.Crew, guid: u64, at: [f32; 3], words: [(u16, u32)]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    b.push_byte(3)
+    wire.put_packed(mut b, guid)
+    b.push_byte(if wire.kind_of(guid) is .Some(.Player) { 4u8 } else { 3u8 })
+    b.push_u16_le(if guid == ME { 0x21 } else { 0x20 })
+    b.push_u32_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    for v in [at[0], at[1], at[2], 0.0f32] { b.push_u32_le(v.to_bits()) }
+    b.push_u32_le(0)
+    for v in motion.SPEEDS { b.push_u32_le(v.to_bits()) }
+    put_words(mut b, words)
+    r.feed(mut crew, wire.SMSG_UPDATE_OBJECT, b)
+}
+
+/// Changes fields of something in view.
+fn Rig.fields(mut r: Rig, mut crew: game.Crew, guid: u64, words: [(u16, u32)]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    b.push_byte(0)
+    wire.put_packed(mut b, guid)
+    put_words(mut b, words)
+    r.feed(mut crew, wire.SMSG_UPDATE_OBJECT, b)
+}
+
+/// The server tells a player's name.
+fn Rig.name_player(mut r: Rig, mut crew: game.Crew, guid: u64, name: str) {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, guid)
+    b.push_byte(0)
+    b.push_str(name)
+    b.push_bytes([0u8, 0u8, 1u8, 0u8, 1u8, 0u8])
+    r.feed(mut crew, wire.SMSG_NAME_QUERY_RESPONSE, b)
+}
+
+/// Thrall is in the world, on map 0 at 10, 20, 30, with a wolf six yards away.
+fn Rig.arrive(mut r: Rig, mut crew: game.Crew) {
+    r.feed(mut crew, wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: 0, x: 10.0, y: 20.0, z: 30.0, o: 0.0 }))
+    r.create(mut crew, ME, [10.0, 20.0, 30.0], [(fields.UNIT_BYTES0, 0x0000_0101), (fields.UNIT_HEALTH, 90), (fields.UNIT_MAX_HEALTH, 100), (fields.UNIT_LEVEL, 5), (fields.PLAYER_COINAGE, 1234)])
+    r.create(mut crew, WOLF, [16.0, 20.0, 30.0], [(fields.OBJECT_ENTRY, WOLF_ENTRY), (fields.UNIT_HEALTH, 42), (fields.UNIT_MAX_HEALTH, 42), (fields.UNIT_LEVEL, 1)])
+    r.name_player(mut crew, ME, "Thrall")
+}
+
+/// How many packets of this kind went to the server.
+fn Rig.count(r: Rig, op: u32) -> u64 {
+    let n: u64 = 0
+    play.each_sent(r.b.sent.view_of(), { o, _ => if o == op { n += 1 } })
+    n
+}
+
+/// Answers the route that the game asked for with a straight line.
+fn Rig.straight(mut r: Rig, mut crew: game.Crew) -> bool {
+    let found = false
+    for w in crew.take_wishes() {
+        if w.ask is .Route(q) {
+            found = true
+            crew.answer(w.who, w.ticket, .Route(nav.Route { points: [q.from, q.to], ground: [q.from, q.to], marks: [0, 1], complete: true, steep: false, cut: false }))
+        }
+    }
+    while session.Ear.stirred(mut crew) is .Some(_) { session.Ear.turn(mut crew, 0, mut r.b.w, r.b.now, mut r.b.sent) }
+    found
+}
+
+/// Plays a recording of a server's packets.
+fn Rig.replay(mut r: Rig, mut crew: game.Crew, file: [u8]) -> u32 {
+    let f = std.bytes.Reader.new(file)
+    let _ = f.skip(12)
+    let n: u32 = 0
+    while f.u64_le() is .Some(us) {
+        let (Some(op), Some(size)) = (f.u16_le(), f.u32_le()) else { break }
+        let .Some(body) = f.take(size.to_u64()) else { break }
+        r.b.now = std.num.max(r.b.now, 1_000_000 + us / 1000)
+        r.feed(mut crew, op, body)
+        r.b.sent.clear()
+        n += 1
+    }
+    n
+}
+
+priv fn recording(name: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = std.sys.Env.var("WB_RECORDINGS") ?? ""
+    if !dir.is_empty() && (try std.sys.Fs.read("$dir/${name}.azbwrpk")) is .Ok(file) { return .Some(move file) }
+    std.sys.Stdio.eprintln("skipped, no $name in WB_RECORDINGS")
+    .None
+}
+
+/// Whether the log holds an event of this name.
+fn Rig.logged(r: Rig, name: str) -> bool {
+    let want = std.bytes.of_str(name)
+    let b = r.v.log.bytes()
+    let at: u64 = 0
+    while at + 14 <= b.len() {
+        let n = std.bytes.load_u16_le(b, at + 12).to_u64()
+        if std.bytes.eq(b[at + 14..at + 14 + n], want) { return true }
+        at += 4 + std.bytes.load_u32_le(b, at).to_u64()
+    }
+    false
+}
+
+test "units have names and health" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        // Before there is a world.
+        assert r.lua(mut crew, "UnitName('player'), UnitHealth('player'), UnitHealth('nobody')") == "[null,0,0]"
+        r.arrive(mut crew)
+        assert r.lua(mut crew, "UnitName('player')") == r#"["Thrall",null]"#
+        assert r.lua(mut crew, "UnitHealth('Player')") == "[90]"
+        // Whom the wolf looks at, seen from us.
+        r.fields(mut crew, WOLF, [(fields.UNIT_TARGET, ME.to_u32())])
+        r.feed(mut crew, wire.SMSG_CLEAR_TARGET, wire.whole_guid(1))
+        assert r.lua(mut crew, "UnitHealth('target')") == "[0]"
+        let _ = crew.lend_beside(0, mut r.b.w, r.b.s, r.b.now, mut r.b.sent, { mut c => c.game.play.select(WOLF, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) })
+        assert r.lua(mut crew, "UnitHealth('target'), UnitHealth('targettarget'), UnitHealth('targettargettarget')") == "[42,90,42]"
+        // Its name takes a question to the server.
+        assert r.lua(mut crew, "UnitName('target')") == r#"["Unknown",null]"# && r.count(wire.CMSG_CREATURE_QUERY) == 1
+        assert r.lua(mut crew, "UnitName('target')") == r#"["Unknown",null]"# && r.count(wire.CMSG_CREATURE_QUERY) == 1
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(WOLF_ENTRY)
+        b.push_str("Young Wolf")
+        b.push_bytes([0u8; 6])
+        for _i in 0u32..12u32 { b.push_u32_le(0) }
+        b.push_byte(0)
+        for _i in 0u32..7u32 { b.push_u32_le(0) }
+        r.feed(mut crew, wire.SMSG_CREATURE_QUERY_RESPONSE, b)
+        assert r.lua(mut crew, "UnitName('target')") == r#"["Young Wolf",null]"#
+        assert r.b.refused == 0
+        r.shut()
+    }
+}
+
+test "Lua's clock is the game's" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        assert r.lua(mut crew, "GetTime(), time()") == "[1000,1700000000]"
+        r.wait(mut crew, 1_500)
+        assert r.lua(mut crew, "GetTime()") == "[1001.5]"
+        r.shut()
+    }
+}
+
+test "an agent sees where it is, and walks" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        assert r.lua(mut crew, "AgentPosition()") == "[null]"
+        assert r.lua(mut crew, "AgentMoveTo(1, 2, 3)") == r#"[null,"not in the world yet"]"#
+        r.arrive(mut crew)
+        assert r.lua(mut crew, "AgentPosition()") == r#"[{"facing":0,"map":0,"x":10,"y":20,"z":30}]"#
+        // That one failed, and was told so.
+        assert r.logged("AGENT_WALK_DONE")
+        r.v.log.clear()
+        assert r.lua(mut crew, "local f = CreateFrame('Frame') f:RegisterEvent('AGENT_WALK_DONE') f:SetScript('OnEvent', function(self, event, how) HEARD = event .. ' ' .. how end)") == "[]"
+        assert r.lua(mut crew, "AgentMoveTo(24, 20, 30)") == r#"[{"goal":[24,20,30],"pending":true},null]"#
+        r.wait(mut crew, 0)
+        assert r.straight(mut crew)
+        assert r.count(wire.MSG_MOVE_START_FORWARD.to_u32()) == 1
+        r.wait(mut crew, 1_000)
+        assert r.lua(mut crew, "AgentPosition().x, HEARD") == "[17,null]" && !r.logged("AGENT_WALK_DONE")
+        r.wait(mut crew, 1_100)
+        // The code runs before the events that came meanwhile are told, as in WrathPlus.
+        assert r.lua(mut crew, "AgentPosition().x") == "[24]"
+        assert r.lua(mut crew, "HEARD") == r#"["AGENT_WALK_DONE arrived"]"# && r.logged("AGENT_WALK_DONE")
+        assert r.count(wire.MSG_MOVE_STOP.to_u32()) == 1
+        // To someone, by GUID.
+        assert r.lua(mut crew, "AgentMoveTo('${guid_text(WOLF)}')") == r#"[{"goal":[16,20,30],"pending":true},null]"#
+        assert r.lua(mut crew, "AgentMoveTo('0x0000000000000063')") == r#"[null,"0x0000000000000063 is not near (not in AgentNearby)"]"#
+        assert r.lua(mut crew, "AgentMoveTo(0/0, 1)") == r#"[null,"a coordinate is outside of the world"]"#
+        assert r.lua(mut crew, "AgentMoveTo('here')") == r#"[null,"not a guid: here"]"#
+        r.shut()
+    }
+}
+
+priv fn has(all: [str], name: str) -> bool { all.any({ n => n == name }) }
+
+test "every function has its name, its number and its place in the index" {
+    let n = Names.new()
+    let all = n.all()
+    assert all.len() >= 6 && has(all, "UnitName") && has(all, "AgentMoveTo") && has(all, "GetMoney")
+    for i in 0u64..all.len() { for j in 0u64..i { assert all[i] != all[j] } }
+    let x = port.Index.new()
+    n.describe(mut x)
+    assert guid_of(guid_text(WOLF)) == WOLF && guid_text(0x1f) == "0x000000000000001F" && guid_of("0xg") == 0 && guid_of("Thrall") == 0
+}
+
+test "events keep their order and arguments, for Lua and for the log" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        let _ = r.lua(mut crew, "LOG = {} local f = CreateFrame('Frame') f:RegisterEvent('ONE') f:RegisterEvent('TWO') f:RegisterEvent('THREE') f:SetScript('OnEvent', function(self, ...) LOG[#LOG + 1] = {...} end)")
+        r.v.log.clear()
+        r.v.agent.mind.events.add("ONE", 5)
+        r.v.agent.mind.events.str("a")
+        r.v.agent.mind.events.int(-3)
+        r.v.agent.mind.events.add_quiet("TWO", 6)
+        r.v.agent.mind.events.bool(true)
+        r.v.agent.mind.events.add("THREE", 7)
+        r.v.agent.mind.events.guid(WOLF)
+        r.v.agent.mind.events.num(0.5)
+        r.hear(mut crew)
+        assert r.lua(mut crew, "LOG") == r#"[[["ONE","a",-3],["THREE","0xF13000012B000008",0.5]]]"#
+        assert r.logged("ONE") && r.logged("TWO") && r.logged("THREE")
+        r.shut()
+    }
+}
+
+test "recorded: Lua asks a warrior who fought on a real server" {
+    provide { std.sys.Host, luavm.Lua } {
+        let .Some(file) = recording("warrior1") else { return }
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        assert r.replay(mut crew, file) == 3890 && r.b.refused == 0
+        // WrathPlus knew the name from the list of characters, so the recording doesn't have it.
+        assert r.lua(mut crew, "UnitName('player')") == "[null,null]" && r.count(wire.CMSG_NAME_QUERY) <= 1
+        assert r.lua(mut crew, "UnitHealth('player'), AgentPosition().map, GetMoney()") == "[227,0,12364]"
+        r.shut()
+    }
+}

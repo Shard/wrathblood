@@ -1,0 +1,149 @@
+/// One WDBC file: a 20-byte header, rows of 4-byte columns, then the strings that the columns
+/// point into. From crates/wrathplus-dbc/src/lib.rs.
+namespace gamedata
+
+@derive(Copy, Eq, Show)
+pub enum TableError {
+    NotWdbc,
+    /// The header promises more than the file holds.
+    Truncated,
+    /// Not the columns this build has.
+    WrongShape { fields: u32, row_bytes: u32 },
+    /// So many ids fall on one place that finding a row would be slow. None of build 12340's do.
+    BadIds,
+}
+
+priv const HEADER: u64 = 20
+priv const MAGIC: u32 = 0x4342_4457
+
+/// The most steps that finding a row can take. The worst table of build 12340 needs 15.
+priv const MAX_PROBE: u64 = 64
+
+/// Where the parts of a checked file lie, and a hash table from id to row. A plain array by id
+/// would be as fast, but one stray id could make it gigabytes long.
+pub struct Index {
+    priv rows: u64,
+    priv row_bytes: u64,
+    priv text_bytes: u64,
+    /// A row number plus one, or 0 for an empty slot. Its size is a power of two.
+    priv slots: Vec<u32>,
+}
+
+pub fn Index.empty() -> Index { Index { rows: 0, row_bytes: 0, text_bytes: 0, slots: [0] } }
+
+/// Where a search for `id` starts. Ids come in runs with gaps, and their own low bits would pile
+/// two runs onto each other, so they are spread by a multiplication (Fibonacci hashing).
+@inline
+@overflow(wrap)
+priv fn start(id: u32, size: u64) -> u64 { ((id.to_u64() * 0x9E37_79B9_7F4A_7C15) >> 32) & (size - 1) }
+
+@inline
+priv fn word(b: [u8], at: u64) -> u32 {
+    if b.len() < 4 || at > b.len() - 4 { 0 } else { std.bytes.load_u32_le(b, at) }
+}
+
+/// Checks a file against the number of columns it should have and indexes the first one.
+pub fn Index.of(b: [u8], fields: u32) -> Index fails { TableError } {
+    if b.len() < HEADER || word(b, 0) != MAGIC { fail .NotWdbc }
+    let rows: u64 = word(b, 4).to_u64()
+    let row_bytes: u64 = word(b, 12).to_u64()
+    let text_bytes: u64 = word(b, 16).to_u64()
+    if word(b, 8) != fields || fields == 0 || row_bytes != fields.to_u64() * 4 {
+        fail .WrongShape { fields: word(b, 8), row_bytes: word(b, 12) }
+    }
+    let body: u64 = b.len() - HEADER
+    // Dividing keeps a huge row count from overflowing.
+    if rows > body / row_bytes || text_bytes > body - rows * row_bytes { fail .Truncated }
+
+    let size = 1u64
+    while size < rows * 2 { size *= 2 }
+    let slots: Vec<u32> = Vec.filled<u32>(size, 0)
+    for r in 0u64..rows {
+        let id = word(b, HEADER + r * row_bytes)
+        let s = start(id, size)
+        let steps = 1u64
+        // Of two rows with one id the later counts, as in WrathPlus's maps.
+        while slots[s] != 0 && word(b, HEADER + (slots[s] - 1).to_u64() * row_bytes) != id {
+            if steps == MAX_PROBE { fail .BadIds }
+            steps += 1
+            s = (s + 1) & (size - 1)
+        }
+        slots[s] = (r + 1).to_u32()
+    }
+    Index { rows, row_bytes, text_bytes, slots: move slots }
+}
+
+/// A file's bytes seen through its index. Both are borrowed, from memory or from a mapped file.
+@derive(Copy)
+pub struct Table {
+    priv cells: [u8],
+    priv text: [u8],
+    priv slots: [u32],
+    priv row_bytes: u64,
+    priv lang: u64,
+}
+
+/// `lang` is the slot that localized columns are read from, 0 for English. Bytes that the index
+/// was not made for give a table without rows.
+pub fn Table.of(b: [u8], ix: Index, lang: u64) -> Table {
+    let none: [u8] = b[0..0]
+    let cell_bytes: u64 = ix.rows * ix.row_bytes
+    if b.len() < HEADER || cell_bytes > b.len() - HEADER || ix.text_bytes > b.len() - HEADER - cell_bytes {
+        return Table { cells: none, text: none, slots: ix.slots, row_bytes: 0, lang }
+    }
+    let text_at: u64 = HEADER + cell_bytes
+    Table { cells: b[HEADER..text_at], text: b[text_at..text_at + ix.text_bytes], slots: ix.slots, row_bytes: ix.row_bytes, lang }
+}
+
+pub fn Table.len(t: Table) -> u64 { if t.row_bytes == 0 { 0 } else { t.cells.len() / t.row_bytes } }
+
+/// Row number `n` in the order of the file.
+@inline
+pub fn Table.at(t: Table, n: u64) -> Option<Row> {
+    if n >= t.len() { return .None }
+    .Some(Row { cells: t.cells[n * t.row_bytes..(n + 1) * t.row_bytes], text: t.text, lang: t.lang })
+}
+
+/// The row whose first column is `id`.
+@inline
+pub fn Table.find(t: Table, id: u32) -> Option<Row> {
+    let mask: u64 = t.slots.len() - 1
+    let s = start(id, t.slots.len())
+    for _ in 0u64..MAX_PROBE {
+        let slot = t.slots[s]
+        if slot == 0 { return .None }
+        let .Some(row) = t.at((slot - 1).to_u64()) else { return .None }
+        if row.id() == id { return .Some(row) }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+/// One row, borrowed from the table's bytes. A column past the end reads as 0 or as no text, so
+/// a wrong number can't end the process.
+@derive(Copy)
+pub struct Row { priv cells: [u8], priv text: [u8], priv lang: u64 }
+
+@inline
+pub fn Row.u32(r: Row, col: u64) -> u32 {
+    if col >= r.cells.len() / 4 { 0 } else { std.bytes.load_u32_le(r.cells, col * 4) }
+}
+
+@inline
+pub fn Row.i32(r: Row, col: u64) -> i32 { r.u32(col).to_i32() }
+
+@inline
+pub fn Row.f32(r: Row, col: u64) -> f32 { std.f32.from_bits(r.u32(col)) }
+
+@inline
+pub fn Row.id(r: Row) -> u32 { r.u32(0) }
+
+/// The string a column points at, without its closing zero. Not checked to be UTF-8.
+pub fn Row.text(r: Row, col: u64) -> [u8] {
+    let from: u64 = r.u32(col).to_u64()
+    if from >= r.text.len() { return r.text[0..0] }
+    r.text[from..std.bytes.find_byte(r.text, from, r.text.len(), 0)]
+}
+
+/// A localized string: 16 columns, one per language, and one of flags. `col` is the first.
+pub fn Row.local(r: Row, col: u64) -> [u8] { r.text(col + r.lang) }

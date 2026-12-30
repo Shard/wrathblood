@@ -1,0 +1,175 @@
+/// Real recordings of a fighting session, replayed: WB_RECORDINGS=DIR blood test play, with
+/// warrior1.azbwrpk and mage.azbwrpk in DIR, and WOW_DATA for the client's tables. Skipped without
+/// them. The numbers were counted from the packets by a script that shares no code with this one.
+namespace play
+
+/// What a replay came to.
+@derive(Copy, Eq, Show)
+priv struct Tally {
+    packets: u32, bad: u32, died: u32, released: u32, back: u32, opened: u32, taken: u32, closed: u32, money: u32, kills: u32, xp: u32, attacked: u32,
+    casts: u32, learned: u32, got: u32, most_foes: u32,
+}
+
+priv fn install() -> Option<Tables>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, archive.PlanError, archive.OpenError, archive.Error, gamedata.TableError } {
+    let dir = std.sys.Env.var("WOW_DATA") ?? ""
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("skipped, WOW_DATA is not set")
+        return .None
+    }
+    let c = archive.Chain.open(archive.Plan.read(dir, archive.Mount.stock("enUS"))?)?
+    defer archive.Chain.close(move c)
+    let u = archive.Unpacker.new()
+    let .Some(d) = gamedata.Data.new("enUS") else { return .None }
+    for k in gamedata.KINDS {
+        let bytes: Vec<u8> = []
+        c.read(k.file(), mut u, mut bytes)?
+        d.load(k, move bytes)?
+    }
+    let t = Tables.new(move d)
+    for k in EXTRAS {
+        let bytes: Vec<u8> = []
+        c.read(k.file(), mut u, mut bytes)?
+        t.load(k, move bytes)?
+    }
+    .Some(move t)
+}
+
+const WARRIOR: Tally = Tally { packets: 3890, bad: 0, died: 2, released: 2, back: 2, opened: 9, taken: 8, closed: 9, money: 19, kills: 9, xp: 27645, attacked: 9, casts: 26,
+    learned: 11, got: 34, most_foes: 1 }
+/// The mage was raised in the same moment in which the spirit was released the second time, so no
+/// field ever showed the ghost.
+const MAGE: Tally = Tally { packets: 5268, bad: 0, died: 2, released: 1, back: 2, opened: 5, taken: 3, closed: 5, money: 488, kills: 9, xp: 23626400, attacked: 10, casts: 47,
+    learned: 2, got: 52, most_foes: 2 }
+
+/// Replays one recording and looks at everything after each packet, as an agent would.
+priv fn replay(file: [u8], tables: Tables, mut p: Play, mut w: world.World, mut shared: Shared) -> Tally {
+    let t = Tally { packets: 0, bad: 0, died: 0, released: 0, back: 0, opened: 0, taken: 0, closed: 0, money: 0, kills: 0, xp: 0, attacked: 0, casts: 0, learned: 0, got: 0, most_foes: 0 }
+    let (scratch, notes, tx) = (world.Scratch.new(), Notes.new(), std.bytes.Bytes.new())
+    let r = std.bytes.Reader.new(file)
+    let _ = r.skip(12)
+    while r.u64_le() is .Some(us) {
+        let (Some(op), Some(size)) = (r.u16_le(), r.u32_le()) else { break }
+        let .Some(body) = r.take(size.to_u64()) else { break }
+        let now = us / 1000
+        let _ = w.packet(op, body, now.to_u32(), mut scratch)
+        t.packets += 1
+        // The recording has only the server's side: the window was asked for.
+        let first = std.bytes.Reader.new(body)
+        if op == wire.SMSG_LOOT_RESPONSE { p.loot.expect(first.u64_le() ?? 0u64) }
+        notes.clear()
+        tx.clear()
+        let _ = p.packet(op, body, now, mut notes, See { who: 1, objects: w.objects, tables }, mut shared)
+        t.bad += notes.bad
+        while shared.errand() is .Some(_) {}
+        for n in notes.list {
+            match n {
+                .Death(.Died) => t.died += 1,
+                .Death(.Released) => t.released += 1,
+                .Death(.Back) => t.back += 1,
+                .Loot(.Opened { from: _ }) => t.opened += 1,
+                .Loot(.Taken { slot: _, item: _ }) => t.taken += 1,
+                .Loot(.Closed { from: _ }) => t.closed += 1,
+                .Loot(.Money { copper, alone: _ }) => t.money = t.money.wrapping_add(copper),
+                .Combat(.Killed { victim: _ }) => t.kills += 1,
+                .Combat(.AttackedBy { attacker: _ }) => t.attacked += 1,
+                .Progress(.Gained { victim: _, total, base: _ }) => t.xp = t.xp.wrapping_add(total),
+                .Casting(.Done { unit, spell: _ }) => if unit == w.objects.me() { t.casts += 1 },
+                .Spells(.Learned { spell: _, say: _ }) => t.learned += 1,
+                .Bags(.Got { item: _, count, total: _, made: _, shown: _ }) => t.got = t.got.wrapping_add(count),
+                _ => (),
+            }
+        }
+        let see = See { who: 1, objects: w.objects, tables }
+        t.most_foes = std.num.max(t.most_foes, p.combat.attackers.len().to_u32())
+        if t.packets % 16 == 0 && see.me() != 0 {
+            // Every question an agent asks, on real state.
+            let _ = p.find_near(.Enemy, now, see, shared)
+            for id in p.spells.all() {
+                if see.spell(id) is .Some(s) {
+                    let _ = p.usable(s, see, shared)
+                    let _ = p.cooldowns.of(id, 0, 0, now, see)
+                }
+            }
+        }
+    }
+    t
+}
+
+test "installed: a recorded warrior and a recorded mage" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("WB_RECORDINGS") ?? ""
+        if dir.is_empty() {
+            std.sys.Stdio.eprintln("skipped, WB_RECORDINGS is not set")
+            return
+        }
+        let .Some(tables) = install()? else { return }
+        for name in ["warrior1", "mage"] {
+            let file = std.sys.Fs.read("$dir/${name}.azbwrpk")?
+            let (p, w, shared) = (Play.new(), world.World.new(), Shared.new())
+            let t = replay(file, tables, mut p, mut w, mut shared)
+            let want = if name == "mage" { MAGE } else { WARRIOR }
+            if t != want { dbg((t, want)) }
+            assert t == want
+            // The book as the packets left it, and our own auras by slot.
+            assert p.spells.count() == (if name == "mage" { 131u64 } else { 65u64 })
+            let mine: Vec<Aura> = []
+            p.auras.list(w.objects.me(), 0, mut mine)
+            let spells: Vec<u32> = []
+            for a in mine { spells.push(a.spell) }
+            if name == "mage" { assert spells == [1461u32, 8450, 7301] } else { assert spells == [2457u32, 6673] }
+            // Nothing is left over.
+            assert p.combat.attackers.is_empty() && p.combat.victim == 0 && p.loot.stage == .Closed && p.death.life == .Alive && !p.bags.any_locked()
+        }
+    }
+}
+
+priv fn way(w: LockWay) -> (u32, u32, u32, u32) { (w.kind, w.index, w.skill, w.action) }
+
+test "installed: tables that WrathPlus's tests name" {
+    provide { std.sys.Host } {
+        let .Some(t) = install()? else { return }
+        // wrathplus-formats/src/lock.rs: a copper vein, silverleaf, a chest, and Scholomance's door.
+        assert t.lock_way(38, 0) is .Some(vein) && way(vein) == (2, 3, 0, vein.action) && t.lock_way(38, 1) is .Some(none) && none.kind == 0
+        assert t.lock_way(29, 0) is .Some(herb) && herb.kind == 2 && herb.index == 2
+        assert t.lock_way(43, 1) is .Some(chest) && way(chest) == (2, 13, 0, 0)
+        assert t.lock_way(1159, 0) is .Some(key) && way(key) == (1, 13704, 0, 1) && t.lock_way(1159, 1) is .Some(pick) && way(pick) == (2, 1, 280, 1)
+        // wrath_layouts_installed_tests.rs: Impact.
+        let assert .Some(impact) = t.talent(27)
+        assert impact.tab() == 41 && impact.tier() == 0 && impact.column() == 0 && impact.spell(0) == 11078 && impact.spell(1) == 11080 && impact.ranks() == 2 && impact.needs() == (0, 0)
+        // Fireball's row and Auto Shot's, as the server knows them too.
+        assert t.range(35) is .Some(r) && r.least == [0.0f32, 0.0f32] && r.most == [35.0f32, 35.0f32] && r.flags == 0
+        assert t.spell(75) is .Some(shot) && t.range(shot.range_index()) is .Some(q) && q.flags & RANGE_RANGED != 0 && q.least[0] == 0.0 && q.most[0] == 35.0
+        assert t.spell(78) is .Some(strike) && t.range(strike.range_index()) is .Some(m) && m.flags & RANGE_MELEE != 0
+        assert t.spell(133) is .Some(fire) && t.cast_time(fire.cast_time_index()) is .Some(c) && c.base == 1500
+        // A cat can cast nothing human, a warrior's stance is none, and only it can't be left.
+        assert t.form_flags(1) & 1 == 0 && t.form_flags(17) & 1 == 1 && t.form_flags(17) & 2 != 0 && t.form_flags(1) & 2 == 0
+        assert t.is_critter(8) && !t.is_critter(1) && !t.is_critter(7)
+    }
+}
+
+/// The same recordings with bytes changed here and there, so the noise gets behind the first checks.
+test "installed: recordings with wrong bytes in them" (seed: u64) {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("WB_RECORDINGS") else { return }
+        let .Some(tables) = install()? else { return }
+        let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1u64
+        let file = std.sys.Fs.read("$dir/${if seed % 2 == 0 { "mage" } else { "warrior1" }}.azbwrpk")?
+        let (p, w, shared) = (Play.new(), world.World.new(), Shared.new())
+        let at = 12u64
+        while at + 14 <= file.len() {
+            let size = std.bytes.load_u32_le(file, at + 10).to_u64()
+            x = roll(x)
+            if size > 0 && x % 5 == 0 {
+                for i in 0u64..1 + (x >> 8) % 3 {
+                    let k = at + 14 + (x >> (16 + i * 8)) % size
+                    if k < file.len() { file[k] = (x >> (3 + i * 5)).to_u8() }
+                }
+            }
+            at += 14 + size
+        }
+        let t = replay(file, tables, mut p, mut w, mut shared)
+        assert t.packets > 3000
+    }
+}

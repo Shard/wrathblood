@@ -1,0 +1,95 @@
+/// `wrathblood one`: a single session that says what happens to it.
+namespace wrathblood
+
+@derive(cli.Command)
+struct OneArgs {
+    @cli.Command(value_name: "HOST:PORT", help: "The logon server, by IP address or as localhost.")
+    server: str = "127.0.0.1:3724",
+    @cli.Command(value_name: "NAME", help: "The account to log in to.")
+    account: str,
+    @cli.Command(value_name: "NAME", help: "The realm. Left out, the first one that is online.")
+    realm: str = "",
+    @cli.Command(value_name: "NAME", help: "The character. Left out, the first on the list.")
+    character: str = "",
+    @cli.Command(value_name: "NAME", help: "The environment variable that holds the password.")
+    password_env: str = "WRATHBLOOD_PASSWORD",
+    @cli.Command(value_name: "PATH", help: "A file that holds the password. It goes before the variable.")
+    password_file: Option<str> = .None,
+    @cli.Command(help: "Log in again after a lost connection. This throws out whoever else holds the account.")
+    stay: bool = false,
+    @cli.Command(value_name: "S", help: "Log out after so many seconds. 0 waits for Ctrl-C.")
+    seconds: u64 = 0,
+}
+
+/// How often it says how things are.
+const REPORT_NS: u64 = 5_000_000_000
+
+/// Returns 0 if the session ended with the logout asked for.
+fn one(a: OneArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError, Refused } {
+    let login = session.Login {
+        account: a.account.clone(), password: password(a.password_env, a.password_file, .None)?, realm: a.realm.clone(),
+        character: a.character.clone(), seed: fresh_seed()?, logon: a.server.clone(), unattended: a.stay,
+    }
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let limit = shard.Limiter.new(1)
+    // A person named this server, so it may be anywhere.
+    let s = shard.Shard.open(.{ reach: .Anywhere })?
+    let r = try watch(mut s, login, stop, limit, a.seconds)
+    s.close(limit)
+    r?
+}
+
+priv fn watch(mut s: shard.Shard, login: session.Login, stop: std.sys.SignalWatcher, limit: shard.Limiter, seconds: u64) -> u8
+    needs { std.sys.Host } fails { std.sys.IoError } {
+    let i = s.add(login.clone())
+    let start = std.sys.Clock.now()
+    let end = if seconds == 0 { std.u64.MAX } else { after(start, seconds) }
+    let report = start + REPORT_NS
+    let stage = session.Stage.Waiting
+    let leaving = false
+    while !(stage is .Closed) {
+        s.step(limit, 100_000_000)?
+        let now = std.sys.Clock.now()
+        let one = s.session(i)
+        if one.stage() != stage {
+            stage = one.stage()
+            say(now - start, "${plain("$stage")}${told(s, i)}")?
+        } else if now >= report {
+            report = now + REPORT_NS
+            if stage is .InWorld { say(now - start, standing(one))? }
+        }
+        let asked = now >= end || (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_)
+        if !asked { continue }
+        // Asked twice, it stops waiting for the server.
+        if leaving && now < end { return 1 }
+        if !leaving { s.logout(i, limit) }
+        leaving = true
+    }
+    if s.session(i).why() is .Some(.LoggedOut) { 0 } else { 1 }
+}
+
+/// What is worth knowing about a stage just reached.
+priv fn told(s: shard.Shard, i: u64) -> str {
+    let one = s.session(i)
+    match one.stage() {
+        .InWorld => ": character ${one.guid()} on map ${one.map()}",
+        .Closed => ": ${reason(s, i)}",
+        .Waiting => ": ${reason(s, i)}, trying again soon",
+        _ => "",
+    }
+}
+
+priv fn standing(one: session.Session) -> str {
+    let t = one.stats()
+    let at = match one.world.objects.position(one.guid()) {
+        .Some(p) => "at ${p.x} ${p.y} ${p.z}",
+        .None => "nowhere",
+    }
+    "$at, ${one.world.objects.count()} objects in view, ${t.received} packets (${t.skipped} unread, ${t.bad} bad), ping ${t.latency_ms} ms"
+}
+
+priv fn say(since_ns: u64, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ds = since_ns / 100_000_000
+    std.sys.Stdio.write_out("${ds / 10}.${ds % 10} s  $what\n")?
+}

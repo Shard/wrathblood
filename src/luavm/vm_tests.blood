@@ -1,0 +1,601 @@
+/// Runs, replies, limits, the sandbox and natives. The expected values are those of WrathPlus's
+/// crates/wrathplus-agent/src/lua.rs, crates/wrathplus-ui/src/script/tests/{stdlib,wrath_budget,
+/// wrath_dialect}.rs, and of its own `run` fed the same code.
+namespace luavm
+
+priv const PLENTY: u64 = 200_000_000
+priv const ROOM: u64 = 16_000_000
+
+/// Natives most tests can do without.
+priv fn nobody(vm: Vm, id: u32) -> i32 needs { Lua } { vm.fail("no native $id") }
+
+priv fn eval(vm: Vm, code: str) -> str needs { Lua } {
+    let _ = vm.run(.Eval, code, PLENTY, { v, id => nobody(v, id) })
+    // A reply is UTF-8 whatever the agent put in it.
+    vm.reply().to_str() ?? "not UTF-8"
+}
+
+/// Only the values, or the whole reply when it is anything but that.
+priv fn values(vm: Vm, code: str) -> str needs { Lua } {
+    let r = eval(vm, code)
+    let head = r#"{"ok":true,"output":[],"values":"#
+    if r.starts_with(head) { r[head.len()..r.len() - 1].clone() } else { r }
+}
+
+/// `is(want, ...)` lines as in WrathPlus's stdlib tests: the values' texts joined by `|`. Returns
+/// what didn't match.
+priv fn misses(vm: Vm, body: str) -> str needs { Lua } {
+    let head = r#"local bad = {} local function is(want, ...) local t = {} for i = 1, select('#', ...) do t[i] = tostring((select(i, ...))) end local got = table.concat(t, '|') if got ~= want then bad[#bad + 1] = got .. ' for ' .. want end end "#
+    values(vm, "$head $body return table.concat(bad, '\\n')")
+}
+
+/// A state and its image.
+@derive(Copy)
+priv struct Rig { image: Image, vm: Vm }
+
+priv fn rig(natives: [str]) -> Rig needs { Lua } {
+    let assert .Ok(image) = Image.new(natives, [])
+    let assert .Some(vm) = Vm.new(image, ROOM, 7)
+    Rig { image, vm }
+}
+
+priv fn shut(r: Rig) needs { Lua } {
+    r.vm.close()
+    r.image.free()
+}
+
+test "expressions and chunks return their values" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert eval(vm, "1 + 2, 'x'") == r#"{"ok":true,"output":[],"values":[3,"x"]}"#
+        assert values(vm, "local t = {} for i = 1, 40 do t[i] = 's' .. i end return select(39, unpack(t, 1, 41))") == r#"["s39","s40",null]"#
+        assert eval(vm, "print('a', 1, nil) print(true) return {1, 2}") == r#"{"ok":true,"output":["a\t1\tnil","true"],"values":[[1,2]]}"#
+        // The capture ends with the chunk, and `print` stays the function it was.
+        assert values(vm, "P = P or print return P == print, 5") == "[true,5]"
+        assert eval(vm, "print = nil") == r#"{"ok":true,"output":[],"values":[]}"#
+        assert eval(vm, "print('still')") == r#"{"ok":true,"output":["still"],"values":[]}"#
+        assert values(vm, "return {a = 1, b = {true, 'z'}}, {}, function() end") == r#"[{"a":1,"b":[true,"z"]},{},"<function>"]"#
+        shut(r)
+    }
+}
+
+test "errors come back as text with a traceback" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert eval(vm, "error('boom')") == r#"{"error":"runtime error: agent:1: boom\nstack traceback:\n\t[C]: in ?\n\t[C]: in function 'error'\n\tagent:1: in local 'f'\n\tagent:1: in main chunk","ok":false,"output":[]}"#
+        assert eval(vm, "x is y") == r#"{"error":"syntax error: agent:1: '=' expected near 'is'","ok":false,"output":[]}"#
+        assert eval(vm, "print('before') local t = nil return t.x").starts_with(r#"{"error":"runtime error: agent:1: attempt to index local 't' (a nil value)"#)
+        assert eval(vm, "error({})").contains("runtime error: table: 0x")
+        assert eval(vm, "strsplit(',')").contains("agent:1: bad argument #2 to 'strsplit' (string expected, got no value)")
+        assert values(vm, "7") == "[7]"
+        shut(r)
+    }
+}
+
+test "numbers and tables are spelled as serde_json spells them" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, "0.1, 1e15, 1e18, 9.3e18, 1e19, 1e21, 1.5e300, 1e-7, 0.000015, 0.0000015, 123456.789, -0, 1/3, 2^53") == "[0.1,1000000000000000,1000000000000000000,9.3e+18,1e+19,1e+21,1.5e+300,1e-7,0.000015,1.5e-6,123456.789,-0.0,0.3333333333333333,9007199254740992]"
+        assert values(vm, "-1/0, 1/0, 0/0, 5e-324, 1.7976931348623157e308, 1.0000000000000002") == r#"["-inf","inf","NaN",5e-324,1.7976931348623157e+308,1.0000000000000002]"#
+        assert values(vm, "{'a', 'b', nil, 'd'}, {[1.5] = 'x', a = 1, [true] = 'y'}, {{}}, {[{}] = 1}, {n = 1, 2}") == r#"[{"1":"a","2":"b","4":"d"},{"1.5":"x","a":1,"true":"y"},[{}],{"\"<table>\"":1},{"1":2,"n":1}]"#
+        assert values(vm, r#"'a"b\\c\n\t\r\b\f\1/', '\255\254ab\128', '\237\160\128', '\226\130'"#) == "[\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001/\",\"\u{fffd}\u{fffd}ab\u{fffd}\",\"\u{fffd}\u{fffd}\u{fffd}\",\"\u{fffd}\"]"
+        assert values(vm, "coroutine.create(function() end), print, newproxy()") == r#"["<thread>","<function>","<userdata>"]"#
+        // 2,000 entries, then the rest is only mentioned.
+        assert values(vm, "local t = {} for i = 1, 2001 do t[i] = 0 end return t").ends_with("0,\"\u{2026}\"]]")
+        assert values(vm, "local t = {} for i = 1, 2002 do t[i] = 0 end return t").ends_with("\"\u{2026}\":\"truncated\"}]")
+        // Eight tables deep, then a word.
+        assert values(vm, "local t = {} for i = 1, 9 do t = {t} end return t") == r#"[[[[[[[[["<table>"]]]]]]]]]"#
+        assert values(vm, "local t = {} t.t = t return t").contains(r#""t":"<table>""#)
+        assert eval(vm, "return string.rep('x', 5000000)") == r#"{"error":"the reply is larger than 4 MiB","ok":false,"output":[]}"#
+        shut(r)
+    }
+}
+
+test "the budget can't be caught" {
+    provide { Lua } {
+        let endless = [
+            "while true do end",
+            "pcall(function() while true do end end) CONTINUED = true",
+            "pcall(function() pcall(function() while true do end end) end) CONTINUED = true",
+            "while true do pcall(error) end",
+            "xpcall(function() while true do end end, function(e) return e end) CONTINUED = true",
+            "local co = coroutine.create(function() while true do end end) coroutine.resume(co) CONTINUED = true",
+            "local f = coroutine.wrap(function() while true do end end) pcall(f) CONTINUED = true",
+            // Work split over many coroutines, each too short to be counted alone.
+            "while true do coroutine.wrap(function() local n = 0 for i = 1, 50 do n = n + i end end)() end",
+            "local p = newproxy(true) getmetatable(p).__gc = function() while true do end end p = nil collectgarbage() CONTINUED = true",
+            "local s = string.rep('a', 2000) while true do s:find('a*a*b') end",
+            "local s = string.rep('a', 1000000) while true do s:rep(2) end",
+            "local t = {} for i = 1, 100000 do t[i] = i end while true do table.insert(t, 1, 0) table.remove(t, 1) end",
+            "local t = {} for i = 1, 100000 do t[i] = 'x' end while true do table.concat(t) end",
+            "local t = {} for i = 1, 10000 do t[i] = i % 7 end while true do table.sort(t) end",
+            "local t = {} for i = 1, 65536 do t[i .. ''] = 1 end for k in pairs(t) do t[k] = nil end while true do next(t) end",
+            "local a, b = string.rep('a', 1000000), string.rep('a', 1000000) .. 'b' while true do local _ = a < b end",
+            "local s = string.rep(' ', 1000000) while true do tonumber(s) end",
+            "local s = string.rep(' ', 1000000) while true do tonumber(s, 16) end",
+            "local s = string.rep(' ', 1000000) while true do loadstring(s) end",
+            "local s = string.rep('a', 1000000) while true do strtrim(s, s) end",
+            "local s, p = string.rep('a', 100000), string.rep('a', 50000) .. 'b' while true do strreplace(s, p, '') end",
+            "local s, p = string.rep('a', 100000), string.rep('a', 50000) .. 'b' while true do s:find(p, 1, true) end",
+            "local s, p = string.rep('a', 1000), '[' .. string.rep('b', 100000) .. ']' while true do s:find(p) end",
+            "while true do collectgarbage() end",
+            "local t = {} for i = 1, 100000 do t[i] = {} end while true do collectgarbage('step', 0) end",
+            "local function deep(n) if n > 0 then return (deep(n - 1)) end while true do debugstack(1, 256, 256) end end deep(15000)",
+            "local function deep(n) if n > 0 then return (deep(n - 1)) end error('x') end while true do pcall(deep, 15000) end",
+            "local f = {} for i = 1, 300 do f[i] = CreateFrame('Frame') f[i]:RegisterEvent('E') end while true do for i = 1, 300 do f[i]:IsEventRegistered('E') end end",
+        ]
+        for code in endless {
+            let r = rig([])
+            let vm = r.vm
+            let before = std.perf.now_ns()
+            assert vm.run(.Eval, code, 5_000_000, { v, id => nobody(v, id) }) == .Budget
+            assert std.text.from_utf8_lossy(vm.reply()).starts_with(r#"{"error":"runtime error: wrathblood: instruction budget exhausted after "#)
+            // Far more than it should take, so that a slow machine passes too.
+            assert std.perf.now_ns() - before < 5_000_000_000
+            assert values(vm, "return CONTINUED, 7") == "[null,7]"
+            shut(r)
+        }
+    }
+}
+
+/// One instruction, or one call of the library, can stand for a lot of work. Each of these has to
+/// use up the budget in so many rounds; without its charge it goes on for hundreds of thousands.
+test "work inside one instruction is paid for" {
+    let rounds: [(str, str, f64)] = [
+        ("local t = {} for i = 1, 7900 do t[i] = i end", "select('#', unpack(t))", 700.0),
+        ("local t = {} for i = 1, 7900 do t[i] = i end", "scrub(unpack(t))", 300.0),
+        ("local t = {} for i = 1, 7900 do t[i] = i end", "pcall(unpack, t)", 1000.0),
+        ("local t = {} for i = 1, 7900 do t[i] = i end local f = function(...) return select('#', ...) end", "f(unpack(t))", 700.0),
+        ("local t = {} for i = 1, 3900 do t[i] = i end local co = coroutine.wrap(function(...) while true do coroutine.yield(...) end end)", "co(unpack(t))", 600.0),
+        ("local t = {} for i = 1, 7900 do t[i] = i end local f = function(...) for i = 1, 100 do local x = select('#', ...) end end", "f(unpack(t))", 7.0),
+        ("local t = {} for i = 1, 200 do t[i] = i end", "tostringall(unpack(t))", 400.0),
+        ("local s = string.rep('ab', 750000) local k = s:sub(2)", "s:sub(2)", 50.0),
+        ("local s = string.rep('A', 100000)", "strbyte(s, 1, 7000)", 3000.0),
+        ("local s = string.rep('9', 4000)", "tonumber(s)", 1000.0),
+        ("local s = string.rep('9', 4000)", "local x = s + 1", 1000.0),
+        ("", "string.format('%d%d%d%d', 1, 2, 3, 4)", 30000.0),
+        ("", "string.format('%99.99f', 1e308)", 1000.0),
+        ("", "string.format('%99.99e', 5e-324)", 10000.0),
+        ("local s = string.rep('%1$$s', 1000)", "string.format(s, 1)", 200.0),
+        ("local s = string.rep('%c', 40)", "date(s)", 2000.0),
+        ("", "tostring(1e-308)", 100000.0),
+        ("", "tostring(print)", 100000.0),
+        ("", "debugstack()", 50000.0),
+        ("local f = function() error('x') end", "securecall(f)", 40000.0),
+        ("", "pcall(error)", 100000.0),
+        ("local s = string.rep('a,', 3000)", "strsplit(',', s)", 500.0),
+        ("local a = string.rep('\\0', 100000) local b = a .. 'a'", "local x = a < b", 20.0),
+        ("local s = 'while true do ' .. string.rep('do break end ', 5000) .. 'end'", "loadstring(s)", 5.0),
+        ("local s = 'local x = 1 if x then ' .. string.rep('elseif x then x = 1 ', 5000) .. 'end'", "loadstring(s)", 5.0),
+        ("collectgarbage('setpause', 0) local k = {} for i = 1, 30000 do k[i] = {} end", "local x = {}", 1000.0),
+        ("for i = 1, 4000 do CreateFrame('Frame') end local f = CreateFrame('Frame')", "f:Hide() f:Show()", 1500.0),
+        ("for i = 1, 4000 do CreateFrame('Frame') end local f, g = CreateFrame('Frame'), CreateFrame('Frame')", "f:SetParent(g) f:SetParent(nil)", 1000.0),
+    ]
+    provide { Lua } {
+        for (first, each, most) in rounds {
+            let r = rig([])
+            let vm = r.vm
+            assert vm.run(.Eval, "N = 0 $first while true do $each N = N + 1 end", 2_000_000, { v, id => nobody(v, id) }) == .Budget
+            let n = values(vm, "N <= $most or N")
+            assert "$each: $n" == "$each: [true]"
+            shut(r)
+        }
+    }
+}
+
+/// Where the count is far off, the thread's clock ends the run. These names all have the same hash,
+/// so finding one among them takes a thousand steps that nobody counts.
+test "a run that is slow for its count is ended by time" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let code = "local b = string.rep('q', 40) local k, t = {}, {} for i = 0, 1499 do local d = ('%06d'):format(i) k[i] = d:sub(1, 3) .. 'x' .. d:sub(4, 5) .. 'x' .. d:sub(6, 6) .. 'x' .. b .. 'xxxxxxxxxxxxxxx' t[k[i]] = i end local x, y = k[77], k[1200] while true do local a, b = t[x], t[y] end"
+        assert vm.run(.Eval, code, 20_000_000, { v, id => nobody(v, id) }) == .Budget
+        assert std.text.from_utf8_lossy(vm.reply()).starts_with(r#"{"error":"runtime error: wrathblood: time exhausted after "#)
+        assert vm.spent() < 20_000_000
+        assert values(vm, "7") == "[7]"
+        shut(r)
+    }
+}
+
+/// Each of these ended the process or never came back.
+test "nothing an agent asks for reaches past the state" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, "pcall(unpack, {}, -2147483648, 2147483647)") == r#"[false,"too many results to unpack"]"#
+        assert values(vm, "local t = {} for i = 1, 100 do t[-2147483640 + i] = 'AAAA' end return pcall(unpack, t, -2147483648, 2147483647)") == r#"[false,"too many results to unpack"]"#
+        assert values(vm, "pcall(unpack, {}, 1, 8000)") == r#"[false,"too many results to unpack"]"#
+        assert values(vm, "select('#', unpack({}, 2147483640, 2147483647)), unpack({[2147483647] = 'x'}, 2147483647, 2147483647)") == r#"[8,"x"]"#
+        for f in ["'%1$$ % s', 1", "'%1$$ % s' .. string.rep('x', 1048569), 1", "'%1$$s %2$$ %', 1, 2", "'%1$$5%', 1", "'%1$$', 1"] {
+            assert values(vm, "pcall(string.format, $f)") == r#"[false,"invalid conversion in format string"]"#
+        }
+        // `#` of a table made to mislead it may be any border; WrathPlus's own searches all of it.
+        assert values(vm, "local t = {} for i = 1, 128 do t[i] = 1 end for i = 23, 0, -1 do t[129 * 2 ^ i] = 1 end return #t") == "[1082130432]"
+        assert values(vm, "string.format('%3$$s%1$$s%%%3$$5.1f', 1, 2, 3)") == r#"["31%  3.0"]"#
+        shut(r)
+    }
+}
+
+/// While the shim works for itself neither the budget nor the cap holds, so an agent's finalizer must
+/// not run then. The memory error here is written down in the middle of a collection.
+test "a finalizer never runs where nothing can stop it" {
+    provide { Lua } {
+        let head = r#"collectgarbage('setstepmul', 10000000) local securecall = securecall HOT = false COUNT = 0 KEEP = {}
+            local a, c = {}, {} for i = 1, 65536 do a[i] = 1 end for i = 1, 524288 do c[i] = 1 end
+            local f = function() HOT = true a[65537] = 1 c[524289] = 1 end local p = newproxy(true) getmetatable(p).__gc = function() if HOT then"#
+        for (work, how) in [
+            ("while true do COUNT = COUNT + 1 end", Outcome.Budget),
+            ("for i = 1, 400 do KEEP[i] = string.rep(string.char(i % 250), 1000000 + i) end", Outcome.Budget),
+        ] {
+            let r = rig([])
+            let vm = r.vm
+            assert vm.run(.Eval, "$head $work end end p = nil securecall(f) HOT = false return 'came back'", 50_000_000, { v, id => nobody(v, id) }) == how
+            assert vm.peak() <= ROOM + 2_000_000
+            assert values(vm, "7") == "[7]"
+            shut(r)
+        }
+    }
+}
+
+test "what a run spent is known afterwards" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        for job in [Job.Eval, Job.Read] {
+            let _ = vm.run(job, "local n = 0 for i = 1, 100000 do n = n + i end return n", PLENTY, { v, id => nobody(v, id) })
+            assert vm.spent() > 200_000 && vm.spent() < 400_000
+            // It is what this run spent, not all of them, and a collection of the host's is no part of it.
+            let _ = vm.run(job, "return 1", PLENTY, { v, id => nobody(v, id) })
+            let small = vm.spent()
+            assert small > 0 && small < 5_000
+            vm.collect()
+            assert vm.spent() == small
+        }
+        shut(r)
+    }
+}
+
+test "a reply that takes too long to write is an error" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        // An emptied table is written as {}, but all its slots have to be looked at each time.
+        assert vm.run(.Eval, "local e = {} for i = 1, 65536 do e[i] = 1 end for i = 1, 65536 do e[i] = nil end local r = {} for i = 1, 1000 do r[i] = e end return r, r", PLENTY, { v, id => nobody(v, id) }) == .Error
+        assert std.text.from_utf8_lossy(vm.reply()) == r#"{"error":"the reply takes too long to write","ok":false,"output":[]}"#
+        // So has each number with a fraction, a value or a key.
+        for each in ["for i = 1, 1900 do r[i] = 0.5 end", "for i = 1, 1000 do r[i + 0.5] = 1 end"] {
+            assert vm.run(.Eval, "local r = {} $each local q = {} for i = 1, 300 do q[i] = r end return q", PLENTY, { v, id => nobody(v, id) }) == .Error
+            assert std.text.from_utf8_lossy(vm.reply()).contains("too long to write")
+        }
+        // A big reply of plain numbers is fine.
+        assert vm.run(.Eval, "local r = {} for i = 1, 1900 do r[i] = i end local q = {} for i = 1, 200 do q[i] = r end return q", PLENTY, { v, id => nobody(v, id) }) == .Ok
+        assert vm.run(.Eval, "return string.rep('x', 5000000)", PLENTY, { v, id => nobody(v, id) }) == .Error
+        assert values(vm, "0.1 + 0.2, 1/3, 5e-324, 2^-1030, 1.7976931348623157e308, 0.1, 100.5, 123456789.125") == "[0.30000000000000004,0.3333333333333333,5e-324,8.691694759794e-311,1.7976931348623157e+308,0.1,100.5,123456789.125]"
+        shut(r)
+    }
+}
+
+/// Stand-ins for a host's exports: a native, and a trap code that is never 0, as if each one trapped.
+@export("lv_test_native") pub fn native_that_traps(vm: u64, id: u32, session: u64) -> i32 { 0 }
+@export("lv_test_code") pub fn code_of_a_trap() -> i32 { 7 }
+priv extern service Trapping {
+    @c_symbol("lv_test_native") fn native() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>
+    @c_symbol("lv_test_code") fn trapped() -> std.ffi.CFn<fn() -> i32>
+}
+
+test "a trap in Agent.port_call ends the run like any other" {
+    provide { Lua, Trapping } {
+        for (when, ran) in [("b", false), ("not b", true)] {
+            let r = rig(["N0"])
+            let vm = r.vm
+            let _ = eval(vm, "Agent = {port_call = function(b) if $when then N0() end end}")
+            assert vm.run_held(.Eval, "return 5", PLENTY, Trapping.native(), Trapping.trapped(), 0) == .Lost
+            assert std.text.from_utf8_lossy(vm.reply()).contains("session lost") != ran
+            shut(r)
+        }
+    }
+}
+
+test "a pattern that would never end raises, and other work goes on" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        for code in ["string.find(S, P)", "string.match(S, P)", "string.gsub(S, P, '')", "string.gmatch(S, P)()"] {
+            assert eval(vm, "S, P = string.rep('a', 32), 'a*a*a*a*a*a*a*a*a*a*b' return $code").contains("pattern matching")
+        }
+        assert values(vm, "string.match('player-123', '%d+')") == r#"["123"]"#
+        shut(r)
+    }
+}
+
+test "memory stops at the cap and the state goes on" {
+    provide { Lua } {
+        let assert .Ok(image) = Image.new([], [])
+        assert Vm.new(image, 1000, 1) is .None
+        let assert .Some(vm) = Vm.new(image, 2_000_000, 1)
+        assert eval(vm, "local t = {} for i = 1, 1e7 do t[i] = {i} end") == r#"{"error":"memory error: not enough memory","ok":false,"output":[]}"#
+        // What the shim itself holds between two runs may go over by a string or two.
+        assert vm.peak() <= 2_001_000
+        assert eval(vm, "return #string.rep('x', 3000000)").contains("not enough memory")
+        assert values(vm, "return (pcall(string.rep, 'x', 3000000)), 7") == "[false,7]"
+        // Garbage many times the cap, with more than half of it live.
+        assert values(vm, "KEEP = {} for i = 1, 12000 do KEEP[i] = {i} end local n = 0 for i = 1, 200000 do local t = {i, tostring(i)} n = n + #t end return n") == "[400000]"
+        assert vm.peak() <= 2_001_000
+        // The same when the agent has asked the collector to wait for ten times as much.
+        assert values(vm, "collectgarbage('setpause', 1000) collectgarbage() local n = 0 for i = 1, 200000 do local t = {i, tostring(i)} n = n + #t end return n") == "[400000]"
+        assert vm.peak() <= 2_001_000
+        // An agent that goes on after the error has its garbage back.
+        assert values(vm, "KEEP = nil local n = 0 for i = 1, 20 do local ok = pcall(function() local t = {} for i = 1, 1e6 do t[i] = {i} end end) if not ok then n = n + 1 end end return n, #string.rep('x', 300000)") == "[20,300000]"
+        vm.close()
+        image.free()
+    }
+}
+
+test "the sandbox has what the client has, and nothing that reaches out" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, "io, os, package, require, dofile, loadfile, load, module, debug, math.randomseed, fastrandom") == "[null,null,null,null,null,null,null,null,null,null,null]"
+        assert misses(vm, r#"
+            is("b a", format("%2$s %1$s", "a", "b")) is("00042", format("%1$05d", 42)) is("1-x", string.format("%d-%s", 1, "x"))
+            is("50%", format("%1$d%%", 50)) is("false|cannot mix positional and sequential arguments in format string", pcall(format, "%1$s %s", "a", "b"))
+            is("xx", format("%1$s%1$s", "x")) is("false|invalid conversion in format string", pcall(format, "%1$", "a"))
+            is("AB|ab|el|5", strupper("ab"), strlower("AB"), strsub("hello", 2, 3), strlen("hello"))
+            is("65|A|12|ba", strbyte("A"), strchar(65), strmatch("ab12", "%d+"), strrev("ab"))
+            is("1|0|2|0.5|8", exp(0), log(1), log10(100), (frexp(8)), ldexp(0.5, 4))
+            is("true|true|true|true|true", abs(tan(45) - 1) < 1e-9, abs(asin(1) - 90) < 1e-9, abs(acos(1)) < 1e-9, abs(atan(1) - 45) < 1e-9, abs(atan2(1, 0) - 90) < 1e-9)
+            is("true|true|1", abs(sin(30) - 0.5) < 1e-9, abs(math.sin(math.pi / 2) - 1) < 1e-9, mod(7, 3))
+            is("a|b|c", strsplit(",", "a,b,c", 0)) is("a|b,", strsplit(",", "a,b,", 2)) is("abc", strsplit("", "abc")) is("a|b", strsplit("%", "a%b"))
+            is("a, b", strsplit(" ,", "a, b", 1)) is("a", strtrim("a%", "%")) is("  x  ", strtrim("  x  ", "")) is("string", type(strtrim(12, "x"))) is("x", (" x\n"):trim())
+            is("a1", strjoin("", "a", 1)) is("", strjoin(",")) is("", strconcat()) is("a-b-c", strjoin("-", "a", "b", "c"))
+            is("axcx|2", strreplace("abcb", "b", "x")) is("axycb|1", string.replace("abcb", "b", "xy", 1)) is("abc|0", strreplace("abc", "", "x"))
+            is("false|attempt to concatenate a nil value", pcall(strjoin, ",", "a", nil, "b")) is("false|attempt to concatenate a nil value", pcall(strjoin, ",", "a", "b", nil))
+            is("false|attempt to concatenate a boolean value", pcall(strconcat, "a", true, nil)) is("nil|true", strconcat(nil), strjoin(",", true))
+            is("-1|6|-2147483648|1", bit.bnot(0), bit.bxor(5, 3), bit.lshift(1, 31), bit.rshift(-1, 31)) is("nil", bit.tobit)
+            is("1577880000", time{year=2020, month=1, day=1}) is("1577836800", time{year=2020, month=1, day=1, hour=0}) is("1580515200", time{year=2019, month=13, day=32, hour=0})
+            is("1000000000", time(date("*t", 1000000000))) is("nil", time{year=1960, month=1, day=1}) is("nil", time{year=1e300, month=1, day=1}) is("nil", time{year=2038, month=1, day=20})
+            is("false|field 'day' missing in date table", pcall(time, {year=2020}))
+            is("2001-09-09|01:46:40|Sunday, September 09, 2001 - 01:46", date("%Y-%m-%d", 1e9), date("%H:%M:%S", 1e9), date("%A, %B %d, %Y - %H:%M", 1e9))
+            is("Sun Sep 01|01:46 AM|252|0|Sun Sep  9 01:46:40 2001|100%|%Q", date("%a %b %y", 1e9), date("%I:%M %p", 1e9), date("%j", 1e9), date("%w", 1e9), date("%c", 1e9), date("100%%", 1e9), date("%Q", 1e9))
+            is("2000-02-29 Tuesday|1969-12-31 Wednesday", date("%Y-%m-%d %A", 951782400), date("!%Y-%m-%d %A", -1))
+            is("2|0", strlenutf8("\195\169a"), strlenutf8("")) is("1|nil|x|nil", scrub(1, {}, "x", print)) is("enUS|1", GetLocale(), issecure())
+            is("3|3", select('#', 1, nil, 3), #{10,20,30}) is("true", table.maxn ~= nil and not pcall(table.setn, {}, 10))
+            is("0", select('#', debuginfo())) is("0", select('#', debugprint("x"))) is("|true", debugstack(99), debugstack() ~= "")
+            "#) == r#"[""]"#
+        shut(r)
+    }
+}
+
+test "loadstring takes text only" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, "local f = loadstring('return 1 + 1') return f(), loadstring(string.dump(function() return 7 end))") == r#"[2,null,"attempt to load a binary chunk (mode is 't')"]"#
+        assert eval(vm, "\u{1b}Lua").contains("syntax error")
+        assert values(vm, "select(2, loadstring('return (', '=x'))") == r#"["x:1: unexpected symbol near '<eof>'"]"#
+        shut(r)
+    }
+}
+
+test "names of the globals appear when they are used, and Lua can't tell" {
+    provide { Lua } {
+        let assert .Ok(image) = Image.new(["UnitName", "", "strlen", "UnitLevel"], [])
+        let assert .Some(vm) = Vm.new(image, ROOM, 7)
+        assert misses(vm, r#"
+            is("function|function|nil", type(rawget(_G, 'UnitName')), type(rawget(_G, 'strtrim')), type(rawget(_G, 'Nope')))
+            is("nil", getmetatable(_G)) is("true|true|true", _G._G == _G, getfenv(0) == _G, strfind == string.find)
+            local n = 0 for k, v in pairs(_G) do if k == 'UnitLevel' or k == 'gsub' or k == 'wipe' then n = n + 1 end end is("3", n)
+            UnitLevel = nil is("nil|nil", UnitLevel, rawget(_G, 'UnitLevel'))
+            rawset(_G, 'UnitName', nil) is("nil", UnitName)
+            sort = 5 is("5", sort)
+            is("true|3", ("x").len == string.len, ("abc"):len()) is("true", getmetatable("").__index == string)
+            string.shout = function(s) return s:upper() end is("AB", ("ab"):shout())
+            "#) == r#"[""]"#
+        assert values(vm, "tostring(UnitName)") == r#"["nil"]"#
+        // An agent's own metatable on _G, as strict-mode scripts have.
+        assert values(vm, "setmetatable(_G, {__index = function(_, k) return 'no ' .. k end}) return Nope, type(strbyte)") == r#"["no Nope","function"]"#
+        // In a new state the same function has another address, which is how a reload is noticed.
+        let assert .Some(other) = Vm.new(image, ROOM, 7)
+        assert values(vm, "tostring(math.abs)") != values(other, "tostring(math.abs)")
+        let names = other.functions()
+        for n in ["UnitName", "UnitLevel", "strlen", "math", "require"] { assert names.any({ x => x == n }) == (n != "math" && n != "require") }
+        other.close()
+        vm.close()
+        image.free()
+    }
+}
+
+test "seterrorhandler hears errors, and hooks and RunScript keep them" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, r#"Heard = {} seterrorhandler(function(m) Heard[#Heard + 1] = m end) RunScript('error("inner")') RunScript(nil) RunScript({}) RunScript('') return #Heard, Heard[1]"#) == r#"[1,"[string \"error(\"inner\")\"]:1: inner"]"#
+        assert values(vm, "RunScript('this is not lua') RunScript(42) return #Heard") == "[3]"
+        let (kept, all) = vm.errors()
+        assert all == 3 && kept.len() == 3 && kept[0].starts_with(r#"[string "error("inner")"]:1: inner"#) && kept[1].starts_with(r#"[string "this is not lua"]:1:"#) && kept[2].contains(r#"[string "42"]"#)
+        assert vm.errors() == ([], 0)
+        assert values(vm, "local log = {} function Add(a, b) log[#log + 1] = 'add' return a + b end hooksecurefunc('Add', function(a, b) log[#log + 1] = a .. b error('x') end) return Add(1, 2), table.concat(log, ',')") == r#"[3,"add,12"]"#
+        assert eval(vm, "hooksecurefunc('nofn', print)").contains("hooksecurefunc(): nofn is not a function")
+        assert values(vm, "securecall(function(a) return a, 2 end, 1)") == "[1,2]"
+        assert values(vm, "securecall(error, 'x')") == "[]"
+        shut(r)
+    }
+}
+
+priv struct Host { calls: u32 = 0, last: str = "" }
+
+/// One native of each kind.
+priv fn Host.answer(mut h: Host, vm: Vm, id: u32) -> i32 needs { Lua } {
+    h.calls += 1
+    match id {
+        // sum of the numbers
+        0 => {
+            let sum = 0.0f64
+            for i in 1i32..vm.count() + 1 { sum += vm.num(i) ?? 0.0 }
+            vm.push(sum)
+            1
+        }
+        // echo: the arguments, last one first
+        1 => { let n = vm.count(); for i in 0i32..n { vm.push_copy(n - i) }; n }
+        2 => vm.fail("too far"),
+        // a table built here
+        3 => {
+            vm.push_table(2, 2)
+            for i in 1u32..4 { vm.push(i.to_f64() * 10.0); assert vm.put_at(-2, i) }
+            vm.push_table()
+            vm.push_text("Thrall")
+            assert vm.put(-2, "name")
+            assert vm.put(-2, "unit")
+            1
+        }
+        // a table read here
+        4 => {
+            let out = "${vm.kind(1)} ${vm.len(1)}"
+            vm.get(1, "name")
+            out.push(" ${vm.text(-1) ?? "none"}")
+            vm.pop()
+            let at = vm.each(1, 0)
+            let sum = 0.0f64
+            while at != 0 { sum += vm.num(-1) ?? 0.0; vm.pop(2); at = vm.each(1, at) }
+            vm.push_text("$out $sum")
+            1
+        }
+        // a run inside a run
+        5 => { let r = vm.run(.Eval, "1", 1000, { v, i => nobody(v, i) }); vm.push_text("$r"); 1 }
+        6 => { h.last = vm.text(1) ?? "none"; vm.push_text(h.last); 1 }
+        // three events
+        7 => { vm.push(1.0); vm.push_text("two"); vm.raise("PING", 2); vm.raise("PONG"); vm.push(3.0); 1 }
+        // more results than fit
+        8 => { for i in 0u32..9000 { vm.push(i.to_f64()) }; 9000 }
+        9 => { for i in 0u32..100 { vm.push(i.to_f64()) }; 100 }
+        // nonsense: no index, key or count may matter
+        10 => {
+            for i in [0i32, 1, 5, -1, -2, -9, 99999, -99999, std.i32.MAX, std.i32.MIN] {
+                let _ = (vm.kind(i), vm.num(i), vm.truth(i), vm.text(i), vm.len(i), vm.is(i, "x"))
+                vm.get(i, "x")
+                vm.get_at(i, 4_000_000_000)
+                vm.push_copy(i)
+                let _ = vm.put(i, "")
+                let _ = vm.put_at(i, 4_000_000_000)
+                let _ = vm.put_at(i, 0)
+                assert vm.each(i, 0xffff_ffff_ffff_ffff) == 0
+                vm.pop(3)
+            }
+            vm.pop(1_000_000)
+            assert vm.put(1, "x") == false && vm.put_at(1, 1) == false
+            vm.raise("EMPTY", 77)
+            1000
+        }
+        _ => vm.fail("no native $id"),
+    }
+}
+
+priv const NATIVES: [str; 11] = ["Sum", "Echo", "Fail", "Unit", "Look", "Again", "Keep", "Ping", "Flood", "Many", "Junk"]
+
+priv fn ask(mut h: Host, vm: Vm, code: str) -> str needs { Lua } {
+    let _ = vm.run(.Eval, code, PLENTY, { v, id => h.answer(v, id) })
+    let r = std.text.from_utf8_lossy(vm.reply())
+    let head = r#"{"ok":true,"output":[],"values":"#
+    if r.starts_with(head) { r[head.len()..r.len() - 1].clone() } else { r }
+}
+
+test "natives take arguments and give results by place" {
+    provide { Lua } {
+        let r = rig(NATIVES)
+        let vm = r.vm
+        let h = Host {}
+        assert ask(mut h, vm, "Sum(1, 2, '3'), Sum(), (Echo('a', nil, true))") == "[6,0,true]"
+        assert h.calls == 3
+        assert ask(mut h, vm, "Echo('a', nil, {})") == r#"[{},null,"a"]"#
+        assert ask(mut h, vm, "Fail()").starts_with(r#"{"error":"runtime error: agent:1: too far\nstack traceback:\n\t[C]: in ?\n\t[C]: in function 'Fail'"#)
+        assert ask(mut h, vm, "pcall(Fail)") == r#"[false,"too far"]"#
+        assert ask(mut h, vm, "select(2, pcall(function() Fail() end))") == r#"["agent:1: too far"]"#
+        assert ask(mut h, vm, "Unit()") == r#"[{"1":10,"2":20,"3":30,"unit":{"name":"Thrall"}}]"#
+        assert ask(mut h, vm, "Look({1, 2, 3, name = 'x'}), Look(5), Look()") == r#"["Kind.Table 3 x 6.0","Kind.Num 0 none 0.0","Kind.None 0 none 0.0"]"#
+        assert ask(mut h, vm, "Again()") == r#"["Outcome.Busy"]"#
+        assert ask(mut h, vm, "select('#', Many()), select(100, Many())") == "[100,99]"
+        assert ask(mut h, vm, "Flood()").contains("stack overflow")
+        assert ask(mut h, vm, "local r = {pcall(Junk, 1, 'x', {})} return r[1]") == "[true]"
+        assert ask(mut h, vm, "local co = coroutine.wrap(function(a) return Sum(a, coroutine.yield(Echo(a))) end) return co(4), co(5)") == "[4,9]"
+        shut(r)
+    }
+}
+
+test "long and broken strings go in and out whole" {
+    provide { Lua } {
+        let r = rig(NATIVES)
+        let vm = r.vm
+        let h = Host {}
+        assert ask(mut h, vm, "local s = string.rep('ab', 100000) return Keep(s) == s, #Keep(s)") == "[true,200000]"
+        assert h.last.len() == 200_000
+        assert ask(mut h, vm, "Keep('a\\0b') == 'a\\0b', Keep(12), Keep({})") == r#"[true,"12","none"]"#
+        shut(r)
+    }
+}
+
+test "a native in a state near its cap raises after it returned" {
+    provide { Lua } {
+        let r = rig(NATIVES)
+        let vm = r.vm
+        let h = Host {}
+        vm.set_cap(vm.used() + 60_000)
+        assert ask(mut h, vm, "local t = {} for i = 1, 1e6 do t[i] = Unit() end").contains("not enough memory")
+        assert ask(mut h, vm, "Sum(1, 1)") == "[2]"
+        shut(r)
+    }
+}
+
+/// A state under constant collection, with everything shared in memory that can't be written. A
+/// write to it, or a string freed that was not the state's own, ends the test.
+test "collecting all the time breaks nothing shared" {
+    provide { Lua } {
+        let r = rig(NATIVES)
+        let vm = r.vm
+        let h = Host {}
+        vm.set_gc(100, 100000)
+        assert ask(mut h, vm, r#"
+            local t = setmetatable({}, {__mode = 'k'}) local n = 0
+            for i = 1, 3000 do
+                local u = Unit() t[u] = 'name' .. i % 7 n = n + #u
+                local f = loadstring('local a = ... return a, "name", "string", "UnitName" .. ' .. i % 5) n = n + #select(4, f(i))
+                if i % 500 == 0 then collectgarbage() end
+            end
+            return n"#) == "[36000]"
+        for i in 0u32..50 { vm.collect(); assert ask(mut h, vm, "Unit().unit.name, string.format('%s', 'x')") == r#"["Thrall","x"]"# }
+        shut(r)
+    }
+}
+
+@overflow(wrap) priv fn step(r: u64) -> u64 { r * 6364136223846793005 + 1442695040888963407 }
+
+test "junk never does more than fail" (seed: u64) {
+    let words = ["local", "function", "end", "(", ")", "{", "}", "[", "]", "=", "..", ",", "'a'", "\"", "[[", "]]", "1e", "0x", "for", "in", "do", "while", "x", "#", "...", "return", "%", "\u{fffd}", "\n", "--", ";", ":", "nil", "pcall", "string.rep", "coroutine.wrap", "setfenv", "error", "_G", "next", "unpack", "getfenv", "CreateFrame", "print"]
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let roll = step(seed + 1)
+        for _ in 0u32..400 {
+            let code = ""
+            roll = step(roll)
+            for _ in 0u64..(roll >> 60) + 1 {
+                roll = step(roll)
+                code.push(words[(roll >> 33) % words.len()])
+                if roll >> 63 == 0 { code.push(" ") }
+            }
+            let _ = vm.run(.Eval, code, 200_000, { v, id => nobody(v, id) })
+            let reply = std.text.from_utf8_lossy(vm.reply())
+            assert reply.starts_with("{") && reply.ends_with("}")
+        }
+        let source = "local a, b = {x = 1, 'y'}, 2 for i = 1, 3 do a[i] = function(...) return ..., b end end return a.x, #a"
+        for cut in 0u64..source.len() {
+            let _ = vm.run(.Eval, source[..cut], 200_000, { v, id => nobody(v, id) })
+            assert vm.reply().len() > 0
+        }
+        assert values(vm, source) == "[1,3]"
+        shut(r)
+    }
+}

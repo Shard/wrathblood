@@ -1,0 +1,273 @@
+/// What a camera is asked for: what it looks at, how large, how often, and where the pictures go. It
+/// comes as JSON or from flags. Nothing here draws.
+///
+/// ```json
+/// {"name":"one", "look":"alice", "yaw":0, "pitch":-12, "distance":8, "size":"1280x720", "fps":30}
+/// {"name":"two", "look":"alice", "from":"eyes"}
+/// {"name":"gate", "place":[-8913,-133,81], "map":0, "yaw":90, "distance":25}
+/// {"name":"sky", "eye":[-8913,-133,140], "map":0, "yaw":90, "pitch":-40}
+/// {"name":"old", "recording":"/tmp/hunt.azbwrpk", "at":60, "speed":2}
+/// {"name":"all", "wall":"*"}
+/// {"name":"some", "wall":["alice", {"look":"bob","from":"eyes"}, {"eye":[0,0,100],"map":1}], "columns":2}
+/// ```
+///
+/// Angles are in degrees, places in the game's yards, times in seconds. `yaw` is 0 straight behind a
+/// character and grows to the left. For a place and an eye it is the way the camera looks: 0 is north
+/// and 90 west. `pitch` is below 0 for looking down.
+namespace cameras
+
+/// What one view shows.
+@derive(Eq, Show)
+enum Look {
+    /// A client, by its name.
+    Session(str)
+    /// Something that stands still, with the camera round it, seen by the sessions near it.
+    Place { map: u32, at: [f32; 3] }
+    /// The eye itself is there.
+    Eye { map: u32, at: [f32; 3] }
+    Recording { path: str, from_ms: u64, speed: f32 }
+}
+
+@derive(Copy, Eq, Show)
+struct Aim {
+    /// Through the character's own eyes.
+    eyes: bool = false
+    yaw: f32 = 0.0
+    pitch: f32 = -12.0
+    distance: f32 = 8.0
+}
+
+@derive(Eq, Show)
+struct View { look: Look, aim: Aim }
+
+@derive(Eq, Show)
+struct Spec {
+    name: str
+    /// One, or those of a wall.
+    views: Vec<View>
+    is_wall: bool = false
+    /// A wall of every client there is, whoever they are. `views` is empty then.
+    everyone: bool = false
+    /// How everyone is seen.
+    aim: Aim = Aim {}
+    /// Of a wall. 0 makes it as square as it gets.
+    columns: u32 = 0
+    w: u32 = 1280
+    h: u32 = 720
+    /// Pictures a second for a window and a pipe. A watcher of the stream says his own.
+    fps: f32 = 30.0
+    window: bool = false
+    /// Plain frames go to this path, `-` for standard output.
+    pipe: str = ""
+    /// Nothing but pixels goes there, as ffmpeg's rawvideo wants it.
+    bare: bool = false
+}
+
+/// Something the user can put right.
+@derive(Eq, Show)
+struct Refused { why: str }
+
+const FAR: f32 = 777.0
+/// The client's own.
+const DISTANCE_MAX: f32 = 50.0
+const PITCH_MAX: f32 = 89.0
+const VIEWS_MAX: u64 = 64
+const FPS_MAX: f64 = 240.0
+const EDGE: f32 = 17066.0
+
+fn Spec.named(name: str) -> Spec { Spec { name: name.clone(), views: [] } }
+
+/// Reads a camera, or what changes about one: what isn't named stays as in `base`.
+fn read_spec(body: [u8], base: Spec) -> Spec fails { Refused } {
+    try {
+        let c = std.json.Cursor.new(body)
+        if !(c.kind()? is .Object) { fail Refused { why: "a camera is an object: {\"look\":\"alice\"}" } }
+        let s = base.clone()
+        for k in keys(c)? { if !KEYS.any({ x => x == k }) { fail Refused { why: "nobody knows \"$k\". There are ${std.text.join([k.clone() for k in KEYS], ", ")}" } } }
+        if c.opt_str("name")? is .Some(n) { s.name = move n }
+        if !is_name(s.name) { fail Refused { why: "a name has 1 to 64 letters, digits, - _ or ." } }
+        if c.opt_str("size")? is .Some(t) { let (w, h) = read_size(t)?; s.w = w; s.h = h }
+        if c.opt_f64("fps")? is .Some(x) { s.fps = within(x, 0.1, FPS_MAX, "fps")? }
+        if c.opt_bool("window")? is .Some(x) { s.window = x }
+        if c.opt_str("pipe")? is .Some(x) { s.pipe = move x }
+        if c.opt_bool("bare")? is .Some(x) { s.bare = x }
+        if c.opt_u64("columns")? is .Some(x) { if x > VIEWS_MAX { fail Refused { why: "a wall has at most $VIEWS_MAX columns" } }; s.columns = x.to_u32() }
+        let wall = c.opt_field("wall")?
+        let looks = ["look", "place", "eye", "recording", "wall"]
+        let named: Vec<str> = []
+        for k in keys(c)? { if looks.any({ x => x == k }) { named.push(k.clone()) } }
+        if named.len() > 1 { fail Refused { why: "a camera looks at one thing, not at ${std.text.join(named, " and ")}" } }
+        if wall is .Some(list) {
+            s.is_wall = true
+            s.aim = read_aim(c, s.aim)?
+            s.views = []
+            s.everyone = list.kind()? is .Str
+            if s.everyone {
+                if list.as_str()? != "*" { fail Refused { why: "a wall is a list, or \"*\" for everyone" } }
+            } else {
+                let rest = list
+                while rest.next_elem()? is .Some(x) {
+                    if s.views.len() == VIEWS_MAX { fail Refused { why: "a wall has at most $VIEWS_MAX views" } }
+                    if x.kind()? is .Str { s.views.push(View { look: .Session(x.as_str()?), aim: s.aim }); continue }
+                    for k in keys(x)? { if !VIEW_KEYS.any({ x => x == k }) { fail Refused { why: "a view on a wall has no \"$k\"" } } }
+                    let .Some(l) = read_look(x)? else { fail Refused { why: "a view on a wall needs look, place, eye or recording" } }
+                    s.views.push(View { look: move l, aim: read_aim(x, s.aim)? })
+                }
+                if s.views.is_empty() { fail Refused { why: "the wall is empty" } }
+            }
+        } else if read_look(c)? is .Some(l) {
+            let aim = if s.is_wall || s.views.is_empty() { s.aim } else { s.views[0].aim }
+            s.is_wall = false
+            s.everyone = false
+            s.views = [View { look: move l, aim: read_aim(c, aim)? }]
+        } else {
+            // Only how it looks changes, for all of a wall.
+            for i in 0u64..s.views.len() { s.views[i].look = read_play(c, s.views[i].look)? }
+            let plays = s.views.any({ v => v.look is .Recording { .. } })
+            for k in keys(c)? { if k == "map" || (k == "at" || k == "speed") && !plays { fail Refused { why: "\"$k\" says nothing alone: map goes with place and eye, at and speed with recording" } } }
+            s.aim = read_aim(c, s.aim)?
+            for i in 0u64..s.views.len() { s.views[i].aim = read_aim(c, s.views[i].aim)? }
+        }
+        if s.views.is_empty() && !s.everyone { fail Refused { why: "say what it looks at: look, place, eye, recording or wall" } }
+        if s.bare && s.pipe.is_empty() { fail Refused { why: "bare says how frames go to a pipe, and there is none" } }
+        move s
+    } catch {
+        Refused { why } => fail Refused { why },
+        std.json.Bad { at, field, expected, found } => fail Refused { why: std.json.Bad { at, field, expected, found }.format_in(body) },
+    }
+}
+
+const VIEW_KEYS: [str; 13] = ["look", "from", "place", "eye", "map", "recording", "at", "speed", "yaw", "pitch", "distance", "wall", "columns"]
+const KEYS: [str; 19] = ["name", "size", "fps", "window", "pipe", "bare", "look", "from", "place", "eye", "map", "recording", "at", "speed", "yaw", "pitch", "distance", "wall", "columns"]
+
+priv fn keys(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let x = c
+    while x.next_field()? is .Some(f) { out.push(f.key_str()?) }
+    out
+}
+
+priv fn read_look(c: std.json.Cursor) -> Option<Look> fails { std.json.Bad, Refused } {
+    if c.opt_str("look")? is .Some(n) {
+        if !is_name(n) { fail Refused { why: "\"$n\" is no client's name" } }
+        return .Some(.Session(move n))
+    }
+    for k in ["place", "eye"] {
+        let .Some(p) = c.opt_field(k)? else { continue }
+        let .Some(map) = c.opt_u64("map")? else { fail Refused { why: "say which map: 0 Eastern Kingdoms, 1 Kalimdor, 530 Outland, 571 Northrend, or an instance" } }
+        let at = [0.0f32; 3]
+        let n = 0u64
+        let rest = p
+        while rest.next_elem()? is .Some(x) {
+            if n == 3 { fail Refused { why: "a place has three numbers" } }
+            at[n] = within(x.as_f64()?, -EDGE.to_f64(), EDGE.to_f64(), k)?
+            n += 1
+        }
+        if n != 3 { fail Refused { why: "a place has three numbers" } }
+        let map = std.num.min(map, 0xffff_ffff).to_u32()
+        return .Some(if k == "eye" { .Eye { map, at } } else { .Place { map, at } })
+    }
+    if c.opt_str("recording")? is .Some(path) { return .Some(read_play(c, .Recording { path: move path, from_ms: 0, speed: 1.0 })?) }
+    .None
+}
+
+/// Another moment of a recording, or another speed. Everything else stays as it is.
+priv fn read_play(c: std.json.Cursor, l: Look) -> Look fails { std.json.Bad, Refused } {
+    let .Recording { path, from_ms, speed } = l else { return l.clone() }
+    let (at, fast) = (from_ms, speed)
+    if c.opt_f64("at")? is .Some(x) { at = (within(x, 0.0, 1000000.0, "at")? * 1000.0).to_u64() }
+    if c.opt_f64("speed")? is .Some(x) { fast = within(x, 0.0, 100.0, "speed")? }
+    .Recording { path: path.clone(), from_ms: at, speed: fast }
+}
+
+priv fn read_aim(c: std.json.Cursor, base: Aim) -> Aim fails { std.json.Bad, Refused } {
+    let a = base
+    if c.opt_str("from")? is .Some(f) {
+        a.eyes = match f { "eyes" => true, "behind" => false, _ => fail Refused { why: "a camera looks from \"behind\" or from the \"eyes\"" } }
+    }
+    if c.opt_f64("yaw")? is .Some(x) { a.yaw = within(x, -360.0, 360.0, "yaw")? }
+    if c.opt_f64("pitch")? is .Some(x) { a.pitch = within(x, -PITCH_MAX.to_f64(), PITCH_MAX.to_f64(), "pitch")? }
+    if c.opt_f64("distance")? is .Some(x) { a.distance = within(x, 0.0, DISTANCE_MAX.to_f64(), "distance")? }
+    a
+}
+
+priv fn within(x: f64, low: f64, high: f64, what: str) -> f32 fails { Refused } {
+    if !(x >= low && x <= high) { fail Refused { why: "$what goes from $low to $high" } }
+    x.to_f32()
+}
+
+fn is_name(n: str) -> bool { n.len() >= 1 && n.len() <= 64 && std.bytes.of_str(n).all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c >= 128 }) }
+
+/// `1280x720`.
+fn read_size(t: str) -> (u32, u32) fails { Refused } {
+    let p = t.split("x")
+    if p.len() == 2 {
+        let w: Option<u64> = try std.num.parse_u64(p[0])
+        let h: Option<u64> = try std.num.parse_u64(p[1])
+        if w is .Some(w) && h is .Some(h) && w >= 16 && h >= 16 && w <= 8192 && h <= 8192 { return (w.to_u32(), h.to_u32()) }
+    }
+    fail Refused { why: "$t is no size: 1280x720, from 16 to 8192 each" }
+}
+
+/// Columns and rows of a wall of `n`.
+fn grid(n: u64, columns: u32) -> (u32, u32) {
+    let c = if columns > 0 { std.num.min(columns.to_u64(), std.num.max(n, 1)) } else { 1u64 }
+    if columns == 0 { while c * c < n { c += 1 } }
+    (c.to_u32(), std.num.max((n + c - 1) / c, 1).to_u32())
+}
+
+/// Where a view lies on a wall, in pixels: x, y, width and height. All have the same size, so what is left at
+/// the right and at the bottom stays black.
+fn cell(i: u64, n: u64, columns: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let (c, r) = grid(n, columns)
+    let (cw, ch) = (std.num.max(w / c, 1), std.num.max(h / r, 1))
+    ((i % c.to_u64()).to_u32() * cw, (i / c.to_u64()).to_u32() * ch, cw, ch)
+}
+
+/// As `read_spec` takes it, for `GET /cameras`.
+fn put_spec(mut b: std.bytes.Bytes, s: Spec) {
+    b.push_str("{\"name\":")
+    std.json.push_str(mut b, s.name)
+    if s.everyone { b.push_str(",\"wall\":\"*\""); put_aim(mut b, s.aim) } else if s.is_wall {
+        b.push_str(",\"wall\":[")
+        for i in 0u64..s.views.len() { if i > 0 { b.push_byte(',') }; b.push_byte('{'); put_view(mut b, s.views[i]); b.push_byte('}') }
+        b.push_byte(']')
+    } else if !s.views.is_empty() { b.push_byte(','); put_view(mut b, s.views[0]) }
+    if s.is_wall { b.push_str(",\"columns\":${s.columns}") }
+    b.push_str(",\"size\":\"${s.w}x${s.h}\",\"fps\":")
+    put_number(mut b, s.fps)
+    b.push_str(",\"window\":${s.window},\"pipe\":")
+    std.json.push_str(mut b, s.pipe)
+    b.push_str(",\"bare\":${s.bare}}")
+}
+priv fn put_view(mut b: std.bytes.Bytes, v: View) {
+    match v.look {
+        .Session(n) => { b.push_str("\"look\":"); std.json.push_str(mut b, n) },
+        .Place { map, at } => { b.push_str("\"place\":"); put_place(mut b, at); b.push_str(",\"map\":$map") },
+        .Eye { map, at } => { b.push_str("\"eye\":"); put_place(mut b, at); b.push_str(",\"map\":$map") },
+        .Recording { path, from_ms, speed } => {
+            b.push_str("\"recording\":")
+            std.json.push_str(mut b, path)
+            b.push_str(",\"at\":")
+            put_number(mut b, from_ms.to_f32() / 1000.0)
+            b.push_str(",\"speed\":")
+            put_number(mut b, speed)
+        },
+    }
+    put_aim(mut b, v.aim)
+}
+priv fn put_aim(mut b: std.bytes.Bytes, a: Aim) {
+    b.push_str(",\"from\":\"${if a.eyes { "eyes" } else { "behind" }}\"")
+    for (name, x) in [("yaw", a.yaw), ("pitch", a.pitch), ("distance", a.distance)] { b.push_str(",\"$name\":"); put_number(mut b, x) }
+}
+priv fn put_place(mut b: std.bytes.Bytes, p: [f32; 3]) {
+    b.push_byte('[')
+    for i in 0u64..3 { if i > 0 { b.push_byte(',') }; put_number(mut b, p[i]) }
+    b.push_byte(']')
+}
+/// JSON has no infinite numbers.
+fn put_number(mut b: std.bytes.Bytes, x: f32) {
+    if !x.is_finite() { b.push_str("null"); return }
+    let t = "$x"
+    b.push_str(if t.ends_with(".0") { t[0..t.len() - 2] } else { t })
+}

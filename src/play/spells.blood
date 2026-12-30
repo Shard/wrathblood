@@ -1,0 +1,188 @@
+/// The spell book and what talents do to spells.
+///
+/// From WrathPlus: wrathplus-app-world/src/spell/{mods,net}.rs and the learn announcements of
+/// wrathplus-formats/src/spells/display.rs. Left out: the "learned in this tab" flash and the
+/// rebuilding of the shamans' totem bar, both for the user interface.
+///
+/// WrathPlus keeps the modifiers in two tables of 96 by 31 numbers, 24 KB in all. A character has a
+/// few dozen of them, so here they are a list.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum SpellNote {
+    /// The whole book arrived.
+    Book,
+    /// `say` is false for spells the game learns without a word, such as passive ones.
+    Learned { spell: u32, say: Learn },
+    Removed { spell: u32 },
+    /// A better rank took the place of another.
+    Replaced { old: u32, new: u32, say: Learn },
+    /// Costs, ranges or times of some spells changed.
+    Modifiers,
+}
+
+/// Which line the chat shows for a new spell.
+@derive(Copy, Eq, Show)
+pub enum Learn { Silent, Recipe, Ability, Spell }
+
+/// What talents and gear add to one property of every spell that has `bit` in its family flags.
+@derive(Copy)
+priv struct Modifier { op: u8, bit: u8, percent: bool, value: i32 }
+
+pub struct Spells {
+    /// In ascending order, for searches.
+    list: Vec<u32>,
+    modifiers: Vec<Modifier>,
+    /// The first book makes the list. Later ones only bring cooldowns.
+    booked: bool,
+}
+
+pub fn Spells.new() -> Spells { Spells { list: [], modifiers: [], booked: false } }
+
+pub fn Spells.count(b: Spells) -> u64 { b.list.len() }
+/// Every known spell in ascending order.
+pub fn Spells.all(b: Spells) -> [u32] { b.list }
+pub fn Spells.has(b: Spells, spell: u32) -> bool {
+    let at = b.place(spell)
+    at < b.list.len() && b.list[at] == spell
+}
+
+/// Where the spell is or would be.
+priv fn Spells.place(b: Spells, spell: u32) -> u64 {
+    let (from, to) = (0u64, b.list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if b.list[mid] < spell { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+priv fn Spells.put(mut b: Spells, spell: u32) {
+    let at = b.place(spell)
+    if at < b.list.len() && b.list[at] == spell { return }
+    b.list.push(spell)
+    let i = b.list.len() - 1
+    while i > at {
+        b.list[i] = b.list[i - 1]
+        i -= 1
+    }
+    b.list[at] = spell
+}
+
+priv fn Spells.drop(mut b: Spells, spell: u32) {
+    let at = b.place(spell)
+    if at >= b.list.len() || b.list[at] != spell { return }
+    for i in at..b.list.len() - 1 { b.list[i] = b.list[i + 1] }
+    let _ = b.list.try_pop()
+}
+
+pub fn Spells.packet(mut b: Spells, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut cooldowns: Cooldowns) -> bool {
+    match op {
+        wire.SMSG_INITIAL_SPELLS => {
+            let .Some(book) = proto.spells.read_book(body) else { return notes.spoiled() }
+            if !b.booked {
+                b.list.clear()
+                b.list.reserve(book.spells)
+                // The server sends them in no order.
+                let rising = true
+                let before = 0u32
+                book.each_spell({ id =>
+                    if id < before { rising = false }
+                    before = id
+                    b.list.push(id)
+                })
+                if !rising { b.list.sort() }
+                b.booked = true
+            }
+            book.each_cooldown({ c => cooldowns.seed(c, now_ms) })
+            notes.add(.Spells(.Book))
+            if cooldowns.any() { notes.add(.Cooldowns(.Changed)) }
+        },
+        wire.SMSG_LEARNED_SPELL => {
+            let .Some(spell) = proto.spells.read_spell(body) else { return notes.spoiled() }
+            b.put(spell)
+            notes.add(.Spells(.Learned { spell, say: learn_line(see, spell) }))
+        },
+        wire.SMSG_REMOVED_SPELL => {
+            let .Some(spell) = proto.spells.read_spell(body) else { return notes.spoiled() }
+            b.drop(spell)
+            notes.add(.Spells(.Removed { spell }))
+        },
+        wire.SMSG_SUPERCEDED_SPELL => {
+            let .Some(s) = proto.spells.read_superseded(body) else { return notes.spoiled() }
+            b.drop(s.old)
+            b.put(s.new)
+            notes.add(.Spells(.Replaced { old: s.old, new: s.new, say: learn_line(see, s.new) }))
+        },
+        wire.SMSG_SET_FLAT_SPELL_MODIFIER | wire.SMSG_SET_PCT_SPELL_MODIFIER => {
+            let .Some(m) = proto.spells.read_modifier(body) else { return notes.spoiled() }
+            b.modify(m.op, m.family_bit, op == wire.SMSG_SET_PCT_SPELL_MODIFIER, m.value)
+            notes.add(.Spells(.Modifiers))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// Attribute bits: 0x80 a passive spell, 0x20 a recipe, 0x10 an ability.
+priv fn learn_line(see: See, spell: u32) -> Learn {
+    let .Some(s) = see.spell(spell) else { return .Silent }
+    let a = s.attributes(0)
+    if a & 0x80 != 0 { .Silent } else if a & 0x20 != 0 { .Recipe } else if a & 0x10 != 0 { .Ability } else { .Spell }
+}
+
+// --- Modifiers ----------------------------------------------------------------------------------
+
+pub const MOD_RANGE: u8 = 5
+pub const MOD_RADIUS: u8 = 6
+pub const MOD_CAST_TIME: u8 = 10
+pub const MOD_COOLDOWN: u8 = 11
+pub const MOD_COST: u8 = 14
+pub const MOD_GLOBAL: u8 = 21
+
+/// Sets one modifier. The server sends whole sums, and 0 takes one away.
+pub fn Spells.modify(mut b: Spells, op: u8, bit: u8, percent: bool, value: i32) {
+    if op >= 31 || bit >= 96 { return }
+    for i in 0u64..b.modifiers.len() {
+        let m = b.modifiers[i]
+        if m.op == op && m.bit == bit && m.percent == percent {
+            if value == 0 { let _ = try b.modifiers.swap_remove(i) } else { b.modifiers[i] = Modifier { op, bit, percent, value } }
+            return
+        }
+    }
+    if value != 0 { b.modifiers.push(Modifier { op, bit, percent, value }) }
+}
+
+/// What to add to a value, and then how much of it is left in per cent.
+@derive(Copy, Eq, Show)
+pub struct Change { pub add: i32, pub percent: i32 }
+
+/// The sum of what changes `op` of this spell, or nothing. `family` is that of our class: another
+/// class's spells, and those that ignore their caster's talents, stay as they are.
+@overflow(wrap)
+pub fn Spells.change(b: Spells, s: gamedata.Spell, op: u8, family: u32) -> Option<Change> {
+    if b.modifiers.is_empty() || s.family() == 0 || s.family() != family { return .None }
+    if s.attributes(3) & 0x2000_0000 != 0 { return .None }
+    let (add, percent) = (0i32, 0i32)
+    for m in b.modifiers {
+        if m.op != op || s.family_flags((m.bit >> 5).to_u64()) & (1u32 << (m.bit & 31).to_u32()) == 0 { continue }
+        if m.percent { percent += m.value } else { add += m.value }
+    }
+    if add == 0 && percent == 0 { return .None }
+    .Some(Change { add, percent: std.num.max(0i32, 100i32 + percent) })
+}
+
+/// A value after its modifiers, as the client rounds it: toward 0.
+pub fn Spells.changed(b: Spells, s: gamedata.Spell, op: u8, family: u32, value: i32) -> i32 {
+    let .Some(c) = b.change(s, op, family) else { return value }
+    let v = (value.to_i64() + c.add.to_i64()) * c.percent.to_i64() / 100i64
+    std.num.min(std.num.max(v, -2147483648i64), 2147483647i64).to_i32()
+}
+
+/// The spell family of our class, or 0 before our character has appeared.
+pub fn See.family(s: See) -> u32 {
+    if s.tables.data.class(s.class(s.me())) is .Some(c) { c.spell_family() } else { 0 }
+}
+
+/// The bytes it holds beside itself.
+pub fn Spells.heap(b: Spells) -> u64 { b.list.cap() * 4 + b.modifiers.cap() * std.mem.size_of<Modifier>() }

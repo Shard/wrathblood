@@ -1,0 +1,263 @@
+/// Fighting: who attacks whom, each swing, power, threat and combo points.
+///
+/// From wrathplus-protocol/src/{wrath_combat,wrath_misc,wrath_spell_control}.rs. Spell damage and
+/// the rest of the combat log are in `combat_log`.
+namespace proto.combat
+
+// What a swing did. Some bits add words to the packet.
+pub const HIT_OFF_HAND: u32 = 0x0000_0004
+pub const HIT_MISS: u32 = 0x0000_0010
+pub const HIT_ALL_ABSORBED: u32 = 0x0000_0020
+pub const HIT_PART_ABSORBED: u32 = 0x0000_0040
+pub const HIT_ALL_RESISTED: u32 = 0x0000_0080
+pub const HIT_PART_RESISTED: u32 = 0x0000_0100
+pub const HIT_CRITICAL: u32 = 0x0000_0200
+pub const HIT_BLOCKED: u32 = 0x0000_2000
+pub const HIT_GLANCING: u32 = 0x0001_0000
+pub const HIT_CRUSHING: u32 = 0x0002_0000
+pub const HIT_RAGE: u32 = 0x0080_0000
+
+/// Adds a block that no server is known to send.
+const HIT_DEBUG: u32 = 0x0000_0001
+const HIT_UNKNOWN: u32 = 0xfe00_0000
+
+/// SMSG_ATTACKSTART.
+@derive(Copy, Eq, Show)
+pub struct Attack { pub attacker: u64, pub victim: u64 }
+
+pub fn read_attack(body: [u8]) -> Option<Attack> {
+    let r = std.bytes.Reader.new(body)
+    let a = Attack { attacker: r.u64_le()?, victim: r.u64_le()? }
+    done(r, a)
+}
+
+/// SMSG_ATTACKSTOP. `victim` is 0 when the attacker had none left.
+@derive(Copy, Eq, Show)
+pub struct AttackEnd { pub attacker: u64, pub victim: u64, pub dead: bool }
+
+pub fn read_attack_end(body: [u8]) -> Option<AttackEnd> {
+    let r = std.bytes.Reader.new(body)
+    let a = AttackEnd { attacker: wire.packed(mut r)?, victim: wire.packed(mut r)?, dead: r.u32_le()? != 0u32 }
+    done(r, a)
+}
+
+/// Why our swings don't land.
+@derive(Copy, Eq, Show)
+pub enum Trouble { NotInRange, BadFacing, DeadTarget, CantAttack }
+
+/// The four SMSG_ATTACKSWING_* packets. They have no body: the opcode says it all.
+pub fn trouble(op: u16, body: [u8]) -> Option<Trouble> {
+    if !body.is_empty() { return .None }
+    if op == wire.SMSG_ATTACKSWING_NOTINRANGE { return .Some(.NotInRange) }
+    if op == wire.SMSG_ATTACKSWING_BADFACING { return .Some(.BadFacing) }
+    if op == wire.SMSG_ATTACKSWING_DEADTARGET { return .Some(.DeadTarget) }
+    if op == wire.SMSG_ATTACKSWING_CANT_ATTACK { return .Some(.CantAttack) }
+    .None
+}
+
+/// SMSG_ATTACKERSTATEUPDATE: one swing.
+@derive(Copy, Eq, Show)
+pub struct Swing {
+    /// `HIT_` bits.
+    pub hit: u32,
+    pub attacker: u64,
+    pub victim: u64,
+    /// What it did in all, and how much of that was more than the victim had left.
+    pub damage: u32,
+    pub overkill: u32,
+    /// How many of `part` count: 1 or 2.
+    pub parts: u8,
+    pub part: [Part; 2],
+    /// 1 hit, 2 dodge, 3 parry, 4 interrupt, 5 block, 6 evade, 7 immune, 8 deflect.
+    pub outcome: u8,
+    /// The spell it goes with, or 0.
+    pub spell: u32,
+    pub blocked: u32,
+    pub rage: u32,
+}
+
+/// The damage of one school, a mask as everywhere in 3.3.5a.
+@derive(Copy, Eq, Show)
+pub struct Part { pub school: u32, pub damage: u32, pub absorbed: u32, pub resisted: u32 }
+
+pub fn read_swing(body: [u8]) -> Option<Swing> {
+    let r = std.bytes.Reader.new(body)
+    let hit = r.u32_le()?
+    if (hit & (HIT_DEBUG | HIT_UNKNOWN)) != 0u32 { return .None }
+    let none = Part { school: 0, damage: 0, absorbed: 0, resisted: 0 }
+    let s = Swing {
+        hit,
+        attacker: wire.packed(mut r)?, victim: wire.packed(mut r)?,
+        damage: r.u32_le()?, overkill: r.u32_le()?,
+        parts: r.u8()?, part: [none, none],
+        outcome: 0, spell: 0, blocked: 0, rage: 0,
+    }
+    if s.parts == 0u8 || s.parts > 2u8 { return .None }
+    let parts = s.parts.to_u64()
+    for i in 0u64..parts {
+        s.part[i].school = r.u32_le()?
+        // The same damage as a float.
+        r.skip(4)?
+        s.part[i].damage = r.u32_le()?
+    }
+    if (hit & (HIT_ALL_ABSORBED | HIT_PART_ABSORBED)) != 0u32 {
+        for i in 0u64..parts { s.part[i].absorbed = r.u32_le()? }
+    }
+    if (hit & (HIT_ALL_RESISTED | HIT_PART_RESISTED)) != 0u32 {
+        for i in 0u64..parts { s.part[i].resisted = r.u32_le()? }
+    }
+    s.outcome = r.u8()?
+    if s.outcome > 8u8 { return .None }
+    // The attacker's state, which is always 0.
+    if r.u32_le()? != 0u32 { return .None }
+    s.spell = r.u32_le()?
+    if (hit & HIT_BLOCKED) != 0u32 { s.blocked = r.u32_le()? }
+    if (hit & HIT_RAGE) != 0u32 { s.rage = r.u32_le()? }
+    done(r, s)
+}
+
+/// SMSG_AI_REACTION: 2 when a creature turns on us.
+@derive(Copy, Eq, Show)
+pub struct Reaction { pub unit: u64, pub kind: u32 }
+
+pub fn read_reaction(body: [u8]) -> Option<Reaction> {
+    let r = std.bytes.Reader.new(body)
+    let x = Reaction { unit: r.u64_le()?, kind: r.u32_le()? }
+    done(r, x)
+}
+
+/// SMSG_STANDSTATE_UPDATE: how we stand, sit, sleep or kneel now, from 0 to 9.
+pub fn read_stance(body: [u8]) -> Option<u8> {
+    let r = std.bytes.Reader.new(body)
+    let state = r.u8()?
+    if state > 9u8 { return .None }
+    done(r, state)
+}
+
+/// SMSG_CANCEL_COMBAT: we stop attacking. It has no body.
+pub fn read_cancel(body: [u8]) -> Option<()> { if body.is_empty() { .Some(()) } else { .None } }
+
+/// SMSG_PARTYKILLLOG: who struck the killing blow.
+@derive(Copy, Eq, Show)
+pub struct Kill { pub killer: u64, pub victim: u64 }
+
+pub fn read_kill(body: [u8]) -> Option<Kill> {
+    let r = std.bytes.Reader.new(body)
+    let k = Kill { killer: r.u64_le()?, victim: r.u64_le()? }
+    done(r, k)
+}
+
+/// SMSG_POWER_UPDATE: 0 mana, 1 rage, 2 focus, 3 energy, 4 happiness, 5 runes, 6 runic power.
+@derive(Copy, Eq, Show)
+pub struct Power { pub unit: u64, pub kind: u8, pub value: u32 }
+
+pub fn read_power(body: [u8]) -> Option<Power> {
+    let r = std.bytes.Reader.new(body)
+    let p = Power { unit: wire.packed(mut r)?, kind: r.u8()?, value: r.u32_le()? }
+    done(r, p)
+}
+
+/// SMSG_UPDATE_COMBO_POINTS: ours on `target`, which is 0 when they are gone.
+@derive(Copy, Eq, Show)
+pub struct Combo { pub target: u64, pub points: u8 }
+
+pub fn read_combo(body: [u8]) -> Option<Combo> {
+    let r = std.bytes.Reader.new(body)
+    let c = Combo { target: wire.packed(mut r)?, points: r.u8()? }
+    done(r, c)
+}
+
+/// SMSG_BREAK_TARGET: we may not target this unit any more.
+pub fn read_break_target(body: [u8]) -> Option<u64> { only_unit(body) }
+
+/// SMSG_CLEAR_TARGET: everyone who targets this unit loses it, as when a hunter feigns death.
+pub fn read_clear_target(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let unit = r.u64_le()?
+    done(r, unit)
+}
+
+/// SMSG_FEIGN_DEATH_RESISTED: `unit` saw through it.
+pub fn read_feign_resisted(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let unit = r.u64_le()?
+    r.skip(1)?
+    done(r, unit)
+}
+
+// --- Threat -------------------------------------------------------------------------------------
+
+/// SMSG_THREAT_UPDATE: everyone on the list of `unit`. SMSG_HIGHEST_THREAT_UPDATE also names whom
+/// it goes for from now on.
+@derive(Copy)
+pub struct Threats { pub unit: u64, pub highest: Option<u64>, pub count: u64, priv rows: std.bytes.Reader }
+
+/// `value` is in hundredths, as the game's own threat numbers.
+@derive(Copy, Eq, Show)
+pub struct Threat { pub victim: u64, pub value: u32 }
+
+pub fn read_threats(body: [u8]) -> Option<Threats> { threats(body, false) }
+
+pub fn read_highest_threat(body: [u8]) -> Option<Threats> { threats(body, true) }
+
+pub fn Threats.each(t: Threats, on: |Threat| -> ()) {
+    let r = t.rows
+    while threat(mut r) is .Some(x) { on(x) }
+}
+
+/// SMSG_THREAT_CLEAR: the whole list of this unit is gone.
+pub fn read_threat_clear(body: [u8]) -> Option<u64> { only_unit(body) }
+
+/// SMSG_THREAT_REMOVE: `victim` is off the list of `unit`.
+@derive(Copy, Eq, Show)
+pub struct Forgotten { pub unit: u64, pub victim: u64 }
+
+pub fn read_threat_remove(body: [u8]) -> Option<Forgotten> {
+    let r = std.bytes.Reader.new(body)
+    let f = Forgotten { unit: wire.packed(mut r)?, victim: wire.packed(mut r)? }
+    done(r, f)
+}
+
+priv fn threats(body: [u8], names_highest: bool) -> Option<Threats> {
+    let r = std.bytes.Reader.new(body)
+    let t = Threats { unit: wire.packed(mut r)?, highest: .None, count: 0, rows: r }
+    if names_highest { t.highest = .Some(wire.packed(mut r)?) }
+    t.count = r.u32_le()?.to_u64()
+    t.rows = r
+    for _i in 0u64..t.count { let _ = threat(mut r)? }
+    done(r, t)
+}
+
+priv fn threat(mut r: std.bytes.Reader) -> Option<Threat> { .Some(Threat { victim: wire.packed(mut r)?, value: r.u32_le()? }) }
+
+// --- What we send -------------------------------------------------------------------------------
+// CMSG_ATTACKSTOP has no body.
+
+/// CMSG_ATTACKSWING: attacks `unit`. CMSG_SET_SELECTION: targets it, or nothing when it is 0.
+pub fn put_unit(mut b: std.bytes.Bytes, unit: u64) { b.push_u64_le(unit) }
+
+/// What we hold in our hands.
+@derive(Copy, Eq, Show)
+pub enum Weapon { None, Melee, Ranged }
+
+/// CMSG_SET_SHEATHED.
+pub fn put_weapon(mut b: std.bytes.Bytes, w: Weapon) {
+    b.push_u32_le(match w { .None => 0u32, .Melee => 1u32, .Ranged => 2u32 })
+}
+
+/// The ways to stand that servers let us choose.
+@derive(Copy, Eq, Show)
+pub enum Stance { Stand, Sit, Sleep, Kneel }
+
+/// CMSG_STANDSTATECHANGE.
+pub fn put_stance(mut b: std.bytes.Bytes, s: Stance) {
+    b.push_u32_le(match s { .Stand => 0u32, .Sit => 1u32, .Sleep => 3u32, .Kneel => 8u32 })
+}
+
+priv fn only_unit(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let unit = wire.packed(mut r)?
+    done(r, unit)
+}
+
+priv fn done<T>(r: std.bytes.Reader, move x: T) -> Option<T> { if r.is_empty() { .Some(x) } else { .None } }

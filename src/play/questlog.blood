@@ -1,0 +1,387 @@
+/// The quest log: what we have, what each quest wants, and what completes it.
+///
+/// From WrathPlus's ui_quest_log.rs and ui_quest_log/done.rs. The log itself is a field of our
+/// character; only what it was at the last look is kept here, to tell what moved. Differences: all
+/// six wanted items are listed, not four, and a completed quest is announced by its title, as there.
+/// Left out: rewards in the log, which are in the template, and the tracker on the screen.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum QuestLogNote {
+    /// ERR_QUEST_ACCEPTED_S with the quest's title, and QUEST_ACCEPTED.
+    Accepted { quest: u32 },
+    /// An objective came closer: QUEST_WATCH_UPDATE, and the line itself on the screen. `line` counts
+    /// `Play.objectives` from 0.
+    Progress { quest: u32, line: u32 },
+    /// ERR_QUEST_OBJECTIVE_COMPLETE_S: all is done but the way back.
+    Completed { quest: u32 },
+    /// QUEST_LOG_UPDATE.
+    Changed,
+    /// Where the quests that we asked about are done: `QuestLog.places`.
+    Places,
+}
+
+/// A quest in the log.
+@derive(Copy, Eq, Show)
+pub struct Logged {
+    pub slot: u8,
+    pub quest: u32,
+    /// `STATE_DONE` and `STATE_FAILED`.
+    pub state: u32,
+    pub counters: [u16; 4],
+    /// When it runs out, in seconds since 1970. 0 for never.
+    pub ends: u32,
+}
+
+pub const STATE_DONE: u32 = 1
+pub const STATE_FAILED: u32 = 2
+pub const LOG_SLOTS: u8 = 25
+
+pub fn logged(slot: u8, see: See) -> Option<Logged> {
+    if slot >= LOG_SLOTS { return .None }
+    let me = see.me()
+    let at = fields.PLAYER_QUEST_LOG + slot.to_u16() * 5
+    let quest = see.field(me, at)
+    if quest == 0 { return .None }
+    let (a, b) = (see.field(me, at + 2), see.field(me, at + 3))
+    .Some(Logged {
+        slot, quest, state: see.field(me, at + 1), ends: see.field(me, at + 4),
+        counters: [(a & 0xffff).to_u16(), (a >> 16).to_u16(), (b & 0xffff).to_u16(), (b >> 16).to_u16()],
+    })
+}
+
+/// The place of a quest in the log.
+pub fn log_slot(quest: u32, see: See) -> Option<u8> {
+    if quest == 0 { return .None }
+    for i in 0u8..LOG_SLOTS { if see.field(see.me(), fields.PLAYER_QUEST_LOG + i.to_u16() * 5) == quest { return .Some(i) } }
+    .None
+}
+
+// --- What a quest wants -------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Want {
+    /// A place to find or something to happen. Its words are `Template.area`.
+    Event,
+    /// Its words are the goal's own, or else the name of the creature or object.
+    Creature, Object,
+    Item,
+    /// Players to kill.
+    Players,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Objective {
+    pub want: Want,
+    /// The entry of the creature, object or item.
+    pub entry: u32,
+    pub have: u32,
+    pub need: u32,
+    /// Which goal of the template, 0 to 3, or 4 and up for its items: a bit of the quest's places on
+    /// the map.
+    pub goal: u8,
+}
+
+pub fn Objective.done(o: Objective) -> bool { o.have >= o.need }
+
+/// More than any quest has: an event, four goals, six items and players.
+const MOST_LINES: u64 = 12
+
+/// The lines under a quest in the log, in the order of the game.
+pub fn objectives(t: proto.quest.Template, l: Logged, see: See) -> Vec<Objective> {
+    let all: Vec<Objective> = []
+    if t.flags & EVENT != 0 && !t.area.is_empty() {
+        all.push(Objective { want: .Event, entry: 0, have: if l.state & STATE_DONE != 0 { 1 } else { 0 }, need: 1, goal: 0xff })
+    }
+    for i in 0u64..4u64 {
+        let g = t.goals[i]
+        if g.target == 0 { continue }
+        let object = g.target & proto.quest.TARGET_IS_OBJECT != 0
+        all.push(Objective {
+            want: if object { .Object } else { .Creature }, entry: g.target & 0x7fff_ffff,
+            have: std.num.min(l.counters[i].to_u32(), g.count), need: g.count, goal: i.to_u8(),
+        })
+    }
+    for i in 0u64..6u64 {
+        let w = t.items[i]
+        // What the giver handed us is nothing to find.
+        if w.item == 0 || w.item == t.given { continue }
+        all.push(Objective { want: .Item, entry: w.item, have: std.num.min(see.count_item(w.item, .OnUs), w.count), need: w.count, goal: 4 + i.to_u8() })
+    }
+    if t.players_slain != 0 {
+        all.push(Objective { want: .Players, entry: 0, have: std.num.min(l.counters[0].to_u32(), t.players_slain), need: t.players_slain, goal: 0xff })
+    }
+    all
+}
+
+/// Quest flags of quests that the server alone completes: something to happen, or a place.
+const EVENT: u32 = 6
+
+/// Whether a quest can be handed in, by the client's own count. `strict` says no for a quest that
+/// asks for nothing at all.
+pub fn quest_done(t: proto.quest.Template, l: Logged, strict: bool, money: u32, count: u32 -> u32, standing: u32 -> i32) -> bool {
+    if l.state & STATE_FAILED != 0 { return false }
+    let event = t.flags & EVENT != 0
+    let (goals, items) = (false, false)
+    for g in t.goals { if g.target != 0 { goals = true } }
+    for i in t.items { if i.item != 0 { items = true } }
+    if strict && !event && t.at_least.0 == 0 && t.at_most.0 == 0 && t.money == 0 && !goals && !items && t.players_slain == 0 { return false }
+    if event && l.state & STATE_DONE == 0 { return false }
+    if t.at_least.0 != 0 && standing(t.at_least.0) < t.at_least.1 { return false }
+    if t.at_most.0 != 0 && standing(t.at_most.0) > t.at_most.1 { return false }
+    if t.money < 0 && money.to_i64() < -t.money.to_i64() { return false }
+    for i in 0u64..4u64 { if t.goals[i].target != 0 && l.counters[i].to_u32() < t.goals[i].count { return false } }
+    for i in t.items { if i.item != 0 && count(i.item).to_i32() < i.count.to_i32() { return false } }
+    l.counters[0].to_u32() >= t.players_slain
+}
+
+/// 1 when a quest of the log is done, -1 when it failed, else 0. `.None` when it isn't in the log or
+/// its template isn't known yet.
+pub fn Play.quest_state(p: Play, quest: u32, strict: bool, see: See, shared: Shared) -> Option<i32> {
+    let l = logged(log_slot(quest, see)?, see)?
+    if l.state & STATE_FAILED != 0 { return .Some(-1) }
+    let t = shared.quest(quest)?
+    .Some(if p.done_now(t, l, strict, see) { 1 } else { 0 })
+}
+
+priv fn Play.done_now(p: Play, t: proto.quest.Template, l: Logged, strict: bool, see: See) -> bool {
+    quest_done(t, l, strict, see.field(see.me(), fields.PLAYER_COINAGE), { item => see.count_item(item, .OnUs) },
+        { faction => if p.progress.reputation(faction, see) is .Some(r) { r.1 } else { 0 } })
+}
+
+// --- What moved ---------------------------------------------------------------------------------
+
+/// A quest as it was at the last look.
+priv struct Was { slot: u8, quest: u32, state: u32, known: bool, done: bool, lines: u8, have: [u32; 12] }
+
+pub struct QuestLog {
+    priv was: Vec<Was>,
+    /// Headers that are folded, by the zone or sort of their quests.
+    pub folded: Vec<i32>,
+    /// The packet that says where quests are done, for `places`.
+    priv map: Vec<u8>,
+    priv looked: bool,
+    priv stirred: bool,
+    priv next_ms: u64,
+    priv ours: u64,
+}
+
+pub fn QuestLog.new() -> QuestLog { QuestLog { was: [], folded: [], map: [], looked: false, stirred: false, next_ms: 0, ours: 0 } }
+
+pub fn QuestLog.packet(mut q: QuestLog, op: u16, body: [u8], _now_ms: u64, mut notes: Notes, _see: See, mut _shared: Shared) -> bool {
+    match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT | wire.SMSG_DESTROY_OBJECT => {
+            q.stirred = true
+            return false
+        },
+        // What these say is in the log's own fields and in the bags. They come first.
+        wire.SMSG_QUESTUPDATE_ADD_KILL => { if proto.quest.killed(body) is .None { return notes.spoiled() } },
+        wire.SMSG_QUESTUPDATE_ADD_ITEM => { if !body.is_empty() && proto.quest.gained(body) is .None { return notes.spoiled() } },
+        wire.SMSG_QUESTUPDATE_ADD_PVP_KILL => { if proto.quest.player_killed(body) is .None { return notes.spoiled() } },
+        wire.SMSG_QUESTUPDATE_COMPLETE | wire.SMSG_QUESTUPDATE_FAILED | wire.SMSG_QUESTUPDATE_FAILEDTIMER => {
+            if proto.npc.only_u32(body) is .None { return notes.spoiled() }
+        },
+        // The talk has read it.
+        wire.SMSG_QUESTGIVER_QUEST_COMPLETE => (),
+        wire.SMSG_QUEST_POI_QUERY_RESPONSE => {
+            if proto.quest.places(body) is .None { return notes.spoiled() }
+            q.map = body.to_vec()
+            notes.add(.QuestLog(.Places))
+        },
+        _ => return false,
+    }
+    q.stirred = true
+    true
+}
+
+/// The least time between two looks at the log.
+const LOG_EVERY_MS: u64 = 250
+
+/// Compares the log with what it was and says what moved. Returns when to look again, if something
+/// waits for that. `anew` looks although nothing of ours changed, for a template that came or a
+/// reputation that rose.
+pub fn Play.look_at_log(mut p: Play, anew: bool, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> Option<u64> {
+    if (!p.questlog.stirred && !anew) || !see.known(see.me()) { return .None }
+    if now_ms < p.questlog.next_ms {
+        p.questlog.stirred = true
+        if anew { p.questlog.ours = 0 }
+        return .Some(p.questlog.next_ms)
+    }
+    p.questlog.stirred = false
+    p.questlog.next_ms = later(now_ms, LOG_EVERY_MS)
+    p.look_at_items(now_ms, see, mut shared, mut notes.tx)
+    let ours = what_the_log_needs(see)
+    if ours == p.questlog.ours && !anew { return .None }
+    p.questlog.ours = ours
+
+    let now: Vec<Was> = Vec.with_capacity(p.questlog.was.len())
+    let moved = false
+    let first = !p.questlog.looked
+    for slot in 0u8..LOG_SLOTS {
+        let .Some(l) = logged(slot, see) else { continue }
+        let w = Was { slot, quest: l.quest, state: l.state, known: false, done: false, lines: 0, have: [0; 12] }
+        // A quest that takes the place of another isn't announced.
+        let (empty, mended) = (true, false)
+        for old in p.questlog.was {
+            if old.slot != slot { continue }
+            empty = false
+            mended = old.quest == l.quest && old.state & STATE_FAILED != 0 && l.state & STATE_FAILED == 0
+        }
+        if !first && (empty || mended) { notes.add(.QuestLog(.Accepted { quest: l.quest })) }
+        if shared.ask(.Quest, l.quest.to_u64(), 0, see.who, now_ms, mut notes.tx) && shared.quest(l.quest) is .Some(t) {
+            w.known = true
+            w.done = p.done_now(t, l, true, see)
+            for o in objectives(t, l, see) {
+                if w.lines.to_u64() >= MOST_LINES { break }
+                w.have[w.lines.to_u64()] = o.have
+                w.lines += 1
+                // Names for the lines, so that they are there when somebody reads them.
+                if o.entry != 0 && first_seen(p.questlog.was, l.quest) {
+                    let what: What = match o.want { .Object => .Object, .Item => .Item, _ => .Creature }
+                    let _ = shared.ask(what, o.entry.to_u64(), 0, see.who, now_ms, mut notes.tx)
+                }
+            }
+            for old in p.questlog.was {
+                if old.quest != l.quest || !old.known { continue }
+                for i in 0u8..std.num.min(old.lines, w.lines) {
+                    if w.have[i.to_u64()] > old.have[i.to_u64()] { notes.add(.QuestLog(.Progress { quest: l.quest, line: i.to_u32() })) }
+                }
+                if w.done && !old.done { notes.add(.QuestLog(.Completed { quest: l.quest })) }
+            }
+        }
+        now.push(w)
+    }
+    moved = now.len() != p.questlog.was.len()
+    if !moved {
+        for i in 0u64..now.len() {
+            let (a, b) = (now[i], p.questlog.was[i])
+            if a.slot != b.slot || a.quest != b.quest || a.state != b.state || a.known != b.known || a.done != b.done || a.have != b.have { moved = true }
+        }
+    }
+    p.questlog.was = move now
+    p.questlog.looked = true
+    if moved { notes.add(.QuestLog(.Changed)) }
+    .None
+}
+
+/// Whether the names under a quest weren't asked for yet.
+priv fn first_seen(was: Vec<Was>, quest: u32) -> bool {
+    for w in was { if w.quest == quest && w.known { return false } }
+    true
+}
+
+/// One number for the log, our money and all that we carry.
+priv fn what_the_log_needs(see: See) -> u64 {
+    let me = see.me()
+    let h = blend(1, see.field(me, fields.PLAYER_COINAGE))
+    let any = false
+    for i in 0u16..125u16 {
+        let x = see.field(me, fields.PLAYER_QUEST_LOG + i)
+        if x != 0 { any = true }
+        h = blend(h, x)
+    }
+    // Without a quest nobody cares what is in the bags.
+    if any {
+        see.each_item(.OnUs, { _, item =>
+            h = blend(blend(h, see.entry(item)), see.stack(item))
+            true
+        })
+    }
+    if h == 0 { 1 } else { h }
+}
+
+// --- The window ---------------------------------------------------------------------------------
+
+/// A line of the quest log's window: the name of a zone, or a quest under it.
+@derive(Copy, Eq, Show)
+pub struct LogRow {
+    /// 0 for a header.
+    pub quest: u32,
+    /// An area when above 0, or a row of QuestSort when below.
+    pub zone: i32,
+    pub level: u32,
+    /// For a header that it is folded, for a quest that its header is.
+    pub folded: bool,
+}
+
+/// The log as its window lists it: zones by name, in them quests by level and then by title. Quests
+/// under a folded zone come last. One whose template isn't there yet is missing. `sorts` is
+/// QuestSort (18 columns).
+pub fn QuestLog.rows(q: QuestLog, sorts: gamedata.Table, see: See, shared: Shared) -> Vec<LogRow> {
+    let quests: Vec<(LogRow, u8)> = []
+    for slot in 0u8..LOG_SLOTS {
+        let .Some(l) = logged(slot, see) else { continue }
+        let .Some(t) = shared.quest(l.quest) else { continue }
+        let level = if t.level < 0 { see.level(see.me()) } else { t.level.to_u32() }
+        quests.push((LogRow { quest: l.quest, zone: t.zone_or_sort, level, folded: q.folded.contains(t.zone_or_sort) }, slot))
+    }
+    quests.sort_by({ a, b =>
+        let (x, y) = (a.0, b.0)
+        if x.zone != y.zone {
+            if x.zone == 0 { return .Less }
+            if y.zone == 0 { return .Greater }
+            let by = in_order(zone_title(x.zone, sorts, see), zone_title(y.zone, sorts, see))
+            return if by == .Equal { x.zone.cmp(y.zone) } else { by }
+        }
+        if x.level != y.level { return x.level.cmp(y.level) }
+        let by = in_order(title_of(x.quest, shared), title_of(y.quest, shared))
+        if by == .Equal { a.1.cmp(b.1) } else { by }
+    })
+    let (open, folded): (Vec<LogRow>, Vec<LogRow>) = ([], [])
+    for i in 0u64..quests.len() {
+        let r = quests[i].0
+        if i == 0 || quests[i - 1].0.zone != r.zone { open.push(LogRow { quest: 0, zone: r.zone, level: 0, folded: r.folded }) }
+        if r.folded { folded.push(r) } else { open.push(r) }
+    }
+    for r in folded { open.push(r) }
+    open
+}
+
+/// The name of a header.
+pub fn zone_title(zone: i32, sorts: gamedata.Table, see: See) -> [u8] {
+    if zone == 0 { return b"Missing header! (quest designers)" }
+    if zone > 0 { return if see.tables.data.area(zone.to_u32()) is .Some(a) { a.name() } else { b"" } }
+    if zone > -1000 && sorts.find((-zone).to_u32()) is .Some(r) { r.local(1) } else { b"" }
+}
+
+priv fn title_of(quest: u32, shared: Shared) -> [u8] { if shared.quest(quest) is .Some(t) { t.title } else { b"" } }
+
+/// The order of two names, whatever their case.
+pub fn in_order(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0u64..std.num.min(a.len(), b.len()) {
+        let (x, y) = (lower(a[i]), lower(b[i]))
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Folds a header, or opens it.
+pub fn QuestLog.fold(mut q: QuestLog, zone: i32, shut: bool) {
+    q.folded.retain({ z => z != zone })
+    if shut { q.folded.push(zone) }
+}
+
+/// Gives a quest up.
+pub fn abandon(quest: u32, see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(slot) = log_slot(quest, see) else { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_QUESTLOG_REMOVE_QUEST)
+    tx.push_byte(slot)
+    end(mut tx, at)
+    .None
+}
+
+/// Asks where our quests are done. The answer stays until `forget_places`.
+pub fn ask_places(see: See, mut tx: std.bytes.Bytes) {
+    let all: Vec<u32> = []
+    for i in 0u8..LOG_SLOTS { if logged(i, see) is .Some(l) { all.push(l.quest) } }
+    if all.is_empty() { return }
+    let at = begin(mut tx, wire.CMSG_QUEST_POI_QUERY)
+    let _ = proto.quest.put_places_query(mut tx, all)
+    end(mut tx, at)
+}
+
+pub fn QuestLog.places(q: QuestLog) -> Option<proto.npc.Rows<proto.quest.Places>> { if q.map.is_empty() { .None } else { proto.quest.places(q.map) } }
+pub fn QuestLog.forget_places(mut q: QuestLog) { q.map = [] }
+
+/// Bytes on the heap.
+pub fn QuestLog.heap(q: QuestLog) -> u64 { q.was.cap() * std.mem.size_of<Was>() + q.folded.cap() * 4 + q.map.cap() }

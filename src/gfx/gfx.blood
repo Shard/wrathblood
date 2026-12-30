@@ -1,0 +1,345 @@
+/// The graphics card, through wgpu-native 29: Metal on a Mac, Vulkan on Linux.
+///
+/// Only programs that draw use this package; nothing headless may depend on it. It knows devices,
+/// buffers, textures, pipelines, passes and windows, and it carries WrathPlus's shaders. What is
+/// drawn, and in what order, is `scene`'s business.
+///
+/// ```blood
+/// let dev = gfx.Device.open(.{})?
+/// defer dev.close()
+/// let target = dev.texture(gfx.TextureDesc { label: "picture", w: 1280, h: 720, format: .Bgra8Srgb, usage: gfx.TARGET | gfx.COPY_OUT })?
+/// let frame = dev.frame("one picture")?
+/// let pass = frame.pass("clear", [gfx.Colour { to: target.whole(), clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .None)?
+/// pass.end()
+/// frame.submit()?
+/// ```
+///
+/// **Handles.** A buffer, a texture and so on is a number that can be copied freely. `release` lets
+/// one go; using it afterwards is an error that is reported, not a crash. `Device.close` releases
+/// whatever is left. Frames in flight keep what they read, so releasing right after `submit` is
+/// fine.
+///
+/// **Errors.** What makes or fills something fails with `Failed`, which names the call, the label
+/// and the reason. Drawing calls don't fail: the first thing that goes wrong in a frame is told by
+/// its `submit`.
+///
+/// **Threads.** Buffers, textures, shaders and pipelines may be made on any thread, also several
+/// at a time. A frame belongs to the thread that began it. Windows belong to the program's first
+/// thread.
+///
+/// Based on WrathPlus's use of Bevy 0.18 and wgpu 27, of which this replaces the parts that are
+/// needed. Left out: compute, stencil, and the shadow cascades and ambient occlusion of Plus mode.
+namespace gfx
+
+/// What went wrong, and in which call.
+@derive(Eq, Show)
+pub struct Failed {
+    /// `texture`, `pipeline`, `submit` and so on.
+    pub call: str
+    /// The label it was given, or "".
+    pub label: str
+    pub why: str
+}
+
+/// For people and logs, on one line at least.
+pub fn Failed.text(f: Failed) -> str {
+    if f.label == "" { "gfx ${f.call}: ${f.why}" } else { "gfx ${f.call} '${f.label}': ${f.why}" }
+}
+
+@repr(transparent) @derive(Copy, Eq) pub struct Device { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Buffer { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Texture { priv raw: u64 }
+/// Some layers or mips of a texture, to draw into or to read.
+@repr(transparent) @derive(Copy, Eq) pub struct View { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Sampler { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Shader { priv raw: u64 }
+/// What a shader finds at the bindings of one group.
+@repr(transparent) @derive(Copy, Eq) pub struct Layout { priv raw: u64 }
+/// The buffers, textures and samplers for one layout. It fits every pipeline whose layout for that
+/// group has the same bindings, whichever program the layout came from.
+@repr(transparent) @derive(Copy, Eq) pub struct Group { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct Pipeline { priv raw: u64 }
+
+/// How texels are stored. The names are the ones of the graphics APIs; `Srgb` formats are decoded
+/// when read and encoded when written.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    R8, Rg8, R16Float, R32Float,
+    Rgba8, Rgba8Srgb, Bgra8, Bgra8Srgb, Rgba16Float, Rgba32Float,
+    Depth32,
+    /// DXT1, DXT3 and DXT5. Only where `Info.bc`.
+    Bc1, Bc1Srgb, Bc2, Bc2Srgb, Bc3, Bc3Srgb,
+}
+
+// webgpu.h's numbers. native/resources.c holds them to it.
+priv fn format_code(f: Format) -> u32 {
+    match f {
+        .R8 => 0x01,
+        .Rg8 => 0x0a,
+        .R16Float => 0x09,
+        .R32Float => 0x0e,
+        .Rgba8 => 0x16,
+        .Rgba8Srgb => 0x17,
+        .Bgra8 => 0x1b,
+        .Bgra8Srgb => 0x1c,
+        .Rgba16Float => 0x28,
+        .Rgba32Float => 0x29,
+        .Depth32 => 0x30,
+        .Bc1 => 0x32,
+        .Bc1Srgb => 0x33,
+        .Bc2 => 0x34,
+        .Bc2Srgb => 0x35,
+        .Bc3 => 0x36,
+        .Bc3Srgb => 0x37,
+    }
+}
+
+/// How many bytes one layer of a mip takes, rows packed tightly.
+pub fn Format.bytes(f: Format, w: u32, h: u32) -> u64 {
+    let (block, side) = match f {
+        .R8 => (1u64, 1u64),
+        .Rg8 | .R16Float => (2u64, 1u64),
+        .R32Float | .Depth32 | .Rgba8 | .Rgba8Srgb | .Bgra8 | .Bgra8Srgb => (4u64, 1u64),
+        .Rgba16Float => (8u64, 1u64),
+        .Rgba32Float => (16u64, 1u64),
+        .Bc1 | .Bc1Srgb => (8u64, 4u64),
+        .Bc2 | .Bc2Srgb | .Bc3 | .Bc3Srgb => (16u64, 4u64),
+    }
+    (w.to_u64() + side - 1) / side * ((h.to_u64() + side - 1) / side) * block
+}
+
+/// What a buffer is for, added up. Every buffer can be written to.
+pub const VERTICES: u32 = 0x20
+pub const INDICES: u32 = 0x10
+pub const UNIFORM: u32 = 0x40
+pub const STORAGE: u32 = 0x80
+
+/// What a texture is for, added up.
+pub const SAMPLED: u32 = 0x04
+/// Drawn into.
+pub const TARGET: u32 = 0x10
+/// Filled with `upload` or by a copy.
+pub const COPY_IN: u32 = 0x02
+/// Read back or copied from.
+pub const COPY_OUT: u32 = 0x01
+
+pub struct OpenDesc {
+    /// The system's software renderer, where there is one.
+    pub software: bool = false
+    /// The card that needs the least power, where there are several.
+    pub low_power: bool = false
+}
+
+/// What the card is and can do.
+@derive(Eq, Show)
+pub struct Info {
+    pub name: str
+    pub backend: str
+    /// Block-compressed textures. Without them, decode to `Rgba8`.
+    pub bc: bool
+    pub max_side: u32
+    pub max_layers: u32
+    pub max_buffer: u64
+    /// The largest storage buffer a shader may see.
+    pub max_storage: u64
+}
+
+priv fn failed() -> Failed needs { Gpu } {
+    let room = Vec.filled(6000, 0u8)
+    let n = Gpu.error(mut room)
+    let text = std.text.from_utf8_lossy(room.view_of()[0..n])
+    let one = text.find("\n") ?? text.len()
+    if one == text.len() { return Failed { call: "?", label: "", why: text } }
+    let two = text.find_from("\n", one + 1) ?? text.len()
+    if two == text.len() { return Failed { call: "?", label: "", why: text } }
+    Failed { call: text[0..one].clone(), label: text[one + 1..two].clone(), why: text[two + 1..text.len()].clone() }
+}
+
+/// The best card there is. One device serves a whole process.
+pub fn Device.open(desc: OpenDesc) -> Device needs { Gpu } fails { Failed } {
+    let .Some(d) = Gpu.open(flag(desc.software), flag(desc.low_power)) else { fail failed() }
+    d
+}
+
+/// Releases all that was made with it.
+pub fn Device.close(d: Device) needs { Gpu } { Gpu.close(d) }
+
+pub fn Device.info(d: Device) -> Info needs { Gpu } {
+    let raw = RawInfo { backend: 0, bc: 0, max_side: 0, max_layers: 0, max_buffer: 0, max_storage: 0 }
+    let name = Vec.filled(128, 0u8)
+    let n = Gpu.info(d, mut raw, mut name)
+    Info {
+        name: std.text.from_utf8_lossy(name.view_of()[0..n]),
+        backend: match raw.backend { 5 => "Metal", 6 => "Vulkan", 4 => "Direct3D 12", _ => "another" },
+        bc: raw.bc != 0, max_side: raw.max_side, max_layers: raw.max_layers,
+        max_buffer: raw.max_buffer, max_storage: raw.max_storage,
+    }
+}
+
+/// Why the card is gone, or `None` while it works. A lost device can only be closed and opened anew.
+pub fn Device.lost(d: Device) -> Option<str> needs { Gpu } {
+    let room = Vec.filled(512, 0u8)
+    let n = 0u64
+    if Gpu.lost(d, mut room, mut n) == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(room.view_of()[0..n]))
+}
+
+/// How many handles are alive, for tests that look for leaks.
+pub fn Device.live(d: Device) -> u32 needs { Gpu } { Gpu.live(d) }
+
+/// Lets the card report: `Readback.ready` changes only here or in itself. With `wait`, until all
+/// that was submitted is done.
+pub fn Device.poll(d: Device, wait: bool) needs { Gpu } { Gpu.poll(d, flag(wait)) }
+
+priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+priv fn bit(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+// ---- buffers ----
+
+/// A buffer of `size` bytes, rounded up to 4, all zero.
+pub fn Device.buffer(d: Device, label: str, size: u64, usage: u32) -> Buffer needs { Gpu } fails { Failed } {
+    let .Some(b) = Gpu.buffer(d, size, usage, label) else { fail failed() }
+    b
+}
+
+/// A buffer that holds these bytes.
+pub fn Device.buffer_of(d: Device, label: str, data: [u8], usage: u32) -> Buffer needs { Gpu } fails { Failed } {
+    let b = d.buffer(label, data.len(), usage)?
+    errdefer d.release_buffer(b)
+    d.write(b, 0, data)?
+    b
+}
+
+pub fn Device.buffer_of_floats(d: Device, label: str, data: [f32], usage: u32) -> Buffer needs { Gpu } fails { Failed } {
+    let b = d.buffer(label, data.len() * 4, usage)?
+    errdefer d.release_buffer(b)
+    d.write_floats(b, 0, data)?
+    b
+}
+
+pub fn Device.buffer_of_words(d: Device, label: str, data: [u32], usage: u32) -> Buffer needs { Gpu } fails { Failed } {
+    let b = d.buffer(label, data.len() * 4, usage)?
+    errdefer d.release_buffer(b)
+    d.write_words(b, 0, data)?
+    b
+}
+
+/// Changes part of a buffer before the next frame that is submitted. Offsets are in bytes; offset
+/// and length are multiples of 4.
+pub fn Device.write(d: Device, b: Buffer, offset: u64, data: [u8]) needs { Gpu } fails { Failed } {
+    if Gpu.write(d, b, offset, data) == 0 { fail failed() }
+}
+
+pub fn Device.write_floats(d: Device, b: Buffer, offset: u64, data: [f32]) needs { Gpu } fails { Failed } {
+    if Gpu.write_floats(d, b, offset, data) == 0 { fail failed() }
+}
+
+pub fn Device.write_words(d: Device, b: Buffer, offset: u64, data: [u32]) needs { Gpu } fails { Failed } {
+    if Gpu.write_words(d, b, offset, data) == 0 { fail failed() }
+}
+
+// ---- textures ----
+
+pub struct TextureDesc {
+    pub label: str
+    pub w: u32
+    pub h: u32
+    pub format: Format
+    pub usage: u32
+    pub layers: u32 = 1
+    pub mips: u32 = 1
+    pub samples: u32 = 1
+    /// Shaders see it as `texture_2d_array`. Always so with more than one layer.
+    pub array: bool = false
+}
+
+pub fn Device.texture(d: Device, t: TextureDesc) -> Texture needs { Gpu } fails { Failed } {
+    let raw = RawTexture {
+        w: t.w, h: t.h, layers: t.layers, mips: t.mips, samples: t.samples,
+        format: format_code(t.format), usage: t.usage, array: bit(t.array || t.layers > 1),
+    }
+    let .Some(x) = Gpu.texture(d, raw, t.label) else { fail failed() }
+    x
+}
+
+/// Where an upload goes. A size of 0 means the whole mip.
+@derive(Copy)
+pub struct Region {
+    pub layer: u32 = 0
+    pub layers: u32 = 1
+    pub mip: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+/// Fills a region. Rows are packed tightly and layers follow each other: `Format.bytes` for each.
+/// A game's own mips are uploaded one by one; gfx never makes any.
+pub fn Device.upload(d: Device, t: Texture, at: Region, data: [u8]) needs { Gpu } fails { Failed } {
+    let raw = RawRegion { layer: at.layer, layers: at.layers, mip: at.mip, x: at.x, y: at.y, w: at.w, h: at.h }
+    if Gpu.upload(d, t, raw, data) == 0 { fail failed() }
+}
+
+@derive(Copy)
+pub struct ViewDesc {
+    pub layer: u32 = 0
+    pub layers: u32 = 1
+    pub mip: u32 = 0
+    pub mips: u32 = 1
+    pub array: bool = false
+}
+
+/// A single layer and mip to draw into, or fewer than all to read.
+pub fn Device.view(d: Device, t: Texture, v: ViewDesc) -> View needs { Gpu } fails { Failed } {
+    let .Some(x) = Gpu.view(d, t, v.layer, v.layers, v.mip, v.mips, flag(v.array || v.layers > 1)) else { fail failed() }
+    x
+}
+
+/// All of the texture, for a pass. A texture with several mips or layers can't be drawn into whole.
+pub fn Texture.whole(t: Texture) -> View { View { raw: t.raw } }
+
+/// What happens outside of 0 to 1.
+@derive(Copy, Eq, Show)
+pub enum Edge { Clamp, Repeat, Mirror }
+
+priv fn Edge.code(e: Edge) -> u32 { match e { .Clamp => 1, .Repeat => 2, .Mirror => 3 } }
+
+/// The default is WoW's: trilinear, repeating, anisotropy off.
+@derive(Copy)
+pub struct SamplerDesc {
+    pub u: Edge = .Repeat
+    pub v: Edge = .Repeat
+    pub mag_linear: bool = true
+    pub min_linear: bool = true
+    pub mip_linear: bool = true
+    /// Above 1, all three must be linear.
+    pub anisotropy: u32 = 1
+    pub lod_max: f32 = 32.0
+    /// For `sampler_comparison`.
+    pub compare: Option<Compare> = .None
+}
+
+pub fn Device.sampler(d: Device, label: str, s: SamplerDesc) -> Sampler needs { Gpu } fails { Failed } {
+    let raw = RawSampler {
+        edge_u: s.u.code(), edge_v: s.v.code(), mag: bit(s.mag_linear), min: bit(s.min_linear), mip: bit(s.mip_linear),
+        anisotropy: s.anisotropy, compare: if s.compare is .Some(c) { compare_code(c) } else { 0 }, lod_max: s.lod_max,
+    }
+    let .Some(x) = Gpu.sampler(d, raw, label) else { fail failed() }
+    x
+}
+
+// ---- letting go ----
+
+pub fn Device.release_buffer(d: Device, x: Buffer) needs { Gpu } { Gpu.release(d, x.raw) }
+pub fn Device.release_texture(d: Device, x: Texture) needs { Gpu } { Gpu.release(d, x.raw) }
+/// Of a view from `Device.view`. One from `Texture.whole` goes with its texture.
+pub fn Device.release_view(d: Device, x: View) needs { Gpu } { if x.raw >> 56 == VIEW_KIND { Gpu.release(d, x.raw) } }
+pub fn Device.release_sampler(d: Device, x: Sampler) needs { Gpu } { Gpu.release(d, x.raw) }
+pub fn Device.release_shader(d: Device, x: Shader) needs { Gpu } { Gpu.release(d, x.raw) }
+pub fn Device.release_layout(d: Device, x: Layout) needs { Gpu } { Gpu.release(d, x.raw) }
+pub fn Device.release_group(d: Device, x: Group) needs { Gpu } { Gpu.release(d, x.raw) }
+pub fn Device.release_pipeline(d: Device, x: Pipeline) needs { Gpu } { Gpu.release(d, x.raw) }
+
+// gx.h's GX_VIEW.
+priv const VIEW_KIND: u64 = 3

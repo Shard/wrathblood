@@ -1,0 +1,411 @@
+/// Buildings: their walls, and the light of what stands in their rooms.
+///
+/// From wrathplus-world/src/terrain_stream/spawn/{mod,prop_light}.rs and wrathplus-assets/src/wmo.rs.
+/// A building's file is on the card once, whatever number of places have it. Left out: liquids in
+/// rooms, a building's own sky, and the second texture that 31 groups of the game have.
+namespace scene
+
+/// A building's files on the card.
+pub struct HouseArt {
+    pub file: str
+    pub b: models.Building
+    pub rooms: Vec<RoomArt>
+    /// The rooms that name each doodad, and each lamp.
+    priv naming: Naming
+    priv lamp_naming: Naming
+    /// Its textures and models, as the loader counts them, a row for each of the file's.
+    priv textures: Vec<u32>
+    priv things: Vec<u32>
+    /// One for each of its surfaces, and one for walls without any.
+    priv groups: Vec<gfx.Group>
+    pub bytes: u64
+}
+
+/// For each of some things, the rooms that name it: from and to in `named`.
+priv struct Naming { rows: Vec<(u32, u32)>, named: Vec<u16> }
+
+/// Turns the lists of the rooms round. A room may name a thing twice.
+priv fn naming(n: u64, lists: [Vec<u16>]) -> Naming {
+    let by: Vec<Vec<u16>> = []
+    for _ in 0u64..n { by.push([]) }
+    for i in 0u64..lists.len() {
+        for k in lists[i] { if k.to_u64() < n && !by[k.to_u64()].contains(i.to_u16()) { by[k.to_u64()].push(i.to_u16()) } }
+    }
+    let out = Naming { rows: [], named: [] }
+    for list in by {
+        let from = out.named.len().to_u32()
+        for r in list { out.named.push(r) }
+        out.rows.push((from, out.named.len().to_u32()))
+    }
+    out
+}
+
+@inline
+priv fn named(n: Naming, i: u64) -> [u16] { let (from, to) = n.rows[i]; n.named[from.to_u64()..to.to_u64()] }
+
+/// How a thing shows: with any room that names it.
+priv fn way_of(n: Naming, i: u64, seen: Seen) -> Way {
+    let how = Way { shows: false, fog: false }
+    for r in named(n, i) {
+        let w = seen.room(r.to_u64())
+        if w.shows { how = Way { shows: true, fog: how.fog || w.fog } }
+    }
+    how
+}
+
+/// A group of a building. The outer walls are groups too.
+pub struct RoomArt {
+    pub flags: u32
+    /// Neither open to the sky nor lit like the outside.
+    pub inside: bool
+    pub low: models.Vec3
+    pub high: models.Vec3
+    pub first_doorway: u32
+    pub doorways: u32
+    pub fogs: [u8; 4]
+    pub area: u32
+    /// The colours of its floors, which light who stands on them.
+    priv floors: models.Floors
+    priv lamps: Vec<u16>
+    priv doodads: Vec<u16>
+    priv batches: Vec<models.Batch>
+    priv points: Option<gfx.Buffer>
+    priv indices: Option<gfx.Buffer>
+    priv walls: Vec<WallArt>
+    priv bytes: u64
+}
+
+@derive(Copy)
+priv struct WallArt { first: u32, count: u32, key: ModelKey, holes: bool, group: gfx.Group, numbers: [u32; 44] }
+
+priv fn read_house(c: archive.Chain, file: str) -> Option<models.Building> {
+    let b: Vec<u8> = []
+    if !read_file(c, file, mut b) { return .None }
+    let read: Result<models.Building, models.Fault> = try models.Building.read(b)
+    if move read is .Ok(h) { .Some(move h) } else { .None }
+}
+
+priv fn no_room() -> RoomArt {
+    RoomArt {
+        flags: 0, inside: false, low: models.ZERO, high: models.ZERO, first_doorway: 0, doorways: 0, fogs: [0, 0, 0, 0], area: 0, floors: models.Floors.none(), lamps: [], doodads: [], batches: [],
+        points: .None, indices: .None, walls: [], bytes: 0,
+    }
+}
+
+/// A group whose file is missing or broken is a hole in the building.
+priv fn read_room(d: gfx.Device, c: archive.Chain, b: models.Building, file: str, n: u32) -> RoomArt needs { gfx.Gpu } fails { gfx.Failed } {
+    let none = no_room()
+    if n.to_u64() < b.rooms.len() { none.flags = b.rooms[n.to_u64()].flags; none.low = b.rooms[n.to_u64()].low; none.high = b.rooms[n.to_u64()].high }
+    let raw: Vec<u8> = []
+    if !read_file(c, models.Building.group_file(b, file, n), mut raw) { return none }
+    let read: Result<models.Group, models.Fault> = try b.group(raw)
+    let .Ok(g) = move read else { return none }
+    let r = RoomArt { flags: g.flags, inside: g.is_inside(), first_doorway: g.first_doorway, doorways: g.doorways, fogs: g.fogs, area: g.area, ..none }
+    r.lamps = g.lamps.clone()
+    r.doodads = g.doodads.clone()
+    r.floors = models.Floors.read(raw)
+    if g.points.is_empty() || g.indices.is_empty() || g.batches.is_empty() { return r }
+    for w in g.batches {
+        // Buildings that are lit when they are drawn add the colours of their points to the light, so
+        // that none means black. In the others they multiply it, and none means white, as it is.
+        let dark: bool = !g.coloured && b.is_unified() && !(w.lit is .Mixed)
+        if w.alpha && !dark { continue }
+        for i in w.first.to_u64()..std.num.min((w.first + w.count).to_u64(), g.indices.len()) {
+            let at = g.indices[i].to_u64() * models.GROUP_POINT + models.GROUP_COLOUR
+            if at + 4 > g.points.len() { continue }
+            if dark { for k in 0u64..3 { g.points[at + k] = 0 } }
+            // Where a batch has no use for the alpha of its points, it counts as full.
+            if !w.alpha { g.points[at + 3] = 255 }
+        }
+    }
+    let points = d.buffer_of("wall", g.points, gfx.VERTICES)?
+    errdefer d.release_buffer(points)
+    r.indices = .Some(d.buffer_of("wall", halves(g.indices), gfx.INDICES)?)
+    r.points = .Some(points)
+    r.bytes = g.points.len() + g.indices.len() * 2
+    r.batches = g.batches.clone()
+    move r
+}
+
+/// Puts a building together from its rooms.
+priv fn join_house(move b: models.Building, move rooms: Vec<RoomArt>, file: str) -> HouseArt {
+    let (things, lights) = (naming(b.doodads.len(), [r.doodads.clone() for r in rooms]), naming(b.lamps.len(), [r.lamps.clone() for r in rooms]))
+    let bytes = 0u64
+    for r in rooms { bytes += r.bytes }
+    HouseArt { file: file.clone(), b: move b, rooms: move rooms, naming: move things, lamp_naming: move lights, textures: [], things: [], groups: [], bytes }
+}
+
+priv const PLAIN: models.Surface = models.Surface { flags: 0, shader: 0, blend: .Solid, texture: models.NONE, texture2: models.NONE, glow: 0, glow2: 0, colour: 0, ground: 0 }
+
+/// Makes the groups of its walls, once its textures are there. Walls of one surface share a group,
+/// in whichever room they are.
+priv fn dress_house(mut h: HouseArt, k: ModelKit, textures: [Option<gfx.Texture>]) needs { gfx.Gpu } fails { gfx.Failed } {
+    for s in h.b.surfaces {
+        let one: Option<gfx.Texture> = if s.texture == models.NONE { .None } else { texture_of(textures, h.textures[s.texture.to_u64()]) }
+        h.groups.push(k.group(ModelArt { one }, wall_key(s), s.blend is .Holes)?)
+    }
+    h.groups.push(k.group(ModelArt {}, wall_key(PLAIN), false)?)
+    for i in 0u64..h.rooms.len() {
+        let walls: Vec<WallArt> = []
+        for n in 0u64..h.rooms[i].batches.len() {
+            let w = h.rooms[i].batches[n]
+            if w.count == 0 { continue }
+            let row = std.num.min(w.surface.to_u64(), h.b.surfaces.len())
+            let how = if row < h.b.surfaces.len() { h.b.surfaces[row] } else { PLAIN }
+            walls.push(WallArt {
+                first: w.first, count: w.count, key: wall_key(how), holes: how.blend is .Holes, group: h.groups[row],
+                numbers: ModelNumbers.wall(h.b, how, w.lit, h.rooms[i].inside, n).words(),
+            })
+        }
+        h.rooms[i].walls = move walls
+        h.rooms[i].batches = []
+    }
+}
+
+pub fn HouseArt.release(h: HouseArt, d: gfx.Device) needs { gfx.Gpu } {
+    for r in h.rooms {
+        if r.points is .Some(b) { d.release_buffer(b) }
+        if r.indices is .Some(b) { d.release_buffer(b) }
+    }
+    for g in h.groups { d.release_group(g) }
+}
+
+// ---- a building in its place ----
+
+/// Where a file puts a building.
+pub struct SitePlan {
+    /// The same in every tile that names it.
+    pub id: u32
+    pub file: str
+    pub at: models.Mat
+    pub doodad_set: u16
+    pub name_set: u16
+}
+
+/// A building that stands somewhere.
+pub struct Site {
+    pub id: u32
+    pub house: u32
+    pub at: models.Mat
+    /// From the world into the building.
+    pub back: models.Mat
+    pub name_set: u16
+    priv rows: [f32; 12]
+    /// Boxes along the world's axes: of all, and of each room.
+    pub low: [f32; 3]
+    pub high: [f32; 3]
+    priv boxes: Vec<([f32; 3], [f32; 3])>
+    priv props: Vec<Placed>
+    /// The row of `Building.doodads` for each prop.
+    priv prop_rows: Vec<u32>
+    /// Which of them still wait for the ground they stand on, to know whether it lies in shadow.
+    priv unshaded: bool
+    priv probes: Vec<[f32; 28]>
+    priv lamps: Vec<SiteLamp>
+    priv lanterns: Vec<Lantern>
+}
+
+@derive(Copy)
+priv struct SiteLamp { at: [f32; 3], colour: [f32; 3], row: u32 }
+
+/// Works out all that a picture needs of a building. `things` are the models by the loader's count.
+priv fn site_of(s: SitePlan, house: u32, h: HouseArt, things: [Option<ThingArt>]) -> Site {
+    let out = Site {
+        id: s.id, house, at: s.at, back: backwards(s.at), name_set: s.name_set, rows: placed(s.at), low: [std.f32.MAX; 3], high: [std.f32.MIN; 3], boxes: [], props: [], prop_rows: [],
+        unshaded: false, probes: [], lamps: [], lanterns: [],
+    }
+    for r in h.rooms {
+        let (lo, hi) = box_after(s.at, r.low, r.high)
+        out.boxes.push((lo, hi))
+        for i in 0u64..3 { out.low[i] = out.low[i].min(lo[i]); out.high[i] = out.high[i].max(hi[i]) }
+    }
+    let sets: Vec<models.DoodadSet> = []
+    if !h.b.sets.is_empty() { sets.push(h.b.sets[0]) }
+    if s.doodad_set != 0 && s.doodad_set.to_u64() < h.b.sets.len() { sets.push(h.b.sets[s.doodad_set.to_u64()]) }
+    for set in sets {
+        for i in set.first.to_u64()..std.num.min(set.first.to_u64() + set.count.to_u64(), h.b.doodads.len()) {
+            let d = h.b.doodads[i]
+            // The client makes the doodads of each room as the room comes, so one that no room names
+            // is never there.
+            if named(h.naming, i).is_empty() || d.model.to_u64() >= h.things.len() { continue }
+            let model = h.things[d.model.to_u64()]
+            if model.to_u64() >= things.len() { continue }
+            if things[model.to_u64()] is .Some(a) {
+                let m = s.at.after(models.Mat.of(models.ONE.times(d.size), whole_turn(d.turn), d.at))
+                let (light, probe): (Lighting, u32) = if is_indoors(h, i) {
+                    out.probes.push(room_light(h, i, out.at, m.point(a.mid)))
+                    (Lighting.Room, (out.probes.len() - 1).to_u32())
+                } else {
+                    out.unshaded = true
+                    (Lighting.Still, 0)
+                }
+                note_lanterns(a, model, m, out.props.len(), mut out.lanterns)
+                out.props.push(put_thing(a, model, m, light, probe))
+                out.prop_rows.push(i.to_u32())
+            }
+        }
+    }
+    for i in 0u64..h.b.lamps.len() {
+        let l = h.b.lamps[i]
+        if l.kind == 0 { out.lamps.push(SiteLamp { at: list_of(s.at.point(l.at)), colour: list_of(l.colour.times(l.strength.max(0.0))), row: i.to_u32() }) }
+    }
+    out
+}
+
+/// The files keep turns close to length 1. This makes them so.
+priv fn whole_turn(q: models.Quat) -> models.Quat {
+    let k = 1.0 / q.dot(q).sqrt()
+    if k.is_finite() { models.Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k } } else { models.STILL }
+}
+
+/// The way back through a matrix that only turns, moves and scales evenly.
+priv fn backwards(m: models.Mat) -> models.Mat {
+    let k = 1.0 / std.num.max(m.x.dot(m.x), 1.0e-12)
+    let r = models.Mat {
+        x: models.Vec3 { x: m.x.x * k, y: m.y.x * k, z: m.z.x * k }, y: models.Vec3 { x: m.x.y * k, y: m.y.y * k, z: m.z.y * k },
+        z: models.Vec3 { x: m.x.z * k, y: m.y.z * k, z: m.z.z * k }, at: models.ZERO,
+    }
+    models.Mat { at: r.turn(m.at).times(-1.0), ..r }
+}
+
+/// The box round a box that was turned.
+priv fn box_after(m: models.Mat, low: models.Vec3, high: models.Vec3) -> ([f32; 3], [f32; 3]) {
+    let mid = list_of(m.point(low.add(high).times(0.5)))
+    let h = high.sub(low).times(0.5)
+    let r = [m.x.x.abs() * h.x + m.y.x.abs() * h.y + m.z.x.abs() * h.z, m.x.y.abs() * h.x + m.y.y.abs() * h.y + m.z.y.abs() * h.z, m.x.z.abs() * h.x + m.y.z.abs() * h.y + m.z.z.abs() * h.z]
+    ([mid[0] - r[0], mid[1] - r[1], mid[2] - r[2]], [mid[0] + r[0], mid[1] + r[1], mid[2] + r[2]])
+}
+
+/// Whether only rooms name a doodad. One outer wall that does is enough to put it under the sky.
+priv fn is_indoors(h: HouseArt, doodad: u64) -> bool {
+    let rooms = named(h.naming, doodad)
+    for r in rooms { if !h.rooms[r.to_u64()].inside { return false } }
+    !rooms.is_empty()
+}
+
+/// Where the light in all rooms of the game comes from, whichever way the building stands.
+priv const ROOM_LIGHT: [f32; 3] = [0.30822, 0.30822, 0.9]
+
+/// The light on a doodad indoors: its own colour, once from all around, capped, and once from above,
+/// raised, and the lamps of its room, which fade between their two distances.
+priv fn room_light(h: HouseArt, doodad: u64, at: models.Mat, mid: models.Vec3) -> [f32; 28] {
+    let c = h.b.doodads[doodad].colour
+    let own: [u8; 3] = [(c & 255).to_u8(), ((c >> 8) & 255).to_u8(), ((c >> 16) & 255).to_u8()]
+    // Of several rooms, the first has the say.
+    lit_by_room(h, h.rooms[named(h.naming, doodad)[0].to_u64()].lamps, own, 112, at, mid)
+}
+
+/// The light in a room on what takes this colour from it. `mid` is the middle of the thing.
+priv fn lit_by_room(h: HouseArt, lamps: [u16], own: [u8; 3], least: u32, at: models.Mat, mid: models.Vec3) -> [f32; 28] {
+    let lights: Vec<([f32; 3], [f32; 3])> = [(to_card(ROOM_LIGHT), at_least(own, least))]
+    for n in lamps {
+        if n.to_u64() >= h.b.lamps.len() { continue }
+        let l = h.b.lamps[n.to_u64()]
+        if l.kind != 0 { continue }
+        let way = at.point(l.at).sub(mid)
+        let far = way.length()
+        let share: f32 = if far <= l.near { 1.0 } else if far >= l.far || l.far <= l.near { 0.0 } else { 1.0 - (far - l.near) / (l.far - l.near) }
+        if share > 0.0 { lights.push((to_card(list_of(way.times(1.0 / std.num.max(far, 1.0e-4)))), list_of(l.colour.times(l.strength.max(0.0) * share)))) }
+    }
+    probe(at_most(own, 96), lights)
+}
+
+/// A colour with its brightest part brought down to `most`, in the client's whole numbers.
+priv fn at_most(c: [u8; 3], most: u32) -> [f32; 3] {
+    let top = std.num.max(std.num.max(c[0], c[1]), c[2]).to_u32()
+    if top <= most { return [c[0].to_f32() / 255.0, c[1].to_f32() / 255.0, c[2].to_f32() / 255.0] }
+    // A tie goes to the even number, as the processor rounds.
+    let exact: f32 = (most * 255).to_f32() / top.to_f32() - 0.5
+    let scale = exact.round_ties_even().to_u32()
+    [brought_down(c[0], scale), brought_down(c[1], scale), brought_down(c[2], scale)]
+}
+priv fn brought_down(v: u8, scale: u32) -> f32 { ((v.to_u32() * scale + 255) >> 8).to_f32() / 255.0 }
+
+/// A colour with its brightest part brought up to `least`.
+priv fn at_least(c: [u8; 3], least: u32) -> [f32; 3] {
+    let top = std.num.max(std.num.max(c[0], c[1]), c[2]).to_u32()
+    if top >= least || top == 0 { return [c[0].to_f32() / 255.0, c[1].to_f32() / 255.0, c[2].to_f32() / 255.0] }
+    [(c[0].to_u32() * least / top).to_f32() / 255.0, (c[1].to_u32() * least / top).to_f32() / 255.0, (c[2].to_u32() * least / top).to_f32() / 255.0]
+}
+
+/// How light falls on a unit.
+pub enum UnitLight {
+    /// By the sun, in the shadow of the ground or not.
+    Open,
+    /// By the sun, whatever shadow lies on the ground: on a building's own streets, decks and
+    /// porches, and in rooms that say so.
+    Sunny,
+    /// By its room: rows for `Painter.probe`.
+    Room([f32; 28]),
+}
+
+/// The light in the room that a unit is in. `feet` is where it stands and `mid` its middle. An
+/// object may stick in the floor: with `up`, a floor over it counts if there is none below.
+priv fn room_floor_light(s: Site, h: HouseArt, feet: [f32; 3], mid: [f32; 3], up: bool) -> UnitLight {
+    let p = s.back.point(vec_of(feet))
+    let best: Option<(u64, models.Underfoot)> = .None
+    for above in [false, true] {
+        if above && (!up || best.is_some()) { break }
+        for i in 0u64..h.rooms.len() {
+            if h.rooms[i].floors.at(p, above) is .Some(u) {
+                if best is .Some((_, b)) { if (if above { u.z > b.z } else { u.z < b.z }) { continue } }
+                best = .Some((i, u))
+            }
+        }
+    }
+    let .Some((room, u)) = best else { return .Sunny }
+    if u.sunny { return .Sunny }
+    .Room(lit_by_room(h, h.rooms[room].lamps, u.colour, 168, s.at, vec_of(mid)))
+}
+
+/// Draws the rooms that show, and picks what stands in them. `doors` is what the eye's own building
+/// leaves of the open, or all when this is that building.
+priv fn add_site(s: Site, h: HouseArt, things: [Option<ThingArt>], seen: Seen, doors: Doors, mut p: Painter, mut k: Picks) needs { gfx.Gpu } fails { gfx.Failed } {
+    // Its lamps light the land around it even when it is behind the eye.
+    for l in s.lamps {
+        // A lamp that no room names always shines.
+        let row = l.row.to_u64()
+        if p.lamp_counts(l.at) && (named(h.lamp_naming, row).is_empty() || way_of(h.lamp_naming, row, seen).shows) { p.lamp(l.at, LAMP_RANGE, l.colour) }
+    }
+    for l in s.lanterns { if way_of(h.naming, s.prop_rows[l.thing.to_u64()].to_u64(), seen).shows { light_lantern(l, things, mut p) } }
+    if !doors.sees_box(p.sight, s.low, s.high) { return }
+    let (plain, foggy): (Option<u32>, Option<u32>) = (.None, .None)
+    for i in 0u64..h.rooms.len() {
+        let how = seen.room(i)
+        if !how.shows || h.rooms[i].walls.is_empty() { continue }
+        let (lo, hi) = s.boxes[i]
+        if !doors.sees_box(p.sight, lo, hi) { continue }
+        let row: u32 = if how.fog {
+            if foggy is .None { foggy = .Some(p.place(s.rows, Tag { room_fog: true }.bits())) }
+            foggy ?? 0
+        } else {
+            if plain is .None { plain = .Some(p.place(s.rows, 0)) }
+            plain ?? 0
+        }
+        let (.Some(points), .Some(indices)) = (h.rooms[i].points, h.rooms[i].indices) else { continue }
+        for w in h.rooms[i].walls {
+            let .Some(at) = p.numbers(w.numbers) else { continue }
+            let d = Draw { look: p.model_look(w.key)?, material: .Some(w.group), at, vertices: points, indices, what: gfx.Indexed { first: w.first, count: w.count, instance: row } }
+            if !(w.key.blend is .Solid) {
+                p.mixed(.World, p.sight.depth([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5]), d)
+            } else if w.holes { p.holes(d) } else { p.solid(d) }
+        }
+    }
+    let probes: Vec<u32> = Vec.filled<u32>(s.probes.len(), NOWHERE)
+    for i in 0u64..s.props.len() {
+        let t = s.props[i]
+        if !doors.sees(p.sight, t.mid, t.reach) { continue }
+        let how = way_of(h.naming, s.prop_rows[i].to_u64(), seen)
+        if !how.shows { continue }
+        let tag = Tag { room_fog: how.fog }
+        if t.light is .Room {
+            let n = t.probe.to_u64()
+            if probes[n] == NOWHERE { probes[n] = p.probe(s.probes[n]) ?? continue }
+            tag.probe = .Some(probes[n])
+        }
+        offer(mut k, p.sight, t, tag)
+    }
+}
+
+/// How far a lamp of a building or a doodad lights models.
+priv const LAMP_RANGE: f32 = 48.0

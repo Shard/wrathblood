@@ -1,0 +1,409 @@
+/// Reads XML piece by piece: what starts, its attributes, text, what ends.
+///
+/// WrathPlus reads with the Rust library roxmltree 0.20, and one mistake loses the whole file. So this
+/// one is as strict, and about the same things: names, quotes, entities, comments, letters that XML
+/// doesn't allow, no DOCTYPE. More lenient only where nobody's file depends on it: a prefix may be
+/// declared twice, and an attribute with a prefix may come twice. A prefix without a declaration is
+/// fine, as in the game, whose reader knows of no namespaces (crates/wrathplus-ui/src/framexml.rs).
+namespace ui
+
+/// What comes next in a document.
+@derive(Copy, Eq, Show)
+enum Bit {
+    /// An element begins: its name is `Xml.name`. Its attributes follow.
+    Open
+    /// An attribute: `name` and `value`. Those with a prefix, and `xmlns`, are left out.
+    Attr
+    /// The attributes are over.
+    Opened
+    /// Text right in the element, `value`, from line `line` on. It can come in several pieces.
+    Text
+    Close
+    End
+    /// It isn't XML: `Xml.wrong` says why. The end.
+    Bad
+}
+
+struct Xml {
+    text: std.bytes.Bytes,
+    at: u64 = 0,
+    /// Where the name of the last element or attribute is, without its prefix.
+    from: u64 = 0,
+    to: u64 = 0,
+    pub value: std.bytes.Bytes,
+    /// Where the piece of text began, and the start tag.
+    began: u64 = 0,
+    pub wrong: str = "",
+    /// The whole names of the elements we're in.
+    inside: Vec<(u64, u64)> = [],
+    /// The names of the attributes of this start tag.
+    seen: Vec<(u64, u64)> = [],
+    where: Where = .Before,
+}
+
+@derive(Copy)
+priv enum Where { Before, Tag, Ending, Content, After }
+
+/// More elements inside each other than anybody writes.
+const MAX_NESTING: u64 = 1000
+
+/// `text` is UTF-8: see `decoded`.
+fn Xml.new(move text: std.bytes.Bytes) -> Xml {
+    let x = Xml { text: move text, value: std.bytes.Bytes.new() }
+    x
+}
+
+/// The name of what has just begun.
+fn Xml.name(x: Xml) -> [u8] from { x } { x.text.view_of()[x.from..x.to] }
+
+/// The line a place is on, from 1.
+fn Xml.line(x: Xml, at: u64) -> u32 {
+    let n: u32 = 1
+    for b in x.text.view_of()[0..std.num.min(at, x.text.len())] { if b == 0x0au8 { n += 1 } }
+    n
+}
+
+priv fn Xml.byte(x: Xml, ahead: u64 = 0) -> u8 { if x.at + ahead < x.text.len() { x.text.view_of()[x.at + ahead] } else { 0u8 } }
+priv fn Xml.over(x: Xml) -> bool { x.at >= x.text.len() }
+
+priv fn Xml.sees(x: Xml, want: str) -> bool {
+    let w: [u8] = want
+    if x.at + w.len() > x.text.len() { return false }
+    let t = x.text.view_of()
+    for i in 0u64..w.len() { if t[x.at + i] != w[i] { return false } }
+    true
+}
+
+priv fn is_space(b: u8) -> bool { b == 0x20u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn Xml.spaces(mut x: Xml) -> bool {
+    let was = x.at
+    while !x.over() && is_space(x.byte()) { x.at += 1 }
+    x.at > was
+}
+
+priv fn Xml.bad(mut x: Xml, why: str) -> Bit {
+    let line = x.line(x.at)
+    x.wrong = "$why at line $line"
+    .Bad
+}
+
+/// The code point at a place and how many bytes it has.
+priv fn point_of(t: [u8], at: u64) -> (u32, u64) {
+    let a = t[at].to_u32()
+    let n: u64 = if a < 0x80 { 1 } else if a < 0xe0 { 2 } else if a < 0xf0 { 3 } else { 4 }
+    let c = if n == 1 { a } else { a & (0x7fu32 >> n.to_u32()) }
+    for k in 1u64..n { c = c << 6 | (if at + k < t.len() { t[at + k].to_u32() & 0x3f } else { 0 }) }
+    (c, n)
+}
+
+/// Whether a character may be in a name, or begin one.
+priv fn in_name(c: u32, first: bool) -> bool {
+    if (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || c == 0x5f { return true }
+    if c < 0x80 { return !first && ((c >= 0x30 && c <= 0x39) || c == 0x2d || c == 0x2e) }
+    if !first && (c == 0xb7 || (c >= 0x300 && c <= 0x36f) || c == 0x203f || c == 0x2040) { return true }
+    (c >= 0xc0 && c <= 0x2ff && c != 0xd7 && c != 0xf7) || (c >= 0x370 && c <= 0x1fff && c != 0x37e) || c == 0x200c || c == 0x200d
+        || (c >= 0x2070 && c <= 0x218f) || (c >= 0x2c00 && c <= 0x2fef) || (c >= 0x3001 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfdcf)
+        || (c >= 0xfdf0 && c <= 0xfffd) || c >= 0x10000
+}
+
+/// Reads a name with or without a prefix. `from` to `to` is the part after the colon.
+priv fn Xml.read_name(mut x: Xml) -> Option<bool> {
+    let t = x.text.view_of()
+    let start = x.at
+    let at = x.at
+    let colon: Option<u64> = .None
+    let first = true
+    while at < t.len() {
+        if t[at] == 0x3au8 {
+            if colon is .Some(_) || at == start && at + 1 >= t.len() { return .None }
+            colon = .Some(at)
+            at += 1
+            first = true
+            continue
+        }
+        let (c, n) = point_of(t, at)
+        if !in_name(c, first) { if first && in_name(c, false) { return .None }; break }
+        first = false
+        at += n
+    }
+    x.at = std.num.min(at, t.len())
+    x.from = if colon is .Some(c) { c + 1 } else { start }
+    x.to = x.at
+    if x.from == x.to { .None } else { .Some(colon is .Some(c) && c > start) }
+}
+
+/// Is this a character XML allows?
+priv fn is_plain(t: [u8], at: u64) -> bool {
+    let b = t[at]
+    if b < 0x20u8 { return is_space(b) }
+    // U+FFFE and U+FFFF.
+    !(b == 0xefu8 && at + 2 < t.len() && t[at + 1] == 0xbfu8 && t[at + 2] >= 0xbeu8)
+}
+
+/// Passes over everything up to the end mark. False when there is none, or a character that may not be.
+priv fn Xml.pass(mut x: Xml, end: str) -> bool {
+    let t = x.text.view_of()
+    let e: [u8] = end
+    let at = x.at
+    while at < t.len() {
+        if t[at] == e[0] && at + e.len() <= t.len() {
+            let same = true
+            for i in 0u64..e.len() { if t[at + i] != e[i] { same = false } }
+            if same { x.at = at + e.len(); return true }
+        }
+        if !is_plain(t, at) { return false }
+        at += 1
+    }
+    false
+}
+
+/// `<!-- .. -->`: two dashes in it are a mistake, and one before the end.
+priv fn Xml.comment(mut x: Xml) -> bool {
+    x.at += 4
+    let from = x.at
+    if !x.pass("-->") { return false }
+    let t = x.text.view_of()
+    let end = x.at - 3
+    for i in from..end { if t[i] == 0x2du8 && (i + 1 == end || t[i + 1] == 0x2du8) { return false } }
+    true
+}
+
+priv fn Xml.instruction(mut x: Xml) -> bool {
+    if x.sees("<?xml ") { return false }
+    x.at += 2
+    if x.read_name() is .None { return false }
+    x.pass("?>")
+}
+
+/// `&lt;` and the like, or a character by number, onto `value`. False when it's neither.
+priv fn Xml.entity(mut x: Xml) -> bool {
+    x.at += 1
+    for (name, b) in [("lt;", 0x3cu8), ("gt;", 0x3eu8), ("amp;", 0x26u8), ("quot;", 0x22u8), ("apos;", 0x27u8)] {
+        if x.sees(name) { x.value.push_byte(b); x.at += name.len(); return true }
+    }
+    if x.byte() != 0x23u8 { return false }
+    x.at += 1
+    let hex = x.byte() == 0x78u8
+    if hex { x.at += 1 }
+    let n: u32 = 0
+    let any = false
+    loop {
+        let b = x.byte()
+        let low = lower(b)
+        let d = if b >= 0x30u8 && b <= 0x39u8 { b.to_u32() - 0x30 } else if hex && low >= 0x61u8 && low <= 0x66u8 { low.to_u32() - 0x57 } else { break }
+        n = std.num.min(n * (if hex { 16u32 } else { 10u32 }) + d, 0x11_0000)
+        any = true
+        x.at += 1
+    }
+    if !any || x.byte() != 0x3bu8 || n > 0x10_ffff || (n >= 0xd800 && n <= 0xdfff) || n == 0xfffe || n == 0xffff || (n < 0x20 && !is_space(n.to_u8())) { return false }
+    x.at += 1
+    if n < 0x80 { x.value.push_byte(n.to_u8()) }
+    else if n < 0x800 { x.value.push_byte((0xc0 | n >> 6).to_u8()); x.value.push_byte((0x80 | n & 0x3f).to_u8()) }
+    else if n < 0x1_0000 { x.value.push_byte((0xe0 | n >> 12).to_u8()); x.value.push_byte((0x80 | n >> 6 & 0x3f).to_u8()); x.value.push_byte((0x80 | n & 0x3f).to_u8()) }
+    else { x.value.push_byte((0xf0 | n >> 18).to_u8()); x.value.push_byte((0x80 | n >> 12 & 0x3f).to_u8()); x.value.push_byte((0x80 | n >> 6 & 0x3f).to_u8()); x.value.push_byte((0x80 | n & 0x3f).to_u8()) }
+    true
+}
+
+/// Everything before the first element. `.Opened` stands for "go on".
+priv fn Xml.before(mut x: Xml) -> Bit {
+    if x.sees("<?xml ") {
+        x.at += 5
+        for name in ["version", "encoding", "standalone"] {
+            if !x.spaces() && !x.sees("?>") { return x.bad("a broken declaration") }
+            if !x.sees(name) { if name == "version" { return x.bad("a broken declaration") }; continue }
+            x.at += name.len()
+            let _ = x.spaces()
+            if x.byte() != 0x3du8 { return x.bad("a broken declaration") }
+            x.at += 1
+            let _ = x.spaces()
+            let quote = x.byte()
+            x.at += 1
+            let from = x.at
+            if (quote != 0x22u8 && quote != 0x27u8) || !x.pass(if quote == 0x22u8 { "\"" } else { "'" }) { return x.bad("a broken declaration") }
+            for b in x.text.view_of()[from..x.at] { if b == 0x3cu8 { return x.bad("a broken declaration") } }
+        }
+        let _ = x.spaces()
+        if !x.sees("?>") { return x.bad("a broken declaration") }
+        x.at += 2
+    }
+    if x.between() is .Bad { return .Bad }
+    if x.over() || x.byte() != 0x3cu8 || x.byte(1) == 0x21u8 { return x.bad(if x.sees("<!DOCTYPE") { "a DOCTYPE" } else { "no element" }) }
+    .Opened
+}
+
+/// Spaces, comments and instructions between the parts of a document.
+priv fn Xml.between(mut x: Xml) -> Bit {
+    loop {
+        let _ = x.spaces()
+        if x.sees("<!--") { if !x.comment() { return x.bad("a broken comment") } }
+        else if x.sees("<?") { if !x.instruction() { return x.bad("a broken instruction") } }
+        else { return .Opened }
+    }
+}
+
+/// The next piece of the document.
+fn Xml.next(mut x: Xml) -> Bit {
+    x.value.clear()
+    match x.where {
+        .Before => { if x.before() is .Bad { return .Bad }; x.open() }
+        .Tag => x.attribute(),
+        .Ending => { let _ = x.inside.try_pop(); x.where = if x.inside.is_empty() { .After } else { .Content }; .Close }
+        .Content => x.content(),
+        .After => { if x.between() is .Bad { return .Bad }; if x.over() { .End } else { x.bad("something after the last element") } }
+    }
+}
+
+priv fn Xml.open(mut x: Xml) -> Bit {
+    x.began = x.at
+    x.at += 1
+    let from = x.at
+    if x.read_name() is .None { return x.bad("a broken name") }
+    if x.inside.len() >= MAX_NESTING { return x.bad("too many elements inside each other") }
+    x.inside.push((from, x.at))
+    x.seen.clear()
+    x.where = .Tag
+    .Open
+}
+
+priv fn Xml.attribute(mut x: Xml) -> Bit {
+    loop {
+        let apart = x.spaces()
+        if x.over() { return x.bad("an unfinished tag") }
+        if x.byte() == 0x3eu8 { x.at += 1; x.where = .Content; return .Opened }
+        if x.byte() == 0x2fu8 {
+            if x.byte(1) != 0x3eu8 { return x.bad("a broken tag") }
+            x.at += 2
+            x.where = .Ending
+            return .Opened
+        }
+        let .Some(prefixed) = x.read_name() else { return x.bad("a broken name of an attribute") }
+        if !apart { return x.bad("no space before an attribute") }
+        let (from, to) = (x.from, x.to)
+        let _ = x.spaces()
+        if x.byte() != 0x3du8 { return x.bad("an attribute without a value") }
+        x.at += 1
+        let _ = x.spaces()
+        let quote = x.byte()
+        if quote != 0x22u8 && quote != 0x27u8 { return x.bad("an attribute without quotes") }
+        x.at += 1
+        x.value.clear()
+        loop {
+            if x.over() { return x.bad("an unfinished value") }
+            let b = x.byte()
+            if b == quote { x.at += 1; break }
+            if b == 0x3cu8 || !is_plain(x.text.view_of(), x.at) { return x.bad("a character that may not be in a value") }
+            if b == 0x26u8 { if !x.entity() { return x.bad("an unknown entity") }; continue }
+            x.at += 1
+            if b == 0x0du8 && x.byte() == 0x0au8 { continue }
+            x.value.push_byte(if is_space(b) { 0x20u8 } else { b })
+        }
+        x.from = from
+        x.to = to
+        if prefixed || equal_bytes(x.name(), b"xmlns") { continue }
+        for (a, b) in x.seen { if equal_bytes(x.text.view_of()[a..b], x.name()) { return x.bad("an attribute twice") } }
+        x.seen.push((from, to))
+        return .Attr
+    }
+}
+
+priv fn Xml.content(mut x: Xml) -> Bit {
+    loop {
+        if x.over() { return x.bad("an element without an end") }
+        x.began = x.at
+        if x.byte() != 0x3cu8 {
+            let was = x.at
+            while !x.over() && x.byte() != 0x3cu8 {
+                let b = x.byte()
+                if !is_plain(x.text.view_of(), x.at) { return x.bad("a character that may not be") }
+                if b == 0x5du8 && x.sees("]]>") { return x.bad("an end of CDATA that never began") }
+                if b == 0x26u8 { if !x.entity() { return x.bad("an unknown entity") }; continue }
+                x.at += 1
+                if b == 0x0du8 { if x.byte() != 0x0au8 { x.value.push_byte(0x0au8) } } else { x.value.push_byte(b) }
+            }
+            x.began = was
+            return .Text
+        }
+        if x.sees("<!--") { if !x.comment() { return x.bad("a broken comment") }; continue }
+        if x.sees("<![CDATA[") {
+            let from = x.at + 9
+            x.at = from
+            if !x.pass("]]>") { return x.bad("CDATA without an end") }
+            let t = x.text.view_of()
+            for i in from..x.at - 3 {
+                if t[i] != 0x0du8 { x.value.push_byte(t[i]) } else if t[i + 1] != 0x0au8 { x.value.push_byte(0x0au8) }
+            }
+            return .Text
+        }
+        if x.byte(1) == 0x3fu8 { if !x.instruction() { return x.bad("a broken instruction") }; continue }
+        if x.byte(1) == 0x21u8 { return x.bad("an unknown mark") }
+        if x.byte(1) != 0x2fu8 { return x.open() }
+        x.at += 2
+        let from = x.at
+        if x.read_name() is .None { return x.bad("a broken name") }
+        let to = x.at
+        let _ = x.spaces()
+        let (a, b) = x.inside[x.inside.len() - 1]
+        if x.byte() != 0x3eu8 || !equal_bytes(x.text.view_of()[a..b], x.text.view_of()[from..to]) { return x.bad("an end that doesn't belong to what began") }
+        x.at += 1
+        let _ = x.inside.try_pop()
+        if x.inside.is_empty() { x.where = .After }
+        return .Close
+    }
+}
+
+fn equal_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// ---- bytes of files ----
+
+/// A file as XML and TOC readers want it: without the mark of UTF-8 at its start, and when it isn't
+/// UTF-8, read as the Windows letters it was written in (source.rs).
+fn decoded(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let t = unmarked(b)
+    if is_utf8(t) { out.push_bytes(t); return out }
+    for c in t {
+        let n = if c >= 0x80u8 && c < 0xa0u8 { WINDOWS[(c - 0x80u8).to_u64()] } else { c.to_u32() }
+        if n < 0x80 { out.push_byte(n.to_u8()) }
+        else if n < 0x800 { out.push_byte((0xc0 | n >> 6).to_u8()); out.push_byte((0x80 | n & 0x3f).to_u8()) }
+        else { out.push_byte((0xe0 | n >> 12).to_u8()); out.push_byte((0x80 | n >> 6 & 0x3f).to_u8()); out.push_byte((0x80 | n & 0x3f).to_u8()) }
+    }
+    out
+}
+
+/// 0x80 to 0x9f of Windows-1252. The five it leaves open are U+FFFD.
+const WINDOWS: [u32; 32] = [
+    0x20ac, 0xfffd, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0xfffd, 0x017d, 0xfffd,
+    0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178,
+]
+
+/// The bytes after the mark of UTF-8, if a file begins with it.
+fn unmarked(b: [u8]) -> [u8] from { b } { if b.len() >= 3 && b[0] == 0xefu8 && b[1] == 0xbbu8 && b[2] == 0xbfu8 { b[3..] } else { b } }
+
+/// A Lua file as the compiler gets it: its bytes, a first line that begins with `#` emptied.
+fn lua_source(b: [u8]) -> [u8] from { b } {
+    let t = unmarked(b)
+    if t.len() == 0 || t[0] != 0x23u8 { return t }
+    for i in 0u64..t.len() { if t[i] == 0x0au8 { return t[i..] } }
+    t[t.len()..]
+}
+
+priv fn is_utf8(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let a = t[i]
+        if a < 0x80u8 { i += 1; continue }
+        let n: u64 = if a >= 0xc2u8 && a < 0xe0u8 { 2 } else if a >= 0xe0u8 && a < 0xf0u8 { 3 } else if a >= 0xf0u8 && a < 0xf5u8 { 4 } else { return false }
+        if i + n > t.len() { return false }
+        for k in 1u64..n { if t[i + k] & 0xc0u8 != 0x80u8 { return false } }
+        let b = t[i + 1]
+        // Too long for what they say, halves of a pair, and past the last character.
+        if (a == 0xe0u8 && b < 0xa0u8) || (a == 0xedu8 && b >= 0xa0u8) || (a == 0xf0u8 && b < 0x90u8) || (a == 0xf4u8 && b >= 0x90u8) { return false }
+        i += n
+    }
+    true
+}

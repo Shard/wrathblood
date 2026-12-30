@@ -1,0 +1,323 @@
+/// SMSG_UPDATE_OBJECT: objects coming into view, changing and leaving, plain or compressed.
+///
+/// From wrathplus-protocol/src/wrath_gameplay/mod.rs. It lists the blocks of a packet first; this
+/// one hands each straight to a `Sink`, so a packet costs no allocation. Three things differ:
+/// - Values for an object nobody knows are skipped. There they end the session.
+/// - Blocks before a bad one stay applied. There the whole packet is dropped.
+/// - A GUID of a family we don't know may be of any kind. There it must be a bare object.
+/// Read past but not kept: falls, vehicle ids and rotations.
+namespace proto.update
+
+/// The most a compressed packet may unpack to.
+pub const MAX_PLAIN: u64 = 8 * 1024 * 1024
+
+const MAX_BLOCKS: u32 = 65535
+const MAX_GUIDS: u32 = 65535
+const MAX_NODES: u32 = 65535
+
+// Update flags: what a movement block holds. Object defaults may set several of the three places,
+// and the first of LIVING, POSITION and STATIONARY wins.
+const SELF: u16 = 0x0001
+const TRANSPORT_TIME: u16 = 0x0002
+const TARGET: u16 = 0x0004
+const UNKNOWN: u16 = 0x0008
+const LOW_GUID: u16 = 0x0010
+const LIVING: u16 = 0x0020
+const STATIONARY: u16 = 0x0040
+const VEHICLE: u16 = 0x0080
+const POSITION: u16 = 0x0100
+const ROTATION: u16 = 0x0200
+const UNUSED: u16 = 0xfc00
+
+// Movement flags that add bytes.
+const ON_TRANSPORT: u32 = 0x0000_0200
+const FALLING: u32 = 0x0000_1000
+const SWIMMING: u32 = 0x0020_0000
+const FLYING: u32 = 0x0200_0000
+const SPLINE_ELEVATION: u32 = 0x0400_0000
+const SPLINE_ENABLED: u32 = 0x0800_0000
+const UNUSED_MOVEMENT: u32 = 0x8000_0000
+const ALWAYS_PITCH: u16 = 0x0020
+const INTERPOLATED: u16 = 0x0400
+
+// Which way a spline ends up facing.
+const FACE_POINT: u32 = 0x0000_8000
+const FACE_TARGET: u32 = 0x0001_0000
+const FACE_ANGLE: u32 = 0x0002_0000
+
+/// Where an object is and how it moves.
+@derive(Copy)
+pub struct Place {
+    /// False when the block gave no position, as for items.
+    pub placed: bool = false,
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub facing: f32 = 0.0,
+    /// True for units and players. Only they have `flags` and `speeds`.
+    pub living: bool = false,
+    /// 3.3.5a movement flags.
+    pub flags: u32 = 0,
+    /// Walk, run, run back, swim, swim back, fly, fly back, turn, pitch: yards or radians a second.
+    pub speeds: [f32; 9] = [0.0f32; 9],
+    /// True only for our own character.
+    pub own: bool = false,
+    /// The ship, the lift or the vehicle it is on, and where on it. The GUID is 0 for all others. An
+    /// object has no facing of its own there: `facing` is the one in the world.
+    pub deck: proto.movement.Deck = proto.movement.Deck {},
+    pub pitch: f32 = 0.0,
+    /// For a ship or a lift: how far it was in its rounds, in milliseconds.
+    pub round_ms: Option<u32> = .None,
+    /// Where in the packet the path begins that a unit was already on, or 0. `Sink.under_way` gets it.
+    pub path: u64 = 0,
+}
+
+/// Where a sink keeps one object. `id` is the sink's own; `kind` says how many words may come.
+@derive(Copy)
+pub struct Slot { pub id: u64, pub kind: fields.Kind }
+
+/// What decoded objects are written into.
+pub trait Sink {
+    /// An object came into view, or came again: all its words start at 0. `.None` leaves it out.
+    fn create(mut s: Self, guid: u64, kind: fields.Kind, place: Place) -> Option<Slot>
+    /// A known object. `.None` skips its values.
+    fn find(s: Self, guid: u64) -> Option<Slot>
+    /// One word of the object `create` or `find` just returned. `at` is below its kind's words.
+    fn set(mut s: Self, slot: Slot, at: u64, value: u32)
+    /// A known object is somewhere else. False when it is skipped.
+    fn place(mut s: Self, guid: u64, place: Place) -> bool
+    /// An object went out of view. It may be one the sink never knew.
+    fn remove(mut s: Self, guid: u64)
+    /// The unit just created or placed was already on a path, which `proto.monster_move.read_ongoing`
+    /// reads from `body` at `at`.
+    fn under_way(mut s: Self, guid: u64, body: [u8], at: u64)
+}
+
+/// What one packet held.
+@derive(Copy, Eq, Show)
+pub struct Tally { pub blocks: u32, pub skipped: u32 }
+
+/// Applies SMSG_UPDATE_OBJECT. `.None` means the packet is bad: the blocks before the bad one have
+/// been applied, and the bad one not at all.
+pub fn apply<S: Sink>(body: [u8], mut sink: S) -> Option<Tally> {
+    let r = std.bytes.Reader.new(body)
+    let count = r.u32_le()?
+    if count > MAX_BLOCKS { return .None }
+    let t = Tally { blocks: count, skipped: 0 }
+    for _i in 0u32..count {
+        if !block(body, mut r, mut sink)? { t.skipped = t.skipped + 1 }
+    }
+    if r.is_empty() { .Some(t) } else { .None }
+}
+
+/// Applies SMSG_COMPRESSED_UPDATE_OBJECT. `plain` is memory to unpack into, kept between packets.
+pub fn apply_compressed<S: Sink>(body: [u8], mut plain: Vec<u8>, mut sink: S) -> Option<Tally> {
+    let r = std.bytes.Reader.new(body)
+    let size = r.u32_le()?.to_u64()
+    if size > MAX_PLAIN { return .None }
+    plain.clear()
+    let options = std.compress.deflate.Options { max_out: size, size_hint: size }
+    let got = std.compress.deflate.inflate_zlib_into(r.take(r.remaining())?, options, mut plain) ?? std.u64.MAX
+    if got != size { return .None }
+    apply(plain, mut sink)
+}
+
+/// Reads SMSG_DESTROY_OBJECT: the GUID, and whether it died rather than left.
+pub fn destroyed(body: [u8]) -> Option<(u64, bool)> {
+    let r = std.bytes.Reader.new(body)
+    let guid = r.u64_le()?
+    let died = r.u8()?
+    if died > 1u8 || !r.is_empty() { return .None }
+    .Some((guid, died == 1u8))
+}
+
+/// Applies the block at `r`, which reads `body`. `.Some(false)` means it was read but skipped.
+priv fn block<S: Sink>(body: [u8], mut r: std.bytes.Reader, mut sink: S) -> Option<bool> {
+    match r.u8()? {
+        0 => {
+            let guid = wire.packed(mut r)?
+            let found = sink.find(guid)
+            let limit = if found is .Some(slot) { slot.kind.words() } else { fields.MAX_WORDS }
+            let v = values(mut r, limit.to_u64())?
+            let .Some(slot) = found else { return .Some(false) }
+            write(body, v, mut sink, slot)
+            .Some(true)
+        },
+        1 => {
+            let guid = wire.packed(mut r)?
+            let place = movement(mut r)?
+            let known = sink.place(guid, place)
+            if known && place.path != 0 { sink.under_way(guid, body, place.path) }
+            .Some(known)
+        },
+        // 3 is an object that has just appeared in the world, 2 one we had not seen yet.
+        2 | 3 => {
+            let guid = wire.packed(mut r)?
+            let kind = fields.Kind.from_wire(r.u8()?)?
+            if !fits(guid, kind) { return .None }
+            let place = movement(mut r)?
+            let v = values(mut r, kind.words().to_u64())?
+            let .Some(slot) = sink.create(guid, kind, place) else { return .Some(false) }
+            write(body, v, mut sink, slot)
+            if place.path != 0 { sink.under_way(guid, body, place.path) }
+            .Some(true)
+        },
+        4 => {
+            // The first pass proves the whole list is there, the second acts on it.
+            let again = std.bytes.Reader.new(body)
+            again.seek(r.pos())?
+            guid_list(mut r)?
+            for _i in 0u32..again.u32_le()? { sink.remove(wire.packed(mut again)?) }
+            .Some(true)
+        },
+        // Objects that stay in view. Servers don't send it.
+        5 => {
+            guid_list(mut r)?
+            .Some(true)
+        },
+        _ => .None,
+    }
+}
+
+/// Whether a GUID may name an object of this kind.
+priv fn fits(guid: u64, kind: fields.Kind) -> bool {
+    match wire.kind_of(guid) {
+        .Some(.Player) => kind == .Player,
+        .Some(.Item) => kind is .Item | .Container,
+        .Some(.GameObject | .Transport | .Ship) => kind == .GameObject,
+        .Some(.Unit | .Pet | .Vehicle) => kind == .Unit,
+        .Some(.DynamicObject) => kind == .DynamicObject,
+        .Some(.Corpse) => kind == .Corpse,
+        .None => true,
+    }
+}
+
+/// Where a values block that is all there keeps its masks, and one word for each of their bits.
+@derive(Copy)
+priv struct Values { masks: u64, blocks: u64, words: u64 }
+
+/// Passes over a values block. `.None` when a bit is set at `limit` or past it.
+priv fn values(mut r: std.bytes.Reader, limit: u64) -> Option<Values> {
+    let blocks = r.u8()?.to_u64()
+    if blocks > (limit + 31) / 32 { return .None }
+    let masks = r.pos()
+    let count: u64 = 0
+    for i in 0u64..blocks {
+        let mask = r.u32_le()?
+        if mask != 0u32 && i * 32 + 32 - mask.leading_zeros().to_u64() > limit { return .None }
+        count = count + mask.popcount().to_u64()
+    }
+    let words = r.pos()
+    r.skip(count * 4)?
+    .Some(Values { masks, blocks, words })
+}
+
+priv fn write<S: Sink>(body: [u8], v: Values, mut sink: S, slot: Slot) {
+    let masks = std.bytes.Reader.new(body)
+    let words = masks
+    // `values` has read past all of this, so nothing below runs out.
+    let _ = masks.seek(v.masks)
+    let _ = words.seek(v.words)
+    for i in 0u64..v.blocks {
+        let left = masks.u32_le() ?? 0u32
+        while left != 0u32 {
+            sink.set(slot, i * 32 + left.trailing_zeros().to_u64(), words.u32_le() ?? 0u32)
+            left = left & (left - 1u32)
+        }
+    }
+}
+
+/// Passes over a GUID list.
+priv fn guid_list(mut r: std.bytes.Reader) -> Option<()> {
+    let count = r.u32_le()?
+    if count > MAX_GUIDS { return .None }
+    for _i in 0u32..count { let _ = wire.packed(mut r)? }
+    .Some(())
+}
+
+priv fn movement(mut r: std.bytes.Reader) -> Option<Place> {
+    let has = r.u16_le()?
+    if (has & UNUSED) != 0u16 { return .None }
+    let p = Place { own: (has & SELF) != 0u16 }
+    if (has & LIVING) != 0u16 {
+        living(mut r, mut p)?
+    } else if (has & POSITION) != 0u16 {
+        // The transport it is on, then its place in the world and on the transport.
+        p.deck.guid = wire.packed(mut r)?
+        p.x = float(mut r)?
+        p.y = float(mut r)?
+        p.z = float(mut r)?
+        p.deck.x = float(mut r)?
+        p.deck.y = float(mut r)?
+        p.deck.z = float(mut r)?
+        p.facing = float(mut r)?
+        // The facing again, for corpses.
+        r.skip(4)?
+        p.placed = true
+    } else if (has & STATIONARY) != 0u16 {
+        point(mut r, mut p)?
+    }
+    if (has & UNKNOWN) != 0u16 { r.skip(4)? }
+    if (has & LOW_GUID) != 0u16 { r.skip(4)? }
+    if (has & TARGET) != 0u16 { let _ = wire.packed(mut r)? }
+    if (has & TRANSPORT_TIME) != 0u16 { p.round_ms = .Some(r.u32_le()?) }
+    // Id and facing.
+    if (has & VEHICLE) != 0u16 { r.skip(8)? }
+    if (has & ROTATION) != 0u16 { r.skip(8)? }
+    .Some(p)
+}
+
+/// The movement of a unit or player, its nine speeds, and the path it is on.
+priv fn living(mut r: std.bytes.Reader, mut p: Place) -> Option<()> {
+    p.living = true
+    p.flags = r.u32_le()?
+    if (p.flags & UNUSED_MOVEMENT) != 0u32 { return .None }
+    let more = r.u16_le()?
+    // The server's clock.
+    r.skip(4)?
+    point(mut r, mut p)?
+    if (p.flags & ON_TRANSPORT) != 0u32 {
+        p.deck = proto.movement.Deck { guid: wire.packed(mut r)?, x: float(mut r)?, y: float(mut r)?, z: float(mut r)?, facing: float(mut r)?, time: r.u32_le()?, seat: r.i8()? }
+        if (more & INTERPOLATED) != 0u16 { r.skip(4)? }
+    }
+    if (p.flags & (SWIMMING | FLYING)) != 0u32 || (more & ALWAYS_PITCH) != 0u16 { p.pitch = float(mut r)? }
+    // Fall time.
+    r.skip(4)?
+    if (p.flags & FALLING) != 0u32 { r.skip(16)? }
+    if (p.flags & SPLINE_ELEVATION) != 0u32 { r.skip(4)? }
+    for i in 0u64..9u64 { p.speeds[i] = float(mut r)? }
+    if (p.flags & SPLINE_ENABLED) != 0u32 {
+        p.path = r.pos()
+        spline(mut r)?
+    }
+    .Some(())
+}
+
+/// Checks and passes over the path a unit was already on when it came into view.
+priv fn spline(mut r: std.bytes.Reader) -> Option<()> {
+    match r.u32_le()? & (FACE_POINT | FACE_TARGET | FACE_ANGLE) {
+        0x0000_0000 => (),
+        0x0000_8000 => r.skip(12)?,
+        0x0001_0000 => r.skip(8)?,
+        0x0002_0000 => r.skip(4)?,
+        // Two endings at once.
+        _ => return .None,
+    }
+    // Time passed, duration, id, three factors, effect start.
+    r.skip(28)?
+    let nodes = r.u32_le()?
+    if nodes > MAX_NODES { return .None }
+    r.skip(nodes.to_u64() * 12)?
+    let mode = r.u8()?
+    if mode > 1u8 { return .None }
+    r.skip(12)?
+    .Some(())
+}
+
+priv fn point(mut r: std.bytes.Reader, mut p: Place) -> Option<()> {
+    p.x = float(mut r)?
+    p.y = float(mut r)?
+    p.z = float(mut r)?
+    p.facing = float(mut r)?
+    p.placed = true
+    .Some(())
+}
+
+priv fn float(mut r: std.bytes.Reader) -> Option<f32> { .Some(std.f32.from_bits(r.u32_le()?)) }

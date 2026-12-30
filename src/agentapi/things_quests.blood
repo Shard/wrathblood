@@ -1,0 +1,330 @@
+/// Talking to NPCs: their menus, and the windows in which quests are given and handed in.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{gossip,quest}.rs and wrathplus-app-ui/src/{ui_gossip,ui_quest}.
+/// `play.Talk` keeps the packets, and these functions read them each time. Left out: what the paper
+/// of the window looks like.
+namespace agentapi
+
+// --- Menus --------------------------------------------------------------------------------------
+
+fn get_gossip_text(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    know_myself(mut c)
+    if c.game.play.talk.menu() is .Some(_) && c.game.play.talk.greeting(c.see, c.kit.shared) is .Some(t) { vm.push_bytes(npc_words(c, t)) } else { vm.push_text("") }
+    1
+}
+
+/// text, kind for each choice.
+fn get_gossip_options(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(menu) = c.game.play.talk.menu() else { return 0 }
+    let rows = menu.choices
+    let n = 0i32
+    while rows.next() is .Some(x) && n < 64 {
+        vm.push_bytes(x.text)
+        vm.push_text(play.icon_name(x.icon))
+        n += 2
+    }
+    n
+}
+
+fn get_num_gossip_options(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.talk.menu() is .Some(menu) { menu.choices.len().to_f64() } else { 0.0 })
+    1
+}
+
+/// Picks a line. One that costs something or asks first says so with GOSSIP_CONFIRM and waits for a true as
+/// third argument. One that wants a code says GOSSIP_ENTER_CODE and waits for it as second.
+fn select_gossip_option(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SelectGossipOption(index)") }
+    let code = vm.bytes(2) ?? std.bytes.Bytes.new()
+    let sure = flag_at(vm, 3)
+    if n < 1 || c.game.play.talk.menu() is .None { return 0 }
+    let state = 0u32
+    if c.game.play.talk.menu() is .Some(menu) {
+        let rows = menu.choices
+        let i = 0i32
+        while rows.next() is .Some(x) {
+            i += 1
+            if i != n { continue }
+            if !x.question.is_empty() && !sure {
+                m.events.add("GOSSIP_CONFIRM", c.now)
+                m.events.int(n.to_i64())
+                m.events.bytes(x.question)
+                m.events.int(x.price.to_i64())
+                return 0
+            }
+            if x.coded && code.is_empty() {
+                m.events.add("GOSSIP_ENTER_CODE", c.now)
+                m.events.int(n.to_i64())
+                return 0
+            }
+            state = if x.price > c.see.field(c.see.me(), fields.PLAYER_COINAGE) { 1 } else { 2 }
+        }
+    }
+    if state == 1 { tell_error(mut m, goods, "ERR_NOT_ENOUGH_MONEY", c.now) }
+    if state == 2 {
+        let _ = c.game.play.talk.choose((n - 1).to_u64(), if code.is_empty() { .None } else { .Some(code.view_of()) }, mut c.kit.tx)
+        m.events.add("GOSSIP_CONFIRM_CANCEL", c.now)
+    }
+    0
+}
+
+fn close_gossip(mut c: game.Call) -> i32 {
+    c.game.play.talk.close_menu(mut c.kit.notes)
+    0
+}
+
+/// title, level, isTrivial, then isComplete for those we have, isDaily and isRepeatable for the others.
+fn get_gossip_quests(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let .Some(menu) = c.game.play.talk.menu() else { return 0 }
+    let rows = menu.quests
+    let n = 0i32
+    while rows.next() is .Some(q) && n < 200 {
+        if play.is_active(q) != ours { continue }
+        vm.push_bytes(q.title)
+        vm.push(q.level.to_f64())
+        push_flag(vm, is_trivial(c, q.level))
+        if ours {
+            push_flag(vm, is_done(c, q.quest))
+            n += 4
+        } else {
+            push_flag(vm, q.flags & 0x1000 != 0)
+            push_flag(vm, q.repeatable)
+            n += 5
+        }
+    }
+    n
+}
+
+/// Whether a quest of our log can be handed in.
+fn is_done(c: game.Call, quest: u32) -> bool { c.game.play.quest_state(quest, false, c.see, c.kit.shared) is .Some(x) && x > 0 }
+
+fn get_num_gossip_quests(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.talk.menu() is .Some(menu) { count_offers(menu.quests, ours).to_f64() } else { 0.0 })
+    1
+}
+
+priv fn count_offers(all: proto.npc.Rows<proto.quest.Offer>, ours: bool) -> u32 {
+    let rows = all
+    let n = 0u32
+    while rows.next() is .Some(q) { if play.is_active(q) == ours { n += 1 } }
+    n
+}
+
+/// The `n`th quest of a list, counted from 1, among those that we have or don't have.
+priv fn nth_offer(all: proto.npc.Rows<proto.quest.Offer>, ours: bool, n: i32) -> u32 {
+    let rows = all
+    let i = 0i32
+    while rows.next() is .Some(q) {
+        if play.is_active(q) != ours { continue }
+        i += 1
+        if i == n { return q.quest }
+    }
+    0
+}
+
+fn select_gossip_quest(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    let quest = if c.game.play.talk.menu() is .Some(menu) { nth_offer(menu.quests, ours, n) } else { 0u32 }
+    if quest != 0 { let _ = c.game.play.talk.pick_quest(quest, mut c.kit.tx) }
+    0
+}
+
+// --- The quest window ---------------------------------------------------------------------------
+
+/// Which words of the open window.
+enum QuestWords { Greeting, Title, Body, Objectives }
+
+fn get_quest_words(mut c: game.Call, vm: luavm.Vm, what: QuestWords) -> i32 needs { luavm.Lua } {
+    know_myself(mut c)
+    let t = c.game.play.talk
+    let words: [u8] = match what {
+        .Greeting => if t.offers() is .Some(q) { q.greeting } else { [] },
+        .Title => if t.details() is .Some(q) { q.title } else if t.progress() is .Some(q) { q.title } else if t.reward() is .Some(q) { q.title } else { [] },
+        .Body => if t.details() is .Some(q) { q.text } else if t.progress() is .Some(q) { q.text } else if t.reward() is .Some(q) { q.text } else { [] },
+        .Objectives => if t.details() is .Some(q) { q.objectives } else { [] },
+    }
+    vm.push_bytes(npc_words(c, words))
+    1
+}
+
+fn get_num_offers(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.talk.offers() is .Some(o) { count_offers(o.quests, ours).to_f64() } else { 0.0 })
+    1
+}
+
+/// Pushes the title of a quest in the list, or an empty text.
+priv fn push_offer_title(c: game.Call, vm: luavm.Vm, quest: u32) needs { luavm.Lua } {
+    if c.game.play.talk.offers() is .Some(o) {
+        let rows = o.quests
+        while rows.next() is .Some(q) {
+            if q.quest != quest { continue }
+            vm.push_bytes(q.title)
+            return
+        }
+    }
+    vm.push_text("")
+}
+
+/// The title of a quest in the list, and for one that we have whether it is done.
+fn get_offer_title(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail(if ours { "Usage: GetActiveTitle(index)" } else { "Usage: GetAvailableTitle(index)" }) }
+    let quest = if c.game.play.talk.offers() is .Some(o) { nth_offer(o.quests, ours, n) } else { 0u32 }
+    if ours {
+        if quest == 0 { vm.push_nil() } else { push_offer_title(c, vm, quest) }
+        vm.push_bool(quest != 0 && is_done(c, quest))
+        return 2
+    }
+    push_offer_title(c, vm, quest)
+    1
+}
+
+fn select_offer(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    let quest = if c.game.play.talk.offers() is .Some(o) { nth_offer(o.quests, ours, n) } else { 0u32 }
+    if quest != 0 { let _ = c.game.play.talk.pick_quest(quest, mut c.kit.tx) }
+    0
+}
+
+/// The things of the open window by their word: "choice", "reward" or "required".
+fn quest_items(c: game.Call, kind: str) -> Option<proto.npc.Rows<proto.quest.Item>> {
+    match c.game.play.talk.panel {
+        .Details => {
+            let q = c.game.play.talk.details()?
+            if kind == "choice" { .Some(q.choices) } else if kind == "reward" { .Some(q.rewards) } else { .None }
+        },
+        .Reward => {
+            let q = c.game.play.talk.reward()?
+            if kind == "choice" { .Some(q.choices) } else if kind == "reward" { .Some(q.rewards) } else { .None }
+        },
+        .Progress => {
+            let q = c.game.play.talk.progress()?
+            if kind == "required" { .Some(q.items) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn get_num_quest_items(mut c: game.Call, vm: luavm.Vm, kind: str) -> i32 needs { luavm.Lua } {
+    vm.push(if quest_items(c, kind) is .Some(rows) { rows.len().to_f64() } else { 0.0 })
+    1
+}
+
+priv fn nth_item(c: game.Call, kind: str, n: i32) -> Option<proto.quest.Item> {
+    let rows = quest_items(c, kind)?
+    let i = 0i32
+    while rows.next() is .Some(x) {
+        i += 1
+        if i == n { return .Some(x) }
+    }
+    .None
+}
+
+/// name, icon, count, quality, isUsable. Places 1 to 7 exist even when they are empty.
+fn get_quest_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let kind = (vm.text(1) ?? "").lower()
+    let n = whole_at(vm, 2) ?? 0
+    if kind != "choice" && kind != "reward" && kind != "required" || n < 1 || n > 7 { return vm.fail("Invalid quest item in GetQuestItemInfo(\"type\", index)") }
+    let .Some(x) = nth_item(c, kind, n) else {
+        vm.push_text("")
+        vm.push_text("Interface\\Icons\\INV_Misc_QuestionMark")
+        vm.push(0.0)
+        vm.push(0.0)
+        vm.push(1.0)
+        return 5
+    }
+    let quality = 1u32
+    if has_template(mut c, x.item) && template_of(c, x.item) is .Some(t) {
+        vm.push_bytes(t.name)
+        quality = t.quality
+    } else { vm.push_text("") }
+    push_icon(vm, goods, x.display)
+    vm.push(x.count.to_f64())
+    vm.push(quality.to_f64())
+    vm.push(1.0)
+    5
+}
+
+fn get_quest_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = if nth_item(c, (vm.text(1) ?? "").lower(), whole_at(vm, 2) ?? 0) is .Some(x) { x.item } else { 0u32 }
+    push_link(vm, plain_link(mut c, entry, LinkWords {}, 0))
+    1
+}
+
+/// Numbers of the open window.
+enum QuestSum { Money, Needs, Xp, Honor, Talents, Arena, Group }
+
+fn get_quest_sum(mut c: game.Call, vm: luavm.Vm, what: QuestSum) -> i32 needs { luavm.Lua } {
+    let t = c.game.play.talk
+    let pay = if t.details() is .Some(q) { Option<proto.quest.Pay>.Some(q.pay) } else if t.reward() is .Some(q) { Option<proto.quest.Pay>.Some(q.pay) } else { Option<proto.quest.Pay>.None }
+    let n = 0i64
+    match what {
+        .Needs => if t.progress() is .Some(q) { n = q.money.to_i64() },
+        .Group => n = (if t.details() is .Some(q) { q.players } else if t.progress() is .Some(q) { q.players } else if t.reward() is .Some(q) { q.players } else { 0u32 }).to_i64(),
+        _ => if pay is .Some(p) {
+            n = match what { .Money => std.num.max(p.money.to_i64(), 0i64), .Xp => p.xp.to_i64(), .Honor => (p.honor / 10).to_i64(), .Talents => p.talents.to_i64(), _ => p.arena.to_i64() }
+        },
+    }
+    vm.push(n.to_f64())
+    1
+}
+
+fn get_reward_spell(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let t = c.game.play.talk
+    push_reward_spell(c, vm, if t.details() is .Some(q) { q.pay.spell } else if t.reward() is .Some(q) { q.pay.spell } else { 0u32 })
+}
+
+fn get_reward_title(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let title = if c.game.play.talk.details() is .Some(q) { q.pay.title } else if c.game.play.talk.reward() is .Some(q) { q.pay.title } else { 0u32 }
+    push_title(mut c, vm, title)
+    1
+}
+
+fn quest_get_auto_accept(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let t = c.game.play.talk
+    let flags = if t.details() is .Some(q) { q.flags } else if t.progress() is .Some(q) { q.flags } else if t.reward() is .Some(q) { q.flags } else { 0u32 }
+    push_flag(vm, flags & proto.quest.FLAG_AUTO_ACCEPT != 0)
+    1
+}
+
+fn is_quest_completable(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.talk.progress() is .Some(q) && q.complete)
+    1
+}
+
+fn accept_quest(mut c: game.Call) -> i32 {
+    let _ = c.game.play.talk.accept(mut c.kit.notes)
+    0
+}
+
+fn decline_quest(mut c: game.Call) -> i32 {
+    let _ = c.game.play.talk.decline(c.see, mut c.kit.notes)
+    0
+}
+
+fn close_quest(mut c: game.Call) -> i32 {
+    c.game.play.talk.close_quest(mut c.kit.notes)
+    0
+}
+
+fn complete_quest(mut c: game.Call) -> i32 {
+    let _ = c.game.play.talk.hand_in(mut c.kit.tx)
+    0
+}
+
+/// Takes the reward, with the row of what one chose.
+fn get_quest_reward(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = std.num.max(whole_at(vm, 1) ?? 1, 1) - 1
+    let _ = c.game.play.talk.take_reward(n.to_u32(), mut c.kit.tx)
+    0
+}
+
+fn quest_choose_reward_error(mut c: game.Call, mut m: Mind, goods: Goods) -> i32 {
+    tell_error(mut m, goods, "ERR_QUEST_MUST_CHOOSE", c.now)
+    0
+}
+
+/// Joins a quest that somebody of the party began.
+fn confirm_accept_quest(mut c: game.Call) -> i32 {
+    let _ = c.game.play.quests.join(mut c.kit.tx)
+    0
+}

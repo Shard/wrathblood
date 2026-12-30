@@ -1,0 +1,404 @@
+/// The loop on a simulated network, against no server or a dumb one. Whole logins are tested in
+/// src/wrathblood/sim_tests.blood, where there is a realm.
+namespace shard
+
+const LOGON: u16 = 3724
+
+priv fn login(logon: str, unattended: bool) -> session.Login {
+    session.Login { account: "a", password: "b", realm: "", character: "", seed: [9u8; 32], logon: logon.clone(), unattended }
+}
+
+priv fn kind_of(t: Trouble) -> Option<std.sys.IoKind> { if t is .Io { kind } { .Some(kind) } else { .None } }
+
+test "the limiter never lets more in than it has room for" {
+    let l = Limiter.new(3)
+    assert l.enter() && l.enter() && l.enter() && !l.enter()
+    l.leave()
+    assert l.flying() == 2 && l.enter() && !l.enter()
+    assert l.peak() == 3
+    assert Limiter.new(0).enter()
+}
+
+test "nor when threads race for it" {
+    let l = Limiter.new(5)
+    let inside = std.sync.Atomic.new(0u32)
+    let most = provide { std.tasks.PoolTasks } {
+        std.tasks.run_workers(8, { _ =>
+            let seen: u32 = 0
+            for _n in 0u32..20_000u32 {
+                if !l.enter() { continue }
+                seen = std.num.max(seen, inside.fetch_add(1, .AcqRel) + 1)
+                let _ = inside.fetch_sub(1, .AcqRel)
+                l.leave()
+            }
+            seen
+        })
+    }
+    for m in most { assert m <= 5 }
+    assert l.flying() == 0 && l.peak() <= 5
+}
+
+test "which addresses it may dial" {
+    assert place("127.0.0.1", 1, .Loopback).is_ok() && place("LocalHost", 1, .Loopback).is_ok() && place("127.8.9.1", 1, .Loopback).is_ok()
+    assert place("::1", 1, .Loopback).is_ok()
+    for far in ["10.0.0.1", "128.0.0.1", "0.0.0.0", "::", "::ffff:10.0.0.1", "192.0.2.7"] {
+        assert place(far, 1, .Loopback) is .Err(.NotLoopback)
+        assert place(far, 1, .Anywhere).is_ok()
+    }
+    for odd in ["", "realm.example", "127.0.0.1.example", "127.1", "localhost."] { assert place(odd, 1, .Anywhere) is .Err(.NoAddress) }
+    assert is_local("127.0.0.1:3724") && is_local("localhost") && !is_local("10.0.0.1:3724") && !is_local("127.0.0.1.example:3724")
+}
+
+/// Runs for `ms` of virtual time, of which every turn takes a little.
+priv fn run(mut s: Shard, l: Limiter, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        s.step(l, 10_000_000)?
+        std.sim.ClockCtrl.advance(100_000)
+    }
+}
+
+test "a dial that can't be made ends that session only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(2)
+        {
+            let s = Shard.open(.{})?
+            defer s.close(l)
+            // A server that takes connections and says nothing.
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move door)
+            for a in ["10.0.0.1", "realm.example", "127.0.0.1:9", "127.0.0.1"] { let _ = s.add(login(a, false)) }
+            run(mut s, l, 1000)?
+            assert s.trouble(0) == .NotLoopback && s.trouble(1) == .NoAddress
+            assert kind_of(s.trouble(2)) == .Some(.Other { code: std.os.ECONNREFUSED })
+            for i in 0u64..3u64 { assert s.session(i).why() == .Some(.Lost { stage: .LogonDial }) }
+            assert s.session(3).stage() == .Challenge && s.trouble(3) == .None
+            assert s.over() == 3 && s.in_world() == 0 && l.flying() == 1
+            // It gives up on the silent one after ten seconds, and then nothing is left to wake for.
+            run(mut s, l, 10_000)?
+            assert s.session(3).why() == .Some(.Silent { stage: .Challenge })
+            assert s.over() == 4 && l.flying() == 0 && s.timers.next() is .None && s.timers.len() == 0
+        }
+        assert l.flying() == 0 && std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "sessions wait for a place, and their dial deadline waits with them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        for _n in 0u32..3u32 { let _ = s.add(login("127.0.0.1", false)) }
+        // Each holds the only place until its server has been silent for ten seconds.
+        run(mut s, l, 9_000)?
+        assert s.session(0).stage() == .Challenge && s.session(1).stage() == .LogonDial && s.over() == 0
+        run(mut s, l, 9_000)?
+        assert s.session(1).stage() == .Challenge && s.session(2).stage() == .LogonDial && s.over() == 1
+        run(mut s, l, 9_000)?
+        assert s.session(2).stage() == .Challenge && s.over() == 2
+        run(mut s, l, 9_000)?
+        for i in 0u64..3u64 { assert s.session(i).why() == .Some(.Silent { stage: .Challenge }) }
+        assert l.peak() == 1 && l.flying() == 0
+    }
+}
+
+test "what a socket doesn't take waits, up to a limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(2)
+        let hello = std.bytes.Bytes.new()
+        assert wire.put_hello(mut hello, "a")
+        for room in [hello.len() - 1, hello.len()] {
+            let s = Shard.open(.{ max_unsent: room })?
+            defer s.close(l)
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move door)
+            let _ = s.add(login("127.0.0.1", false))
+            // Every send finds the socket full.
+            std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+            run(mut s, l, 1000)?
+            std.sim.NetCtrl.set_faults(.{})
+            if room < hello.len() {
+                assert s.trouble(0) == .NotReading && s.session(0).why() == .Some(.Lost { stage: .Challenge })
+            } else {
+                assert s.slots[0].unsent.view_of() == hello.view_of() && s.session(0).stage() == .Challenge
+                // Then it takes a few bytes at a time.
+                std.sim.NetCtrl.set_faults(.{ short_io: true })
+                std.sim.TapeCtrl.seed(7)
+                let got = std.bytes.Bytes.new()
+                {
+                    let peer = std.sys.Net.accept(door)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    run(mut s, l, 1000)?
+                    std.sim.NetCtrl.set_faults(.{})
+                    let _ = std.sys.Net.recv_upto(peer, mut got, 4096)?
+                }
+                assert got.view_of() == hello.view_of()
+                assert s.slots[0].unsent.is_empty() && s.slots[0].unsent.cap() == 0
+                // And the server hangs up.
+                run(mut s, l, 100)?
+                assert s.trouble(0) == .HungUp && s.session(0).why() == .Some(.Lost { stage: .Challenge })
+            }
+            assert l.flying() == 0
+        }
+    }
+}
+
+test "a session that may try again dials again, and only when it is time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(2)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let _ = s.add(login("127.0.0.1", true))
+        run(mut s, l, 2_900)?
+        assert s.session(0).stats().logons == 1 && s.session(0).stage() == .Waiting && s.over() == 0
+        run(mut s, l, 60_000)?
+        // Three seconds, then twice as long each time, and up to as much again by chance.
+        let n = s.session(0).stats().logons
+        assert n >= 4 && n <= 6
+    }
+}
+
+test "logging out takes back a dial that waits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        {
+            let s = Shard.open(.{})?
+            defer s.close(l)
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move door)
+            for _n in 0u32..3u32 { let _ = s.add(login("127.0.0.1", false)) }
+            run(mut s, l, 1000)?
+            s.logout(1, l)
+            s.logout(1, l)
+            assert s.session(1).why() == .Some(.LoggedOut) && s.over() == 1
+            s.logout(0, l)
+            run(mut s, l, 1000)?
+            assert s.session(2).stage() == .Challenge && s.over() == 2 && l.flying() == 1 && l.peak() == 1
+        }
+        assert l.flying() == 0 && std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "data that waits is read before a deadline counts" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        let _ = s.add(login("127.0.0.1", false))
+        run(mut s, l, 100)?
+        let peer = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move peer)
+        // The server refuses the account, but the shard was stalled for a minute and the poller
+        // hasn't come to this socket yet.
+        std.sys.Net.send(peer, [0u8, 0u8, 4u8])?
+        s.now_ms = s.now_ms + 60_000
+        let nobody = session.Deaf {}
+        s.on_due(0, l, mut nobody)
+        assert s.session(0).why() == .Some(.LogonRefused { code: 4 })
+    }
+}
+
+test "a shard notices soon when another one gives back a place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        // The other shard's dial.
+        assert l.enter()
+        let _ = s.add(login("127.0.0.1", false))
+        for _n in 0u32..10u32 { s.step(l, 60_000_000_000)? }
+        assert s.session(0).stage() == .LogonDial && std.sys.Clock.now() < 100_000_000
+        l.leave()
+        s.step(l, 60_000_000_000)?
+        assert s.session(0).stage() == .Challenge && std.sys.Clock.now() < 100_000_000
+    }
+}
+
+test "a dial that hangs gives its place back, and later dials have all their time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        for _n in 0u32..2u32 { let _ = s.add(login("127.0.0.1", false)) }
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: 60_000_000_000 })
+        run(mut s, l, 9_900)?
+        assert s.over() == 0 && s.session(1).stage() == .LogonDial && s.socket(1) is .None
+        // The second one's dial takes five seconds, and it had wanted it for ten already.
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: 5_000_000_000 })
+        run(mut s, l, 300)?
+        assert s.session(0).why() == .Some(.Silent { stage: .LogonDial }) && s.over() == 1
+        assert s.session(1).stage() == .LogonDial && s.socket(1) is .Some(_)
+        run(mut s, l, 5_000)?
+        assert s.session(1).stage() == .Challenge && l.peak() == 1
+    }
+}
+
+test "what waits goes out before anything newer, and never on the next connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let nobody = session.Deaf {}
+        let hello = std.bytes.Bytes.new()
+        assert wire.put_hello(mut hello, "a")
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+        defer std.sys.Net.close_quiet(move door)
+        let _ = s.add(login("127.0.0.1", true))
+        let got = std.bytes.Bytes.new()
+        std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+        run(mut s, l, 50)?
+        std.sim.NetCtrl.set_faults(.{})
+        {
+            let first = std.sys.Net.accept(door)?
+            defer std.sys.Net.close_quiet(move first)
+            // The socket has room again, but the shard doesn't know yet.
+            s.out.tx.push_bytes([1u8, 2u8, 3u8])
+            s.settle(0, l, mut nobody)
+            assert std.sys.Net.readable(first)? == 0
+            run(mut s, l, 50)?
+            let _ = std.sys.Net.recv_upto(first, mut got, 4096)?
+            hello.push_bytes([1u8, 2u8, 3u8])
+            assert got.view_of() == hello.view_of()
+            hello.truncate(hello.len() - 3)
+
+            std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+            s.out.tx.push_bytes([4u8, 5u8, 6u8])
+            s.settle(0, l, mut nobody)
+            std.sim.NetCtrl.set_faults(.{})
+            assert s.slots[0].unsent.len() == 3
+            std.sim.NetCtrl.reset_socket(s.socket(0) ?? 0)?
+        }
+        run(mut s, l, 9_000)?
+        assert s.session(0).stats().logons == 2
+        let second = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move second)
+        got.clear()
+        let _ = std.sys.Net.recv_upto(second, mut got, 4096)?
+        assert got.view_of() == hello.view_of()
+    }
+}
+
+/// Asks for turns, and counts them.
+struct Restless { again: Option<u64> = .None, stirs: Vec<u64> = [], turns: u32 = 0, left: u32 = 0 }
+
+impl session.Ear for Restless {
+    fn hear(mut e: Self, who: u64, op: u16, body: [u8], mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) -> bool { true }
+    fn turn(mut e: Self, who: u64, mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) { e.turns += 1 }
+    fn due(e: Self, who: u64) -> Option<u64> { e.again }
+    fn left(mut e: Self, who: u64) { e.left += 1 }
+    fn stirred(mut e: Self) -> Option<u64> { e.stirs.try_pop() }
+}
+
+test "what a listener waits for wakes the shard, and it hears of an end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let e = Restless {}
+        let _ = s.add(login("127.0.0.1", false))
+        let hour = 3_600_000u64
+        s.act(0, { mut _one, now, mut _out => e.again = .Some(now + 40) })
+        s.sent(0, l, mut e)
+        assert s.timers.next() is .Some(at) && at <= s.now_ms + 40
+        // Nobody listens on that port, so the first dial ends the session. A stranger's number does no harm.
+        e.stirs = [5, 0]
+        for _i in 0u32..20u32 { s.step_for(l, hour, mut e)? }
+        assert s.session(0).stage() == .Closed && e.left >= 1 && e.stirs.is_empty()
+        // Out of the world there are no turns.
+        assert e.turns == 0
+    }
+}
+
+test "a removed session leaves nothing behind, and its number goes to the next one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let e = Restless {}
+        for _i in 0u32..3u32 { let _ = s.add(login("127.0.0.1", true)) }
+        s.step_for(l, 10_000_000, mut e)?
+        // The first has the only place, and the others wait for one.
+        assert l.flying() == 1 && s.socket(0) is .Some(_) && s.socket(1) is .None
+        // All of them want to dial now. Each is told once.
+        let moved = s.take_moved()
+        moved.sort()
+        assert moved == [0, 1, 2] && !s.any_moved() && s.take_moved().is_empty()
+        // One that waits goes, and then the one that dials: its place goes to the third.
+        s.remove(1, l, mut e)
+        s.remove(0, l, mut e)
+        assert e.left == 2 && l.flying() == 0 && s.socket(0) is .None
+        // Once more changes nothing.
+        s.remove(0, l, mut e)
+        assert e.left == 2 && s.len() == 3
+        s.step_for(l, 10_000_000, mut e)?
+        assert l.flying() == 1 && s.socket(2) is .Some(_)
+        // Nobody works for the ones that are gone.
+        run(mut s, l, 60_000)?
+        assert s.socket(0) is .None && s.socket(1) is .None && s.over() == 0 && s.in_world() == 0
+        // The numbers are used again, and the shard doesn't grow.
+        let one = s.add(login("127.0.0.1", false))
+        let two = s.add(login("127.0.0.1", false))
+        assert one + two == 1 && s.len() == 3 && s.add(login("127.0.0.1", false)) == 3
+        // One that is over is no longer counted when it goes.
+        s.logout(one, l)
+        assert s.over() == 1 && s.session(one).stage() is .Closed && s.any_moved()
+        s.remove(one, l, mut e)
+        assert s.over() == 0
+        s.remove(two, l, mut e)
+        s.remove(2, l, mut e)
+        s.remove(3, l, mut e)
+        assert l.flying() == 0 && std.sim.NetCtrl.open_socket_count() > 0
+    }
+}
+
+test "the host's own sockets wait in the same place, and a waker ends the wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = Limiter.new(1)
+        let s = Shard.open(.{})?
+        defer s.close(l)
+        let mine = std.sys.Net.listen(std.sys.SocketAddr.localhost(9000), .{})?
+        defer std.sys.Net.close_quiet(move mine)
+        std.sys.Net.set_nonblocking(mine, true)?
+        s.watch_guest(mine, 7)?
+        s.step(l, 1_000_000)?
+        assert s.take_guests().is_empty()
+        let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+        defer std.sys.Net.close_quiet(move caller)
+        s.step(l, 1_000_000_000)?
+        let all = s.take_guests()
+        assert all.len() == 1 && all[0].token.raw == 7 && all[0].readable && s.take_guests().is_empty()
+        let theirs = std.sys.Net.accept_nonblocking(mine)?
+        defer std.sys.Net.close_quiet(move theirs)
+        s.watch_guest(theirs, 8)?
+        // Room to send is told only while somebody wants to know.
+        s.step(l, 1_000_000)?
+        assert s.take_guests().is_empty()
+        s.guest_sends(theirs, 8, true)?
+        s.step(l, 1_000_000)?
+        let all = s.take_guests()
+        assert all.len() == 1 && all[0].token.raw == 8 && all[0].writable && !all[0].readable
+        s.guest_sends(theirs, 8, false)?
+        // Nothing is told of one that was dropped.
+        s.drop_guest(theirs)
+        let _ = std.sys.Net.send_from(caller, std.bytes.Bytes.from_vec([1u8]), 0)?
+        s.step(l, 1_000_000)?
+        assert s.take_guests().is_empty()
+        // A wake from outside is nobody's event.
+        let up = s.waker()?
+        defer std.sys.Waker.release(move up)
+        up.wake()
+        let before = std.sys.Clock.now()
+        s.step(l, 3_600_000_000_000)?
+        assert std.sys.Clock.now() - before < 1_000_000_000 && s.take_guests().is_empty()
+    }
+}

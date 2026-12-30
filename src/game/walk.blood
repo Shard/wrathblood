@@ -1,0 +1,325 @@
+/// Walks: to a place, to someone, and after someone.
+///
+/// From wrathplus-agent/src/nav.rs and nav/walker.rs, whose heart is `nav.Walker`, and the approach of
+/// target/click.rs in wrathplus-app-world. What happened to us on the way is handled here: whoever is
+/// thrown, frightened or teleported gets a new route from where that leaves him, where WrathPlus
+/// goes on toward the next corner of the old one.
+namespace game
+
+/// As `AgentWalk` names them.
+@derive(Copy, Eq, Show)
+pub enum WalkState { Idle, Routing, Walking, Arrived, Stopped, Failed, Stuck }
+
+pub fn WalkState.text(w: WalkState) -> str {
+    match w {
+        .Idle => "idle", .Routing => "routing", .Walking => "walking", .Arrived => "arrived", .Stopped => "stopped", .Failed => "failed",
+        .Stuck => "stuck",
+    }
+}
+
+pub struct Walk {
+    pub state: WalkState = .Idle,
+    /// Why it ended as it did, or what is odd about it. For people and agents.
+    pub note: str = "",
+    /// The point asked for. Without a height, its z is ours.
+    pub asked: [f32; 3] = [0.0f32; 3],
+    pub any_height: bool = false,
+    /// Whom we go to, or 0, and whether we then use, loot or attack him or talk to him.
+    pub toward: u64 = 0,
+    pub act: bool = false,
+    /// Going after `toward` until told otherwise, without a route.
+    pub follows: bool = false,
+    pub walker: nav.Walker,
+    /// The question that is out, or 0.
+    ticket: u32 = 0,
+    /// How often it had to begin anew.
+    again: u32 = 0,
+    /// On the last few yards, straight toward him.
+    close: bool = false,
+    look_at: u64 = 0,
+    /// It ended because no route came, which the next step has to say.
+    end: Option<nav.End> = .None,
+}
+
+fn Walk.none() -> Walk {
+    let w = nav.Walker.new([0.0f32; 3], false)
+    Walk { walker: move w }
+}
+
+pub fn Walk.is_on(w: Walk) -> bool { w.state is .Routing | .Walking }
+
+/// From this near an object can be used without walking.
+pub const NEAR: f32 = 3.0
+/// How near to him a walk to someone ends.
+const SHORT: f32 = 1.9
+/// Within this he answers.
+const REACH: f32 = 4.5
+/// The longest last stretch that needs no route.
+const STRAIGHT: f32 = 12.0
+/// A walk that had to begin anew this often goes nowhere.
+const MOST_AGAIN: u32 = 8
+/// How often we look where the one we follow has got to.
+const FOLLOW_MS: u64 = 500
+/// One who is farther away than this isn't followed any more.
+const LOST: f32 = 100.0
+
+@derive(Copy, Eq, Show)
+pub enum MoveRefusal {
+    /// Not in a world yet, or between two.
+    Nowhere,
+    Dead,
+    /// The server moves us, or we are stunned, frightened or confused.
+    Helpless,
+    Rooted,
+    /// That one isn't in view.
+    OutOfView,
+}
+
+pub fn MoveRefusal.text(r: MoveRefusal) -> str {
+    match r {
+        .Nowhere => "not in the world",
+        .Dead => "you are dead",
+        .Helpless => "you can't control your movement now",
+        .Rooted => "you can't move",
+        .OutOfView => "out of view",
+    }
+}
+
+const DISABLED: u32 = 0x0000_0004
+const STUNNED: u32 = 0x0004_0000
+const ON_TAXI: u32 = 0x0010_0000
+const CONFUSED: u32 = 0x0040_0000
+const FLEEING: u32 = 0x0080_0000
+
+/// Why we can't walk now.
+pub fn Game.cant_walk(g: Game, see: play.See) -> Option<MoveRefusal> {
+    if !g.body.is_here() { return .Some(.Nowhere) }
+    if g.play.death.life == .Dead { return .Some(.Dead) }
+    if !g.body.is_ours() || g.body.is_riding() || see.unit_flags(see.me()) & (DISABLED | STUNNED | ON_TAXI | CONFUSED | FLEEING) != 0 { return .Some(.Helpless) }
+    if g.body.is_rooted() { return .Some(.Rooted) }
+    .None
+}
+
+/// Walks to a place. With `any_height` its z is a guess. A walk under way ends without a word.
+pub fn Game.go(mut g: Game, to: [f32; 3], any_height: bool, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
+    g.begin(to, any_height, 0, false)
+    g.wake = .Some(now_ms)
+    .None
+}
+
+/// Walks to someone, and then does with him what a right click does if `act`.
+pub fn Game.go_to(mut g: Game, whom: u64, act: bool, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
+    let .Some(p) = see.objects.position(whom) else { return .Some(.OutOfView) }
+    g.begin([p.x, p.y, p.z], false, whom, act)
+    g.wake = .Some(now_ms)
+    .None
+}
+
+/// Goes after someone, straight, until something else is asked for or he is lost.
+pub fn Game.follow(mut g: Game, whom: u64, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) && why != .Rooted { return .Some(why) }
+    let .Some(p) = see.objects.position(whom) else { return .Some(.OutOfView) }
+    g.begin([p.x, p.y, p.z], false, whom, false)
+    g.walk.follows = true
+    g.walk.state = .Walking
+    g.wake = .Some(now_ms)
+    .None
+}
+
+/// Ends the walk where we are. The next turn says so to the server.
+pub fn Game.stop(mut g: Game, now_ms: u64) {
+    if g.walk.is_on() {
+        g.walk.state = .Stopped
+        g.walk.note = "stopped"
+        g.done = true
+    }
+    g.body.stop(now_ms)
+    g.wake = .Some(now_ms)
+}
+
+/// Turns to face someone. One who walks looks where he goes.
+pub fn Game.face(mut g: Game, whom: u64, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    let .Some(p) = see.objects.position(whom) else { return .Some(.OutOfView) }
+    if !g.body.is_here() { return .Some(.Nowhere) }
+    let i = g.body.at(now_ms)
+    if motion.bearing([i.x, i.y, i.z], [p.x, p.y, p.z]) is .Some(angle) { g.turn_to(angle, now_ms) }
+    .None
+}
+
+pub fn Game.turn_to(mut g: Game, facing: f32, now_ms: u64) {
+    g.body.face(facing, now_ms)
+    g.play.stand.facing = g.body.at(now_ms).facing
+    g.wake = .Some(now_ms)
+}
+
+/// Jumps, on the spot or on the way.
+pub fn Game.jump(mut g: Game, now_ms: u64, see: play.See) -> Option<MoveRefusal> {
+    if g.cant_walk(see) is .Some(why) { return .Some(why) }
+    g.leaps = true
+    g.wake = .Some(now_ms)
+    .None
+}
+
+/// Walks from now on instead of running, or runs.
+pub fn Game.amble(mut g: Game, on: bool, now_ms: u64) {
+    g.body.amble(on, now_ms)
+    g.wake = .Some(now_ms)
+}
+
+priv fn Game.begin(mut g: Game, to: [f32; 3], any_height: bool, toward: u64, act: bool) {
+    let w = nav.Walker.new(to, any_height)
+    g.walk = Walk { state: .Routing, asked: to, any_height, toward, act, walker: move w }
+    g.done = false
+}
+
+/// We are somewhere else than the walk thinks: it begins anew from here.
+fn Game.astray(mut g: Game) {
+    if !g.walk.is_on() || g.walk.follows { return }
+    g.walk.again += 1
+    if g.walk.again > MOST_AGAIN { return g.over(.Stuck, "something keeps moving you away") }
+    g.walk.walker = nav.Walker.new(g.walk.asked, g.walk.any_height)
+    g.walk.state = .Routing
+    g.walk.ticket = 0
+    g.walk.close = false
+}
+
+fn Game.over(mut g: Game, state: WalkState, note: str) {
+    g.walk.state = state
+    g.walk.note = note.clone()
+    g.walk.ticket = 0
+    g.done = true
+}
+
+/// Lets the walk take its next step, at the time `at`. True when that changed how we move.
+fn Game.walk_on(mut g: Game, at: u64, see: play.See, mut kit: Kit) -> bool {
+    if !g.walk.is_on() { return false }
+    let here = spot(g.body.at(at))
+    if g.walk.follows { return g.go_after(at, here, see) }
+    let held = g.body.is_falling() || g.body.is_riding() || !g.body.is_ours()
+    if g.walk.close {
+        if g.body.is_walking() || held { return false }
+        g.arrived(here, at, see)
+        return g.body.is_walking() || g.walk.state == .Routing
+    }
+    // A route is asked for from where we come down, and not from the air.
+    if held && g.walk.walker.is_routing() { return false }
+    let why = g.cant_walk(see)
+    let able = why is .None || why == .Some(.Rooted)
+    let seen = nav.Seen { at: here, moving: g.body.is_walking(), rooted: g.body.is_rooted(), held, able }
+    let step = if g.walk.end is .Some(end) { nav.Step.Done { end } } else { g.walk.walker.step(seen, at) }
+    g.walk.end = .None
+    match step {
+        .Wait => false,
+        .Walk { to } => {
+            let over = g.walk.walker.leg(here)
+            if over.is_empty() { over.push(to) }
+            if g.walk.act && g.walk.walker.ahead().len() <= 1 { over = short_of(here, over, SHORT) }
+            g.walk.state = .Walking
+            g.body.walk(over, at)
+            true
+        },
+        .Ask => {
+            g.body.stop(at)
+            g.walk.state = .Routing
+            g.walk.ticket = kit.ticket()
+            kit.wishes.push(Wish { who: g.who, ticket: g.walk.ticket, ask: .Route(g.walk.walker.query(g.map, here, g.avoid)) })
+            false
+        },
+        .Done { end } => {
+            g.body.stop(at)
+            match end {
+                .Arrived => g.arrived(here, at, see),
+                .Short => {
+                    g.walk.note = "the navmesh stops short of the goal"
+                    g.arrived(here, at, see)
+                },
+                .Stopped => g.over(.Stopped, "stopped"),
+                .Failed { why } => {
+                    // Without a route he may still be near enough to go straight.
+                    if g.walk.toward != 0 && g.near(here, see) { g.arrived(here, at, see) } else { g.over(.Failed, why.text()) }
+                },
+                .Refused => g.over(.Failed, "you can't control your movement now"),
+                .Stuck => g.over(.Stuck, "a corner of the route can't be reached"),
+            }
+            g.body.is_walking() || g.walk.state == .Routing
+        },
+    }
+}
+
+priv fn Game.near(g: Game, here: [f32; 3], see: play.See) -> bool {
+    if see.objects.position(g.walk.toward) is .Some(p) { motion.distance(here, [p.x, p.y, p.z]) <= STRAIGHT } else { false }
+}
+
+/// The route is behind us. To someone there may be some yards left, or he has walked off.
+priv fn Game.arrived(mut g: Game, here: [f32; 3], at: u64, see: play.See) {
+    let note = g.walk.note.clone()
+    if g.walk.toward == 0 || !g.walk.act { return g.over(.Arrived, note) }
+    let .Some(p) = see.objects.position(g.walk.toward) else { return g.over(.Failed, "out of view") }
+    let there = [p.x, p.y, p.z]
+    let far = motion.distance(here, there)
+    if far > REACH {
+        g.walk.again += 1
+        if g.walk.again > MOST_AGAIN { return g.over(.Stuck, "it keeps walking away") }
+        if far <= STRAIGHT {
+            g.walk.close = true
+            g.walk.state = .Walking
+            return g.body.walk(short_of(here, [there], SHORT), at)
+        }
+        g.walk.close = false
+        g.walk.asked = there
+        g.walk.walker = nav.Walker.new(there, false)
+        g.walk.state = .Routing
+        return
+    }
+    g.over(.Arrived, note)
+    g.clicks = g.walk.toward
+}
+
+/// One step of following: straight to where he is now.
+priv fn Game.go_after(mut g: Game, at: u64, here: [f32; 3], see: play.See) -> bool {
+    if at < g.walk.look_at { return false }
+    g.walk.look_at = at + FOLLOW_MS
+    let .Some(p) = see.objects.position(g.walk.toward) else {
+        g.body.stop(at)
+        g.over(.Stopped, "out of view")
+        return true
+    }
+    let there = [p.x, p.y, p.z]
+    let far = motion.distance(here, there)
+    if far > LOST {
+        g.body.stop(at)
+        g.over(.Stopped, "too far away")
+        return true
+    }
+    if far <= NEAR {
+        let was = g.body.is_walking()
+        g.body.stop(at)
+        return was
+    }
+    g.body.walk(short_of(here, [there], SHORT), at)
+    true
+}
+
+/// When the walk wants its next step.
+fn Game.walk_due(g: Game) -> Option<u64> {
+    if !g.walk.is_on() { return .None }
+    if g.walk.follows { .Some(g.walk.look_at) } else { g.walk.walker.due() }
+}
+
+/// The way over these points, but it ends some yards early.
+fn short_of(here: [f32; 3], over: [[f32; 3]], yards: f32) -> Vec<[f32; 3]> {
+    let way = over.to_vec()
+    let left = yards
+    while way.try_pop() is .Some(end) {
+        let before = if way.is_empty() { here } else { way[way.len() - 1] }
+        let long = level(before, end)
+        if long > left {
+            way.push(motion.lerp(before, end, 1.0 - left / long))
+            return way
+        }
+        left = left - long
+    }
+    way
+}

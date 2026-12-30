@@ -1,0 +1,141 @@
+/// Expected values from the tests of wrathplus-app-core/src/pending_item_ops.rs and
+/// wrathplus-app-world/src/inventory.rs.
+namespace play
+
+const POTION: u64 = 0x4000_0000_0000_0100
+const SACK: u64 = 0x4000_0000_0000_0200
+
+priv fn pack(i: u8) -> At { At { bag: OURSELVES, slot: FIRST_PACK + i } }
+
+test "places as Lua names them" {
+    for (bag, slot, want) in [
+        (0i32, 1u32, Option<(u8, u8)>.Some((255u8, 23u8))), (0i32, 16u32, Option<(u8, u8)>.Some((255u8, 38u8))), (0i32, 17u32, Option<(u8, u8)>.None), (0i32, 0u32, Option<(u8, u8)>.None), (1i32, 1u32, Option<(u8, u8)>.Some((19u8, 0u8))),
+        (4i32, 36u32, Option<(u8, u8)>.Some((22u8, 35u8))), (-1i32, 1u32, Option<(u8, u8)>.Some((255u8, 39u8))), (-1i32, 28u32, Option<(u8, u8)>.Some((255u8, 66u8))), (5i32, 1u32, Option<(u8, u8)>.Some((67u8, 0u8))),
+        (-2i32, 1u32, Option<(u8, u8)>.Some((255u8, 86u8))), (-2i32, 33u32, Option<(u8, u8)>.None), (12i32, 1u32, Option<(u8, u8)>.None),
+    ] {
+        let got: Option<(u8, u8)> = if from_lua(bag, slot) is .Some(a) { .Some((a.bag, a.slot)) } else { .None }
+        assert got == want
+    }
+    assert in_bank(At { bag: 255, slot: 39 }) && in_bank(At { bag: 67, slot: 0 }) && !in_bank(At { bag: 255, slot: 38 }) && !in_bank(At { bag: 22, slot: 0 })
+}
+
+/// Five potions in the first place of the backpack, and a bag of six with three more in its last.
+priv fn packed() -> Option<Rig> {
+    let r = rig(1, [])?
+    r.item(POTION, 118, FIRST_PACK, 5)
+    put(mut r.o, SACK, .Container, (0.0, 0.0, 0.0), [(fields.OBJECT_ENTRY, 805u32), (fields.CONTAINER_NUM_SLOTS, 6u32),
+        (fields.CONTAINER_SLOT1 + 10, (POTION + 1).to_u32()), (fields.CONTAINER_SLOT1 + 11, 0x4000_0000u32)])
+    hold(mut r.o, FIRST_BAG, SACK)
+    put(mut r.o, POTION + 1, .Item, (0.0, 0.0, 0.0), [(fields.OBJECT_ENTRY, 118u32), (fields.ITEM_STACK_COUNT, 3u32)])
+    .Some(move r)
+}
+
+test "what we carry is found and counted" {
+    let assert .Some(r) = packed()
+    let see = r.see()
+    assert see.bag_size(FIRST_BAG) == 6 && see.bag_size(FIRST_BAG + 1) == 0
+    assert see.item_at(At { bag: FIRST_BAG, slot: 5 }) == POTION + 1
+    assert see.count_item(118, .Carried) == 8 && see.count_item(118, .Worn) == 0 && see.count_item(0, .Everywhere) == 0
+    // Bags come before the backpack, as the client searches.
+    assert see.find_item(118, .Carried) is .Some(at) && at.0 == At { bag: FIRST_BAG, slot: 5 }
+    assert see.free_slots() == 15 + 5
+    let n = 0u32
+    see.each_item(.OnUs, { _, _ =>
+        n += 1
+        n < 2
+    })
+    assert n == 2
+}
+
+test "a move locks both places until something changes" {
+    let assert .Some(r) = packed()
+    assert r.p.bags.move_item(pack(0), pack(4), See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None
+    assert sent(r.tx) == [wire.CMSG_SWAP_INV_ITEM] && sent_body(r.tx, wire.CMSG_SWAP_INV_ITEM) == b"\x1b\x17"
+    assert r.p.bags.locked(pack(0)) && r.p.bags.locked(pack(4)) && !r.p.bags.locked(pack(1))
+    // Locked is locked, and an empty place moves nothing.
+    assert r.p.bags.move_item(pack(0), pack(5), See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.Locked) && r.p.bags.move_item(pack(7), pack(5), See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.Empty)
+    r.look()
+    assert r.p.bags.any_locked() && r.notes.list.is_empty()
+    hold(mut r.o, FIRST_PACK + 4, POTION)
+    r.look()
+    assert !r.p.bags.any_locked() && r.notes.list == [Note.Bags(.Unlocked(pack(0))), Note.Bags(.Unlocked(pack(4)))]
+}
+
+test "a merge shows only in the counts" {
+    let assert .Some(r) = packed()
+    assert r.p.bags.move_item(pack(0), At { bag: FIRST_BAG, slot: 5 }, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None
+    assert sent(r.tx) == [wire.CMSG_SWAP_ITEM]
+    r.look()
+    assert r.p.bags.any_locked()
+    change(mut r.o, POTION, [(fields.ITEM_STACK_COUNT, 2u32)])
+    r.look()
+    assert !r.p.bags.any_locked()
+}
+
+priv fn refusal(reason: u8, item: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(reason)
+    b.push_u64_le(item)
+    b.push_u64_le(0)
+    b.push_byte(0u8)
+    b.view_of().to_vec()
+}
+
+/// Two orders the server hasn't answered.
+priv fn both(mut r: Rig) {
+    let _ = r.p.bags.move_item(pack(0), pack(4), See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+    let _ = r.p.bags.destroy_item(pack(1), 0, See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+}
+
+test "a refusal unlocks what it names, and all when it names nothing we wait for" {
+    let assert .Some(r) = packed()
+    r.item(POTION + 2, 200, FIRST_PACK + 1, 1)
+    both(mut r)
+    assert r.p.bags.locked(pack(1))
+    // No refusal at all.
+    assert r.got(wire.SMSG_INVENTORY_CHANGE_FAILURE, b"\x00") && r.p.bags.locked(pack(0))
+    assert r.got(wire.SMSG_INVENTORY_CHANGE_FAILURE, refusal(22, POTION)) && r.notes.bad == 0
+    assert !r.p.bags.locked(pack(0)) && !r.p.bags.locked(pack(4)) && r.p.bags.locked(pack(1))
+    both(mut r)
+    assert r.got(wire.SMSG_INVENTORY_CHANGE_FAILURE, refusal(22, 999)) && !r.p.bags.any_locked()
+}
+
+test "orders for items" {
+    let assert .Some(r) = packed()
+    assert r.p.bags.destroy_item(pack(0), 6, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.TooMany) && r.tx.len() == 0
+    assert r.p.bags.split_item(pack(0), pack(1), 6, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.TooMany) && r.p.bags.split_item(pack(0), pack(1), 0, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.TooMany)
+    assert r.p.bags.split_item(pack(0), pack(1), 2, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None && sent_body(r.tx, wire.CMSG_SPLIT_ITEM) == b"\xff\x17\xff\x18\x02\x00\x00\x00"
+    let sack = At { bag: FIRST_BAG, slot: 5 }
+    assert r.p.bags.wear_item(sack, See { who: 1, objects: r.o, tables: r.t }, r.shared, mut r.tx) is .None && sent_body(r.tx, wire.CMSG_AUTOEQUIP_ITEM) == b"\x13\x05"
+    assert r.p.bags.bank_item(sack, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None && sent(r.tx).contains(wire.CMSG_AUTOBANK_ITEM)
+    // Ammunition isn't worn but chosen.
+    r.template(Thing { entry: 118, class: 6, subclass: 2, worn: 24 })
+    r.tx.clear()
+    assert r.p.bags.wear_item(sack, See { who: 1, objects: r.o, tables: r.t }, r.shared, mut r.tx) is .None && sent(r.tx) == [wire.CMSG_SET_AMMO]
+}
+
+test "timed things end" {
+    let assert .Some(r) = packed()
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(POTION)
+    b.push_u32_le(60)
+    assert r.got(wire.SMSG_ITEM_TIME_UPDATE, b.view_of()) && r.p.bags.lasts_ms(POTION, 0, r.now + 1000) == .Some(59_000)
+    assert r.p.bags.lasts_ms(POTION, 0, r.now + 60_000) == .Some(0) && r.p.bags.lasts_ms(POTION, 1, r.now) is .None
+}
+
+test "no item packet traps" {
+    let assert .Some(r) = packed()
+    let push = std.bytes.Bytes.new()
+    push.push_u64_le(ME)
+    for w in [0u32, 0, 1] { push.push_u32_le(w) }
+    push.push_byte(255u8)
+    for w in [23u32, 118, 0, 0, 1, 6] { push.push_u32_le(w) }
+    assert r.got(wire.SMSG_ITEM_PUSH_RESULT, push.view_of()) && r.notes.list == [Note.Bags(.Got { item: 118, count: 1, total: 6, made: false, shown: true })]
+    for (op, body) in [
+        (wire.SMSG_ITEM_PUSH_RESULT, push.view_of().to_vec()), (wire.SMSG_INVENTORY_CHANGE_FAILURE, refusal(22, POTION)), (wire.SMSG_ITEM_TIME_UPDATE, words([5, 6, 7])),
+        (wire.SMSG_ITEM_ENCHANT_TIME_UPDATE, words([5, 6, 1, 600, 7, 0])), (wire.SMSG_READ_ITEM_OK, words([5, 6])), (wire.SMSG_SHOW_BANK, words([5, 6])),
+        (wire.SMSG_EQUIPMENT_SET_LIST, words([0])), (wire.SMSG_EQUIPMENT_SET_USE_RESULT, b"\x00".to_vec()),
+    ] {
+        hammer(body, op.to_u64() * 13 + 5, { x => let _ = r.got(op, x) })
+    }
+}

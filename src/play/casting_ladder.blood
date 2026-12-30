@@ -1,0 +1,361 @@
+/// A new cast: every check the client makes before it sends one, in the client's order, so that a
+/// session never asks the server for what the client would refuse.
+///
+/// From wrathplus-app-world/src/spell/{cast_send,cast_target,bind_gates}.rs and the item use of
+/// wrathplus-app-ui/src/ui_items/mod.rs and ui_action/toggle.rs. There is no cursor here: a spell
+/// that needs a place, an item or another target than the selected one answers `NeedsAim`, and is
+/// cast again with it. Left out: casts of our pet, vehicles, and the "auto ranged combat" of some
+/// private realms.
+namespace play
+
+/// What to cast at.
+@derive(Copy, Eq, Show)
+pub enum Aim {
+    /// The present target, or ourselves when the spell is for friends and the target is none.
+    Selected,
+    Unit(u64),
+    Ourselves,
+    Item(u64),
+    Object(u64),
+    Place { x: f32, y: f32, z: f32 },
+    /// A glyph's socket, from 0.
+    Socket(u32),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cast {
+    Sent,
+    /// Nothing to do, and the client says nothing: the same spell is under way already.
+    Ignored,
+    /// The item's template isn't there yet, and has been asked for. `Note.Answered` says when to try
+    /// again.
+    Asking,
+    /// It was running, and pressing it again stopped it.
+    Stopped,
+    /// Opens the window of a profession. Nothing is sent.
+    OpensCraft,
+    /// It needs a click on something. The bits are those of the target flags of the wire.
+    NeedsAim { bits: u32 },
+    /// `reason` is a SpellCastResult. `more` is the missing item or the mechanic, else 0.
+    Refused { reason: u8, more: u32 },
+    /// The attack that would begin with it is refused.
+    NoAttack(AttackRefusal),
+    /// The hand that holds the item is disarmed.
+    Disarmed,
+    /// The item has nothing to use.
+    NoUse,
+    /// The item offers a quest, or is a charter to sign. That is asked elsewhere.
+    OffersQuest { quest: u32 },
+    IsCharter,
+}
+
+/// An item being used.
+@derive(Copy)
+priv struct Used { at: At, guid: u64, entry: u32, category: u32 }
+
+priv fn refuse(reason: u8) -> Cast { .Refused { reason, more: 0 } }
+
+/// Casts a spell from the book.
+pub fn Play.cast(mut p: Play, spell: u32, aim: Aim, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Cast {
+    if see.spell(spell) is .Some(s) {
+        match p.again(s, now_ms, see) {
+            .Casts => (),
+            .TakesOff => {
+                cancel_aura_order(spell, mut tx)
+                return .Stopped
+            },
+            .Nothing => return .Ignored,
+        }
+    }
+    p.casting.asked = spell
+    p.casting.asked_ms = now_ms
+    p.cast_now(spell, aim, .None, false, now_ms, see, mut shared, mut notes, mut tx)
+}
+
+/// What it means to cast a spell whose effect is on us already.
+@derive(Copy, Eq)
+priv enum Again { Casts, TakesOff, Nothing }
+
+/// A second press this soon after the first was not meant to take it off again
+/// (`secureAbilityToggle`, on by default).
+const TOGGLE_MS: u64 = 1_500
+
+priv fn Play.again(p: Play, s: gamedata.Spell, now_ms: u64, see: See) -> Again {
+    let me = see.me()
+    if p.is_lit(s, now_ms, see) {
+        let soon = p.casting.asked == s.id() && now_ms < later(p.casting.asked_ms, TOGGLE_MS)
+        if soon || see.guid(me, fields.UNIT_CHARMEDBY) != 0 || (see.form(me) != 0 && stuck_shape(s, see)) { return .Nothing }
+        return .TakesOff
+    }
+    let form = see.form(me)
+    if form == 0 { return .Casts }
+    for i in 0u64..3u64 {
+        // A stance can only be left for another one.
+        if s.effect(i) is .Some(e) && e.aura() == 36 && e.misc() == form.to_i32() { return if stuck_shape(s, see) { .Nothing } else { .TakesOff } }
+    }
+    .Casts
+}
+
+/// Spells whose button glows while they last, and mounts.
+priv fn Play.is_lit(p: Play, s: gamedata.Spell, now_ms: u64, see: See) -> bool {
+    let first = if s.effect(0) is .Some(e) { e.aura() } else { 0u32 }
+    (s.active_icon() != 0 || first == 78) && p.auras.find(see.me(), s.id(), now_ms) is .Some(a) && a.flags & proto.auras.HELPFUL != 0
+}
+
+/// A shape that can't be left by itself, such as a warrior's stance.
+priv fn stuck_shape(s: gamedata.Spell, see: See) -> bool {
+    for i in 0u64..3u64 {
+        if s.effect(i) is .Some(e) && e.aura() == 36 && see.tables.form_flags(e.misc().to_u32()) & 2 != 0 { return true }
+    }
+    false
+}
+
+/// Uses an item we carry or wear.
+pub fn Play.use_item(mut p: Play, at: At, aim: Aim, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Cast {
+    let guid = see.item_at(at)
+    let entry = see.entry(guid)
+    if guid == 0 || entry == 0 { return .NoUse }
+    if p.bags.locked(at) { return .Ignored }
+    if !shared.ask(.Item, entry.to_u64(), guid, see.who, now_ms, mut tx) { return .Asking }
+    let .Some(t) = shared.item(entry) else { return .NoUse }
+    if t.quest != 0 { return .OffersQuest { quest: t.quest } }
+    if t.flags & 0x2000 != 0 { return .IsCharter }
+    if at.bag == OURSELVES && see.disarmed_hand(shared) is .Some(hand) && hand == at.slot { return .Disarmed }
+    let .Some(use) = use_spell(t) else { return .NoUse }
+    if see.spell(use.id) is .Some(s) && p.is_lit(s, now_ms, see) {
+        cancel_aura_order(use.id, mut tx)
+        return .Stopped
+    }
+    p.cast_now(use.id, aim, .Some(Used { at, guid, entry, category: use.category }), false, now_ms, see, mut shared, mut notes, mut tx)
+}
+
+/// The whole ladder. `follows` is a spell that another led to, which never toggles anything off.
+pub fn Play.cast_now(mut p: Play, spell: u32, aim: Aim, used: Option<Used>, follows: bool, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Cast {
+    let me = see.me()
+    if me == 0 { return .Ignored }
+    let def = see.spell(spell)
+    if def is .Some(s) && opens_craft(s) { return .OpensCraft }
+    if !follows && def is .Some(s) && repeats(s) && p.casting.repeat == spell {
+        p.casting.end_repeat(mut tx)
+        return .Stopped
+    }
+    // Only a few spells, such as a soulstone's, work for the dead.
+    if see.is_dead_or_ghost(me) && !(def is .Some(s) && s.attributes(0) & 0x0080_0000 != 0) { return refuse(CASTER_DEAD) }
+    let strike = def is .Some(s) && is_strike(s)
+    if strike && p.casting.strike == spell { return .Ignored }
+    let busy = p.casting.busy(now_ms)
+    if busy != 0 { return if busy == spell { .Ignored } else { refuse(SPELL_IN_PROGRESS) } }
+    if def is .Some(s) {
+        if lacks(s, see) is .Some(l) { return .Refused { reason: l.0, more: l.1 } }
+        if worn_refusal(s, see, shared) is .Some(why) { return refuse(why) }
+        if is_finisher(s) && p.combat.combo_points == 0 { return refuse(if see.class(me) == 4 { NO_COMBO_POINTS } else { CASTER_AURASTATE }) }
+        // A strike without a target takes the nearest enemy that fights us.
+        if starts_fight(s) && p.combat.victim == 0 && used is .None && !follows {
+            if p.pick_for(aim, now_ms, see, mut shared, mut notes, mut tx) is .Some(why) { return .NoAttack(why) }
+        }
+    }
+
+    // What it goes at.
+    let (target, needs, late) = match p.resolve(def, aim, see, shared) {
+        .At(t) => (t, 0u32, 0u8),
+        .Click(bits) => (proto.spells.Target.Implied, bits, 0u8),
+        .Bad(why) => { return refuse(why) },
+        .LateBad(why) => (proto.spells.Target.Implied, 0u32, why),
+    }
+    if def is .Some(s) && target is .Unit(guid) && guid != me {
+        if p.range_refusal(s, guid, see, shared) is .Some(why) { return refuse(why) }
+    }
+    let (item, category) = if used is .Some(u) { (u.entry, u.category) } else { (0u32, 0u32) }
+    if p.cooldowns.of(spell, item, category, now_ms, see).left_ms > 0 {
+        if used is .None { p.stop_wand(see, mut tx) }
+        return refuse(if used is .Some(_) { ITEM_NOT_READY } else { SPELL_NOT_READY })
+    }
+    if used is .None && def is .Some(s) && !p.can_pay(s, see) { return refuse(NO_POWER) }
+    if p.held_down(def, now_ms, see) is .Some(h) { return .Refused { reason: h.0, more: h.1 } }
+    if see.field(me, fields.UNIT_MOUNT_DISPLAY_ID).to_i32() > 0 && !(def is .Some(s) && s.attributes(0) & 0x0100_0000 != 0) { return refuse(NOT_MOUNTED) }
+    if def is .Some(s) {
+        if water_refusal(s, p.stand.flags) is .Some(why) { return refuse(why) }
+        if breaks_moving(s, p.stand.flags, p.cast_ms(s, false, see)) { return refuse(CAST_MOVING) }
+        if form_refusal(s, see.form(me), see) is .Some(why) { return refuse(why) }
+    }
+    if late != 0u8 { return refuse(late) }
+    let socket = 0u32
+    if used is .Some(_) && def is .Some(s) && s.targets() & GLYPH_SOCKET != 0 {
+        let .Socket(n) = aim else { return .NeedsAim { bits: GLYPH_SOCKET } }
+        socket = n
+    }
+    if needs != 0 { return .NeedsAim { bits: needs } }
+
+    // Nothing speaks against it.
+    p.stop_wand(see, mut tx)
+    if def is .Some(s) {
+        if is_shot(s) { draw(.Ranged, see, mut tx) }
+        if repeats(s) {
+            p.casting.repeat = spell
+            p.halt(mut tx)
+        }
+    }
+    let count = p.casting.next_count()
+    if used is .Some(u) {
+        let at = begin(mut tx, wire.CMSG_USE_ITEM)
+        proto.items.put_use(mut tx, u.at.bag, u.at.slot, count, spell, u.guid, socket, target)
+        end(mut tx, at)
+        p.casting.sent(spell, u.guid, true, now_ms)
+    } else {
+        let at = begin(mut tx, wire.CMSG_CAST_SPELL)
+        proto.spells.put_cast(mut tx, count, spell, target)
+        end(mut tx, at)
+        p.casting.sent(spell, 0, !(def is .Some(s) && (is_shot(s) || is_strike(s))), now_ms)
+    }
+    if strike { p.casting.wait_strike(spell) }
+    if def is .Some(s) {
+        if target is .Unit(guid) && p.combat.victim == 0 && attacks_along(s) { p.swing(guid, false, see, mut tx) }
+        p.cooldowns.start_global(spell, s, now_ms, p.spells, see.family())
+        notes.add(.Cooldowns(.Changed))
+    }
+    .Sent
+}
+
+/// Our weapon joins in at once, not only when the spell goes off.
+priv fn attacks_along(s: gamedata.Spell) -> bool { s.attributes(0) & 0x404 != 0 || s.attributes(1) & 0x200 != 0 }
+
+/// The wand's shot stops for any other cast.
+priv fn Play.stop_wand(mut p: Play, see: See, mut tx: std.bytes.Bytes) {
+    let running = p.casting.repeat
+    if running == 0 { return }
+    if see.spell(running) is .Some(s) && stops_for_casts(s) {
+        cancel_order(p.casting.count, running, mut tx)
+        p.casting.end_repeat(mut tx)
+    }
+}
+
+/// Finds whom a strike goes at when we don't fight yet: the target, or whoever fights us.
+priv fn Play.pick_for(mut p: Play, aim: Aim, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<AttackRefusal> {
+    if attack_blocked(see.me(), see) is .Some(why) { return .Some(why) }
+    let guid = if aim is .Unit(whom) { whom } else {
+        if !p.keeps(p.targets.now, see) { let _ = p.target_near(.Enemy, now_ms, see, mut shared, mut notes, mut tx) }
+        p.targets.now
+    }
+    if guid == 0 { return .Some(.NoTarget) }
+    if !see.known(guid) { return .Some(.OutOfView) }
+    if p.fair_target(guid, see) { .None } else { .Some(.BadTarget) }
+}
+
+// --- Targets ------------------------------------------------------------------------------------
+
+// Bits of the target word: what a spell wants.
+const T_UNIT: u32 = 0x0002
+const T_RAID: u32 = 0x0004
+const T_PARTY: u32 = 0x0008
+const T_ITEM: u32 = 0x0010
+const T_SOURCE: u32 = 0x0020
+const T_DEST: u32 = 0x0040
+const T_ENEMY: u32 = 0x0080
+const T_FRIEND: u32 = 0x0100
+const T_ENEMY_CORPSE: u32 = 0x0200
+const T_DEAD: u32 = 0x0400
+const T_OBJECT: u32 = 0x0800
+const T_LOCKED: u32 = 0x4000
+const T_CORPSE: u32 = 0x8000
+const T_UNITS: u32 = 0x878e
+const T_CORPSES: u32 = 0x8600
+const GLYPH_SOCKET: u32 = 0x0002_0000
+
+/// What a spell wants: its target flags, and what its first effect adds.
+pub fn wanted(s: gamedata.Spell) -> u32 {
+    let w = s.targets() & 0xffff
+    let first = if s.effect(0) is .Some(e) { e.target_a() } else { 0u32 }
+    match first {
+        1 => w & ~T_DEAD,
+        5 => w & ~T_CORPSE,
+        6 | 53 => w | T_ENEMY,
+        21 | 45 => w | T_FRIEND,
+        23 => w | T_OBJECT,
+        25 | 63 => w | T_UNIT,
+        26 => w | T_LOCKED,
+        35 => w | T_PARTY,
+        57 | 61 => w | T_RAID,
+        _ => w,
+    }
+}
+
+/// Where a cast goes: at a target, at a click with these target bits, or nowhere for a reason. The
+/// last kind of reason comes after all others.
+@derive(Copy)
+pub enum Goal { At(proto.spells.Target), Click(u32), Bad(u8), LateBad(u8) }
+
+/// Finds the target of a cast.
+pub fn Play.resolve(p: Play, def: Option<gamedata.Spell>, aim: Aim, see: See, shared: Shared) -> Goal {
+    match aim {
+        .Item(guid) => { return .At(.Item(guid)) },
+        .Object(guid) => { return .At(.Object(guid)) },
+        .Place { x, y, z } => {
+            // From here, or to there.
+            let from = def is .Some(s) && wanted(s) & (T_SOURCE | T_DEST) == T_SOURCE
+            return .At(if from { proto.spells.Target.Source([x, y, z]) } else { proto.spells.Target.Dest([x, y, z]) })
+        },
+        _ => {},
+    }
+    let me = see.me()
+    let chosen = match aim { .Unit(guid) => guid, .Ourselves => me, _ => p.targets.now }
+    let .Some(s) = def else { return .At(if chosen == 0 { proto.spells.Target.Implied } else { proto.spells.Target.Unit(chosen) }) }
+    let word = wanted(s)
+    if word == 0 { return .At(.Implied) }
+    let first = if s.effect(0) is .Some(e) { e.target_a() } else { 0u32 }
+    if first == 16 { return .Click(word | T_DEST) }
+    // A shaman's weapon goes by itself.
+    if s.attributes(0) & 0x200 != 0 {
+        let weapon = see.item_at(At { bag: OURSELVES, slot: MAIN_HAND })
+        if weapon == 0 || !see.known(weapon) { return .LateBad(MAINHAND_EMPTY) }
+        if word & ~(T_ITEM | T_LOCKED) == 0 { return .At(.Item(weapon)) }
+    }
+    if word & ~T_UNITS != 0 {
+        let place = word & (T_SOURCE | T_DEST) != 0 && word & T_UNITS == 0
+        return if place || word & (T_ITEM | T_LOCKED | T_OBJECT) != 0 { .Click(word) } else { .Bad(BAD_TARGETS) }
+    }
+    if chosen != 0 && p.binds(s, word, chosen, see, shared) { return .At(.Unit(chosen)) }
+    // A friendly spell without a friend to go at comes to ourselves.
+    if chosen == 0 || (see.is_unit(chosen) && chosen != me && !p.can_assist(chosen, see, shared, false)) {
+        if p.binds(s, word, me, see, shared) { return .At(.Unit(me)) }
+    }
+    if word & T_ENEMY != 0 { .Bad(if chosen != 0 { BAD_TARGETS } else { BAD_IMPLICIT_TARGETS }) } else { .Click(word) }
+}
+
+/// Whether this unit is all that the spell wants.
+priv fn Play.binds(p: Play, s: gamedata.Spell, word: u32, guid: u64, see: See, shared: Shared) -> bool {
+    let me = see.me()
+    if guid == me && s.attributes(1) & 0x0008_0000 != 0 { return false }
+    let known = see.known(guid)
+    let dead = known && see.health(guid) == 0
+    if known {
+        if see.unit_flags(guid) & 0x0001_0000 != 0 { return false }
+        if s.target_creature_types() != 0 {
+            let kind = see.creature_kind(guid, shared)
+            if kind == 0 || s.target_creature_types() & (1u32 << ((kind - 1) & 31)) == 0 { return false }
+        }
+        if dead {
+            // One that feigns death, a corpse the spell wants, or a spell that takes the dead too.
+            if see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 0x20 == 0 && word & T_CORPSES == 0 && s.attributes(2) & 1 == 0 { return false }
+        } else if word & T_DEAD != 0 { return false }
+    }
+    if word & T_UNITS == 0 { return false }
+    let friend = guid == me || p.can_assist(guid, see, shared, false)
+    let left = word & ~T_UNIT
+    if left & T_PARTY != 0 && friend && p.led_by(guid, false, see) { left = left & ~T_PARTY }
+    if left & T_RAID != 0 && friend && p.led_by(guid, true, see) { left = left & ~T_RAID }
+    if left & T_FRIEND != 0 && friend { left = left & ~T_FRIEND }
+    if left & T_ENEMY != 0 && guid != me && p.can_attack(guid, see) { left = left & ~T_ENEMY }
+    if left & T_DEAD != 0 && dead { left = left & ~T_DEAD }
+    if left & T_CORPSE != 0 && friend && dead { left = left & ~T_CORPSE }
+    if left & T_ENEMY_CORPSE != 0 && guid != me && dead { left = left & ~T_ENEMY_CORPSE }
+    left == 0
+}
+
+/// Whether a unit is ours or belongs to someone of our party, or of our raid.
+priv fn Play.led_by(p: Play, guid: u64, raid: bool, see: See) -> bool {
+    let me = see.me()
+    if guid == me { return true }
+    if see.unit_flags(me) & see.unit_flags(guid) & PLAYER_LED == 0 { return false }
+    let owner = see.controller(guid)
+    owner == me || (owner != 0 && (if raid { p.in_group(owner) } else { p.in_party(owner) }))
+}

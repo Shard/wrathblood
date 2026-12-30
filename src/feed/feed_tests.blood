@@ -1,0 +1,567 @@
+/// Whole streams on a simulated network and clock: what each watcher gets, and every way to lose a
+/// place. The cases are those of wrathplus-agent/src/stream_port_tests.rs, and more for what is
+/// shared here. Real sockets, pipes and threads are in live_tests.blood.
+namespace feed
+
+priv const MS: u64 = 1_000_000
+
+/// Runs the feed for `ms` of simulated time.
+priv fn run(mut f: Feed, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < end {
+        f.step(end - std.sys.Clock.now())?
+        std.sim.ClockCtrl.advance(10_000)
+    }
+}
+
+/// Runs for `ms` while a camera makes a picture every `each` of them. How many somebody took.
+priv fn film(mut f: Feed, d: Desk, camera: u64, ms: u64, each: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for _ in 0u64..ms / each {
+        if d.give(camera, plain_picture(64, 32, [30, 160, 90, 255], true)) { n = n + 1 }
+        run(mut f, each)?
+    }
+    n
+}
+
+priv fn knock(f: Feed, target: str, extra: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(f.port()?), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $TOKEN\r\n$extra\r\n")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// What has come for a watcher, and whether the connection is over.
+priv fn hear(fd: std.os.Fd) -> (Vec<u8>, bool) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    while true {
+        match try std.sys.Net.recv_upto(fd, mut b, 1 << 20) {
+            .Ok(0) => return (b.view_of().to_vec(), true),
+            .Ok(_) => {},
+            .Err(e) => return (b.view_of().to_vec(), !(e.kind is .WouldBlock)),
+        }
+    }
+    ([], true)
+}
+
+/// Blood 0.0.26 can't lend an element of a list that a `defer` will consume, but it can lend the list.
+priv fn hear_at(all: Vec<std.os.Fd>, i: u64) -> (Vec<u8>, bool) needs { std.sys.Net } { hear(all[i]) }
+
+priv fn count(d: [u8], what: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find(d, at, d.len(), what)
+        if at == d.len() { return n }
+        n = n + 1
+        at = at + 1
+    }
+    n
+}
+
+/// The JPEGs of a stream, each as long as its header says, with the frame numbers.
+priv fn parts(d: [u8]) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    let at = std.bytes.find(d, 0, d.len(), "--wrathplus-frame\r\n")
+    while at < d.len() {
+        let body = std.bytes.find(d, at, d.len(), "\r\n\r\n") + 4
+        let l = std.bytes.find(d, at, d.len(), "Content-Length: ") + 16
+        let n = std.bytes.find(d, at, d.len(), "\"frame\":") + 8
+        let length = whole(d[l..])
+        out.push((whole(d[n..]), d[body..body + length].to_vec()))
+        assert d[body + length..body + length + 2] == b"\r\n"
+        at = body + length + 2
+        // Either the next part or the end.
+        assert at == d.len() || d[at..].starts_with(b"--wrathplus-frame")
+        if at < d.len() && !d[at..].starts_with(b"--wrathplus-frame\r\n") { at = d.len() }
+    }
+    out
+}
+
+priv fn whole(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return n }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// A feed that serves camera 7 as `alice`.
+priv fn opened() -> Feed needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let f = Feed.open(.{ token: "operator-token-0001" }, .None)?
+    let d = f.desk()
+    d.admit(gate("alice", TOKEN, "", 7))
+    d.release()
+    move f
+}
+
+priv fn seats(f: Feed) -> u64 { f.count({ s => s.fd.is_some() }) }
+
+test "a stream sends JPEGs with their frames until the watcher leaves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        {
+            let f = opened()?
+            defer f.close()
+            let d = f.desk()
+            defer d.release()
+            // Nobody watches yet.
+            assert film(mut f, d, 7, 100, 10)? == 0 && f.encoded() == 0
+            {
+                let w = knock(f, "/stream?fps=60&scale=0.5&quality=80", "")?
+                defer std.sys.Net.close_quiet(move w)
+                run(mut f, 1)?
+                assert film(mut f, d, 7, 200, 20)? == 10 && f.encoded() == 10
+                let (got, over) = hear(w)
+                assert !over && got.view_of().starts_with(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=wrathplus-frame\r\n")
+                let frames = parts(got)
+                assert frames.len() == 10
+                for i in 0u64..10 {
+                    assert frames[i].0 == i + 1
+                    let p = image.decode(frames[i].1, image.Caps.default())?
+                    assert (p.w, p.h) == (32, 16) && p.pixels[0] > 80 && p.pixels[0] < 100
+                }
+            }
+            let _ = film(mut f, d, 7, 100, 20)?
+            let list: Vec<u64> = []
+            assert d.wanted(std.sys.Clock.now(), mut list) is .None && seats(f) == 0
+            let n = f.encoded()
+            assert film(mut f, d, 7, 100, 20)? == 0 && f.encoded() == n
+            // The picture is gone, and the memory it was scaled in.
+            assert f.shots.is_empty_linear() && f.room.cap() == 0
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+/// The desk of a feed that was closed while somebody watched camera 7.
+priv fn left_over() -> Desk needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let f = opened()?
+    defer f.close()
+    let d = f.desk()
+    errdefer d.release()
+    let r = poured(mut f, .{})?
+    defer std.sys.Net.close_quiet(move r)
+    let list: Vec<u64> = []
+    let _ = d.wanted(std.sys.Clock.now(), mut list)
+    assert list == [7u64]
+    d
+}
+
+test "a desk may outlive its feed, and then nobody watches" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let d = left_over()?
+        defer d.release()
+        let list: Vec<u64> = []
+        assert d.wanted(std.sys.Clock.now(), mut list) is .None && list.is_empty()
+        assert !d.give(7, plain_picture(8, 8, [0, 0, 0, 0], true))
+        d.end(7)
+    }
+}
+
+test "a frame's time counts from when the client's port opened" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        d.admit(Gate { opened_ms: 5_000, ..gate("alice", TOKEN, "", 7) })
+        let w = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move w)
+        run(mut f, 1)?
+        for (at_ms, want) in [(17_250u64, "\"time\":12.25,"), (4_000u64, "\"time\":0.0,")] {
+            assert d.give(7, Picture { at_ms, ..plain_picture(8, 8, [0, 0, 0, 0], true) })
+            run(mut f, 100)?
+            assert count(hear(w).0, want) == 1
+        }
+    }
+}
+
+test "watchers who ask for the same share one JPEG" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let a = knock(f, "/stream?fps=60&quality=50", "")?
+        defer std.sys.Net.close_quiet(move a)
+        let b = knock(f, "/s/alice/stream?quality=50&fps=60", "")?
+        defer std.sys.Net.close_quiet(move b)
+        run(mut f, 1)?
+        assert film(mut f, d, 7, 200, 20)? == 10 && f.encoded() == 10
+        let (one, two) = (parts(hear(a).0), parts(hear(b).0))
+        assert one.len() == 10 && two.len() == 10
+        for i in 0u64..10 { assert one[i].0 == two[i].0 && one[i].1 == two[i].1 }
+        // One at another rate shares those it takes, and one of another quality shares none.
+        let c = knock(f, "/stream?fps=10&quality=50", "")?
+        defer std.sys.Net.close_quiet(move c)
+        let e = knock(f, "/stream?fps=60&quality=51", "")?
+        defer std.sys.Net.close_quiet(move e)
+        run(mut f, 1)?
+        assert film(mut f, d, 7, 200, 20)? == 10 && f.encoded() == 30
+        // At 0, 80 and 180 ms.
+        assert parts(hear(c).0).len() == 3 && parts(hear(e).0).len() == 10
+    }
+}
+
+test "without new pictures the last is sent again, and then the stream ends" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        for seen in [false, true] {
+            let f = opened()?
+            defer f.close()
+            let d = f.desk()
+            defer d.release()
+            let w = knock(f, "/stream", "")?
+            defer std.sys.Net.close_quiet(move w)
+            run(mut f, 1)?
+            if seen { assert d.give(7, plain_picture(64, 32, [30, 160, 90, 255], true)) }
+            run(mut f, 9_000)?
+            let (got, over) = hear(w)
+            assert !over && seats(f) == 1
+            if seen {
+                // At 0, 2, 4, 6 and 8 seconds.
+                let frames = parts(got)
+                assert frames.len() == 5 && f.encoded() == 1
+                for x in frames { assert x.0 == 1 && x.1 == frames[0].1 }
+            } else {
+                assert got.view_of().ends_with(b"\r\n\r\n\r\n\r\n\r\n\r\n") && count(got, "--wrathplus") == 0
+            }
+            run(mut f, 2_000)?
+            let (end, over) = hear(w)
+            assert over && end == b"--wrathplus-frame--\r\n" && seats(f) == 0
+            let list: Vec<u64> = []
+            assert d.wanted(std.sys.Clock.now(), mut list) is .None
+        }
+    }
+}
+
+test "a client has four streams at once, and a place is free again when one leaves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        d.admit(gate("bob", "bob-token-00000001", "", 8))
+        {
+            // They leave before there is any picture. Only the empty lines can notice.
+            let held: Vec<std.os.Fd> = Vec.new_linear()
+            defer Vec.drain_with(move held) { move x => std.sys.Net.close_quiet(move x) }
+            for _ in 0u32..4 { held.push_linear(knock(f, "/stream", "")?) }
+            run(mut f, 1)?
+            for i in 0u64..4 {
+                let (got, _) = hear_at(held, i)
+                assert got.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+            }
+            let fifth = knock(f, "/stream", "")?
+            defer std.sys.Net.close_quiet(move fifth)
+            run(mut f, 1)?
+            let (no, over) = hear(fifth)
+            assert over && no.view_of().starts_with(b"HTTP/1.1 503 Service Unavailable\r\n") && no.view_of().ends_with(b"{\"error\":\"4 streams are open; close one\",\"fallback\":\"/screenshot\"}")
+            let other = std.sys.Net.connect(std.sys.SocketAddr.localhost(f.port()?), .None)?
+            defer std.sys.Net.close_quiet(move other)
+            std.sys.Net.send(other, "GET /stream HTTP/1.1\r\nAuthorization: Bearer bob-token-00000001\r\n\r\n")?
+            std.sys.Net.set_nonblocking(other, true)?
+            run(mut f, 1)?
+            assert hear(other).0.view_of().starts_with(b"HTTP/1.1 200 OK\r\n") && seats(f) == 5
+        }
+        run(mut f, 4_100)?
+        assert seats(f) == 0
+        let again = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move again)
+        run(mut f, 1)?
+        assert hear(again).0.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+    }
+}
+
+test "a watcher that stops reading is dropped, and a plain one waits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let w = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move w)
+        run(mut f, 1)?
+        let list: Vec<u64> = []
+        std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+        assert film(mut f, d, 7, 4_900, 100)? > 40 && seats(f) == 1
+        // Only the first and the newest: nothing is encoded for someone who can't take it.
+        assert f.encoded() == 1
+        run(mut f, 200)?
+        assert seats(f) == 0
+        // The other end of a plain stream.
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(9000), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        std.sim.NetCtrl.set_faults(.{})
+        let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+        f.pour(7, move to, .Socket, .{})?
+        let r = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move r)
+        std.sys.Net.set_nonblocking(r, true)?
+        std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+        let taken = film(mut f, d, 7, 60_000, 100)?
+        // After a second nothing is drawn for it.
+        assert taken >= 10 && taken <= 12 && seats(f) == 1 && f.pouring() == 1
+        assert d.wanted(std.sys.Clock.now(), mut list) is .None
+        std.sim.NetCtrl.set_faults(.{})
+        run(mut f, 100)?
+        // It gets the one it had begun and the newest it could have had, and then it goes on.
+        let (got, _) = hear(r)
+        assert got.len() == 2 * (32 + 64 * 32 * 4)
+        assert d.wanted(std.sys.Clock.now(), mut list) is .Some(_) && list == [7u64]
+        assert film(mut f, d, 7, 1_000, 100)? == 10 && hear(r).0.len() == 10 * (32 + 64 * 32 * 4)
+    }
+}
+
+test "a plain watcher that is stuck can't keep a camera's end waiting" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let r = poured(mut f, .{})?
+        defer std.sys.Net.close_quiet(move r)
+        std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+        assert film(mut f, d, 7, 2_000, 100)? > 5
+        d.end(7)
+        run(mut f, 2_000)?
+        assert f.pouring() == 1
+        run(mut f, 4_000)?
+        assert f.pouring() == 0 && hear(r) == ([], true)
+    }
+}
+
+test "a request has five seconds, and eight may be on their way" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let at = std.sys.SocketAddr.localhost(f.port()?)
+        let request: str = "GET /stream HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $TOKEN\r\n\r\n"
+        let whole: [u8] = request
+        // A byte every 100 ms is too slow, however long each of them takes.
+        let drip = std.sys.Net.connect(at, .None)?
+        defer std.sys.Net.close_quiet(move drip)
+        std.sys.Net.set_nonblocking(drip, true)?
+        for i in 0u64..50 {
+            std.sys.Net.send(drip, whole[i..i + 1])?
+            run(mut f, 100)?
+        }
+        run(mut f, 100)?
+        assert hear(drip) == ([], true) && seats(f) == 0
+        // A few pieces are fine.
+        let pieces = std.sys.Net.connect(at, .None)?
+        defer std.sys.Net.close_quiet(move pieces)
+        std.sys.Net.set_nonblocking(pieces, true)?
+        let n = whole.len() / 4 + 1
+        for i in 0u64..4 {
+            std.sys.Net.send(pieces, whole[i * n..std.num.min(i * n + n, whole.len())])?
+            run(mut f, 1_000)?
+        }
+        assert hear(pieces).0.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+        // Also when its end is cut in two.
+        for left in 1u64..4 {
+            let cut = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move cut)
+            std.sys.Net.set_nonblocking(cut, true)?
+            std.sys.Net.send(cut, whole[..whole.len() - left])?
+            run(mut f, 10)?
+            assert hear(cut) == ([], false)
+            std.sys.Net.send(cut, whole[whole.len() - left..])?
+            run(mut f, 10)?
+            assert hear(cut).0.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+        }
+        run(mut f, 4_100)?
+        let slow: Vec<std.os.Fd> = Vec.new_linear()
+        defer Vec.drain_with(move slow) { move x => std.sys.Net.close_quiet(move x) }
+        for _ in 0u32..8 {
+            slow.push_linear(std.sys.Net.connect(at, .None)?)
+            std.sys.Net.set_nonblocking(slow[slow.len_linear() - 1], true)?
+        }
+        run(mut f, 100)?
+        let extra = std.sys.Net.connect(at, .None)?
+        defer std.sys.Net.close_quiet(move extra)
+        std.sys.Net.set_nonblocking(extra, true)?
+        run(mut f, 1)?
+        assert hear(extra).1 && !hear_at(slow, 7).1 && seats(f) == 9
+        run(mut f, 5_000)?
+        for i in 0u64..8 { assert hear_at(slow, i) == ([], true) }
+        let served = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move served)
+        run(mut f, 1)?
+        assert hear(served).0.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+    }
+}
+
+test "a request that is no request is hung up on" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let at = std.sys.SocketAddr.localhost(f.port()?)
+        let long = Vec.filled(HEAD_MAX, 97u8)
+        long.push_bytes(b"\r\n\r\n")
+        for (d, answered) in [(b"GET /stream HTTP/1.1\r\nX: \xff\r\n\r\n".to_vec(), false), (long.clone(), false), (b"\r\n\r\n".to_vec(), true)] {
+            let w = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move w)
+            std.sys.Net.send(w, d)?
+            std.sys.Net.set_nonblocking(w, true)?
+            run(mut f, 10)?
+            let (got, over) = hear(w)
+            assert over && got.view_of().starts_with(b"HTTP/1.1 401") == answered && got.is_empty() == !answered && seats(f) == 0
+        }
+        for seed in 0u32..100 {
+            let w = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move w)
+            std.sys.Net.send(w, noise(700, seed))?
+            std.sys.Net.send(w, b"\r\n\r\n")?
+            run(mut f, 10)?
+        }
+        run(mut f, 5_000)?
+        assert seats(f) == 0
+    }
+}
+
+test "when a camera ends, so do its streams" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        d.admit(gate("bob", "bob-token-00000001", "", 8))
+        let w = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move w)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(9000), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+        f.pour(7, move to, .Socket, .{ bare: true })?
+        let r = std.sys.Net.accept(door)?
+        defer std.sys.Net.close_quiet(move r)
+        std.sys.Net.set_nonblocking(r, true)?
+        run(mut f, 1)?
+        assert film(mut f, d, 7, 100, 100)? == 1
+        // Another camera's end changes nothing.
+        d.end(8)
+        run(mut f, 1)?
+        assert seats(f) == 2
+        d.end(7)
+        run(mut f, 1)?
+        let (got, over) = hear(w)
+        assert over && got.view_of().ends_with(b"\r\n--wrathplus-frame--\r\n") && hear(r).1 && seats(f) == 0 && f.pouring() == 0
+        let late = knock(f, "/stream", "")?
+        defer std.sys.Net.close_quiet(move late)
+        run(mut f, 1)?
+        assert hear(late).0.view_of().starts_with(b"HTTP/1.1 401 Unauthorized\r\n")
+    }
+}
+
+/// A pour of camera 7 into a socket, and its other end.
+priv fn poured(mut f: Feed, as: Plain) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move door)
+    let to = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+    f.pour(7, move to, .Socket, as)?
+    let r = std.sys.Net.accept(door)?
+    errdefer std.sys.Net.close_quiet(move r)
+    std.sys.Net.set_nonblocking(r, true)?
+    move r
+}
+
+test "plain frames say what they are, and gaps show in their numbers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let r = poured(mut f, .{ fps: 10.0 })?
+        defer std.sys.Net.close_quiet(move r)
+        let half = poured(mut f, .{ fps: 60.0, scale: 0.5 })?
+        defer std.sys.Net.close_quiet(move half)
+        for i in 0u64..20 {
+            assert d.give(7, Picture { w: 6, h: 4, bgra: i % 2 == 0, pixels: noise(96, i.to_u32()), at_ms: 1000 + i })
+            run(mut f, 50)?
+        }
+        let (got, _) = hear(r)
+        let (small, _) = hear(half)
+        assert got.len() == 10 * 128 && small.len() == 20 * (32 + 3 * 2 * 4) && f.encoded() == 0
+        for k in 0u64..10 {
+            let one = got.view_of()[k * 128..k * 128 + 128]
+            let i = k * 2
+            assert one[0..8] == b"WBFRBGRA" && std.bytes.load_u32_le(one, 8) == 6 && std.bytes.load_u32_le(one, 12) == 4
+            assert std.bytes.load_u64_le(one, 16) == i + 1 && std.bytes.load_u64_le(one, 24) == 1000 + i
+            assert one[32..] == noise(96, i.to_u32())
+        }
+        assert small.view_of()[56..64] == b"WBFRRGBA" && std.bytes.load_u32_le(small, 64) == 3 && std.bytes.load_u32_le(small, 68) == 2
+    }
+}
+
+test "bare frames keep time, whatever the camera does" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let r = poured(mut f, .{ fps: 30.0, bare: true })?
+        defer std.sys.Net.close_quiet(move r)
+        let one: u64 = 64 * 32 * 4
+        // Its clock starts with the first picture.
+        run(mut f, 3_000)?
+        assert hear(r).0.is_empty()
+        // At 60, 27, 10 and 0 pictures a second there are always 30 frames.
+        let sum: u64 = 0
+        for each in [16u64, 37u64, 100u64] {
+            let _ = film(mut f, d, 7, 4_000, each)?
+            sum = sum + hear(r).0.len()
+        }
+        run(mut f, 4_000)?
+        let last = hear(r).0
+        sum = sum + last.len()
+        assert sum % one == 0 && sum / one >= 477 && sum / one <= 481
+        assert last.view_of()[0..4] == [30u8, 160u8, 90u8, 255u8]
+        // It lags behind for three seconds, and makes up for it.
+        std.sim.NetCtrl.set_faults(.{ eagain_one_in: 1 })
+        let _ = film(mut f, d, 7, 3_000, 100)?
+        assert hear(r).0.is_empty()
+        std.sim.NetCtrl.set_faults(.{})
+        let _ = film(mut f, d, 7, 1_000, 100)?
+        let again = hear(r).0.len() / one
+        assert again >= 119 && again <= 121
+        // It has one size, so it can't go on with another.
+        assert d.give(7, plain_picture(32, 32, [1, 2, 3, 4], true))
+        run(mut f, 10)?
+        assert hear(r).1 && f.pouring() == 0
+    }
+}
+
+test "every byte arrives in order when a socket takes them in pieces" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.os.Libc } {
+        std.sim.TapeCtrl.seed(seed)
+        let f = opened()?
+        defer f.close()
+        let d = f.desk()
+        defer d.release()
+        let w = knock(f, "/stream?fps=60&quality=100", "")?
+        defer std.sys.Net.close_quiet(move w)
+        let r = poured(mut f, .{ fps: 60.0 })?
+        defer std.sys.Net.close_quiet(move r)
+        run(mut f, 1)?
+        std.sim.NetCtrl.set_faults(.{ short_io: true, eagain_one_in: 3 })
+        for i in 0u64..20 {
+            let _ = d.give(7, Picture { w: 16, h: 8, bgra: true, pixels: noise(512, i.to_u32()), at_ms: i })
+            run(mut f, 50)?
+        }
+        run(mut f, 500)?
+        std.sim.NetCtrl.set_faults(.{})
+        run(mut f, 100)?
+        let frames = parts(hear(w).0)
+        let plain = hear(r).0
+        assert frames.len() > 5 && plain.len() % 544 == 0 && plain.len() / 544 > 5
+        for x in frames {
+            let p = image.decode(x.1, image.Caps.default())?
+            assert (p.w, p.h) == (16, 8)
+        }
+        for k in 0u64..plain.len() / 544 {
+            let n = std.bytes.load_u64_le(plain, k * 544 + 16)
+            assert plain.view_of()[k * 544 + 32..k * 544 + 544] == noise(512, (n - 1).to_u32())
+        }
+    }
+}

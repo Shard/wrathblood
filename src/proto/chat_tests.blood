@@ -1,0 +1,133 @@
+// Expected values are WrathPlus's, from wrath_chat/tests.rs. The bytes follow its fixture, not the code
+// under test.
+namespace proto.chat
+
+priv fn is_named(kind: u8) -> bool {
+    match kind { 0x08 | 0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x29 | 0x2a | 0x2f => true, _ => false }
+}
+priv fn is_battle(kind: u8) -> bool { kind >= 0x24u8 && kind <= 0x26u8 }
+priv fn is_deed(kind: u8) -> bool { kind == 0x30u8 || kind == 0x31u8 }
+priv fn has_target_name(kind: u8, to: u64) -> bool {
+    let high = to >> 48
+    (is_named(kind) && kind != 0x08u8 && high != 0 && high != 0xf140) || (is_battle(kind) && high != 0)
+}
+
+/// A line of any kind, whose name and text are not UTF-8.
+priv fn a_line(kind: u8, gm: bool, to: u64) -> std.bytes.Bytes {
+    let p = proto.npc.Packet.new()
+    p.byte(kind)
+    p.words([0xffff_ffff])
+    p.guid(0xabcdef)
+    p.words([0x1234_5678])
+    if is_named(kind) {
+        p.sized(b"\xffsender")
+    } else if !is_battle(kind) && !is_deed(kind) {
+        if gm { p.sized(b"") }
+        if kind == 0x11u8 { p.text(b"General") }
+    }
+    p.guid(to)
+    if has_target_name(kind, to) { p.sized(b"target") }
+    p.sized(b"\xff\x01addon\tdata")
+    p.byte(0x83u8)
+    if is_deed(kind) { p.words([1234]) }
+    p.b
+}
+
+test "every kind of line, from players and gms, to all kinds of guids" {
+    for kind in 0u32..256u32 {
+        for gm in [false, true] {
+            for to in [0u64, 42u64, 0x0000_1234_0000_0042u64, 0xf140_0000_0000_0042u64, 0xf130_0000_0000_0042u64] {
+                let k = kind.to_u8()
+                let d = a_line(k, gm, to)
+                let .Some(l) = line(d, gm) else { assert false }
+                assert l.kind == k && l.language == ADDON && l.sender == 0xabcdef && l.flags == 0x1234_5678u32 && l.to == to
+                assert l.text == b"\xff\x01addon\tdata" && l.tag == 0x83u8
+                assert l.name == (if is_named(k) { b"\xffsender".to_vec() } else { [] })
+                assert l.channel == (if k == CHANNEL { b"General".to_vec() } else { [] })
+                assert l.to_name == (if has_target_name(k, to) { b"target".to_vec() } else { [] })
+                assert l.achievement == (if is_deed(k) { 1234u32 } else { 0u32 })
+            }
+        }
+    }
+}
+
+test "a line is good only whole" {
+    for c in [(1u8, false), (0x11u8, true), (0x0cu8, false), (0x24u8, false), (0x30u8, true), (8u8, true)] {
+        proto.npc.holds(a_line(c.0, c.1, 0xf130_0000_0000_0001), { d => line(d, c.1) is .Some(_) })
+    }
+}
+
+test "lengths and nuls that lie are refused, and an empty line is a line" {
+    let good = a_line(1, false, 0).into_vec()
+    for size in [0u32, 0xffff_ffffu32, 1u32] {
+        let d = good.clone()
+        d.put_u32_le(25, size)
+        assert line(d, false) is .None
+    }
+    // A nul in the middle, and none at the end.
+    let early = good.clone()
+    early[29] = 0u8
+    assert line(early, false) is .None
+    let late = good.clone()
+    late[late.len() - 2] = 1u8
+    assert line(late, false) is .None
+
+    let p = proto.npc.Packet.new()
+    p.bytes(good.view_of()[0..25])
+    p.sized(b"")
+    p.byte(0u8)
+    assert line(p.b, false) is .Some(l) && l.text.len() == 0
+}
+
+priv fn spoken(language: u32, text: str) -> std.bytes.Bytes {
+    let p = proto.npc.Packet.new()
+    p.byte(WHISPER)
+    p.words([language])
+    p.guid(9)
+    p.words([0])
+    p.guid(9)
+    p.sized(text)
+    p.byte(0u8)
+    p.b
+}
+
+test "an addon's line splits at its first tab" {
+    // Later tabs belong to what it says; without one, all of it is the name.
+    for c in [("addon\tdata", "addon", "data"), ("a\tb\tc", "a", "b\tc"), ("abc", "abc", ""), ("\tx", "", "x"), ("x\t", "x", ""), ("", "", "")] {
+        let d = spoken(ADDON, c.0)
+        let .Some(l) = line(d, false) else { assert false }
+        let .Some(a) = l.addon() else { assert false }
+        assert std.bytes.cmp(a.0, c.1) == .Equal && std.bytes.cmp(a.1, c.2) == .Equal
+    }
+    let d = spoken(UNIVERSAL, "addon\tdata")
+    assert line(d, false) is .Some(l) && l.addon() is .None
+}
+
+test "what players may send, and nothing else" {
+    for kind in 0u32..256u32 {
+        let k = kind.to_u8()
+        let named = k == WHISPER || k == CHANNEL
+        let allowed = match k {
+            0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0a | 0x11 | 0x17 | 0x18 | 0x27 | 0x28 | 0x2c | 0x2d | 0x33 => true,
+            _ => false,
+        }
+        let b = std.bytes.Bytes.new()
+        let to: Vec<u8> = if named { b"recipient" } else { [] }
+        assert put_line(mut b, k, ADDON, to, b"\xff\taddon") == allowed
+        let want = proto.npc.Packet.new()
+        if allowed {
+            want.words([kind, 0xffff_ffff])
+            if named { want.text(b"recipient") }
+            want.text(b"\xff\taddon")
+        }
+        assert b.view_of() == want.b.view_of()
+    }
+    // A name where none belongs, and none where one does.
+    let b = std.bytes.Bytes.new()
+    assert !put_line(mut b, SAY, 0, b"Bob", b"hi")
+    assert !put_line(mut b, WHISPER, 0, b"", b"hi")
+    assert b.len() == 0
+    // A nul ends a line, so it can't forge what follows.
+    assert put_line(mut b, WHISPER, 7, b"Bob\0Eve", b"hi\0there")
+    assert b.view_range(8, b.len()) == b"Bob\0hi\0"
+}

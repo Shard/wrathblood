@@ -1,0 +1,162 @@
+/// What an agent's Lua can call, and what it hears.
+///
+/// Lua runs in `luavm`, and the character is a `game.Game`. This package lies between them: functions
+/// that Lua calls by name, and events made from what a game tells. It replaces the `script` functions of
+/// wrathplus-ui and wrathplus-app-ui, and world_api.rs, nav/api.rs and `pump_events` of wrathplus-agent.
+///
+/// **A function.** Write it in a file of its family, name it in the family's enum exactly as Lua does,
+/// and add its line to the family's `call`. The compiler complains until all three are there.
+///
+/// ```blood
+/// fn unit_health(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+///     vm.push(c.see.health(unit_at(c, m, vm, 1)).to_f64())
+///     1
+/// }
+/// ```
+///
+/// It finds its arguments at 1, 2, .., pushes its results, and returns how many. `return vm.fail("..")`
+/// raises. It reaches everything through its arguments:
+/// - `c.game`: the character. `c.game.play` has what it owns, knows and can do, and `c.game.play.stand` where it is.
+/// - `c.see`: the objects in view and the client's tables, with `play`'s questions about units.
+/// - `c.kit.shared`: names and templates. `c.ask(..)` asks the server for one that isn't there.
+/// - `c.now`: the time in milliseconds. `GetTime()` is the same in seconds.
+/// - `c.go`, `c.interact`, `c.send` and the other orders of `game.Call`, and `c.wants` for the session.
+/// - `m`: what only Lua's side has to remember, such as which line of the quest log is selected.
+///
+/// Orders of `play` write packets into `c.kit.tx` or `c.kit.notes`. They go out when the run is over.
+///
+/// **An event.** `tell` in notes.blood turns one `game.News` into events. Functions fire them too:
+/// `m.events.add("NAME", c.now)`, then its arguments. Each goes to the handlers of Lua's frames and
+/// into the log that `GET /events` reads.
+///
+/// A `Names` and a `luavm.Image` serve the whole process. A session pays for its `Agent`: the Lua
+/// heap, about 100 KB before the agent's own code, and `Mind`.
+namespace agentapi
+
+/// What the host says about a session, once, before its Lua runs: write it into `Mind.setting`.
+@derive(Copy)
+pub struct Setting {
+    /// The rules the run keeps to. Its `off(why)` is what a refused function answers beside nil.
+    pub contract: Option<port.Contract> = .None,
+    /// Whether routes are to be had: `AgentNavSource()` is `"local"` then, and else `"none"`.
+    pub routes: bool = false,
+}
+
+/// What Lua's side remembers between two calls. Each family keeps its part in its own file.
+pub struct Mind {
+    pub setting: Setting = Setting {},
+    /// The realm's name, for `GetRealmName()`. The host writes it, as with `setting`.
+    pub realm: str = "",
+    pub units: UnitsMind = UnitsMind {},
+    pub things: ThingsMind = ThingsMind {},
+    pub agents: AgentsMind = AgentsMind {},
+    /// Events that nobody has heard yet.
+    pub events: Events = Events {},
+}
+
+/// One session's Lua.
+pub struct Agent { pub vm: luavm.Vm, pub mind: Mind, ticked_ms: u64 }
+
+/// More events than this at once, and somebody answers his own events forever.
+const MOST_EVENTS: u32 = 4_096
+
+/// A state that may hold `cap` bytes. Close it. `seed` is for `math.random`.
+pub fn Agent.new(image: luavm.Image, cap: u64, seed: u64, now_ms: u64) -> Option<Agent> needs { luavm.Lua } {
+    .Some(Agent { vm: luavm.Vm.new(image, cap, seed)?, mind: Mind {}, ticked_ms: now_ms })
+}
+
+pub fn Agent.close(a: Agent) needs { luavm.Lua } { if a.awake() { a.vm.close() } }
+
+/// A session whose Lua nobody has used yet. It hears what happens and logs it, and has no state, which
+/// would cost it 100 KB. Everything but `hear`, `deliver` and `wake` needs `awake`.
+pub fn Agent.asleep(now_ms: u64) -> Agent { Agent { vm: luavm.Vm.of(0), mind: Mind {}, ticked_ms: now_ms } }
+
+pub fn Agent.awake(a: Agent) -> bool { a.vm.raw() != 0 }
+
+/// Gives it a state, new and empty, if it has none. False when there is no memory.
+pub fn Agent.wake(mut a: Agent, image: luavm.Image, cap: u64, seed: u64, now_ms: u64) -> bool needs { luavm.Lua } {
+    if a.awake() { return true }
+    let .Some(vm) = luavm.Vm.new(image, cap, seed) else { return false }
+    a.vm = vm
+    a.ticked_ms = now_ms
+    true
+}
+
+/// Runs code or a question. `unix` is the time of day in seconds. The reply is in `a.vm.reply()`. Hand
+/// it on before you call `deliver`, which tells the events that the code caused.
+pub fn Agent.run(mut a: Agent, names: Names, mut c: game.Call, job: luavm.Job, text: [u8], budget: u64, unix: i64) -> luavm.Outcome needs { luavm.Lua } {
+    a.run_with(names, mut c, job, text, budget, unix, no_modules)
+}
+
+/// `run` for a host with module files. `modules` answers `luavm.MODULE_SOURCE` and `MODULE_LIST`, right
+/// when Lua asks, so that `require` finds a file as it is now and nobody keeps its text.
+pub fn Agent.run_with(mut a: Agent, names: Names, mut c: game.Call, job: luavm.Job, text: [u8], budget: u64, unix: i64, modules: |luavm.Vm, u32| -> i32) -> luavm.Outcome needs { luavm.Lua } {
+    let vm = a.vm
+    vm.clock(c.now.to_f64() / 1000.0, unix)
+    vm.run(job, text, budget, { v: luavm.Vm, id: u32 => if names.has(id) { names.call(id, mut c, mut a.mind, v) } else { modules(v, id) } })
+}
+
+/// The answer of a host without module files.
+pub fn no_modules(vm: luavm.Vm, id: u32) -> i32 needs { luavm.Lua } {
+    if id == luavm.MODULE_LIST {
+        vm.push_table()
+        return 1
+    }
+    refuse(vm, "no such module")
+}
+
+/// Makes events of what the game told. Call `deliver` after it.
+pub fn Agent.hear(mut a: Agent, mut c: game.Call, news: game.News) {
+    things_heard(news, mut c, mut a.mind)
+    tell(news, mut c, mut a.mind)
+}
+
+/// Hands out all events that wait: into the log, and to Lua's handlers. Events that the handlers
+/// cause come after them. `budget` is for each handler.
+pub fn Agent.deliver(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, mut log: port.Batch) needs { luavm.Lua } {
+    let _ = a.deliver_with(names, mut c, budget, unix, mut log, no_modules)
+}
+
+/// `deliver` for a host with module files. Says whether any handler used up its budget.
+pub fn Agent.deliver_with(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, mut log: port.Batch, modules: |luavm.Vm, u32| -> i32) -> bool needs { luavm.Lua } {
+    let told: u32 = 0
+    let spent = false
+    if unix != 0 { a.mind.agents.epoch_ms = unix * 1000 - c.now.to_i64() }
+    a.mind.units.learn_time(c.now, unix, a.awake())
+    a.mind.look(mut c)
+    things_due(mut c, mut a.mind, names.goods)
+    while !a.mind.events.is_empty() && told < MOST_EVENTS {
+        let now = std.mem.replace(mut a.mind.events, Events {})
+        now.ahead_ms = a.mind.units.ahead_ms
+        for i in 0u64..now.len() {
+            if now.mute(i, names.goods) { continue }
+            now.log(i, names.goods, mut log)
+            if now.quiet(i) || !a.awake() { continue }
+            let name = now.name(i).to_vec()
+            let _ = now.push(i, names.goods, a.vm)
+            if a.run_with(names, mut c, .Event, name, budget, unix, modules) is .Budget { spent = true }
+            told += 1
+        }
+        // Its memory serves the next ones, unless it is that of a login, which has ten times as many.
+        if a.mind.events.is_empty() && now.is_small() {
+            now.clear()
+            a.mind.events = move now
+        }
+    }
+    spent
+}
+
+/// Runs the frames' OnUpdate, if it is time. Call `deliver` after it, even if nothing was heard: that
+/// one looks what has changed in the world, and makes events of it.
+pub fn Agent.tick(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64) -> luavm.Outcome needs { luavm.Lua } {
+    a.tick_with(names, mut c, budget, unix, no_modules)
+}
+
+/// `tick` for a host with module files.
+pub fn Agent.tick_with(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, modules: |luavm.Vm, u32| -> i32) -> luavm.Outcome needs { luavm.Lua } {
+    let vm = a.vm
+    let elapsed = c.now.saturating_sub(a.ticked_ms)
+    a.ticked_ms = c.now
+    vm.clock((c.now - elapsed).to_f64() / 1000.0, unix)
+    vm.tick(elapsed.to_f64() / 1000.0, unix, budget, { v: luavm.Vm, id: u32 => if names.has(id) { names.call(id, mut c, mut a.mind, v) } else { modules(v, id) } })
+}

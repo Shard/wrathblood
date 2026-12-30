@@ -1,0 +1,280 @@
+/// Draws lakes, rivers, the sea, lava and slime, in the open and in buildings.
+///
+/// ```blood
+/// let wl = WaterLoader.open(mut p, chain)?             // on the thread that loads
+/// let waters = Waters.new()                            // on the one that draws
+/// // After `World.hold`, and whenever it brought something:
+/// let want = waters.want(world, folder, dev)
+/// if !want.is_empty() { waters.hold(wl.load(chain, want)?) }
+/// // In each picture, after `World.add`, which finds out what walls hide:
+/// waters.add(world, mut p)?
+/// ```
+///
+/// A surface shows with the room it is in. Its colours, light and fog are the picture's, set by
+/// `Sky.add`. The meshes are water.blood's.
+///
+/// From wrathplus-world/src/liquid/{surface,wrath_surface}.rs. Foam is in
+/// water_foam.blood, and what drifts by under water in water_specks.blood.
+namespace scene
+
+/// Everything of one tile or building on the card.
+pub struct Pool {
+    priv vertices: gfx.Buffer
+    priv indices: gfx.Buffer
+    priv sheets: Vec<PoolSheet>
+    /// For foam.
+    priv cells: WetCells
+}
+@derive(Copy)
+priv struct PoolSheet { sheet: WaterSheet, group: gfx.Group, glows: bool }
+
+pub fn Pool.release(q: Pool, d: gfx.Device) needs { gfx.Gpu } { d.release_buffer(q.vertices); d.release_buffer(q.indices) }
+
+/// What the shader is told of a surface that stays the same.
+@derive(Copy, Eq, Hash)
+priv struct Pond { kind: u32, place: WaterPlace, flows: bool }
+
+@derive(Copy)
+priv struct Sheets { texture: gfx.Texture, count: u32 }
+
+/// Reads liquids and copies them to the card. One for the program, on the thread that loads.
+pub struct WaterLoader {
+    pub looks: WaterLooks
+    /// Tables and pictures that were missing or broken. What they show stays away.
+    pub missing: Vec<str>
+    /// Bytes of pictures on the card. They stay there.
+    pub bytes: u64
+    priv dev: gfx.Device
+    priv layout: gfx.Layout
+    priv sampler: gfx.Sampler
+    /// By name, and whether they glow. `.None` for those that aren't there.
+    priv pictures: Map<(str, bool), Option<Sheets>>
+    priv groups: Map<Pond, gfx.Group>
+}
+
+/// What a `World` has and `Waters` doesn't yet.
+pub struct WaterWant {
+    pub folder: str
+    pub tiles: Vec<(u32, u32)>
+    /// The world's number of a building, its file, and its groups that have liquid.
+    pub houses: Vec<(u32, str, Vec<u32>)>
+}
+pub fn WaterWant.is_empty(w: WaterWant) -> bool { w.tiles.is_empty() && w.houses.is_empty() }
+
+/// The answer. `.None` stands for a place that is dry.
+pub struct WaterNews {
+    priv tiles: Vec<((u32, u32), Option<Pool>)>
+    priv houses: Vec<(u32, str, Option<Pool>)>
+}
+
+pub fn WaterLoader.open(mut p: Painter, c: archive.Chain) -> WaterLoader needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    open_waters(mut p, WaterLooks.read({ path, out => read_file(c, path, mut out) }))?
+}
+priv fn open_waters(mut p: Painter, move looks: WaterLooks) -> WaterLoader needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    p.learn([water_style("liquid", false), water_style("liquid opaque", true)])?
+    let layout = layout_of(p.look("liquid")?)?
+    WaterLoader { missing: looks.missing.clone(), looks: move looks, bytes: 0, dev: p.dev, layout, sampler: p.sampler(true, true), pictures: Map.new(), groups: Map.new() }
+}
+
+priv fn water_style(name: str, solid: bool) -> Style {
+    let points = gfx.Vertices { stride: WATER_POINT.to_u32(), attrs: [
+        gfx.Attr { location: 0, format: .F32x3, offset: 0 }, gfx.Attr { location: 1, format: .Snorm8x4, offset: 12 }, gfx.Attr { location: 2, format: .F32x2, offset: 16 },
+        gfx.Attr { location: 3, format: .Unorm16x2, offset: 24 }, gfx.Attr { location: 5, format: .Unorm8x4, offset: 28 },
+    ] }
+    // One sees the surface from below as well.
+    Style {
+        name: name.clone(), files: ["liquid"], defines: [d.clone() for d in gfx.MESH], vertices: [move points],
+        blend: if solid { .None } else { .Some(gfx.ALPHA) }, depth: gfx.Depth { write: solid },
+    }
+}
+
+/// Reads what is wanted, on all threads. Dry places are answered too, so that nobody asks again.
+pub fn WaterLoader.load(mut l: WaterLoader, c: archive.Chain, want: WaterWant) -> WaterNews needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let tiles = std.tasks.par_map_dynamic(want.tiles, 1, { t => read_wet_tile(c, l.looks, want.folder, t) })
+    let houses = std.tasks.par_map_dynamic(want.houses, 1, { h => read_wet_house(c, l.looks, h.1, h.2) })
+    let out = WaterNews { tiles: [], houses: [] }
+    for i in 0u64..tiles.len() { out.tiles.push((want.tiles[i], l.pool(c, tiles[i])?)) }
+    for i in 0u64..houses.len() { out.houses.push((want.houses[i].0, want.houses[i].1.clone(), l.pool(c, houses[i])?)) }
+    out
+}
+
+/// A tile or a group that can't be read is dry. `Loader` names it in its parcel.
+priv fn read_wet_tile(c: archive.Chain, looks: WaterLooks, folder: str, t: (u32, u32)) -> WaterMesh {
+    let b: Vec<u8> = []
+    if !read_file(c, ground.tile_file(folder, t.0, t.1), mut b) { return WaterMesh.new() }
+    let read: Result<ground.Adt, ground.Damage> = try ground.Adt.read(b)
+    if read is .Ok(a) { WaterMesh.of_tile(looks, a) } else { WaterMesh.new() }
+}
+
+priv fn read_wet_house(c: archive.Chain, looks: WaterLooks, file: str, groups: [u32]) -> WaterMesh {
+    let m = WaterMesh.new()
+    let .Some(b) = read_house(c, file) else { return move m }
+    let raw: Vec<u8> = []
+    for n in groups {
+        if !read_file(c, models.Building.group_file(b, file, n), mut raw) { continue }
+        let read: Result<models.Group, models.Fault> = try b.group(raw)
+        if read is .Ok(g) { m.add_group(looks, b, g, n) }
+    }
+    move m
+}
+
+/// Copies a mesh to the card, with the pictures it needs. `.None` when nothing of it shows.
+pub fn WaterLoader.pool(mut l: WaterLoader, c: archive.Chain, m: WaterMesh) -> Option<Pool> needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    for s in m.sheets {
+        let .Some(look) = l.looks.of(s.kind) else { continue }
+        if l.pictures.contains((look.picture.clone(), look.glows)) { continue }
+        let files = std.tasks.par_map(frame_names(look.picture), { name => let b: Vec<u8> = []; if !read_file(c, name, mut b) { b.clear() }; b })
+        take_pictures(mut l, look, move files)?
+    }
+    pool_of(mut l, m)?
+}
+
+priv fn pool_of(mut l: WaterLoader, m: WaterMesh) -> Option<Pool> needs { gfx.Gpu } fails { gfx.Failed } {
+    let sheets: Vec<PoolSheet> = []
+    for s in m.sheets {
+        let .Some(look) = l.looks.of(s.kind) else { continue }
+        let glows = look.glows
+        if l.group(Pond { kind: s.kind, place: s.place, flows: s.flows }, look)? is .Some(group) { sheets.push(PoolSheet { sheet: s, group, glows }) }
+    }
+    if sheets.is_empty() { return .None }
+    let vertices = l.dev.buffer_of_words("liquid", m.words, gfx.VERTICES)?
+    errdefer l.dev.release_buffer(vertices)
+    let indices = l.dev.buffer_of_words("liquid", m.indices, gfx.INDICES)?
+    .Some(Pool { vertices, indices, sheets: move sheets, cells: wet_cells(m, l.looks) })
+}
+
+priv fn WaterLoader.group(mut l: WaterLoader, w: Pond, look: WaterLook) -> Option<gfx.Group> needs { gfx.Gpu } fails { gfx.Failed } {
+    if l.groups.lookup(w) is .Some(g) { return .Some(g) }
+    let .Some(.Some(s)) = l.pictures.lookup((look.picture.clone(), look.glows)) else { return .None }
+    let place: f32 = match w.place { .Open => 0.0f32, .Outside => 1.0, .Inside => 2.0 }
+    let numbers = l.dev.buffer_of_floats("liquid", [
+        // How it is drawn, whose fog it takes, and how narrow the sun's shine on it is.
+        one_if(look.glows), one_if(look.sea), one_if(w.place is .Inside), 6.0,
+        place, 0.0, 0.0, 0.0,
+        // How many pictures there are, whether they move along, and that time passes.
+        0.0, s.count.to_f32(), one_if(w.flows), 1.0,
+    ], gfx.UNIFORM)?
+    let g = l.dev.group("liquid", l.layout, [(100, .Texture(s.texture)), (101, .Sampler(l.sampler)), (102, .Buffer(numbers))])?
+    l.groups.insert(w, g)
+    .Some(g)
+}
+
+priv fn one_if(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Copies the pictures of a kind to the card, from their files in order. They end at the first that
+/// is broken or empty.
+priv fn take_pictures(mut l: WaterLoader, look: WaterLook, move files: Vec<Vec<u8>>) needs { gfx.Gpu } fails { gfx.Failed } {
+    let pictures: Vec<models.Image> = []
+    for b in move files {
+        let r: Result<models.Image, models.Fault> = try models.Image.read(move b)
+        if move r is .Ok(m) { pictures.push(move m) } else { break }
+    }
+    let name = (look.picture.clone(), look.glows)
+    let .Some(f) = frames_of(pictures, !look.glows) else { l.missing.push(look.picture.clone()); l.pictures.insert(move name, .None); return }
+    let t = l.dev.texture(gfx.TextureDesc { label: look.picture.clone(), w: f.side, h: f.side, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN, layers: f.count, mips: f.levels.len().to_u32(), array: true })?
+    for i in 0u64..f.levels.len() {
+        l.dev.upload(t, gfx.Region { layers: f.count, mip: i.to_u32() }, f.levels[i])?
+        l.bytes += f.levels[i].len()
+    }
+    l.pictures.insert(move name, .Some(Sheets { texture: t, count: f.count }))
+}
+
+/// The liquids of a `World`, on the thread that draws.
+pub struct Waters {
+    priv folder: str
+    priv tiles: Vec<((u32, u32), Option<Pool>)>
+    priv houses: Vec<(u32, str, Option<Pool>)>
+}
+
+pub fn Waters.new() -> Waters { Waters { folder: "", tiles: [], houses: [] } }
+
+/// Lets go of what the world no longer has, and says what is missing. `folder` is that of the map
+/// the world holds.
+pub fn Waters.want(mut w: Waters, world: World, folder: str, d: gfx.Device) -> WaterWant needs { gfx.Gpu } {
+    if w.folder != folder { w.clear(d); w.folder = folder.clone() }
+    let tiles = std.mem.replace(mut w.tiles, [])
+    for (at, q) in move tiles {
+        if has_tile(world, at) { w.tiles.push((at, move q)) } else if q is .Some(q) { q.release(d) }
+    }
+    let houses = std.mem.replace(mut w.houses, [])
+    for (n, file, q) in move houses {
+        if has_house(world, n, file) { w.houses.push((n, move file, move q)) } else if q is .Some(q) { q.release(d) }
+    }
+    let out = WaterWant { folder: folder.clone(), tiles: [], houses: [] }
+    for t in world.tiles { if !w.has_tile((t.x, t.y)) { out.tiles.push((t.x, t.y)) } }
+    for i in 0u64..world.houses.len() {
+        if world.houses[i] is .Some(h) {
+            let n = i.to_u32()
+            if w.has_house(n) { continue }
+            let groups: Vec<u32> = []
+            for k in 0u64..h.rooms.len() { if h.rooms[k].flags & 0x1000 != 0 { groups.push(k.to_u32()) } }
+            // Most buildings are dry, and that needs no file.
+            if groups.is_empty() { w.houses.push((n, h.file.clone(), .None)) } else { out.houses.push((n, h.file.clone(), move groups)) }
+        }
+    }
+    out
+}
+
+priv fn has_tile(w: World, at: (u32, u32)) -> bool { for t in w.tiles { if (t.x, t.y) == at { return true } }; false }
+priv fn has_house(w: World, n: u32, file: str) -> bool {
+    if n.to_u64() >= w.houses.len() { return false }
+    if w.houses[n.to_u64()] is .Some(h) { h.file == file } else { false }
+}
+priv fn Waters.has_tile(w: Waters, at: (u32, u32)) -> bool { for t in w.tiles { if t.0 == at { return true } }; false }
+priv fn Waters.has_house(w: Waters, n: u32) -> bool { for h in w.houses { if h.0 == n { return true } }; false }
+
+/// Takes in what a loader read.
+pub fn Waters.hold(mut w: Waters, move news: WaterNews) {
+    let WaterNews { tiles, houses } = move news
+    for t in move tiles { w.tiles.push(move t) }
+    for h in move houses { w.houses.push(move h) }
+}
+
+/// Adds them to a picture.
+pub fn Waters.add(w: Waters, world: World, mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let row: Option<u32> = .None
+    for t in w.tiles {
+        if t.1 is .Some(q) {
+            for s in q.sheets {
+                if !world.doors.sees_box(p.sight, s.sheet.lo, s.sheet.hi) { continue }
+                if row is .None { row = .Some(p.place(placed(models.UNMOVED), 0)) }
+                add_sheet(q, s, mut p, row ?? 0, (s.sheet.lo[2] + s.sheet.hi[2]) * 0.5)?
+            }
+        }
+    }
+    for i in 0u64..std.num.min(world.sites.len(), world.seen.len()) {
+        let at = world.sites[i]
+        for h in w.houses {
+            if h.0 != at.house { continue }
+            if h.2 is .Some(q) {
+                for s in q.sheets {
+                    let how = world.seen[i].room(s.sheet.group.to_u64())
+                    if !how.shows { continue }
+                    let (lo, hi) = box_after(at.at, vec_of(s.sheet.lo), vec_of(s.sheet.hi))
+                    if !p.sight.sees_box(lo, hi) { continue }
+                    let row = p.place(at.rows, if how.fog { Tag { room_fog: true }.bits() } else { 0 })
+                    add_sheet(q, s, mut p, row, (lo[2] + hi[2]) * 0.5)?
+                }
+            }
+        }
+    }
+}
+
+priv fn add_sheet(q: Pool, s: PoolSheet, mut p: Painter, row: u32, z: f32) needs { gfx.Gpu } fails { gfx.Failed } {
+    let d = Draw {
+        look: p.look(if s.glows { "liquid opaque" } else { "liquid" })?, material: .Some(s.group), vertices: q.vertices, indices: q.indices, wide: true,
+        what: gfx.Indexed { first: s.sheet.first, count: s.sheet.count, instance: row },
+    }
+    // Surfaces lie flat. Of two above or below the eye, the one closer to its height covers the other.
+    if s.glows { p.solid(d) } else { p.mixed(.Water, (z - p.eye.at[2]).abs(), d) }
+}
+
+priv fn Waters.clear(mut w: Waters, d: gfx.Device) needs { gfx.Gpu } {
+    for t in w.tiles { if t.1 is .Some(q) { q.release(d) } }
+    for h in w.houses { if h.2 is .Some(q) { q.release(d) } }
+    w.tiles = []
+    w.houses = []
+}
+
+/// Takes all of it off the card, except pictures, which belong to the loader.
+pub fn Waters.close(move w: Waters, d: gfx.Device) needs { gfx.Gpu } { w.clear(d) }

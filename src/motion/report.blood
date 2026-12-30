@@ -1,0 +1,269 @@
+/// What our client says while it moves: which packets, in which order, and when.
+///
+/// From movement_net.rs in wrathplus-app-world/src/player, and send_mover_ack and send_root_ack in
+/// wrathplus-app-net/src/net/io/wrath.rs. There this runs on every frame and is told which edges
+/// it passed. Here it is asked when something changed or a heartbeat is due, and finds the edges by
+/// comparing. Differences:
+/// - Only real motion has a heartbeat. There a mover that stands still with a lasting flag, such as
+///   ROOT or WALKING, sends one twice a second. The game's own client doesn't.
+/// - A stop of turning carries the new facing, so no facing follows it.
+/// - Aboard, only a turn on the deck is reported. There every turn of the ship is, frame by frame.
+/// - One stop is said before a root is confirmed, and where we are then. There it says where we last
+///   were, and a second stop follows.
+/// - A jump noticed late is still said as it began. There every jump is noticed in its first frame.
+///
+/// The caller does the rest: it answers orders in the order they came, each before any movement that
+/// follows, and says nothing while it can't move.
+namespace motion.report
+
+/// The time between two reports of a mover in motion.
+pub const HEARTBEAT_MS: u64 = 500
+
+/// Flags that mean the place is changing.
+const IN_MOTION: u32 = 0x00c0_100f
+/// Flags a client never reports of itself.
+const UNSAID: u32 = 0xcc1f_c400
+
+/// What the server knows of one mover, and what it was told last. Make a new one for each arrival
+/// in a world and for each unit we take over.
+@derive(Copy, Eq, Show)
+pub struct Said {
+    /// The last movement we sent. The next answer to an order repeats it.
+    pub info: proto.movement.Info,
+    /// The flags the next report is compared with. An order can change them without a report.
+    flags: u32 = 0,
+    /// When the last movement packet went out.
+    at_ms: u64 = 0,
+}
+
+/// The packets of one report. All have the same body, `info`, so only their opcodes differ. Send
+/// each with `proto.movement.put_move`, in this order.
+@derive(Copy, Eq, Show)
+pub struct Report { pub info: proto.movement.Info, pub count: u64 = 0, pub ops: [u32; 10] = [0u32; 10] }
+
+priv fn Report.add(mut r: Report, op: u16) {
+    r.ops[r.count] = op.to_u32()
+    r.count = r.count + 1
+}
+
+/// Starts at `i`, where the server put us, or where it had the unit we take over. It counts as said.
+/// Servers put units down in ways a client may never report of itself, such as hovering or on a path.
+/// Of that only so much stays that orders can be answered: the medium and the lasting modes, or else
+/// the place alone.
+pub fn Said.new(i: proto.movement.Info, now_ms: u64) -> Said {
+    let n = i
+    n.flags = i.flags & ~UNSAID
+    n.more = 0
+    n.facing = motion.facing(i.facing)
+    // On a path the flags name keys that nobody holds.
+    if i.has(proto.movement.SPLINE_ENABLED) || !proto.movement.sendable(0, n) { n = proto.authority.halted(n) }
+    if !proto.movement.sendable(0, n) { n = proto.movement.Info { time: i.time, x: i.x, y: i.y, z: i.z, facing: n.facing } }
+    Said { info: n, at_ms: now_ms }
+}
+
+/// When the next heartbeat is due if nothing changes, or `.None` for a mover at rest.
+pub fn Said.due(s: Said) -> Option<u64> {
+    if (s.flags & IN_MOTION) != 0u32 { .Some(s.at_ms + HEARTBEAT_MS) } else { .None }
+}
+
+/// Reports the movement `i`, which holds now. Call it whenever a key, the medium, the ground, the
+/// facing or the deck changes, and when a heartbeat is due. Report a landing with the time of the whole
+/// fall in `fall_ms`. `clock` is the client's clock that goes on the wire.
+///
+/// Everything it returns is fit to send. A movement that contradicts itself is a mistake of the
+/// caller's: nothing is said, and the next report is compared with what was said before. The next
+/// heartbeat is due as if it had been said, or whoever waits for `due` would never sleep again.
+///
+/// `flush` sends the place even if nothing else is new. Do so before CMSG_AREATRIGGER: the server
+/// checks that we are inside.
+pub fn Said.say(mut s: Said, i: proto.movement.Info, now_ms: u64, clock: u32, flush: bool) -> Report {
+    let n = i
+    n.flags = i.flags & ~UNSAID
+    n.more = 0
+    n.time = clock
+    n.deck.time = clock
+    n.facing = motion.facing(i.facing)
+    n.deck.facing = motion.facing(i.deck.facing)
+    if !proto.movement.sendable(0, n) {
+        s.at_ms = now_ms
+        return Report { info: n }
+    }
+    let added = n.flags & ~s.flags
+    let removed = s.flags & ~n.flags
+    let changed = added | removed
+    let was_falling = (s.flags & proto.movement.FALLING) != 0u32
+    let falling = n.has(proto.movement.FALLING)
+    let afloat = n.has(proto.movement.AFLOAT)
+
+    // A jump is a fall that began upwards. One that begins at an edge is silent, and one that the
+    // server began has been confirmed already. Water, flight and a root end a fall without a landing.
+    let fresh = falling && (!was_falling || (s.info.has(proto.movement.FALLING) && n.fall_ms < s.info.fall_ms))
+    let jumps = fresh && n.arc.up > 0.0
+    if jumps { n = begun(n) }
+    let r = Report { info: n }
+    if jumps {
+        r.add(wire.MSG_MOVE_JUMP)
+    } else if was_falling && !falling && !afloat && !n.has(proto.movement.ROOT) {
+        r.add(wire.MSG_MOVE_FALL_LAND)
+    }
+    if (changed & proto.movement.FLYING) != 0u32 { r.add(wire.CMSG_MOVE_SET_FLY.to_u16()) }
+
+    if (added & proto.movement.ASCENDING) != 0u32 {
+        r.add(wire.MSG_MOVE_START_ASCEND)
+    } else if (added & proto.movement.DESCENDING) != 0u32 {
+        r.add(wire.MSG_MOVE_START_DESCEND)
+    } else if (removed & proto.movement.VERTICAL) != 0u32 && !n.has(proto.movement.VERTICAL) && afloat {
+        r.add(wire.MSG_MOVE_STOP_ASCEND)
+    }
+    if (added & proto.movement.PITCH_UP) != 0u32 {
+        r.add(wire.MSG_MOVE_START_PITCH_UP)
+    } else if (added & proto.movement.PITCH_DOWN) != 0u32 {
+        r.add(wire.MSG_MOVE_START_PITCH_DOWN)
+    } else if (removed & proto.movement.PITCH) != 0u32 && !n.has(proto.movement.PITCH) && afloat {
+        r.add(wire.MSG_MOVE_STOP_PITCH)
+    }
+    if (added & proto.movement.SWIMMING) != 0u32 {
+        r.add(wire.MSG_MOVE_START_SWIM)
+    } else if (removed & proto.movement.SWIMMING) != 0u32 {
+        r.add(wire.MSG_MOVE_STOP_SWIM)
+    }
+    if (added & proto.movement.WALKING) != 0u32 {
+        r.add(wire.MSG_MOVE_SET_WALK_MODE)
+    } else if (removed & proto.movement.WALKING) != 0u32 {
+        r.add(wire.MSG_MOVE_SET_RUN_MODE)
+    }
+
+    // In the air a key changes nothing, so it is only seen in the flags of the next packet. The
+    // exception is a standing jump, which a key can still give a direction.
+    let steered = falling && was_falling && !fresh && (s.flags & (proto.movement.AHEAD | proto.movement.STRAFE)) == 0u32
+        && s.info.has(proto.movement.FALLING) && s.info.arc.speed == 0.0 && n.arc.speed > 0.0
+    if !falling || steered {
+        if (added & proto.movement.FORWARD) != 0u32 {
+            r.add(wire.MSG_MOVE_START_FORWARD)
+        } else if (added & proto.movement.BACKWARD) != 0u32 {
+            r.add(wire.MSG_MOVE_START_BACKWARD)
+        } else if !falling && (removed & proto.movement.AHEAD) != 0u32 && !n.has(proto.movement.AHEAD) {
+            r.add(wire.MSG_MOVE_STOP)
+        }
+        if (added & proto.movement.STRAFE_LEFT) != 0u32 {
+            r.add(wire.MSG_MOVE_START_STRAFE_LEFT)
+        } else if (added & proto.movement.STRAFE_RIGHT) != 0u32 {
+            r.add(wire.MSG_MOVE_START_STRAFE_RIGHT)
+        } else if !falling && (removed & proto.movement.STRAFE) != 0u32 && !n.has(proto.movement.STRAFE) {
+            r.add(wire.MSG_MOVE_STOP_STRAFE)
+        }
+    }
+    if (added & proto.movement.TURN_LEFT) != 0u32 {
+        r.add(wire.MSG_MOVE_START_TURN_LEFT)
+    } else if (added & proto.movement.TURN_RIGHT) != 0u32 {
+        r.add(wire.MSG_MOVE_START_TURN_RIGHT)
+    } else if (removed & proto.movement.TURN) != 0u32 && !n.has(proto.movement.TURN) {
+        r.add(wire.MSG_MOVE_STOP_TURN)
+    } else if !n.has(proto.movement.TURN) && looks_elsewhere(s.info, n) {
+        // While a turn key is held, everyone sees us turn without being told.
+        r.add(wire.MSG_MOVE_SET_FACING)
+    }
+
+    if r.count == 0 {
+        let moving = n.has(IN_MOTION)
+        let due = moving && now_ms.saturating_sub(s.at_ms) >= HEARTBEAT_MS
+        // Stepping on or off a deck has no packet of its own, and nor has being moved while still.
+        if due || (changed & proto.movement.ON_TRANSPORT) != 0u32 || ((!moving || flush) && elsewhere(s.info, n)) {
+            r.add(wire.MSG_MOVE_HEARTBEAT)
+        }
+    }
+    s.flags = n.flags
+    if r.count > 0 {
+        s.info = n
+        s.at_ms = now_ms
+    }
+    r
+}
+
+/// The jump `i` where it began. Its packet starts the clock of the fall, so one that already ran for a
+/// while can't be told as it is.
+priv fn begun(i: proto.movement.Info) -> proto.movement.Info {
+    let b = i
+    let flat = i.arc.speed * (i.fall_ms.to_f32() / 1000.0)
+    let up = motion.fall.rise(i.arc.up, i.fall_ms.to_u64(), i.has(proto.movement.FEATHER_FALL))
+    b.fall_ms = 0
+    b.x = i.x - i.arc.cos * flat
+    b.y = i.y - i.arc.sin * flat
+    b.z = i.z - up
+    if i.has(proto.movement.ON_TRANSPORT) {
+        // An arc says its direction in the world, and the deck lies turned in it.
+        let (s, c) = (i.facing - i.deck.facing).sin_cos()
+        b.deck.x = i.deck.x - (i.arc.cos * c + i.arc.sin * s) * flat
+        b.deck.y = i.deck.y - (i.arc.sin * c - i.arc.cos * s) * flat
+        b.deck.z = i.deck.z - up
+    }
+    b
+}
+
+/// Whether two movements face different ways. Aboard, a turn of the ship is not one of ours.
+priv fn looks_elsewhere(a: proto.movement.Info, b: proto.movement.Info) -> bool {
+    if a.has(proto.movement.ON_TRANSPORT) && b.has(proto.movement.ON_TRANSPORT) { a.deck.facing != b.deck.facing } else { a.facing != b.facing }
+}
+
+/// Whether two movements are at different places: on the same deck, different places aboard. There
+/// is no tolerance, since the server allows none.
+priv fn elsewhere(a: proto.movement.Info, b: proto.movement.Info) -> bool {
+    if a.has(proto.movement.ON_TRANSPORT) && b.has(proto.movement.ON_TRANSPORT) {
+        return a.deck.x != b.deck.x || a.deck.y != b.deck.y || a.deck.z != b.deck.z
+    }
+    a.x != b.x || a.y != b.y || a.z != b.z
+}
+
+/// Whether the server may believe that we are in motion.
+pub fn Said.loose(s: Said) -> bool { s.flags != 0u32 }
+
+/// Stops dead at `i` and says so: send the result under MSG_MOVE_STOP. It keeps the medium and the
+/// lasting modes. Do this before a root is answered (`proto.authority.Order.halts` tells whether one
+/// needs it), before we lose control, and when the agent goes away.
+pub fn Said.halt(mut s: Said, i: proto.movement.Info, now_ms: u64, clock: u32) -> proto.movement.Info {
+    let n = proto.authority.halted(i)
+    n.more = 0
+    // Stop where we last were, if `i` is no place to stop at.
+    if !proto.movement.sendable(0, n) { n = proto.authority.halted(s.info) }
+    n.time = clock
+    n.deck.time = clock
+    n.facing = motion.facing(n.facing)
+    s.info = n
+    s.flags = n.flags
+    s.at_ms = now_ms
+    n
+}
+
+/// Answers an order: writes the body into `b` and returns the opcode. `.None` when nothing may be
+/// sent, which only happens for a root while `halts` holds: `info` is always fit to send. After a teleport go on from `s.info`, and
+/// after a knockback from `thrown`, which starts where we are now.
+pub fn Said.answer(mut s: Said, o: proto.authority.Order, mut b: std.bytes.Bytes, clock: u32) -> Option<u32> {
+    let after = o.answer(mut b, s.info, clock)?
+    s.info = after
+    match o.what {
+        .Mode { flag, on } => {
+            s.flags = if on { s.flags | flag } else { s.flags & ~flag }
+            // The answer itself says that a flier who may no longer fly doesn't.
+            if !on && flag == proto.movement.CAN_FLY { s.flags = proto.authority.landed(proto.movement.Info { flags: s.flags }).flags }
+        },
+        // That we no longer swim or fly is still to be reported.
+        .Knock { .. } => { s.flags = thrown_flags(s.flags) },
+        .Teleport { .. } => {
+            s.info.facing = motion.facing(after.facing)
+            s.flags = 0
+        },
+        _ => (),
+    }
+    s.flags = s.flags & ~UNSAID
+    .Some(o.answer_op())
+}
+
+priv fn thrown_flags(flags: u32) -> u32 { (flags & ~proto.movement.BACKWARD) | proto.movement.FORWARD | proto.movement.FALLING }
+
+/// The movement of a mover at `i` that is knocked back. The flags say forward until it lands,
+/// whatever keys are held.
+pub fn thrown(i: proto.movement.Info, arc: proto.movement.Arc) -> proto.movement.Info {
+    let n = proto.authority.thrown(i, arc)
+    n.flags = thrown_flags(n.flags)
+    n
+}

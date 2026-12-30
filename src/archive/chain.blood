@@ -1,0 +1,225 @@
+/// All mounted archives as one: later archives win, and a name is found with one probe.
+///
+/// WrathPlus asks each archive in turn, highest first. Here the tables are merged once, so the
+/// answer is the same and costs one lookup however many archives there are.
+namespace archive
+
+/// Why the chain could not be opened, and because of which archive.
+@derive(Eq, Show)
+pub struct OpenError { pub path: str, pub why: Error }
+
+/// One name of the merged index: the entry of the highest archive that has it.
+@derive(Copy, Eq, Show)
+pub struct File { pub key: NameKey, pub archive: u32, pub packed: Packed }
+
+priv struct Mounted { path: str, sector: u64, listfile: Option<Packed> }
+
+/// The archives stay mapped while this lives, so nothing may shorten them meanwhile: touching a
+/// page that is gone ends the process. Close it once the tables are loaded.
+pub linear struct Chain {
+    priv maps: Vec<std.ReadMap>,
+    priv mounted: Vec<Mounted>,
+    priv files: Vec<File>,
+    /// Open-addressed by `slot_from`: a row of `files` plus one, or 0 for an empty slot.
+    priv slots: Vec<u32>,
+}
+
+/// Maps the archives of a plan.
+pub fn Chain.open(p: Plan) -> Chain needs { std.sys.Fs } fails { std.sys.IoError, OpenError } {
+    let maps: Vec<std.ReadMap> = Vec.new_linear<std.ReadMap>()
+    let fault: Option<std.sys.IoError> = .None
+    for path in p.paths {
+        let r: Result<std.ReadMap, std.sys.IoError> = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))
+        match move r {
+            .Ok(m) => maps.push_linear(move m),
+            .Err(e) => { fault = .Some(e); break },
+        }
+    }
+    if move fault is .Some(e) {
+        close_maps(move maps)
+        fail e
+    }
+    Chain.of(move maps, p.paths)?
+}
+
+/// A chain over archives that are already in memory, lowest priority first.
+pub fn Chain.of(move maps: Vec<std.ReadMap>, paths: [str]) -> Chain fails { OpenError } {
+    let built: Result<Merged, OpenError> = try merge(maps.view_linear(), paths)
+    match move built {
+        .Ok(m) => {
+            let Merged { mounted, files, slots } = move m
+            Chain { maps: move maps, mounted: move mounted, files: move files, slots: move slots }
+        },
+        .Err(e) => {
+            close_maps(move maps)
+            fail e
+        },
+    }
+}
+
+pub fn Chain.close(move c: Chain) {
+    let Chain { maps, .. } = move c
+    close_maps(move maps)
+}
+
+/// Nothing can be done when unmapping fails, and nothing was written.
+priv fn close_maps(move maps: Vec<std.ReadMap>) {
+    for m in move maps { let _ = try std.ReadMap.close(move m) }
+}
+
+priv struct Merged { mounted: Vec<Mounted>, files: Vec<File>, slots: Vec<u32> }
+
+/// Marks a row that was never used, which ends a lookup.
+priv const NO_BLOCK: u32 = 0xFFFF_FFFF
+
+priv fn merge(maps: [std.ReadMap], paths: [str]) -> Merged fails { OpenError } {
+    let headers: Vec<Header> = []
+    let rows = 0u64
+    for i in 0u64..maps.len() {
+        let h = try { read_header(maps[i].view_of())? } catch { why => fail OpenError { path: path_of(paths, i), why } }
+        rows += h.hash_rows
+        headers.push(h)
+    }
+    let listfile = NameKey.of("(listfile)")
+    let mounted: Vec<Mounted> = []
+    for i in 0u64..maps.len() { mounted.push(Mounted { path: path_of(paths, i), sector: headers[i].sector, listfile: .None }) }
+    let files: Vec<File> = []
+    // At most half full, so a probe is short and always meets an empty slot.
+    let slots: Vec<u32> = Vec.filled<u32>(slot_count(rows), 0)
+    // From the highest archive down: the first entry for a name wins, a deletion included.
+    let i: u64 = maps.len()
+    while i > 0 {
+        i -= 1
+        let b: [u8] = maps[i].view_of()
+        let h = headers[i]
+        let hash = decrypt_words(b[h.hash_at..h.hash_at + h.hash_rows * TABLE_ROW], storm_hash("(hash table)", HASH_KEY))
+        let block = decrypt_words(b[h.block_at..h.block_at + h.block_rows * TABLE_ROW], storm_hash("(block table)", HASH_KEY))
+        let first = first_of_a_run(hash, h.hash_rows)
+        for k in 0u64..h.hash_rows {
+            // One name can occur once per language. The first in probe order counts.
+            let row: u64 = (first + k) % h.hash_rows * 4
+            let at: u64 = hash[row + 3].to_u64()
+            // Also skips unused rows and removed ones (0xFFFF_FFFE), whose marks are no block numbers.
+            if at >= h.block_rows { continue }
+            let q: u64 = at * 4
+            let key = NameKey { a: hash[row], b: hash[row + 1] }
+            let packed = Packed { at: h.base + block[q].to_u64(), packed: block[q + 1], size: block[q + 2], flags: block[q + 3] }
+            if key == listfile && mounted[i].listfile is .None { mounted[i].listfile = .Some(packed) }
+            let .Some(s) = slot_of(files, slots, key) else {
+                fail OpenError { path: path_of(paths, i), why: .Corrupt { part: .HashTable } }
+            }
+            if slots[s] == 0 {
+                files.push(File { key, archive: i.to_u32(), packed })
+                slots[s] = files.len().to_u32()
+            }
+        }
+    }
+    Merged { mounted: move mounted, files: move files, slots: move slots }
+}
+
+/// A power of two above twice `rows`.
+priv fn slot_count(rows: u64) -> u64 {
+    let n = 1u64
+    while n <= rows * 2 { n *= 2 }
+    n
+}
+
+priv fn path_of(paths: [str], i: u64) -> str { if i < paths.len() { paths[i].clone() } else { "" } }
+
+/// Names that share a slot lie in one run of rows, which may wrap around the end of the table.
+/// Starting behind an unused row visits every run in the order a lookup would.
+priv fn first_of_a_run(hash: [u32], rows: u64) -> u64 {
+    for i in 0u64..rows { if hash[i * 4 + 3] == NO_BLOCK { return i + 1 } }
+    0
+}
+
+/// The most slots that finding a name looks at. Build 12340's archives together need 9. An
+/// archive made so that its names pile up would otherwise take minutes to open.
+priv const MAX_PROBE: u64 = 256
+
+/// Where the search for `key` starts. An archive may give many names the same `a`, so both halves count.
+@inline
+@overflow(wrap)
+fn slot_from(key: NameKey, mask: u64) -> u64 {
+    ((((key.a.to_u64() << 32) | key.b.to_u64()) * 0x9E37_79B9_7F4A_7C15) >> 32) & mask
+}
+
+/// The slot that holds `key`, or the empty one where it belongs. `.None` when neither is near.
+@inline
+priv fn slot_of(files: [File], slots: [u32], key: NameKey) -> Option<u64> {
+    let mask: u64 = slots.len() - 1
+    let s = slot_from(key, mask)
+    for _ in 0u64..MAX_PROBE {
+        if slots[s] == 0 || files[(slots[s] - 1).to_u64()].key == key { return .Some(s) }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+/// Finds a name in any letter case, with `/` or `\`. A deleted name is found too: see
+/// `Packed.is_deleted`.
+pub fn Chain.find(c: Chain, name: str) -> Option<File> {
+    let row = c.slots[slot_of(c.files, c.slots, NameKey.of(name))?]
+    if row == 0 { .None } else { .Some(c.files[(row - 1).to_u64()]) }
+}
+
+/// Whether the client would see this file.
+pub fn Chain.contains(c: Chain, name: str) -> bool {
+    if c.find(name) is .Some(f) { !f.packed.is_deleted() } else { false }
+}
+
+/// Unpacks a file onto the end of `out`. When it fails, `out` is as it was.
+pub fn Chain.read(c: Chain, name: str, mut u: Unpacker, mut out: Vec<u8>) fails { Error } {
+    let .Some(f) = c.find(name) else { fail .NotFound }
+    c.unpack(f, mut u, mut out)?
+}
+
+/// `read` for a file that was already found.
+pub fn Chain.unpack(c: Chain, f: File, mut u: Unpacker, mut out: Vec<u8>) fails { Error } {
+    let i: u64 = f.archive.to_u64()
+    if i >= c.maps.len() { fail .NotFound }
+    unpack(c.maps[i].view_of(), c.mounted[i].sector, f.packed, mut u, mut out)?
+}
+
+/// The path of an archive, by `File.archive`.
+pub fn Chain.path(c: Chain, archive: u32) -> str {
+    if archive.to_u64() < c.mounted.len() { c.mounted[archive.to_u64()].path.clone() } else { "" }
+}
+
+/// How many archives are mounted, and how many different names they hold, deleted ones included.
+pub fn Chain.counts(c: Chain) -> (u64, u64) { (c.mounted.len(), c.files.len()) }
+
+/// Every entry of the merged index, in no useful order.
+pub fn Chain.entries(c: Chain) -> [File] { c.files }
+
+/// The names that the archives' own lists give, each once, as far as the client would see the
+/// file. An archive only stores hashes, so a file in no list can be read but is not here.
+pub fn Chain.names(c: Chain, mut u: Unpacker) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<bool> = Vec.filled<bool>(c.files.len(), false)
+    let text: Vec<u8> = []
+    for i in 0u64..c.maps.len() {
+        let .Some(list) = c.mounted[i].listfile else { continue }
+        text.clear()
+        // An archive whose list can't be read still serves its files.
+        let r: Result<(), Error> = try unpack(c.maps[i].view_of(), c.mounted[i].sector, list, mut u, mut text)
+        if r is .Err(_) { continue }
+        let from = 0u64
+        for at in 0u64..text.len() + 1 {
+            if at < text.len() && text[at] != ';' && text[at] != '\r' && text[at] != '\n' { continue }
+            let line: Result<str, std.Malformed> = try std.text.from_utf8_slice(text.view_of()[from..at])
+            from = at + 1
+            let .Ok(whole) = line else { continue }
+            let name = whole.trim()
+            if name.is_empty() { continue }
+            let .Some(s) = slot_of(c.files, c.slots, NameKey.of(name)) else { continue }
+            let row = c.slots[s]
+            if row == 0 { continue }
+            let f: u64 = (row - 1).to_u64()
+            if seen[f] || c.files[f].packed.is_deleted() { continue }
+            seen[f] = true
+            out.push(name.clone())
+        }
+    }
+    out
+}

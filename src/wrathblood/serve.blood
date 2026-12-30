@@ -1,0 +1,90 @@
+/// `wrathblood realm`: the fake realm as a server of its own.
+namespace wrathblood
+
+@derive(cli.Command)
+struct RealmArgs {
+    @cli.Command(value_name: "PORT", help: "The logon server's port. 0 takes a free one.")
+    port: u16 = 3724,
+    @cli.Command(value_name: "PORT", help: "The world server's port. 0 takes a free one.")
+    world_port: u16 = 8085,
+    @cli.Command(value_name: "N", help: "Creatures everyone sees.")
+    units: u32 = 30,
+    @cli.Command(value_name: "N", help: "Other players everyone sees.")
+    players: u32 = 0,
+    @cli.Command(value_name: "N", help: "Monster moves a second, for each client.")
+    moves: u32 = 2,
+    @cli.Command(value_name: "N", help: "Value updates a second, for each client.")
+    values: u32 = 2,
+    @cli.Command(value_name: "N", help: "Objects a second that leave view or come back, for each client.")
+    comings: u32 = 1,
+    @cli.Command(value_name: "N", help: "Random packets a second, for each client.")
+    junk: u32 = 0,
+    @cli.Command(value_name: "N", help: "Packets a second that end too early, for each client.")
+    cut: u32 = 0,
+    @cli.Command(value_name: "N", help: "The place in the queue where clients start.")
+    queue: u32 = 0,
+    @cli.Command(value_name: "N", help: "What every random choice follows from.")
+    seed: u64 = 1,
+    @cli.Command(value_name: "S", help: "Stop after so many seconds. 0 waits for Ctrl-C.")
+    seconds: u64 = 0,
+    @cli.Command(value_name: "NAME", help: "The environment variable with the password of all accounts. Unset, it is BENCH.")
+    password_env: str = "WRATHBLOOD_PASSWORD",
+}
+
+/// The first line it prints.
+@derive(std.Json)
+struct Opened { logon: str, world: str }
+
+/// The last line it prints.
+@derive(std.Json)
+struct Verdict {
+    logons: u64, logins: u64, packets_in: u64, packets_out: u64, pings: u64, syncs: u64,
+    /// Clients that didn't read what we sent.
+    dropped: u32,
+    faults: u64,
+    /// How often clients did each thing wrong, among the first `realm.FAULTS_MAX`.
+    wrong: Map<str, u64>,
+    cpu_s: f64,
+    rss: u64,
+}
+
+/// Serves until a signal comes or time is up.
+priv fn Host.run(mut h: Host, stop: std.sys.SignalWatcher, seconds: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let opened = Opened { logon: "127.0.0.1:${h.port()?}", world: h.address.clone() }
+    std.sys.Stdio.write_out("${std.json.encode(opened)}\n")?
+    let end = if seconds == 0 { std.u64.MAX } else { after(std.sys.Clock.now(), seconds) }
+    while std.sys.Clock.now() < end {
+        // The realm ticks every 50 ms, which is soon enough for a signal too.
+        if (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_) { return }
+        h.step(BEAT_MS * 1_000_000)?
+    }
+}
+
+/// Returns 1 if any client did something wrong.
+fn serve(a: RealmArgs) -> u8 needs { std.sys.Host, std.os.Libc, Posix } fails { std.sys.IoError, Refused } {
+    let script = realm.Script {
+        units: a.units, players: a.players, moves_per_s: a.moves, values_per_s: a.values, comings_per_s: a.comings,
+        junk_per_s: a.junk, cut_per_s: a.cut, queue: a.queue, seed: a.seed,
+        password: password(a.password_env, .None, .Some("BENCH"))?,
+    }
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let h = Host.open(move script, a.port, a.world_port)?
+    let ran = try h.run(stop, a.seconds)
+    let dropped = h.dropped
+    let r = Host.close(move h)
+    ran?
+    let wrong: Map<str, u64> = Map.new()
+    for f in r.faults() {
+        let name = "${f.wrong}"
+        let n = wrong.lookup(name) ?? 0
+        wrong.insert(move name, n + 1)
+    }
+    let t = r.stats()
+    let v = Verdict {
+        logons: t.logons, logins: t.logins, packets_in: t.packets_in, packets_out: t.packets_out, pings: t.pings, syncs: t.syncs,
+        dropped, faults: t.faults, wrong: move wrong, cpu_s: cpu_us().to_f64() / 1e6, rss: std.perf.rss_bytes() ?? 0,
+    }
+    std.sys.Stdio.write_out("${std.json.encode(v)}\n")?
+    if t.faults == 0 { 0 } else { 1 }
+}

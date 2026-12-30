@@ -1,0 +1,601 @@
+/// Everything read from files, once for the process: elements of XML, the code in them, Lua files,
+/// key bindings, addons. Sessions have it lent and never write to it.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/{framexml,bindings_xml}.rs and loader/{mod,scripts}.rs.
+/// WrathPlus reads and compiles every file again for each interface, and copies an element for each
+/// frame made from it. Here an element is 40 bytes that stay where they are, and a handler that is
+/// written a hundred times is one chunk of the image.
+///
+/// This package can't open a file, so the library asks for them one by one:
+///
+/// ```blood
+/// let l = ui.Library.new()
+/// l.add_game()
+/// l.add_addon("Bartender4")                // a folder in Interface/AddOns
+/// while l.wants() is .Some(path) {         // "Interface/FrameXML/FrameXML.toc", whatever the case
+///     if read(path) is .Some(bytes) { l.give(path, bytes) } else { l.none(path) }
+/// }
+/// let stock = ui.Stock.new(move l)
+/// let .Ok(image) = stock.image(more_natives) else { .. }       // compiles, then drops the texts
+/// ```
+namespace ui
+
+/// Names of elements the loader knows. Which case the letters have makes no difference anywhere.
+@derive(Copy, Eq, Show, bind.Pack)
+enum Tag {
+    Other, Ui, Include, Script, Font, Binding, ModifiedClick, Attributes, Attribute, Size, AbsDimension, Anchors, Anchor, Offset,
+    Layers, Layer, Frames, ScrollChild, Scripts, TitleRegion, Backdrop, BackgroundInsets, EdgeSize, TileSize, AbsValue, AbsInset,
+    Color, BorderColor, HitRectInsets, ResizeBounds, MinResize, MaxResize, FogColor, BarTexture, BarColor, ThumbTexture,
+    ColorWheelTexture, ColorWheelThumbTexture, ColorValueTexture, ColorValueThumbTexture, NormalTexture, PushedTexture,
+    DisabledTexture, HighlightTexture, CheckedTexture, DisabledCheckedTexture, ButtonText, NormalText, HighlightText, DisabledText,
+    NormalFont, HighlightFont, DisabledFont, PushedTextOffset, TextInsets, TexCoords, Gradient, MinColor, MaxColor, FontHeight,
+    Shadow, FontStringHeader1, FontStringHeader2, FontStringHeader3, Animations, AnimationGroup, Animation, Alpha, Path, Rotation,
+    Scale, Translation, Origin, Texture, FontString,
+}
+
+/// Names of attributes. Others are forgotten.
+@derive(Copy, Eq, Show, bind.Pack)
+enum Key {
+    Name, Virtual, Inherits, File, Parent, ParentKey, Hidden, Alpha, FrameStrata, FrameLevel, Id, Scale, FogNear, FogFar,
+    ClampedToScreen, Protected, EnableMouse, Movable, Resizable, Toplevel, EnableKeyboard, SetAllPoints, Point, RelativeTo,
+    RelativePoint, X, Y, Text, Level, NonSpaceWrap, WordWrap, Indented, HorizTile, VertTile, JustifyH, JustifyV, Font, Outline,
+    Spacing, AlphaMode, Orientation, R, G, B, A, Left, Right, Top, Bottom, Val, BgFile, EdgeFile, Tile, MinValue, MaxValue,
+    ValueStep, DefaultValue, DrawLayer, Style, Checked, MotionScriptsWhileDisabled, Reverse, DrawEdge, RotatesTexture,
+    CountInvisibleLetters, RegisterForClicks, Letters, HistoryLines, BlinkSpeed, AutoFocus, Numeric, Password, MultiLine,
+    IgnoreArrows, MinimapArrowModel, MinimapPlayerModel, MaxLines, InsertMode, DisplayDuration, FadeDuration, Fade,
+    HyperlinkFormat, Looping, Duration, StartDelay, EndDelay, Order, Change, OffsetX, OffsetY, ScaleX, ScaleY, Degrees, Radians,
+    Smoothing, Function, Type, Value, Action, Default, Header, RunOnUp, Platform, Debug,
+}
+
+/// An element, by its place in `Library.elems`. Place 0 is none.
+@derive(Copy)
+struct Elem {
+    tag: Tag = .Other,
+    /// What it makes, when it's a frame, a region or an animation.
+    kind: Option<Kind> = .None,
+    /// A handler: which one, if any class has it.
+    script: Option<Script> = .None,
+    /// A handler: it says something, if only a space.
+    says: bool = false,
+    /// Its name as it's written, in `Library.texts`.
+    called: Word = NO_WORD,
+    /// The first element in it, and the next in the one it's in.
+    first: u32 = 0,
+    next: u32 = 0,
+    /// Where its attributes are, and how many.
+    attrs: u32 = 0,
+    count: u32 = 0,
+    /// A handler: its code, a place in `Library.chunks`.
+    code: u32 = 0,
+}
+
+@derive(Copy)
+struct Attr {
+    key: Key,
+    text: Word,
+    /// The number it reads as, NaN when it's none. For `inherits`, where its list of names begins in
+    /// `Library.lists`: how many, then their numbers.
+    num: f64,
+}
+
+/// What stands at the top of a file, in its order.
+@derive(Copy)
+enum Item {
+    /// Another file, a place in `Library.files`.
+    File(u32)
+    Chunk(u32)
+    Font(u32)
+    /// An element others inherit from, by the number of its name.
+    Template { elem: u32, name: u32 }
+    Frame(u32)
+    /// Something is wrong here: a text.
+    Trouble(Word)
+}
+
+@derive(Copy)
+priv enum Reads { Toc(u32), Lua, Xml, Binds(u32) }
+
+struct File {
+    /// As it was first asked for.
+    path: str,
+    reads: Reads,
+    state: FileState = .Wanted,
+}
+
+@derive(Copy, Eq)
+enum FileState {
+    Wanted
+    Missing
+    /// It isn't XML: why.
+    Broken(Word)
+    Code(u32)
+    /// Its part of `Library.items`.
+    Items(u32, u32)
+    Read
+}
+
+struct Chunk {
+    name: str,
+    source: std.bytes.Bytes,
+    /// Its number in the image, `UNMADE` before there is one and when it doesn't compile.
+    at: u32 = UNMADE,
+    /// Why it doesn't.
+    wrong: str = "",
+}
+
+const UNMADE: u32 = 0xffff_ffff
+
+/// A `<Binding>`: a command that a key can have.
+pub struct Bind {
+    pub name: str,
+    /// `MOVEMENT`, when a new part of the list begins with it.
+    pub header: Option<str>,
+    /// It runs a second time when the key is let go.
+    pub on_up: bool,
+    /// It isn't in the window of key bindings.
+    pub hidden: bool,
+    /// The addon it's from, "" for the game itself.
+    pub addon: str,
+    chunk: u32,
+}
+
+/// An addon, or one of the game's own windows that come as one.
+pub struct Addon {
+    pub folder: str,
+    pub toc: Toc = Toc {},
+    /// It is in the game's archives.
+    pub stock: bool = false,
+    /// It has a TOC file. One that hasn't is no addon.
+    pub found: bool = false,
+    files: Vec<u32> = [],
+    /// Its part of `Library.binds`, and the file they're from.
+    binds: Part = Part {},
+    bind_file: u32 = UNMADE,
+}
+
+/// From one place to another in a list.
+@derive(Copy)
+pub struct Part { from: u32 = 0, to: u32 = 0 }
+
+pub struct Library {
+    texts: Words,
+    elems: Vec<Elem>,
+    attrs: Vec<Attr>,
+    lists: Vec<u32>,
+    items: Vec<Item>,
+    tags: Map<str, u32>,
+    keys: Map<str, u32>,
+    scripts: Map<str, Script>,
+    /// Names of templates and fonts in small letters, numbered from 1, and as they're written.
+    names: Map<str, u32>,
+    called: Vec<Word>,
+    files: Vec<File>,
+    paths: Map<str, u32>,
+    /// The files nobody has answered for yet, from `asked` on.
+    queue: Vec<u32>,
+    asked: u64,
+    chunks: Vec<Chunk>,
+    /// Which chunk has this code. Empty once there is an image.
+    bodies: Map<str, u32>,
+    /// The files of FrameXML.toc.
+    core: Vec<u32>,
+    /// Every `<Binding>` of every file. `Loading.binds` says which a session has.
+    pub binds: Vec<Bind>,
+    core_binds: Part,
+    core_bind_file: u32 = UNMADE,
+    /// `<ModifiedClick>`: the action and its key, `NONE` for none.
+    pub clicks: Vec<(str, str)>,
+    pub addons: Vec<Addon>,
+    /// Addon by its folder in small letters.
+    folders: Map<str, u32>,
+}
+
+pub fn Library.new() -> Library {
+    let l = Library {
+        texts: Words.new(0x6c6f_6164), elems: [Elem {}], attrs: [], lists: [], items: [], tags: Map.new(), keys: Map.new(), scripts: Map.new(),
+        names: Map.new(), called: [NO_WORD], files: [], paths: Map.new(), queue: [], asked: 0, chunks: move [Chunk { name: "", source: std.bytes.Bytes.new() }],
+        bodies: Map.new(), core: [], binds: [], core_binds: Part {}, clicks: [], addons: [], folders: Map.new(),
+    }
+    let i: u64 = 0
+    while case_at<Tag>(i) is .Some(t) { l.tags.insert(in_small(method_name(t)), i.to_u32()); i += 1 }
+    i = 0
+    while case_at<Key>(i) is .Some(k) { l.keys.insert(in_small(method_name(k)), i.to_u32()); i += 1 }
+    for s in every_script() { l.scripts.insert(in_small(method_name(s)), s) }
+    l
+}
+
+/// The windows of the game itself that aren't in FrameXML.toc. Those that say so in their TOC come
+/// only when somebody wants them.
+const STOCK_ADDONS: [str; 24] = [
+    "Blizzard_AchievementUI", "Blizzard_ArenaUI", "Blizzard_AuctionUI", "Blizzard_BarbershopUI", "Blizzard_BattlefieldMinimap",
+    "Blizzard_BindingUI", "Blizzard_Calendar", "Blizzard_CombatLog", "Blizzard_CombatText", "Blizzard_DebugTools", "Blizzard_FeedbackUI",
+    "Blizzard_GlyphUI", "Blizzard_GMChatUI", "Blizzard_GMSurveyUI", "Blizzard_GuildBankUI", "Blizzard_InspectUI", "Blizzard_ItemSocketingUI",
+    "Blizzard_MacroUI", "Blizzard_RaidUI", "Blizzard_TalentUI", "Blizzard_TimeManager", "Blizzard_TokenUI", "Blizzard_TradeSkillUI", "Blizzard_TrainerUI",
+]
+
+// ---- which files ----
+
+/// Ask for the whole interface of the game.
+pub fn Library.add_game(mut l: Library) {
+    let _ = l.file("Interface/FrameXML/FrameXML.toc", .Toc(UNMADE))
+    l.core_bind_file = l.file("Interface/FrameXML/Bindings.xml", .Binds(UNMADE))
+    for name in STOCK_ADDONS { l.addon(name, true) }
+}
+
+/// Ask for an addon, by its folder in Interface/AddOns. One that is there already stays as it is.
+pub fn Library.add_addon(mut l: Library, folder: str) { l.addon(folder, false) }
+
+priv fn Library.addon(mut l: Library, folder: str, stock: bool) {
+    let key = in_small(folder)
+    if key.is_empty() || l.folders.contains(key) { return }
+    let n = l.addons.len().to_u32()
+    l.folders.insert(move key, n)
+    l.addons.push(Addon { folder: folder.clone(), stock })
+    let _ = l.file("Interface/AddOns/$folder/$folder.toc", .Toc(n))
+}
+
+/// The next file to read, as a path from the game's folder on, with `/` in it. The files have it in
+/// other letters: `WTF`, `Framexml`. None: everything is there.
+pub fn Library.wants(l: Library) -> Option<str> {
+    if l.asked < l.queue.len() { .Some(l.files[l.queue[l.asked].to_u64()].path.clone()) } else { .None }
+}
+
+/// What the file has in it that `wants` asked for.
+pub fn Library.give(mut l: Library, path: str, bytes: [u8]) {
+    let .Some(n) = l.answered(path) else { return }
+    let state = match l.files[n].reads {
+        .Toc(addon) => l.read_toc(addon, bytes),
+        .Lua => FileState.Code(l.lua(path, bytes)),
+        .Xml => l.read_xml(path, bytes),
+        .Binds(addon) => l.read_binds(addon, bytes),
+    }
+    l.files[n].state = state
+}
+
+/// There is no such file.
+pub fn Library.none(mut l: Library, path: str) { if l.answered(path) is .Some(n) { l.files[n].state = .Missing } }
+
+priv fn Library.answered(mut l: Library, path: str) -> Option<u64> {
+    if l.asked >= l.queue.len() { return .None }
+    let n = l.queue[l.asked].to_u64()
+    if l.files[n].path != path { return .None }
+    l.asked += 1
+    .Some(n)
+}
+
+/// The place of a file, which is asked for if it's new. The same path can be read as Lua by one and
+/// as XML by another.
+priv fn Library.file(mut l: Library, path: str, move reads: Reads) -> u32 {
+    let how = match reads { .Toc(_) => "t", .Lua => "l", .Xml => "x", .Binds(_) => "b" }
+    let key = "$how${in_small(path)}"
+    if l.paths.lookup(key) is .Some(n) { return n }
+    let n = l.files.len().to_u32()
+    l.files.push(File { path: path.clone(), reads })
+    l.paths.insert(move key, n)
+    l.queue.push(n)
+    n
+}
+
+priv fn Library.read_toc(mut l: Library, addon: u32, bytes: [u8]) -> FileState {
+    let toc = Toc.parse(decoded(bytes))
+    let base = if addon == UNMADE { "Interface/FrameXML" } else { "Interface/AddOns/${l.addons[addon.to_u64()].folder}" }
+    let files: Vec<u32> = []
+    for f in toc.files { let p = join_path(base, f); files.push(l.file(p, if is_lua(p) { .Lua } else { .Xml })) }
+    if addon == UNMADE { l.core = move files; return .Read }
+    let a = addon.to_u64()
+    l.addons[a].bind_file = l.file("$base/Bindings.xml", .Binds(addon))
+    l.addons[a].files = move files
+    l.addons[a].toc = move toc
+    l.addons[a].found = true
+    .Read
+}
+
+/// A document that is no file: tests and hosts that bring their own windows. Read before `wants` is
+/// asked again. The number is for `Ui.load`.
+pub fn Library.add_text(mut l: Library, path: str, text: [u8]) -> u32 {
+    let n = l.files.len().to_u32()
+    let lua = is_lua(path)
+    l.files.push(File { path: path.clone(), reads: if lua { .Lua } else { .Xml }, state: .Missing })
+    l.paths.insert("${if lua { "l" } else { "x" }}${in_small(path)}", n)
+    let state = if lua { FileState.Code(l.lua(path, text)) } else { l.read_xml(path, text) }
+    l.files[n.to_u64()].state = state
+    n
+}
+
+// ---- code ----
+
+/// The name of a file's code as Lua shows it in errors.
+priv fn Library.lua(mut l: Library, path: str, bytes: [u8]) -> u32 { l.chunk("@${path.replace("/", "\\")}", lua_source(bytes)) }
+
+fn Library.chunk(mut l: Library, name: str, source: [u8]) -> u32 {
+    let own = std.bytes.Bytes.with_capacity(source.len())
+    own.push_bytes(source)
+    l.chunks.push(Chunk { name: name.clone(), source: move own })
+    l.chunks.len().to_u32() - 1
+}
+
+/// The same code under the same name is there only once.
+priv fn Library.body(mut l: Library, name: str, source: str) -> u32 {
+    let key = "$name\n$source"
+    if l.bodies.lookup(key) is .Some(n) { return n }
+    let n = l.chunk(name, source)
+    l.bodies.insert(move key, n)
+    n
+}
+
+/// Makes the image of the process: the names of the natives, first those of this package and then
+/// `more`, and the code of all files. Code that doesn't compile is left out, and whoever loads it is
+/// told why. `modules` come after it, as `luavm.Image.new` takes them.
+pub fn Stock.image(mut s: Stock, more: [str] = [], modules: [luavm.Module] = []) -> Result<luavm.Image, str> needs { luavm.Lua } {
+    let names: Vec<str> = []
+    for n in s.names.all() { names.push(n.clone()) }
+    // A name that both have is ours: the other gets one that no script finds.
+    let own = s.names.all().len()
+    for n in more { let taken = false; for i in 0u64..own { if names[i] == n { taken = true; break } }; names.push(if taken { "- $n" } else { n.clone() }) }
+    let b = luavm.Builder.new(names)?
+    let at: u32 = 0
+    s.library.bodies = Map.new()
+    for i in 1u64..s.library.chunks.len() {
+        let done = b.chunk(s.library.chunks[i].name, s.library.chunks[i].source)
+        s.library.chunks[i].source = std.bytes.Bytes.new()
+        match done { .Ok(_) => { s.library.chunks[i].at = at; at += 1 }, .Err(why) => s.library.chunks[i].wrong = why }
+    }
+    for m in modules { if b.module(m) is .Err(why) { b.drop(); return .Err(why) } }
+    b.seal()
+}
+
+// ---- names ----
+
+/// The number of a template's or a font's name, a new one if it's new.
+fn Library.number(mut l: Library, name: [u8]) -> u32 {
+    let key = in_small(name)
+    if l.names.lookup(key) is .Some(n) { return n }
+    let n = l.called.len().to_u32()
+    let w = l.texts.keep(name)
+    l.called.push(w)
+    l.names.insert(move key, n)
+    n
+}
+
+/// The same for somebody who can only look: 0 for a name no file has.
+fn Library.known(l: Library, name: [u8]) -> u32 { l.names.lookup(in_small(name)) ?? 0 }
+
+/// What a word stands for.
+fn Library.text(l: Library, w: Word) -> [u8] from { l } { l.texts.bytes(w) }
+fn Library.show(l: Library, w: Word) -> str { l.texts.text(w) }
+
+/// An attribute of an element itself, the first of that name.
+fn Library.own(l: Library, e: u32, key: Key) -> Option<Attr> {
+    let it = l.elems[e.to_u64()]
+    for i in it.attrs.to_u64()..(it.attrs + it.count).to_u64() { if l.attrs[i].key == key { return .Some(l.attrs[i]) } }
+    .None
+}
+
+/// Its names in `inherits`, by number.
+fn Library.heirs(l: Library, a: Attr) -> [u32] from { l } {
+    let at = a.num.to_u64()
+    l.lists.view_of()[at + 1..at + 1 + l.lists[at].to_u64()]
+}
+
+/// The first element in another of one name, 0 for none.
+fn Library.inner(l: Library, e: u32, tag: Tag) -> u32 {
+    let k = l.elems[e.to_u64()].first
+    while k != 0 && l.elems[k.to_u64()].tag != tag { k = l.elems[k.to_u64()].next }
+    k
+}
+
+// ---- XML ----
+
+/// An element that has begun and not ended.
+priv struct Open { elem: u32, last: u32 = 0, speaks: bool, body: std.bytes.Bytes, line: u32 = 0 }
+
+/// Reads a document into `elems` and gives its first element, or why it can't be read: then nothing
+/// of it stays. `file` is for the names of the code in it.
+priv fn Library.document(mut l: Library, file: str, bytes: [u8]) -> Result<u32, Word> {
+    let x = Xml.new(decoded(bytes))
+    let (elems, attrs) = (l.elems.len(), l.attrs.len())
+    let open: Vec<Open> = []
+    let line: u32 = 1
+    let counted: u64 = 0
+    loop {
+        match x.next() {
+            .Open => {
+                let up = if open.is_empty() { 0u32 } else { open[open.len() - 1].elem }
+                let own = l.element(x.name(), up)
+                l.elems.push(own)
+                let n = l.elems.len().to_u32() - 1
+                if up != 0 {
+                    let k = open.len() - 1
+                    if open[k].last == 0 { l.elems[up.to_u64()].first = n } else { l.elems[open[k].last.to_u64()].next = n }
+                    open[k].last = n
+                }
+                let speaks = own.tag is .Script | .Binding || l.elems[up.to_u64()].tag == .Scripts
+                open.push(Open { elem: n, speaks, body: std.bytes.Bytes.new() })
+            }
+            .Attr => {
+                let n = l.elems.len() - 1
+                if l.keys.lookup(in_small(x.name())) is .Some(k) && case_at<Key>(k.to_u64()) is .Some(key) {
+                    let made = l.attribute(key, x.value)
+                    l.attrs.push(made)
+                    l.elems[n].count = l.elems[n].count + 1
+                }
+            }
+            .Opened => {}
+            .Text => {
+                let k = open.len() - 1
+                if open[k].speaks {
+                    if open[k].body.is_empty() { while counted < x.began { if x.text.view_of()[counted] == 0x0au8 { line += 1 }; counted += 1 }; open[k].line = line }
+                    open[k].body.push_bytes(x.value)
+                }
+            }
+            .Close => if open.try_pop() is .Some(o) {
+                let n = open.len()
+                if o.speaks { l.speak(o.elem, if n > 1 { l.elems[open[n - 2].elem.to_u64()].kind } else { .None }, o.body, o.line, file) }
+            },
+            .End => return .Ok(elems.to_u32()),
+            .Bad => {
+                l.elems.truncate(elems)
+                l.attrs.truncate(attrs)
+                return .Err(l.texts.keep(x.wrong))
+            }
+        }
+    }
+}
+
+priv fn Library.element(mut l: Library, name: [u8], up: u32) -> Elem {
+    let low = in_small(name)
+    let e = Elem { called: l.texts.keep(name), attrs: l.attrs.len().to_u32() }
+    if l.elems[up.to_u64()].tag == .Scripts { e.script = l.scripts.lookup(low); return e }
+    if l.tags.lookup(low) is .Some(n) { e.tag = case_at<Tag>(n.to_u64()) ?? .Other }
+    e.kind = match e.tag {
+        .Texture => .Some(.Texture), .FontString => .Some(.FontString), .Font => .Some(.Font), .AnimationGroup => .Some(.AnimationGroup),
+        .Animation => .Some(.Animation), .Alpha => .Some(.Alpha), .Path => .Some(.Path), .Rotation => .Some(.Rotation), .Scale => .Some(.Scale),
+        .Translation => .Some(.Translation), .Other => Kind.of_frame(name), _ => .None,
+    }
+    e
+}
+
+priv fn Library.attribute(mut l: Library, key: Key, value: [u8]) -> Attr {
+    let num = std.f64.NAN
+    if key == .Inherits {
+        num = l.lists.len().to_f64()
+        l.lists.push(0)
+        for part in std.text.from_utf8_lossy(value).split(",") {
+            if part.trim().is_empty() { continue }
+            let n = l.number(part.trim())
+            l.lists.push(n)
+            l.lists[num.to_u64()] = l.lists[num.to_u64()] + 1
+        }
+    } else if value.len() > 0 && value.len() < 40 {
+        let t = trimmed(value)
+        // Only what looks like a number: the parser also knows words for some.
+        if t.len() > 0 && (t[t.len() - 1] >= 0x30u8 && t[t.len() - 1] <= 0x39u8 || t[t.len() - 1] == 0x2eu8) {
+            if (try std.num.parse_f64(std.text.from_utf8_lossy(t))) is .Ok(n) { num = n }
+        }
+    }
+    Attr { key, text: l.texts.keep(value), num }
+}
+
+/// An element with a text in it is over: its code becomes a chunk. For a handler, `whose` is what the
+/// element around its `<Scripts>` makes.
+priv fn Library.speak(mut l: Library, e: u32, whose: Option<Kind>, body: [u8], line: u32, file: str) {
+    let it = l.elems[e.to_u64()]
+    if body.len() == 0 { return }
+    l.elems[e.to_u64()].says = true
+    let code = match it.tag {
+        .Script => {
+            if l.own(e, .File) is .Some(_) { return }
+            // Its first line has the number it has in the file.
+            let source = std.bytes.Bytes.with_capacity(body.len() + line.to_u64())
+            for _ in 1..line { source.push_byte(0x0au8) }
+            source.push_bytes(body)
+            l.chunk("${file.replace("/", "\\")}:<Scripts>", source)
+        }
+        .Binding => { let .Some(a) = l.own(e, .Name) else { return }; let name = l.show(a.text); l.chunk(name, body) }
+        _ => {
+            // One that names a global function says nothing itself.
+            if l.own(e, .Function) is .Some(f) && f.text != NO_WORD { return }
+            let name = l.show(it.called)
+            l.body("*:$name", "return function(${formals(it.script, whose)}) ${std.text.from_utf8_lossy(body)} end")
+        }
+    }
+    l.elems[e.to_u64()].code = code
+}
+
+/// The arguments a handler can use by name.
+priv fn formals(script: Option<Script>, whose: Option<Kind>) -> str {
+    let .Some(s) = script else { return "self" }
+    if whose is .Some(.AnimationGroup | .Animation | .Alpha | .Path | .Rotation | .Scale | .Translation) {
+        let group = whose == .Some(.AnimationGroup)
+        return match s {
+            .OnEvent => "self,event,...", .OnStop => "self,requested", .OnFinished => if group { "self,requested" } else { "self" },
+            .OnUpdate => "self,elapsed", .OnLoop => if group { "self,loopState" } else { "self" }, _ => "self",
+        }
+    }
+    match s {
+        .OnEvent => "self,event,...", .OnSizeChanged => "self,w,h", .OnUpdate => "self,elapsed", .OnEnter | .OnLeave => "self,motion",
+        .OnMouseDown | .OnMouseUp | .OnDragStart | .OnDoubleClick => "self,button", .OnMouseWheel => "self,delta", .OnChar | .OnCharComposition => "self,text",
+        .OnKeyDown | .OnKeyUp => "self,key", .OnAttributeChanged => "self,name,value", .PreClick | .OnClick | .PostClick => "self,button,down",
+        .OnTextChanged => "self,userInput", .OnCursorChanged => "self,x,y,w,h", .OnInputLanguageChanged => "self,language",
+        .OnHyperlinkEnter | .OnHyperlinkLeave => "self,link,text", .OnHyperlinkClick => "self,link,text,button", .OnMovieShowSubtitle => "self,text",
+        .OnTooltipAddMoney => "self,cost,maxcost", .OnValueChanged => "self,value", .OnMinMaxChanged => "self,min,max",
+        .OnHorizontalScroll | .OnVerticalScroll => "self,offset", .OnScrollRangeChanged => "self,xrange,yrange", .OnColorSelect => "self,r,g,b",
+        _ => "self",
+    }
+}
+
+priv fn every_script() -> Vec<Script> {
+    let out: Vec<Script> = []
+    for s in BASE { out.push(s) }
+    for s in OWN { out.push(s) }
+    for s in MOVES { out.push(s) }
+    out
+}
+
+/// A switch in XML as the game reads one: by its first letter, or one of two words.
+fn says_yes(v: [u8]) -> bool {
+    if v.len() == 0 { return false }
+    let c = lower(v[0])
+    if (c >= 0x31u8 && c <= 0x39u8) || c == 0x74u8 || c == 0x79u8 { return true }
+    same_letters("on", v) || same_letters("enabled", v)
+}
+
+fn Library.yes(l: Library, a: Option<Attr>) -> bool { if a is .Some(x) { says_yes(l.text(x.text)) } else { false } }
+
+priv fn Library.trouble(mut l: Library, text: str) { let w = l.texts.keep(text); l.items.push(.Trouble(w)) }
+
+/// A file of windows. What stands at its top is done in that order when a session loads it.
+priv fn Library.read_xml(mut l: Library, path: str, bytes: [u8]) -> FileState {
+    let root = match l.document(path, bytes) { .Ok(e) => e, .Err(why) => return .Broken(why) }
+    let from = l.items.len().to_u32()
+    let base = folder_of(path)
+    if l.elems[root.to_u64()].tag != .Ui { l.trouble("$path: its first element is <${l.show(l.elems[root.to_u64()].called)}>, not <Ui>") }
+    let k = l.elems[root.to_u64()].first
+    while k != 0 {
+        let e = l.elems[k.to_u64()]
+        let file = if l.own(k, .File) is .Some(a) { l.show(a.text) } else { "" }
+        let name = if l.own(k, .Name) is .Some(a) { a.text } else { NO_WORD }
+        match e.tag {
+            .Include | .Script => {
+                if l.own(k, .File) is .Some(_) {
+                    let p = join_path(base, file)
+                    let n = l.file(p, if e.tag == .Script || is_lua(p) { .Lua } else { .Xml })
+                    l.items.push(.File(n))
+                } else if e.tag == .Include { l.trouble("$path: <Include> without a file") }
+                else if e.code != 0 { l.items.push(.Chunk(e.code)) }
+            }
+            .Font => if name == NO_WORD { l.trouble("$path: <Font> without a name") } else { l.items.push(.Font(k)) },
+            _ => if l.yes(l.own(k, .Virtual)) {
+                if name == NO_WORD { l.trouble("$path: Unnamed virtual node <${l.show(e.called)}>") }
+                else { let n = l.number(l.show(name)); l.items.push(.Template { elem: k, name: n }) }
+            } else { l.items.push(.Frame(k)) },
+        }
+        k = e.next
+    }
+    .Items(from, l.items.len().to_u32())
+}
+
+/// A Bindings.xml: only what stands right in its first element counts. A row without a name or a body
+/// doesn't, nor one for another system or one for the game's makers. Here only the word `true` is yes.
+priv fn Library.read_binds(mut l: Library, addon: u32, bytes: [u8]) -> FileState {
+    let root = match l.document("Bindings.xml", bytes) { .Ok(e) => e, .Err(why) => return .Broken(why) }
+    let from = l.binds.len().to_u32()
+    let folder = if addon == UNMADE { "" } else { l.addons[addon.to_u64()].folder }
+    let k = l.elems[root.to_u64()].first
+    while k != 0 {
+        let e = l.elems[k.to_u64()]
+        let at = k
+        k = e.next
+        let word = [Key.Name, .Header, .Platform, .Action, .Default]
+        let t: Vec<str> = []
+        for key in word { t.push(if l.own(at, key) is .Some(a) { l.show(a.text) } else { "" }) }
+        let on: Vec<bool> = []
+        for key in [Key.RunOnUp, .Hidden, .Debug] { on.push(if l.own(at, key) is .Some(a) { same_letters("true", l.text(a.text)) } else { false }) }
+        if e.tag == .ModifiedClick && addon == UNMADE && t[3] != "" { l.clicks.push((t[3].clone(), if t[4] == "" { "NONE" } else { t[4].clone() })) }
+        if e.tag != .Binding || t[0] == "" || e.code == 0 || on[2] || (t[2] != "" && !same_letters("windows", t[2])) { continue }
+        l.binds.push(Bind { name: t[0].clone(), header: if t[1] == "" { .None } else { .Some(t[1].clone()) }, on_up: on[0], hidden: on[1], addon: folder.clone(), chunk: e.code })
+    }
+    let all = Part { from, to: l.binds.len().to_u32() }
+    if addon == UNMADE { l.core_binds = all } else { l.addons[addon.to_u64()].binds = all }
+    .Read
+}

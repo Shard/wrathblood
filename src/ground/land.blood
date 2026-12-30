@@ -1,0 +1,310 @@
+/// The ground round some sessions: the tiles that one thread has on loan, and the questions that
+/// their movers ask. A question only reads, so sessions of one thread share a `Land`.
+///
+/// Where the tiles under a question aren't there, the answer is as for a hole in the world. Call
+/// `want` as a session moves and get what it says is missing.
+namespace ground
+
+priv linear struct Held { key: u64, lease: Lease }
+
+pub linear struct Land {
+    priv held: Vec<Held>
+    /// When each was last wanted.
+    priv wanted: Vec<u64>
+    priv at: Map<u64, u32>
+    /// Changes with the tiles, so that nobody trusts faces of a tile that has come or gone.
+    priv version: u64
+}
+
+pub fn Land.new() -> Land { Land { held: Vec.new_linear<Held>(), wanted: [], at: Map.new(), version: 1 } }
+pub fn Land.close(move l: Land) {
+    let Land { held, .. } = move l
+    Vec.drain_with(move held) { move h => release_held(move h) }
+}
+priv fn release_held(move h: Held) { let Held { lease, .. } = move h; Lease.release(move lease) }
+
+/// A tile that a `Land` lacks.
+@derive(Copy, Eq, Show)
+pub struct TileName { pub map: u32, pub x: u32, pub y: u32 }
+
+/// Says that someone at this place needs the ground up to `reach` yards round it, and adds the
+/// tiles that aren't there to `missing`, each once. `now` is any clock that `forget` shares.
+pub fn Land.want(mut l: Land, map: u32, at: [f32; 3], reach: f32, now: u64, mut missing: Vec<TileName>) {
+    let (x0, y0) = tile_of(at[0] + reach, at[1] + reach)
+    let (x1, y1) = tile_of(at[0] - reach, at[1] - reach)
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            if (try l.at.get(tile_key(map, tx, ty))) is .Ok(i) { l.wanted[i.to_u64()] = now } else {
+                let name = TileName { map, x: tx, y: ty }
+                let known = false
+                for m in missing { if m == name { known = true } }
+                if !known { missing.push(name) }
+            }
+        }
+    }
+}
+
+/// Takes a tile that `want` found missing.
+pub fn Land.hold(mut l: Land, name: TileName, move lease: Lease, now: u64) {
+    let key = tile_key(name.map, name.x, name.y)
+    if (try l.at.get(key)) is .Ok(i) {
+        l.wanted[i.to_u64()] = now
+        Lease.release(move lease)
+        return
+    }
+    l.at.insert(key, l.held.len_linear().to_u32())
+    l.held.push_linear(Held { key, lease: move lease })
+    l.version += 1
+    l.wanted.push(now)
+}
+
+/// Gives back the tiles that nobody wanted since `before`.
+pub fn Land.forget(mut l: Land, before: u64) {
+    let i = 0u64
+    while i < l.wanted.len() {
+        if l.wanted[i] >= before { i += 1; continue }
+        let .Ok(h) = try l.held.swap_remove(i) else { return }
+        let _ = try l.wanted.swap_remove(i)
+        let _ = l.at.remove(h.key)
+        release_held(move h)
+        l.version += 1
+        if i < l.held.len_linear() { l.at.insert(l.held.view_linear()[i].key, i.to_u32()) }
+    }
+}
+/// A number that changes with the tiles that are there.
+pub fn Land.edition(l: Land) -> u64 { l.version }
+pub fn Land.tiles(l: Land) -> u64 { l.held.len_linear() }
+pub fn Land.has(l: Land, map: u32, x: f32, y: f32) -> bool { home(l, map, x, y) is .Some(_) }
+
+priv fn home(l: Land, map: u32, x: f32, y: f32) -> Option<u64> {
+    let (tx, ty) = tile_of(x, y)
+    if (try l.at.get(tile_key(map, tx, ty))) is .Ok(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// The height of the ground itself at a place, whatever stands on it or lies under it. `.None` where
+/// there is none, such as over the mouth of a cave.
+pub fn Land.height(l: Land, map: u32, x: f32, y: f32) -> Option<f32> {
+    let .Some(i) = home(l, map, x, y) else { return .None }
+    std.sync.Shared.with(l.held.view_linear()[i].lease.tile, { t => ground_height(t, x, y) })
+}
+
+/// Is the place in a chunk that movers may not enter?
+pub fn Land.is_forbidden(l: Land, map: u32, x: f32, y: f32) -> bool {
+    let .Some(i) = home(l, map, x, y) else { return false }
+    std.sync.Shared.with(l.held.view_linear()[i].lease.tile, { t => if plot_at(t, x, y) is .Some((p, _, _)) { t.plots[p].forbidden } else { false } })
+}
+
+/// What a face belongs to.
+@derive(Copy, Eq, Show)
+pub enum Surface {
+    Ground,
+    /// `id` is the building's in WMOAreaTable.dbc and `material` a row of its root file's materials.
+    Building { placement: u32, id: u32, room: u32, material: u8 },
+    Doodad { placement: u32 },
+}
+
+@derive(Copy, Show)
+pub struct Floor {
+    pub z: f32
+    pub normal: [f32; 3]
+    pub surface: Surface
+}
+
+/// The first floor straight below a place, at most `reach` yards down.
+pub fn Land.floor(l: Land, map: u32, at: [f32; 3], reach: f32) -> Option<Floor> {
+    let .Some(s) = cast(l, map, vec(at), V { x: 0.0, y: 0.0, z: -1.0 }, reach, .Body) else { return .None }
+    .Some(Floor { z: at[2] - s.far, normal: arr(s.normal), surface: s.surface })
+}
+
+/// How far one sees from a place toward another, or `.None` for all the way.
+pub fn Land.sight(l: Land, map: u32, from: [f32; 3], to: [f32; 3]) -> Option<f32> {
+    let d = sub(vec(to), vec(from))
+    let n = size(d)
+    if !(n > 1.0e-6 && n < 5000.0) { return .None }
+    let .Some(s) = cast(l, map, vec(from), mul(d, 1.0 / n), n, .Sight) else { return .None }
+    .Some(s.far)
+}
+/// Whether nothing stands between two places. Creatures and other players never do.
+pub fn Land.sees(l: Land, map: u32, from: [f32; 3], to: [f32; 3]) -> bool { l.sight(map, from, to) is .None }
+
+/// Where a ray meets the world.
+@derive(Copy)
+priv struct Strike { far: f32, normal: V, surface: Surface }
+
+/// Buildings that a question has seen already, for all tiles that one reaches into list it.
+priv struct Seen { ids: [u32; 16], n: u64 }
+priv fn is_new(mut s: Seen, id: u32) -> bool {
+    for i in 0u64..std.num.min(s.n, 16) { if s.ids[i] == id { return false } }
+    s.ids[s.n % 16] = id
+    s.n += 1
+    true
+}
+
+/// Doodads that reach farther than this over their tile's side aren't looked for from there.
+priv const MAX_SPILL: f32 = 100.0
+
+/// Does a box touch the tile, its own ground when `by` is 0 or also what reaches over its sides?
+priv fn over(t: Tile, b: Box, spilt: bool) -> bool {
+    let (north, west) = (line_at((t.y * 128).to_i64()), line_at((t.x * 128).to_i64()))
+    let s: [f32; 4] = if spilt { t.spill } else { [0.0, 0.0, 0.0, 0.0] }
+    b.lo.x <= north + s[0] && b.hi.x >= north - TILE - s[2] && b.lo.y <= west + s[1] && b.hi.y >= west - TILE - s[3]
+}
+
+/// The first thing on a ray, `d` of length 1.
+priv fn cast(l: Land, map: u32, from: V, d: V, far: f32, who: Asker) -> Option<Strike> {
+    if !finite(from) || !finite(d) { return .None }
+    let to = along(from, d, far)
+    let path = holding(Box { lo: from, hi: from }, to)
+    let (x0, y0) = tile_of(path.hi.x + MAX_SPILL, path.hi.y + MAX_SPILL)
+    let (x1, y1) = tile_of(path.lo.x - MAX_SPILL, path.lo.y - MAX_SPILL)
+    let best: Option<Strike> = .None
+    let left = far
+    let seen = Seen { ids: [0; 16], n: 0 }
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            let .Ok(i) = try l.at.get(tile_key(map, tx, ty)) else { continue }
+            let lease = l.held.view_linear()[i.to_u64()].lease
+            std.sync.Shared.with(lease.tile, { t =>
+                if over(t, path, false) || t.x == TILES {
+                    if cast_ground(t, from, d, who, mut left) is .Some(n) { best = .Some(Strike { far: left, normal: n, surface: .Ground }) }
+                    for s in t.sites {
+                        if meets(s.box, path) && is_new(mut seen, s.id) && cast_site(lease, s, from, d, who, mut left) is .Some(x) { best = .Some(x) }
+                    }
+                }
+                if over(t, path, true) {
+                    let beam = beam_of(t.prop_tree, from, d)
+                    let at = 0u64
+                    while next_on(t.prop_tree, mut at, beam, left) is .Some(f) {
+                        for k in f.first..f.end {
+                            let p = t.props[k]
+                            if cast_prop(lease.hulls.view_linear()[p.hull.to_u64()], p.frame, from, d, who, mut left) is .Some(n) {
+                                best = .Some(Strike { far: left, normal: n, surface: .Doodad { placement: p.id } })
+                            }
+                        }
+                    }
+                }
+            })
+        }
+    }
+    best
+}
+
+priv fn cast_prop(h: std.sync.Shared<Hull>, f: Frame, from: V, d: V, who: Asker, mut far: f32) -> Option<V> {
+    std.sync.Shared.with(h, { h =>
+        // A direction in the model's axes keeps its length in the world, so distances stay the same.
+        let dir = inward_dir(f, d)
+        let r: Option<V> = if first_hit(h.solid, inward(f, from), dir, who, mut far) is .Some(i) { .Some(facing(h.solid, i, f, d)) } else { .None }
+        r
+    })
+}
+
+/// A triangle's normal in the world, turned toward who looks along `d`.
+priv fn facing(s: Solid, i: u64, f: Frame, d: V) -> V {
+    let (a, b, c) = corners(s, i)
+    let n = unit(turned(f, cross(sub(b, a), sub(c, a)))) ?? V { x: 0.0, y: 0.0, z: 1.0 }
+    if dot(n, d) > 0.0 { mul(n, -1.0) } else { n }
+}
+
+priv fn cast_site(l: Lease, s: Site, from: V, d: V, who: Asker, mut far: f32) -> Option<Strike> {
+    let hall = l.halls.view_linear()[s.building.to_u64()]
+    std.sync.Shared.with(hall.building, { b =>
+        let best: Option<Strike> = .None
+        let (start, dir) = (inward(s.frame, from), inward_dir(s.frame, d))
+        if first_hit(b.solid, start, dir, who, mut far) is .Some(i) {
+            let t = b.solid.tris[i]
+            best = .Some(Strike { far, normal: facing(b.solid, i, s.frame, d), surface: .Building { placement: s.id, id: b.id, room: t.group.to_u32(), material: t.material } })
+        }
+        for k in 0u32..2 {
+            let .Some(set) = set_of(b, s, k) else { continue }
+            let tree = b.sets[set].tree
+            let beam = beam_of(tree, start, dir)
+            let at = 0u64
+            while next_on(tree, mut at, beam, far) is .Some(f) {
+                for j in f.first..f.end {
+                    let p = b.props[b.sets[set].first.to_u64() + j]
+                    if cast_prop(l.hulls.view_linear()[hall.first_hull + p.hull.to_u64()], p.frame, start, dir, who, mut far) is .Some(n) {
+                        best = .Some(Strike { far, normal: unit(turned(s.frame, n)) ?? n, surface: .Doodad { placement: s.id } })
+                    }
+                }
+            }
+        }
+        best
+    })
+}
+
+/// The sets of doodads that stand in a building: the first, and the one of its placement.
+@inline
+priv fn set_of(b: Building, s: Site, k: u32) -> Option<u64> {
+    let set = if k == 0 { 0u64 } else { s.set.to_u64() }
+    if set >= b.sets.len() || (k == 1 && set == 0) { .None } else { .Some(set) }
+}
+
+/// The nearest face of the ground on a ray, whose normal it returns.
+priv fn cast_ground(t: Tile, from: V, d: V, who: Asker, mut far: f32) -> Option<V> {
+    if t.plots.is_empty() { return .None }
+    let best: Option<V> = .None
+    let (north, west) = (line_at((t.y * 128).to_i64()), line_at((t.x * 128).to_i64()))
+    let to = along(from, d, far)
+    // Rows of cells that the ray crosses, and in each row the cells between where it comes in and
+    // where it leaves.
+    let row_of: f32 = (north - from.x) / UNIT
+    let row_to: f32 = (north - to.x) / UNIT
+    let first = (row_of.min(row_to) - 0.01).floor().max(0.0)
+    let last = (row_of.max(row_to) + 0.01).floor().min(127.0)
+    if !(first <= last) { return .None }
+    for row in first.to_u64()..=last.to_u64() {
+        let (a, b) = if d.x.abs() < 1.0e-6 { (0.0f32, far) } else {
+            let (p, q) = ((north - row.to_f32() * UNIT - from.x) / d.x, (north - (row + 1).to_f32() * UNIT - from.x) / d.x)
+            ((p.min(q) - 0.05).max(0.0), (p.max(q) + 0.05).min(far))
+        }
+        if a > b { continue }
+        let (ya, yb) = ((west - from.y - d.y * a) / UNIT, (west - from.y - d.y * b) / UNIT)
+        let c0 = (ya.min(yb) - 0.01).floor().max(0.0)
+        let c1 = (ya.max(yb) + 0.01).floor().min(127.0)
+        if !(c0 <= c1) { continue }
+        let (za, zb) = (from.z + d.z * a, from.z + d.z * b)
+        for col in c0.to_u64()..=c1.to_u64() {
+            let p = t.plots[(row >> 3) * 16 + (col >> 3)]
+            if p.kind == .Gap || za.min(zb) > p.hi || za.max(zb) < p.lo { continue }
+            let .Some(c) = cell_at(t, row, col) else { continue }
+            for i in 0u64..4 {
+                let (x, y, z) = side_of(c, i)
+                if pierce(from, d, x, y, z, far, who) is .Some(k) {
+                    far = k
+                    let n = unit(cross(sub(y, x), sub(z, x))) ?? V { x: 0.0, y: 0.0, z: 1.0 }
+                    best = .Some(if dot(n, d) > 0.0 { mul(n, -1.0) } else { n })
+                }
+            }
+        }
+    }
+    if who == .Body {
+        let path = holding(Box { lo: from, hi: from }, to)
+        for i in 0u64..256 {
+            if !t.plots[i].forbidden || !meets(fence_box(t, i), path) { continue }
+            for k in 0u64..8 {
+                let (x, y, z) = fence(t, i, k)
+                if pierce(from, d, x, y, z, far, who) is .Some(s) { far = s; best = unit(cross(sub(y, x), sub(z, x))) }
+            }
+        }
+    }
+    best
+}
+
+/// How high the walls round a forbidden chunk go.
+priv const FENCE: f32 = 32000.0
+
+/// One of the 8 triangles of the walls round a forbidden chunk. They face outward: whoever is in may
+/// leave.
+priv fn fence(t: Tile, plot: u64, k: u64) -> (V, V, V) {
+    let b = fence_box(t, plot)
+    let (nw, ne) = ((b.hi.x, b.hi.y), (b.hi.x, b.lo.y))
+    let (sw, se) = ((b.lo.x, b.hi.y), (b.lo.x, b.lo.y))
+    let ((ax, ay), (bx, by)) = if k < 2 { (ne, nw) } else if k < 4 { (sw, se) } else if k < 6 { (nw, sw) } else { (se, ne) }
+    let (from, to) = (V { x: ax, y: ay, z: b.lo.z }, V { x: bx, y: by, z: b.lo.z })
+    if k & 1 == 0 { (from, to, up(to, FENCE)) } else { (from, up(to, FENCE), up(from, FENCE)) }
+}
+priv fn fence_box(t: Tile, plot: u64) -> Box {
+    let (row, col) = ((t.y * 128).to_i64() + (plot >> 4).to_i64() * 8, (t.x * 128).to_i64() + (plot & 15).to_i64() * 8)
+    let floor = t.plots[plot].lo
+    Box { lo: V { x: line_at(row + 8), y: line_at(col + 8), z: floor }, hi: V { x: line_at(row), y: line_at(col), z: floor + FENCE } }
+}

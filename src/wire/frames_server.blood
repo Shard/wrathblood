@@ -1,0 +1,114 @@
+/// World framing, the realm's side: 6-byte client headers in, 4- or 5-byte server headers out.
+///
+/// New code from the layout in wrathplus-protocol/src/wrath_world.rs and its test helpers
+/// `send_server_packet` and `recv_client_packet`. It works like `Frames` but reads and writes
+/// headers with code of its own.
+namespace wire
+
+/// The most body bytes one server packet can carry: its size field has 23 bits and counts the opcode.
+pub const SERVER_BODY_MAX: u64 = 0x7ffffd
+
+/// What `ServerFrames.next` found. See `Step`.
+@derive(Copy, Eq, Show)
+pub enum ServerStep {
+    More,
+    Here { op: u32, from: u64, to: u64 },
+    Kept { op: u32 },
+}
+
+/// The realm's end of one connection.
+pub struct ServerFrames {
+    send: srp.Rc4,
+    receive: srp.Rc4,
+    secret: bool,
+    /// The header, decrypted as it arrives. Six bytes mean the body is next.
+    head: [u8; 6],
+    have: u64,
+    part: Vec<u8>,
+    bad: Option<FrameErr>,
+}
+
+pub fn ServerFrames.new() -> ServerFrames {
+    ServerFrames { send: BLANK, receive: BLANK, secret: false, head: [0u8; 6], have: 0, part: [], bad: .None }
+}
+
+/// Encrypts every later header. Call it once CMSG_AUTH_SESSION is read, before answering it. For the
+/// realm, `send` is `srp.client_in(key)` and `receive` is `srp.client_out(key)`.
+pub fn ServerFrames.encrypt(mut f: ServerFrames, send: srp.Rc4, receive: srp.Rc4) {
+    f.send = send
+    f.receive = receive
+    f.secret = true
+}
+
+/// Finds the next packet in `d` from `at` on and moves `at` past it. Call it until `.More`.
+pub fn ServerFrames.next(mut f: ServerFrames, d: [u8], mut at: u64) -> Result<ServerStep, FrameErr> {
+    if f.bad is .Some(e) { return .Err(e) }
+    if f.have == 0 && !f.part.is_empty() { f.part = [] }
+    while f.have < 6 {
+        if at >= d.len() { return .Ok(.More) }
+        let b: [u8; 1] = [d[at]]
+        at = at + 1
+        if f.secret { f.receive.apply(mut b) }
+        f.head[f.have] = b[0]
+        f.have = f.have + 1
+    }
+    let size = std.bytes.load_u16_be(f.head, 0).to_u32()
+    let op = std.bytes.load_u32_le(f.head, 2)
+    if size < 4 {
+        f.bad = .Some(.Small { size })
+        return .Err(.Small { size })
+    }
+    let whole = (size - 4).to_u64()
+    let missing = whole - f.part.len()
+    let rest = d[at..]
+    if rest.len() < missing {
+        f.part.push_bytes(rest)
+        at = d.len()
+        return .Ok(.More)
+    }
+    f.have = 0
+    let from = at
+    at = at + missing
+    if f.part.is_empty() { return .Ok(.Here { op, from, to: at }) }
+    f.part.push_bytes(rest[0..missing])
+    .Ok(.Kept { op })
+}
+
+/// The body of the packet just reported as `.Kept`.
+pub fn ServerFrames.take(mut f: ServerFrames) -> Vec<u8> { std.mem.take(mut f.part) }
+
+/// Calls `on` with each whole packet in `d` until it returns false. See `Frames.feed`.
+pub fn ServerFrames.feed(mut f: ServerFrames, d: [u8], on: |u32, [u8]| -> bool) -> Result<(), FrameErr> {
+    let at: u64 = 0
+    let go = true
+    while go {
+        match f.next(d, mut at)? {
+            .More => go = false,
+            .Here { op, from, to } => go = on(op, d[from..to]),
+            .Kept { op } => {
+                let body = f.take()
+                go = on(op, body)
+            },
+        }
+    }
+    .Ok(())
+}
+
+/// Appends one server packet to `to`. False, with nothing written, when the body is too long.
+pub fn ServerFrames.seal(mut f: ServerFrames, mut to: std.bytes.Bytes, op: u16, body: [u8]) -> bool {
+    if body.len() > SERVER_BODY_MAX { return false }
+    let size = body.len() + 2
+    let at = to.len()
+    if size > 0x7fff {
+        to.push_byte(((size >> 16) | 0x80).to_u8())
+        to.push_byte(((size >> 8) & 0xff).to_u8())
+        to.push_byte((size & 0xff).to_u8())
+    } else { to.push_u16_be(size.to_u16()) }
+    to.push_u16_le(op)
+    if f.secret {
+        let end = to.len()
+        f.send.apply(mut to.slice_mut(at, end))
+    }
+    to.push_bytes(body)
+    true
+}

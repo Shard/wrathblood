@@ -1,0 +1,171 @@
+/// The interface over HTTP, on this machine only: requests in, answers out. What they mean is in
+/// control.blood.
+///
+/// One request for each connection, as curl and every HTTP library can do it. A caller shows the token as
+/// `Authorization: Bearer <token>`. Without it he learns nothing, not even which paths there are.
+namespace cameras
+
+priv linear struct Caller { fd: Option<std.os.Fd>, came: std.bytes.Bytes, goes: std.bytes.Bytes, since_ms: u64, asked: bool, turn: u32, waits: bool }
+
+linear struct Web { door: std.os.Fd, port: u16, token: str, callers: Vec<Caller>, turn: u32, buf: std.bytes.Bytes }
+
+/// Which caller a request is from. One that has hung up in the meantime gets nothing.
+@derive(Copy, Eq, Show)
+struct Ticket { caller: u64, turn: u32 }
+
+struct Request { from: Ticket, method: str, path: str, query: str, body: Vec<u8> }
+
+const WEB: u64 = 1 << 42
+const HEAD_MOST: u64 = 16_384
+const BODY_MOST: u64 = 262_144
+const CALLERS_MOST: u64 = 32
+/// How long a caller may take to say what it wants, and to take the answer.
+const PATIENCE_MS: u64 = 5_000
+const TAKES_MS: u64 = 60_000
+
+fn Web.open(port: u16, token: str, mut p: std.sys.Poller) -> Web needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{ backlog: 64 })?
+    errdefer std.sys.Net.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    std.sys.Poll.register_fd(mut p, door.borrow(), .{ raw: WEB }, std.sys.Interest.of(.Readable))?
+    let port = std.sys.Net.local_port(door)?
+    Web { door: move door, port, token: token.clone(), callers: Vec.new_linear(), turn: 0, buf: std.bytes.Bytes.new() }
+}
+
+fn Web.close(move w: Web) needs { std.sys.Net } {
+    let Web { door, callers, .. } = move w
+    std.sys.Net.close_quiet(move door)
+    Vec.drain_with(move callers) { move x => let Caller { fd, .. } = move x; if move fd is .Some(open) { std.sys.Net.close_quiet(move open) } }
+}
+
+/// Something happened to one of its sockets. Whole requests go to `out`. False when it isn't its own.
+fn Web.event(mut w: Web, mut p: std.sys.Poller, e: std.sys.PollEvent, now_ms: u64, mut out: Vec<Request>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if e.token.raw < WEB || e.token.raw >= WEB * 2 { return false }
+    if e.token.raw == WEB { w.welcome(mut p, now_ms); return true }
+    let i = e.token.raw - WEB - 1
+    if i >= w.callers.len_linear() { return true }
+    if e.writable { w.callers[i].waits = false; w.push(mut p, i) }
+    if !(e.readable || e.hangup || e.error) { return true }
+    w.buf.clear()
+    let got = if w.callers[i].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut w.buf, 65_536) } else { return true }
+    match got { .Ok(0) => { w.hang_up(mut p, i); return true }, .Ok(_) => (), .Err(x) => { if !(x.kind is .WouldBlock) { w.hang_up(mut p, i) }; return true } }
+    if w.callers[i].asked { return true }
+    w.callers[i].came.push_bytes(w.buf)
+    let t = Ticket { caller: i, turn: w.callers[i].turn }
+    match read_request(w.callers[i].came, w.token) {
+        .Later => (),
+        .No { status, why } => { w.callers[i].asked = true; w.refuse(mut p, t, status, why) },
+        .Whole { method, path, query, body } => { w.callers[i].asked = true; out.push(Request { from: t, method: move method, path: move path, query: move query, body: move body }) },
+    }
+    true
+}
+
+priv fn Web.welcome(mut w: Web, mut p: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let fd = match try std.sys.Net.accept_nonblocking(w.door) { .Ok(fd) => move fd, .Err(_) => return }
+        let i = w.callers.len_linear()
+        for k in 0u64..w.callers.len_linear() { if w.callers[k].fd is .None { i = k; break } }
+        if i >= CALLERS_MOST || (try std.sys.Poll.register_fd(mut p, fd.borrow(), .{ raw: WEB + 1 + i }, std.sys.Interest.of(.Readable))) is .Err(_) { std.sys.Net.close_quiet(move fd); continue }
+        w.turn = w.turn.wrapping_add(1)
+        let new = Caller { fd: .Some(move fd), came: std.bytes.Bytes.new(), goes: std.bytes.Bytes.new(), since_ms: now_ms, asked: false, turn: w.turn, waits: false }
+        if i == w.callers.len_linear() { w.callers.push_linear(move new) } else {
+            let Caller { fd, .. } = std.mem.replace(mut w.callers[i], move new)
+            if move fd is .Some(old) { std.sys.Net.close_quiet(move old) }
+        }
+    }
+}
+
+priv fn Web.hang_up(mut w: Web, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut w.callers[i].fd, .None) is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    w.callers[i].came = std.bytes.Bytes.new()
+    w.callers[i].goes = std.bytes.Bytes.new()
+}
+
+/// Hangs up on who takes too long. Call it once a second or so.
+fn Web.tend(mut w: Web, mut p: std.sys.Poller, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..w.callers.len_linear() {
+        if w.callers[i].fd is .Some(_) && now_ms > w.callers[i].since_ms + (if w.callers[i].asked { TAKES_MS } else { PATIENCE_MS }) { w.hang_up(mut p, i) }
+    }
+}
+
+fn Web.refuse(mut w: Web, mut p: std.sys.Poller, t: Ticket, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    std.json.push_str(mut b, why)
+    b.push_byte('}')
+    w.answer(mut p, t, status, "application/json", "", b)
+}
+
+/// `more` is further headers, each with its line's end.
+fn Web.answer(mut w: Web, mut p: std.sys.Poller, t: Ticket, status: u16, mime: str, more: str, body: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    if t.caller >= w.callers.len_linear() || w.callers[t.caller].turn != t.turn || w.callers[t.caller].fd is .None { return }
+    let words = match status { 200 => "OK", 201 => "Created", 307 => "Temporary Redirect", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 413 => "Content Too Large", _ => "Service Unavailable" }
+    let i = t.caller
+    w.callers[i].goes.push_str("HTTP/1.1 $status $words\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n$more\r\n")
+    w.callers[i].goes.push_bytes(body)
+    w.push(mut p, i)
+}
+
+priv fn Web.push(mut w: Web, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.callers[i].goes.is_empty() || w.callers[i].waits { return }
+    let got = if w.callers[i].fd is .Some(fd) { try std.sys.Net.send_from(fd, w.callers[i].goes, 0) } else { return }
+    match got { .Ok(n) => w.callers[i].goes.consume(n), .Err(x) => if !(x.kind is .WouldBlock) { return w.hang_up(mut p, i) } }
+    if w.callers[i].goes.is_empty() { return w.hang_up(mut p, i) }
+    w.callers[i].waits = true
+    if w.callers[i].fd is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut p, fd.borrow(), .{ raw: WEB + 1 + i }, std.sys.Interest.of(.Readable).with(.Writable)) }
+}
+
+enum Heard {
+    Later
+    No { status: u16, why: str }
+    Whole { method: str, path: str, query: str, body: Vec<u8> }
+}
+
+/// A request as far as it has come.
+fn read_request(d: [u8], token: str) -> Heard {
+    let end = std.bytes.find(d, 0, d.len(), b"\r\n\r\n")
+    if end == d.len() { return if d.len() > HEAD_MOST { .No { status: 400, why: "that is no request" } } else { .Later } }
+    if end > HEAD_MOST { return .No { status: 400, why: "that is no request" } }
+    let first = std.bytes.find(d, 0, end, b"\r\n")
+    let a = std.bytes.find_byte(d, 0, first, ' ')
+    let b = std.bytes.find_byte(d, std.num.min(a + 1, first), first, ' ')
+    if a == 0 || a >= first || b >= first || !d[b + 1..first].starts_with(b"HTTP/1.") { return .No { status: 400, why: "that is no request" } }
+    let target = d[a + 1..b]
+    let q = std.bytes.find_byte(target, 0, target.len(), '?')
+    let auth = header(d[0..end], "authorization")
+    let given = if auth.starts_with(b"Bearer ") { auth[7..] } else { auth[0..0] }
+    if token.is_empty() || !std.crypto.ct_eq(given, token) { return .No { status: 401, why: "missing or wrong bearer token" } }
+    // A page in a browser can't know the token. It is told nothing anyway.
+    if !header(d[0..end], "transfer-encoding").is_empty() { return .No { status: 400, why: "say how long the body is, in Content-Length" } }
+    let length = 0u64
+    let said = header(d[0..end], "content-length")
+    if !said.is_empty() {
+        let n: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(said))
+        let .Some(n) = n else { return .No { status: 400, why: "Content-Length is no number" } }
+        if n > BODY_MOST { return .No { status: 413, why: "at most $BODY_MOST bytes" } }
+        length = n
+    }
+    if d.len() - end - 4 < length { return .Later }
+    .Whole {
+        method: std.text.from_utf8_lossy(d[0..a]), path: std.text.from_utf8_lossy(target[0..q]), query: std.text.from_utf8_lossy(target[std.num.min(q + 1, target.len())..]),
+        body: d[end + 4..end + 4 + length].to_vec(),
+    }
+}
+
+/// The value of the first header of this name, which is in lower case here, or nothing.
+priv fn header(head: [u8], name: str) -> [u8] from { head } {
+    let at = std.num.min(std.bytes.find(head, 0, head.len(), b"\r\n") + 2, head.len())
+    while at < head.len() {
+        let end = std.bytes.find(head, at, head.len(), b"\r\n")
+        let colon = std.bytes.find_byte(head, at, end, ':')
+        if colon < end {
+            let k = std.bytes.trim_ascii(head[at..colon])
+            if std.bytes.eq_ignore_ascii_case(k, 0, k.len(), name) { return std.bytes.trim_ascii(head[colon + 1..end]) }
+        }
+        at = std.num.min(end + 2, head.len())
+    }
+    head[0..0]
+}

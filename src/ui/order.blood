@@ -1,0 +1,291 @@
+/// The list of what is to be drawn, in order. It is kept from one picture to the next, and only
+/// frames that something was said about are looked at again.
+///
+/// Ported from WrathPlus's crates/wrathplus-ui/src/order.rs and script/extract.rs. WrathPlus makes and
+/// sorts the whole list for every picture. What single classes draw besides their regions is their
+/// author's: `Ui.drawn_as`, `Ui.own_quads` and `Ui.sway`.
+namespace ui
+
+/// One thing to draw, in units of the screen.
+@derive(Copy, Eq)
+pub struct Quad {
+    /// Sorts what is drawn, lowest first: strata (4 bits), level (16), layer (3), pictures before texts
+    /// before scenes (2), when the frame was last shown (18), the frame before its regions (1), the
+    /// order within a layer (8) and the region's place in its frame (12).
+    pub key: u64,
+    pub rect: Rect,
+    /// Nothing outside of it is seen. For what is in a scroll frame.
+    pub clip: Option<Rect>,
+    /// With all that is above it.
+    pub alpha: f32,
+    /// How large a unit of the owner is on the screen: a text's font grows with it.
+    pub scale: f32,
+    pub widget: Id,
+    /// The frame it belongs to.
+    pub frame: Id,
+    /// An animation turns or stretches it: x' = a x + c y + e, y' = b x + d y + f, after clipping.
+    pub bend: Option<[f32; 6]> = .None,
+    /// Of a text: another number means that it has to be written anew.
+    pub version: u32 = 0,
+    pub look: Look,
+}
+
+/// What a quad shows. The author of a widget that draws something of its own adds a case.
+@derive(Copy, Eq)
+pub enum Look {
+    Art(Art)
+    /// The font string's text, which is in `Ui.lines`.
+    Text(u32)
+    Backdrop(Backdrop)
+    /// The portrait of the unit of that token.
+    Face(Word)
+    /// A cooldown: how much of it is left, from 1 to 0.
+    Sweep { left: f32, reverse: bool }
+    /// The ground under a Minimap.
+    Map { zoom: u32, inside: u32 }
+    /// A scene with a model, by its author's number.
+    Pane(u32)
+    /// ColorSelect's circle of colours, and the strip beside it.
+    Wheel
+    Strip { hue: f32, full: f32 }
+}
+
+/// The list as it was last made.
+pub struct Drawn {
+    quads: Vec<Quad>,
+    /// The frames that something was said about since, each with `QUEUED`.
+    queue: Vec<Id>,
+    /// Their quads, for the time they are being put in.
+    made: Vec<Quad>,
+    /// Goes up when anything in the list is different. Who has drawn it under this number has nothing
+    /// to do.
+    pub edition: u64,
+    /// Goes up when quads came, went or changed places.
+    pub shape: u64,
+    /// The places in the list that are different from the edition before this one, while `shape` is
+    /// the same.
+    pub fresh: Vec<u32>,
+}
+
+pub fn Drawn.new() -> Drawn { Drawn { quads: [], queue: [], made: [], edition: 0, shape: 0, fresh: [] } }
+
+/// A frame, or the one a region is in, is to be looked at again.
+fn Ui.queue(mut u: Ui, it: Id) {
+    let f = u.frame_of(it)
+    let s = u.layout.spot(f)
+    if s.state & QUEUED != 0 || (s.quads == 0 && !u.store.has(f, VISIBLE)) { return }
+    u.layout.set(f, QUEUED, true)
+    u.drawn.queue.push(f)
+}
+
+/// The same with all that is in it. What isn't in view has nothing in the list.
+fn Ui.queue_tree(mut u: Ui, it: Id) {
+    if !u.store.is_frame(it) { u.queue(it); return }
+    let at = it
+    while at != NONE {
+        u.work += 1
+        u.queue(at)
+        at = u.store.after(it, at, u.store.has(at, VISIBLE))
+    }
+}
+
+/// All that is to be drawn, in order. While nothing changes this is the same list, for one compare.
+/// `Drawn.edition` says whether it is.
+pub fn Ui.quads(mut u: Ui, stock: Stock) -> [Quad] {
+    if !u.drawn.queue.is_empty() || u.store.renumbered {
+        // Drawing isn't the scripts' work.
+        let work = u.work
+        u.redraw(stock)
+        u.work = work
+    }
+    u.drawn.quads.view_of()
+}
+
+priv fn Ui.redraw(mut u: Ui, stock: Stock) {
+    let queue = std.mem.take(mut u.drawn.queue)
+    let made = std.mem.take(mut u.drawn.made)
+    made.clear()
+    // Quads that were numbered anew stay in their order.
+    let moved = u.store.renumbered
+    if moved {
+        u.store.renumbered = false
+        for i in 0u64..u.drawn.quads.len() {
+            let q = u.drawn.quads[i]
+            u.drawn.quads[i].key = (q.key & OF_REGION) | u.frame_key(q.frame)
+        }
+    }
+    for it in queue {
+        u.layout.set(it, QUEUED, false)
+        let from = made.len()
+        if u.store.has(it, VISIBLE) { u.draw_frame(stock, it, mut made) }
+        let n = (made.len() - from).to_u32()
+        let s = u.layout.edit(it)
+        if s[0].quads != n { moved = true }
+        s[0].quads = n
+    }
+    // By key, and those with the same key as they were made.
+    let order: Vec<(u64, u32)> = Vec.with_capacity(made.len())
+    for i in 0u64..made.len() { order.push((made[i].key, i.to_u32())) }
+    order.sort_unstable()
+    u.drawn.fresh.clear()
+    if !moved { moved = !u.put_in_place(made, order) }
+    if moved { u.merge(queue, made, order) }
+    else if !u.drawn.fresh.is_empty() { u.drawn.edition = u.drawn.edition.wrapping_add(1) }
+    // Both keep their room for the next time, unless it was a large one.
+    if queue.cap() <= 1024 && u.drawn.queue.is_empty() { queue.clear(); u.drawn.queue = move queue }
+    if made.cap() <= 1024 { u.drawn.made = move made }
+}
+
+/// Every new quad takes the place of the old one with its key. False when one has none: then nothing
+/// has changed but quads that will be taken out.
+priv fn Ui.put_in_place(mut u: Ui, made: [Quad], order: [(u64, u32)]) -> bool {
+    let places: Vec<u32> = Vec.with_capacity(order.len())
+    let last: u64 = 0
+    for i in 0u64..order.len() {
+        let key = order[i].0
+        // Several with the same key follow each other.
+        let at = if i > 0 && order[i - 1].0 == key { last + 1 } else { u.first_at(key) }
+        if at >= u.drawn.quads.len() || u.drawn.quads[at].key != key { return false }
+        places.push(at.to_u32())
+        last = at
+    }
+    for i in 0u64..order.len() {
+        let q = made[order[i].1.to_u64()]
+        let at = places[i].to_u64()
+        if u.drawn.quads[at] != q { u.drawn.quads[at] = q; u.drawn.fresh.push(places[i]) }
+    }
+    true
+}
+
+/// The first place whose key isn't lower.
+priv fn Ui.first_at(u: Ui, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = u.drawn.quads.len()
+    while lo < hi { let mid = (lo + hi) / 2; if u.drawn.quads[mid].key < key { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Takes out what the frames in `queue` had, and puts in what they have now.
+priv fn Ui.merge(mut u: Ui, queue: [Id], made: [Quad], order: [(u64, u32)]) {
+    // What was said while the list was made waits for the next.
+    for it in u.drawn.queue { u.layout.set(it, QUEUED, false) }
+    for it in queue { u.layout.set(it, QUEUED, true) }
+    let old = std.mem.take(mut u.drawn.quads)
+    let all: Vec<Quad> = Vec.with_capacity(old.len() + made.len())
+    let k: u64 = 0
+    for q in old {
+        if u.layout.is(q.frame, QUEUED) { continue }
+        while k < order.len() && order[k].0 < q.key { all.push(made[order[k].1.to_u64()]); k += 1 }
+        all.push(q)
+    }
+    while k < order.len() { all.push(made[order[k].1.to_u64()]); k += 1 }
+    for it in queue { u.layout.set(it, QUEUED, false) }
+    for it in u.drawn.queue { u.layout.set(it, QUEUED, true) }
+    u.drawn.quads = move all
+    u.drawn.edition = u.drawn.edition.wrapping_add(1)
+    u.drawn.shape = u.drawn.shape.wrapping_add(1)
+}
+
+// ---- keys ----
+
+/// The part of a key that says which region of a frame it is, and in which layer.
+const OF_REGION: u64 = 0x0000_0f80_001f_ffff
+
+/// The key of a frame's own slot. A region adds its layer, 1 << 20, its `sub` and its place.
+fn Ui.frame_key(u: Ui, it: Id) -> u64 {
+    let b = u.store.body(it)
+    (b.strata.number().to_u64() << 60) | (b.level.to_u64() << 44) | (u.store.thing(it).order.to_u64() << 21)
+}
+
+/// The key of a text that a frame draws itself, such as a line of the chat: with the texts of a layer.
+pub fn content_key(frame_key: u64, layer: Layer) -> u64 { frame_key | (layer.number().to_u64() << 41) | (1u64 << 39) }
+/// The key of a scene: after all pictures and texts of a layer.
+pub fn scene_key(frame_key: u64, layer: Layer) -> u64 { frame_key | (layer.number().to_u64() << 41) | (2u64 << 39) }
+
+// ---- one frame ----
+
+/// Whether regions of such a frame may be drawn otherwise than they lie: `Ui.drawn_as` is asked.
+priv fn Kind.dresses(k: Kind) -> bool { k.is_button() || k is .StatusBar | .Slider | .ColorSelect | .EditBox }
+
+/// Adds what a frame draws: its backdrop, what its class draws itself, and its regions.
+priv fn Ui.draw_frame(mut u: Ui, stock: Stock, it: Id, mut out: Vec<Quad>) {
+    let kind = u.store.kind(it)
+    let b = u.store.body(it)
+    let from = out.len()
+    let x = if b.extra == 0 { Extra {} } else { u.store.extra(it) }
+    let base = Quad {
+        key: u.frame_key(it), rect: NOWHERE, clip: .None, alpha: b.effective_alpha().to_f32() / 255.0, scale: b.effective,
+        widget: it, frame: it, look: .Wheel,
+    }
+    if u.store.has(it, INSIDE) { base.clip = u.clip(stock, it) }
+    // A plain frame's own place only matters for a backdrop.
+    let own = if x.backdrop is .Some(_) || kind != .Frame { u.rect(stock, it) } else { Option<Rect>.None }
+    if own is .Some(r) {
+        base.rect = r
+        if x.backdrop is .Some(d) && (d.file != NO_WORD || d.edge != NO_WORD) { let q = base; q.look = .Backdrop(d); out.push(q) }
+        if kind != .Frame { u.own_quads(stock, it, base, mut out) }
+    }
+    let dresses = kind.dresses()
+    let r = u.store.first_region(it)
+    while r != NONE {
+        let t = u.store.thing(r)
+        if t.flags & (SHOWN | DETACHED) == SHOWN && t.state != 0 && !u.store.has(it, LAYER_OFF << t.layer.number()) && (t.layer != .Highlight || u.is_lit(it)) { u.draw_region(stock, r, t, base, own, dresses, mut out) }
+        r = t.next
+    }
+    // Something is being animated.
+    if u.drawn_sways() { for i in from..out.len() { let q = out[i]; if u.sway(stock, mut q) { out[i] = q } } }
+}
+
+priv fn Ui.draw_region(mut u: Ui, stock: Stock, r: Id, t: Thing, base: Quad, own: Option<Rect>, dresses: bool, mut out: Vec<Quad>) {
+    let text = t.kind == .FontString
+    let q = base
+    q.widget = r
+    q.alpha = base.alpha * t.alpha
+    if text {
+        let l = u.lines.look(t.state)
+        if l[0].text.is_empty() { return }
+        q.look = .Text(t.state)
+        q.version = l[0].version
+    } else {
+        // A colour alone is no picture. A plain one or a gradient is.
+        let a = u.arts.at(t.state)
+        if a.file == NO_WORD && a.fill is .None && a.gradient is .None && a.face == NO_WORD && !dresses { return }
+        q.look = if a.face != NO_WORD { .Face(a.face) } else { .Art(a) }
+    }
+    q.key = base.key | (t.layer.number().to_u64() << 41) | (if text { 1u64 << 39 } else { 0u64 }) | (1u64 << 20) | ((t.sub.to_i32() + 128).to_u64() << 12) | std.num.min(t.order, 0xfff).to_u64()
+    let lies = u.rect(stock, r)
+    if dresses {
+        let .Some(o) = own else { return }
+        q.rect = if lies is .Some(l) { l } else { o }
+        if !u.drawn_as(stock, base.widget, r, lies is .Some(_), mut q) { return }
+    } else {
+        let .Some(l) = lies else { return }
+        q.rect = l
+    }
+    out.push(q)
+    if text { u.draw_inline(stock, q, mut out) }
+}
+
+/// The pictures in a text come after it, as quads of their own.
+priv fn Ui.draw_inline(mut u: Ui, stock: Stock, q: Quad, mut out: Vec<Quad>) {
+    let .Text(n) = q.look else { return }
+    let l = u.lines.look(n)
+    let s: [u8] = l[0].text
+    let any = for i in 1u64..s.len() { if s[i] == 0x54 && s[i - 1] == 0x7c { break true } } else { false }
+    if !any { return }
+    let letters: Vec<Letter> = []
+    let links: Vec<Link> = []
+    let pictures: Vec<Drawing> = []
+    let alpha = l[0].style.color[3]
+    let _ = u.write_out(stock, q, false, mut letters, mut links, mut pictures)
+    for d in pictures {
+        let file = u.words.keep(d.path)
+        let p = d.part
+        let x = q
+        x.rect = d.rect
+        x.alpha = q.alpha * alpha
+        x.version = 0
+        x.look = .Art(Art { file, corners: [p[0], p[2], p[0], p[3], p[1], p[2], p[1], p[3]] })
+        out.push(x)
+    }
+}

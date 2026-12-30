@@ -1,0 +1,402 @@
+/// The recorder: writes down what the sessions of one shard hear and say.
+///
+/// A host puts its crew into a `Taped` and uses that as the listener. Then, at any time:
+///
+///     taped.reels.start(who, path, now_ms, unix_ms)?
+///     shard.step_for(limit, wait_ns, mut taped)?
+///     taped.reels.save()                               // after each step
+///     taped.reels.stop(who)
+///     taped.reels.close()                              // before the program ends
+///
+/// It should print `WARNING` where somebody turns this on,
+/// and it gives orders with `Taped.lend` in place of `Crew.lend`, so that they are written down too.
+///
+/// A session that isn't recorded pays one look at a list for each packet. One that is has a block of
+/// up to 32 KiB, packed and written every ten seconds or when it is full, and 8 bytes for each name it
+/// has met. The file is opened for each block and closed again, so a hundred recordings hold no files
+/// open. Trouble with a file ends its recording and nothing else.
+///
+/// While it is recorded, a session asks the server for the names of all it sees, as WrathPlus always
+/// does. Nobody can ask later.
+namespace record
+
+/// A block is closed when it has this many bytes or is this old, whichever comes first.
+const FULL: u64 = 32_768
+const OLD_MS: u64 = 10_000
+
+/// Files that one `save` writes at most, so that a hundred recordings that began together don't hold up
+/// their shard. A file can take over a millisecond on a Mac.
+const FILES: u32 = 8
+
+/// Bytes of questions about names in one turn. The rest are asked in the next.
+const ASKED: u64 = 2048
+
+/// Names that one recording remembers to have given. Past it they aren't written any more.
+const MAX_TOLD: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+enum Phase {
+    /// Nothing is written yet. A login writes from its first packet on, and one who is in the world
+    /// already begins at its next turn.
+    Waiting,
+    Running,
+    /// The character has left the world. The next login goes on in the same file.
+    Away,
+    /// Goes once its last block is saved.
+    Over,
+}
+
+/// One session's recording.
+struct Reel {
+    who: u64,
+    path: str,
+    phase: Phase = .Waiting,
+    /// The clock of day minus the session's clock.
+    day_ms: u64,
+    /// When the first record was.
+    zero_ms: u64 = 0,
+    /// The block that is being filled: its records, how many they are, and the times of the first and
+    /// the last.
+    plain: std.bytes.Bytes,
+    count: u32 = 0,
+    first_ms: u64 = 0,
+    last_ms: u64 = 0,
+    /// When the session last had a turn.
+    seen_ms: u64 = 0,
+    begins: bool = false,
+    /// `guid` stands in the last `BEGIN`.
+    guid: u64 = 0,
+    /// Blocks for the file.
+    ready: std.bytes.Bytes,
+    /// Whose names are in the recording, in order: see `name_key`.
+    told: Vec<u64> = [],
+    /// Something new may be in view, or a name is on its way.
+    curious: bool = false,
+    /// Bytes of the file, without those in `ready`.
+    size: u64 = 12,
+}
+
+/// All recordings of a shard.
+pub struct Reels {
+    /// By session, its place in `all` plus one, or 0. Empty while nobody is recorded.
+    places: Vec<u32> = [],
+    all: Vec<Reel> = [],
+    pack: std.compress.zstd.CompressScratch,
+    /// The time of day in the world, and when it was so. Every session of a realm has the same.
+    hour: Option<(wire.GameTime, u64)> = .None,
+    /// The last word on the weather in each zone.
+    skies: Vec<(u32, Vec<u8>)> = [],
+    /// Whose recording has just been asked for.
+    fresh: Vec<u64> = [],
+}
+
+pub fn Reels.new() -> Reels { Reels { pack: std.compress.zstd.CompressScratch.new() } }
+
+/// Whether this session is being recorded, or is about to be.
+@inline
+pub fn Reels.is_on(r: Reels, who: u64) -> bool { who < r.places.len() && r.places[who] != 0 }
+
+/// How many sessions are being recorded.
+pub fn Reels.count(r: Reels) -> u64 { r.all.len() }
+
+/// Bytes that all recordings hold in memory now.
+pub fn Reels.held(r: Reels) -> u64 {
+    let n = r.all.cap() * std.mem.size_of<Reel>() + r.places.cap() * 4
+    for l in r.all { n += l.plain.cap() + l.ready.cap() + l.told.cap() * 8 }
+    n
+}
+
+/// How long a recording is so far, in milliseconds, and how many bytes its file has.
+pub fn Reels.length(r: Reels, who: u64) -> Option<(u64, u64)> {
+    let i = r.place(who)?
+    .Some((r.all[i].last_ms - r.all[i].zero_ms, r.all[i].size + r.all[i].ready.len()))
+}
+
+/// Begins to record session `who` into a new file. It must not be there yet, and only its owner can
+/// read it. `unix_ms` is the time of day, and `now_ms` the same moment on the shard's clock. False for a
+/// session that is recorded already: that recording goes on.
+pub fn Reels.start(mut r: Reels, who: u64, path: str, now_ms: u64, unix_ms: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.place(who) is .Some(i) {
+        if !(r.all[i].phase is .Over) { return false }
+        // It has only just been stopped.
+        let _ = r.write(i)
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let wrote = try std.sys.Fs.write_all(fd, HEADER)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    r.begin(who, path, unix_ms.wrapping_sub(now_ms))
+    true
+}
+
+fn Reels.begin(mut r: Reels, who: u64, path: str, day_ms: u64) {
+    while r.places.len() <= who { r.places.push(0) }
+    r.all.push(Reel { who, path: path.clone(), day_ms, plain: std.bytes.Bytes.new(), ready: std.bytes.Bytes.new() })
+    r.places[who] = r.all.len().to_u32()
+    r.fresh.push(who)
+}
+
+/// Ends a recording. The rest of it is written by the next `save`.
+pub fn Reels.stop(mut r: Reels, who: u64) {
+    if r.place(who) is .Some(i) { r.finish(i) }
+}
+
+priv fn Reels.finish(mut r: Reels, i: u64) {
+    r.pack_up(i)
+    r.all[i].phase = .Over
+}
+
+/// Writes blocks that are done, of a few recordings at a time. Call it after each step of the shard:
+/// mostly there is nothing to do. Returns the recordings that had to end, because their files took no
+/// more, and why.
+pub fn Reels.save(mut r: Reels) -> Vec<(u64, std.sys.IoKind)> needs { std.sys.Fs } { r.save_some(FILES) }
+
+/// Ends all recordings and writes what there is of them.
+pub fn Reels.close(mut r: Reels) -> Vec<(u64, std.sys.IoKind)> needs { std.sys.Fs } {
+    for i in 0u64..r.all.len() { r.finish(i) }
+    r.save_some(std.u32.MAX)
+}
+
+priv fn Reels.save_some(mut r: Reels, most: u32) -> Vec<(u64, std.sys.IoKind)> needs { std.sys.Fs } {
+    let lost: Vec<(u64, std.sys.IoKind)> = []
+    let files: u32 = 0
+    let i = r.all.len()
+    while i > 0 && files < most {
+        i -= 1
+        if r.all[i].ready.is_empty() && !(r.all[i].phase is .Over) { continue }
+        files += 1
+        let who = r.all[i].who
+        if r.write(i) is .Some(kind) { lost.push((who, kind)) }
+    }
+    lost
+}
+
+/// Writes what is ready of one recording, and lets go of it if it is over. Returns what went wrong.
+priv fn Reels.write(mut r: Reels, i: u64) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    let trouble: Option<std.sys.IoKind> = .None
+    if !r.all[i].ready.is_empty() {
+        if (try write_behind(r.all[i].path, r.all[i].size, r.all[i].ready)) is .Err(e) { trouble = .Some(e.kind) }
+        r.all[i].size += r.all[i].ready.len()
+        r.all[i].ready = std.bytes.Bytes.new()
+    }
+    if trouble is .Some(_) || r.all[i].phase is .Over { r.drop(i) }
+    trouble
+}
+
+/// Writes at the end of a file that is there and has `size` bytes.
+priv fn write_behind(path: str, size: u64, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly)?
+    let wrote = try std.sys.Fs.write_at(fd, size, d)
+    std.sys.Fs.close(move fd)?
+    let _ = wrote?
+}
+
+fn Reels.place(r: Reels, who: u64) -> Option<u64> { if r.is_on(who) { .Some(r.places[who].to_u64() - 1) } else { .None } }
+
+priv fn Reels.drop(mut r: Reels, i: u64) {
+    r.places[r.all[i].who] = 0
+    let _ = try r.all.swap_remove(i)
+    if i < r.all.len() { r.places[r.all[i].who] = (i + 1).to_u32() }
+}
+
+// --- Filling blocks -----------------------------------------------------------------------------
+
+/// Writes down one record.
+fn Reels.put(mut r: Reels, i: u64, now_ms: u64, op: u16, body: [u8]) {
+    if r.all[i].plain.is_empty() { r.all[i].first_ms = now_ms }
+    r.all[i].last_ms = now_ms
+    r.all[i].count += 1
+    put_record(mut r.all[i].plain, us_since(r.all[i].zero_ms, now_ms), op, body)
+}
+
+/// The time in a record. Times are whole milliseconds, as sessions have them.
+priv fn us_since(zero_ms: u64, now_ms: u64) -> u64 { now_ms.saturating_sub(zero_ms).saturating_mul(1000) }
+
+/// Closes the block if it is full or old enough. One without our character's GUID waits for it, since
+/// `BEGIN` stands at its head.
+priv fn Reels.close_if_full(mut r: Reels, i: u64, now_ms: u64) {
+    let n = r.all[i].plain.len()
+    if n < FULL && now_ms < r.all[i].first_ms + OLD_MS { return }
+    if r.all[i].begins && r.all[i].guid == 0 && n < 32 * FULL { return }
+    r.pack_up(i)
+}
+
+/// Packs what there is into a block.
+fn Reels.pack_up(mut r: Reels, i: u64) {
+    if r.all[i].plain.is_empty() { return }
+    if r.all[i].begins { r.all[i].plain.put_u64_le(RECORD, r.all[i].guid) }
+    let zero = r.all[i].zero_ms
+    let h = Head { until_us: us_since(zero, r.all[i].last_ms), count: r.all[i].count, begins: r.all[i].begins }
+    let plain = std.mem.take(mut r.all[i].plain)
+    put_block(mut r.all[i].ready, us_since(zero, r.all[i].first_ms), h, plain, mut r.pack)
+    // It keeps its memory, unless it had to take something huge.
+    plain.clear()
+    if plain.cap() <= 4 * FULL { r.all[i].plain = move plain }
+    r.all[i].count = 0
+    r.all[i].begins = false
+}
+
+/// A state of the world begins here, at the head of a block of its own.
+fn Reels.open_state(mut r: Reels, i: u64, now_ms: u64, guid: u64, late: bool) {
+    r.pack_up(i)
+    if r.all[i].phase is .Waiting { r.all[i].zero_ms = now_ms }
+    r.all[i].phase = .Running
+    r.all[i].begins = true
+    r.all[i].guid = guid
+    // The state holds no names, so all are wanted again.
+    r.all[i].told = []
+    r.all[i].curious = true
+    let b = std.bytes.Bytes.new()
+    put_begin(mut b, 0, Begin { guid, unix_ms: r.all[i].day_ms.wrapping_add(now_ms), late })
+    r.put(i, now_ms, BEGIN, b.view_of()[RECORD..])
+}
+
+/// A packet from the server. `first` says that the session has no game yet, so this is the first of a
+/// login.
+fn Reels.heard(mut r: Reels, who: u64, op: u16, body: [u8], first: bool, now_ms: u64) {
+    let .Some(i) = r.place(who) else { return }
+    if first && r.all[i].phase is .Waiting | .Away { r.open_state(i, now_ms, 0, false) }
+    if !(r.all[i].phase is .Running) || !keeps(op, false, body) { return }
+    r.put(i, now_ms, op, body)
+    if op is wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT { r.all[i].curious = true }
+}
+
+/// Packets that go to the server, in the form that `session.Ear` describes.
+fn Reels.said(mut r: Reels, who: u64, orders: [u8], now_ms: u64) {
+    let .Some(i) = r.place(who) else { return }
+    if orders.is_empty() || !(r.all[i].phase is .Running) { return }
+    let f = std.bytes.Reader.new(orders)
+    while f.u32_le() is .Some(op) {
+        let .Some(size) = f.u32_le() else { return }
+        let .Some(body) = f.take(size.to_u64()) else { return }
+        if op < SENT.to_u32() && keeps(op.to_u16(), true, body) { r.put(i, now_ms, op.to_u16() | SENT, body) }
+    }
+}
+
+/// Whether a recording has been asked for that has nothing yet.
+fn Reels.is_waiting(r: Reels, who: u64) -> bool { if r.place(who) is .Some(i) { r.all[i].phase is .Waiting } else { false } }
+
+/// Our character's GUID, 0 while it isn't known.
+fn Reels.is_us(mut r: Reels, who: u64, me: u64) {
+    if r.place(who) is .Some(i) && r.all[i].begins && r.all[i].guid == 0 { r.all[i].guid = me }
+}
+
+/// A round of packets is over.
+fn Reels.done(mut r: Reels, who: u64, now_ms: u64) {
+    let .Some(i) = r.place(who) else { return }
+    r.all[i].seen_ms = now_ms
+    if !r.all[i].plain.is_empty() { r.close_if_full(i, now_ms) }
+}
+
+/// The character has left the world, or the connection is gone.
+fn Reels.left(mut r: Reels, who: u64) {
+    let .Some(i) = r.place(who) else { return }
+    if !(r.all[i].phase is .Running) { return }
+    // Nobody says when, so it was at the last turn or after it.
+    let at = std.num.max(r.all[i].last_ms, r.all[i].seen_ms)
+    r.put(i, at, LEFT, [])
+    r.pack_up(i)
+    r.all[i].phase = .Away
+}
+
+// --- What a recording needs from elsewhere ------------------------------------------------------
+
+/// Remembers the time of day and the weather, for whoever is recorded from the middle on.
+fn Reels.sky(mut r: Reels, op: u16, body: [u8], zone: u32, now_ms: u64) {
+    if op == wire.SMSG_LOGIN_SETTIMESPEED {
+        if wire.read_time_speed(body) is .Some(t) { r.hour = .Some((t, now_ms)) }
+        return
+    }
+    if body.len() > 16 { return }
+    if r.skies.find_index({ s => s.0 == zone }) is .Some(i) { r.skies[i].1 = body.to_vec() } else if r.skies.len() < 512 {
+        r.skies.push((zone, body.to_vec()))
+    }
+}
+
+/// A question about a name as one number.
+priv fn name_key(what: play.What, key: u64) -> u64 {
+    let n: u64 = match what { .Creature => 1, .Object => 2, .Item => 3, .Player => 4, .Pet => 5, .Guild => 6, _ => 7 }
+    (n << 56) | (key & 0x00ff_ffff_ffff_ffff)
+}
+
+/// Where a key is among the names given, or where it belongs.
+priv fn Reel.told_at(l: Reel, key: u64) -> (u64, bool) {
+    let (from, to) = (0u64, l.told.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if l.told[mid] < key { from = mid + 1 } else { to = mid }
+    }
+    (from, from < l.told.len() && l.told[from] == key)
+}
+
+priv fn Reel.tell(mut l: Reel, key: u64) {
+    let (at, there) = l.told_at(key)
+    if there { return }
+    l.told.push(key)
+    let i = l.told.len() - 1
+    while i > at {
+        l.told[i] = l.told[i - 1]
+        i -= 1
+    }
+    l.told[at] = key
+}
+
+/// Sees to it that the recording has the names of all in view. The sessions of a shard share the
+/// answers, so what another one has asked never comes to this one as a packet: then it is written as
+/// if it had. What nobody knows yet is asked for, as WrathPlus does for everything it sees.
+fn Reels.look(mut r: Reels, who: u64, w: world.World, mut shared: play.Shared, now_ms: u64, mut tx: std.bytes.Bytes) {
+    let .Some(i) = r.place(who) else { return }
+    if !r.all[i].curious || !(r.all[i].phase is .Running) { return }
+    r.all[i].curious = false
+    if r.all[i].told.len() >= MAX_TOLD { return }
+    // What to ask, about whom, and one of them that is in view.
+    let open: Vec<(play.What, u64, u64)> = []
+    for kind in [fields.Kind.Unit, fields.Kind.Player, fields.Kind.GameObject, fields.Kind.Item, fields.Kind.Container] {
+        w.objects.each(kind, { g =>
+            for q in questions(w.objects, kind, g) {
+                if q.1 != 0 && !r.all[i].told_at(name_key(q.0, q.1)).1 { open.push((q.0, q.1, g)) }
+            }
+        })
+    }
+    let before = tx.len()
+    for (what, key, seen) in open {
+        if tx.len() > before + ASKED {
+            r.all[i].curious = true
+            break
+        }
+        if !shared.ask(what, key, seen, who.to_u32(), now_ms, mut tx) {
+            r.all[i].curious = true
+            continue
+        }
+        let n = name_key(what, key)
+        if r.all[i].told_at(n).1 { continue }
+        r.all[i].tell(n)
+        if shared.answer(what, key) is .Some(body) { r.put(i, now_ms, answer_op(what), body) }
+    }
+}
+
+/// What a client asks about something it sees.
+priv fn questions(o: world.Objects, kind: fields.Kind, g: u64) -> [(play.What, u64); 2] {
+    let none = (play.What.Creature, 0u64)
+    let entry = o.field(g, fields.OBJECT_ENTRY).to_u64()
+    match kind {
+        .Unit => [(.Creature, entry), (.Pet, (wire.pet_number(g) ?? 0u32).to_u64())],
+        .Player => [(.Player, g), (.Guild, o.field(g, fields.PLAYER_GUILDID).to_u64())],
+        .GameObject => [(.Object, entry), none],
+        _ => [(.Item, entry), none],
+    }
+}
+
+priv fn answer_op(what: play.What) -> u16 {
+    match what {
+        .Creature => wire.SMSG_CREATURE_QUERY_RESPONSE,
+        .Object => wire.SMSG_GAMEOBJECT_QUERY_RESPONSE,
+        .Item => wire.SMSG_ITEM_QUERY_SINGLE_RESPONSE,
+        .Quest => wire.SMSG_QUEST_QUERY_RESPONSE,
+        .NpcText => wire.SMSG_NPC_TEXT_UPDATE,
+        .Page => wire.SMSG_PAGE_TEXT_QUERY_RESPONSE,
+        .Guild => wire.SMSG_GUILD_QUERY_RESPONSE,
+        .Player => wire.SMSG_NAME_QUERY_RESPONSE,
+        .Pet => wire.SMSG_PET_NAME_QUERY_RESPONSE,
+    }
+}

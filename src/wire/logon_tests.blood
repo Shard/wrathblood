@@ -1,0 +1,268 @@
+namespace wire
+
+priv fn ramp(start: u8, step: u8) -> [u8; 32] {
+    let o: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { o[i] = std.num.clamp(i, 0, 31).to_u8().wrapping_mul(step).wrapping_add(start) }
+    o
+}
+
+/// What a reader made of some bytes. `Gives` says how many it used.
+@derive(Copy)
+enum Seen { Waits, Gives { used: u64 }, Fails }
+
+priv fn seen<T>(r: Result<Option<T>, LogonErr>, used: u64) -> Seen {
+    match r {
+        .Ok(.Some(_)) => .Gives { used },
+        .Ok(.None) => .Waits,
+        .Err(_) => .Fails,
+    }
+}
+
+/// Reads every prefix of `d`: missing bytes must mean "wait", and only the whole gives a value.
+/// What follows a reply is left alone. Then the reader gets noise, which it must survive.
+priv fn robust(d: [u8], read: |[u8]| -> Seen) -> bool {
+    for n in 0u64..d.len() { if !(read(d[0..n]) is .Waits) { return false } }
+    let more = d.to_vec()
+    more.push(9u8)
+    let .Gives { used } = read(more) else { return false }
+    survives(d, { x => read(x) is .Fails })
+    used == d.len()
+}
+
+/// wrath_auth.rs, `emitted_challenge_is_protocol_eight_build_12340_version_335`.
+test "hello bytes" {
+    let b = std.bytes.Bytes.new()
+    assert put_hello(mut b, b"test")
+    assert b.view_of() == hx("00 08 2200 576f5700 030305 3430 36387800 58534f00 53556e65 00000000 7f000001 04 54455354").view_of()
+    let long = Vec.filled<u8>(256, 'A')
+    b.clear()
+    assert !put_hello(mut b, long) && b.is_empty() && put_hello(mut b, long[1..])
+}
+
+test "the realm reads our hello" {
+    let b = std.bytes.Bytes.new()
+    assert put_hello(mut b, b"Alice")
+    let r = std.bytes.Reader.new(b)
+    let .Ok(.Some(h)) = read_hello(mut r) else { assert false; return }
+    assert h.account == "ALICE" && h.version == [3u8, 3u8, 5u8] && h.build == 12340
+    assert h.platform == "x86" && h.system == "OSX" && h.locale == "enUS"
+    assert robust(b, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_hello(mut r)
+        seen(x, r.pos())
+    })
+}
+
+/// wrath_auth.rs, `version_proof_uses_build_12340_integrity_hash`.
+test "version proof" {
+    assert version_proof(ramp(9, 7)) == hx("8d575a807990bf3d47041e02c48311adfb5732c2").view_of()
+}
+
+test "a challenge reaches the client whole" {
+    let b = std.bytes.Bytes.new()
+    let crc: [u8; 16] = [4u8; 16]
+    put_challenge(mut b, ramp(1, 3), ramp(2, 5), crc)
+    assert b.len() == 119
+    let r = std.bytes.Reader.new(b)
+    let .Ok(.Some(c)) = read_challenge(mut r) else { assert false; return }
+    assert c.b == ramp(1, 3) && c.salt == ramp(2, 5) && c.crc_salt == crc
+    assert robust(b, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_challenge(mut r)
+        seen(x, r.pos())
+    })
+}
+
+priv fn challenge_error(d: [u8]) -> Option<LogonErr> {
+    let r = std.bytes.Reader.new(d)
+    read_challenge(mut r).err()
+}
+
+/// wrath_auth.rs, `challenge_rejects_all_security_modes_and_unknown_bits`, and the pinned group.
+test "challenges we can't answer end the logon" {
+    let b = std.bytes.Bytes.new()
+    put_challenge(mut b, ramp(1, 3), ramp(2, 5), [0u8; 16])
+    let good = b.into_vec()
+    for flags in [1u8, 2u8, 4u8, 0x80u8] {
+        let d = good.clone()
+        d[118] = flags
+        assert challenge_error(d) == .Some(.Security { flags })
+    }
+    // Generator length, generator, prime length, prime.
+    for at in [35u64, 36, 37, 38, 69] {
+        let d = good.clone()
+        d[at] = d[at] ^ 1u8
+        assert challenge_error(d) == .Some(.Group)
+    }
+    for at in [0u64, 1] {
+        let d = good.clone()
+        d[at] = 7
+        assert challenge_error(d) == .Some(.Malformed)
+    }
+    // A refusal is only three bytes long.
+    assert challenge_error([0u8, 0u8, 4u8]) == .Some(.Refused { code: 4 })
+    let no = std.bytes.Bytes.new()
+    put_challenge_refusal(mut no, 9)
+    assert challenge_error(no) == .Some(.Refused { code: 9 })
+}
+
+test "the realm reads our proof" {
+    let m1: [u8; 20] = [6u8; 20]
+    let b = std.bytes.Bytes.new()
+    put_proof(mut b, ramp(9, 7), m1)
+    assert b.len() == 75 && b.byte(0) == 1u8 && b.view_range(53, 73) == hx("8d575a807990bf3d47041e02c48311adfb5732c2").view_of()
+    let r = std.bytes.Reader.new(b)
+    let .Ok(.Some(p)) = read_proof(mut r) else { assert false; return }
+    assert p.a == ramp(9, 7) && p.m1 == m1 && p.version_ok()
+    p.version[0] = 0
+    assert !p.version_ok()
+    assert robust(b, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_proof(mut r)
+        seen(x, r.pos())
+    })
+}
+
+/// wrath_auth.rs, `proof_success_reads_all_post_bc_fields`.
+test "proof reply fields" {
+    let d = hx("01 00 404142434445464748494a4b4c4d4e4f50515253 44332211 88776655 aa99")
+    let r = std.bytes.Reader.new(d)
+    let .Ok(.Some(p)) = read_proof_reply(mut r) else { assert false; return }
+    for i in 0u64..20u64 { assert p.m2[i] == 0x40u8 + i.to_u8() }
+    assert p.account_flags == 0x11223344 && p.survey == 0x55667788 && p.login_flags == 0x99aa
+    assert robust(d, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_proof_reply(mut r)
+        seen(x, r.pos())
+    })
+
+    let b = std.bytes.Bytes.new()
+    put_proof_reply(mut b, p.m2)
+    let r = std.bytes.Reader.new(b)
+    let .Ok(.Some(q)) = read_proof_reply(mut r) else { assert false; return }
+    assert b.len() == 32 && q.m2 == p.m2 && q.account_flags == 0
+}
+
+test "a refused proof needs only its code" {
+    let b = std.bytes.Bytes.new()
+    put_proof_refusal(mut b, 5)
+    for n in [2u64, 4] {
+        let r = std.bytes.Reader.new(b.view_range(0, n))
+        assert read_proof_reply(mut r).err() == .Some(.Refused { code: 5 })
+    }
+}
+
+priv fn realms_of(d: [u8]) -> Option<Vec<Realm>> {
+    let r = std.bytes.Reader.new(d)
+    match read_realms(mut r) {
+        .Ok(x) => x,
+        .Err(_) => .None,
+    }
+}
+
+priv fn malformed_realms(d: [u8]) -> bool {
+    let r = std.bytes.Reader.new(d)
+    read_realms(mut r).err() == .Some(.Malformed)
+}
+
+/// wrath_auth.rs, `realm_fixture_has_u16_count_lock_and_optional_build`.
+const AZEROTH: str = "10 3200 00000000 0100 01 01 04 417a65726f746800 7265616c6d2e696e76616c69643a3830383500 0000403f 02 01 07 030305 3430 1000"
+
+test "realm list fields" {
+    let d = hx(AZEROTH)
+    let .Some(all) = realms_of(d) else { assert false; return }
+    assert all.len() == 1
+    let x = all[0]
+    assert x.icon == 1 && x.locked && x.flags == 4 && x.name == "Azeroth" && x.address == "realm.invalid:8085"
+    assert x.population == 0.75f32 && x.characters == 2 && x.timezone == 1 && x.id == 7 && x.build == .Some(12340)
+    assert robust(d, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_realms(mut r)
+        seen(x, r.pos())
+    })
+    // The realm's writer gives the same bytes.
+    let b = std.bytes.Bytes.new()
+    assert put_realms(mut b, all) && b.view_of() == d.view_of()
+}
+
+/// wrath_auth.rs, `realm_frame_rejects_truncation_impossible_count_and_bad_flags`.
+test "broken realm lists end the logon" {
+    // Two realms promised, none there; an empty frame; a lock byte of 2, where 1 is fine; text without
+    // an end.
+    assert malformed_realms(hx("10 0800 00000000 0200 1000")) && malformed_realms(hx("10 0000"))
+    assert malformed_realms(hx("10 1600 00000000 0100 000200 7800 7900 00000000 000000 1000"))
+    assert realms_of(hx("10 1600 00000000 0100 000100 7800 7900 00000000 000000 1000")).is_some()
+    assert malformed_realms(hx("10 0b00 00000000 0100 000000 7878"))
+    // A wrong footer, and a byte after it.
+    assert malformed_realms(hx("10 0800 00000000 0000 1100")) && malformed_realms(hx("10 0900 00000000 0000 1000 00"))
+    let .Some(none) = realms_of(hx("10 0800 00000000 0000 1000")) else { assert false; return }
+    assert none.is_empty()
+    // Every byte of a good list may break it, but never the client.
+    let good = hx(AZEROTH)
+    for i in 0u64..good.len() {
+        for x in [0u8, 1u8, 0x7fu8, 0xffu8] {
+            let d = good.clone()
+            d[i] = x
+            let _ = realms_of(d)
+        }
+    }
+}
+
+test "several realms, with and without a build" {
+    let list: Vec<Realm> = []
+    for i in 0u8..5u8 {
+        list.push(Realm { icon: i, locked: i == 2u8, flags: REALM_OFFLINE, name: "Realm $i", address: "127.0.0.1:808$i", population: i.to_f32(), characters: i, timezone: 1, id: i + 1u8, build: if i == 3u8 { .Some(12340) } else { .None } })
+    }
+    let b = std.bytes.Bytes.new()
+    assert put_realms(mut b, list)
+    let .Some(back) = realms_of(b) else { assert false; return }
+    assert back.len() == 5
+    for i in 0u64..5u64 {
+        assert back[i].name == list[i].name && back[i].address == list[i].address && back[i].id == list[i].id && back[i].build == list[i].build
+        assert back[i].locked == list[i].locked && back[i].flags == (if i == 3 { 6u8 } else { 2u8 })
+    }
+}
+
+test "the realm list request" {
+    let b = std.bytes.Bytes.new()
+    put_realms_ask(mut b)
+    assert b.view_of() == hx("1000000000").view_of()
+    assert robust(b, { d =>
+        let r = std.bytes.Reader.new(d)
+        let x = read_realms_ask(mut r)
+        seen(x, r.pos())
+    })
+}
+
+/// lib.rs, `host_port_tests`, and ports that aren't.
+test "host and port" {
+    assert host_port("play.example.com:5000", LOGON_PORT) == ("play.example.com", 5000u16)
+    assert host_port("localhost", LOGON_PORT) == ("localhost", 3724u16)
+    assert host_port("::1", LOGON_PORT) == ("::1", 3724u16)
+    assert host_port("play.example.com:realmd", LOGON_PORT) == ("play.example.com:realmd", 3724u16)
+    assert host_port("a:65535", 1) == ("a", 65535u16) && host_port("a:65536", 1) == ("a:65536", 1u16)
+    assert host_port("a:", 1) == ("a:", 1u16) && host_port("", 1) == ("", 1u16) && host_port(":7", 1) == ("", 7u16)
+}
+
+/// Both halves, with real SRP in between.
+test "a whole logon through both halves" {
+    let m = srp.prime()
+    let salt = ramp(3, 11)
+    let v = srp.verifier(m, b"alice", b"password1", salt)
+    let realm = srp.Server.new(m, b"ALICE", v, salt, ramp(7, 13))
+    let to_client = std.bytes.Bytes.new()
+    put_challenge(mut to_client, realm.public(), salt, [0u8; 16])
+    let r = std.bytes.Reader.new(to_client)
+    let .Ok(.Some(c)) = read_challenge(mut r) else { assert false; return }
+    let p = srp.prove(m, b"alice", b"password1", c.salt, c.b, ramp(21, 17))
+    let to_realm = std.bytes.Bytes.new()
+    put_proof(mut to_realm, p.a, p.m1)
+    let r = std.bytes.Reader.new(to_realm)
+    let .Ok(.Some(seen)) = read_proof(mut r) else { assert false; return }
+    let .Some(yes) = realm.accept(m, seen.a, seen.m1) else { assert false; return }
+    to_client.clear()
+    put_proof_reply(mut to_client, yes.m2)
+    let r = std.bytes.Reader.new(to_client)
+    let .Ok(.Some(reply)) = read_proof_reply(mut r) else { assert false; return }
+    assert srp.server_ok(p, reply.m2) && yes.key == p.key
+}

@@ -1,0 +1,131 @@
+/// Units on paths the server lays out: creatures that walk, and ourselves on a flight.
+///
+/// From motion/spline.rs and motion/facing.rs in wrathplus-app-world/src. A path has a fixed duration
+/// and one speed along the straight lines between its points; a curve is passed at the same rate.
+/// Left out: the banking of fliers, and holding walkers to the ground, for which `flying` tells
+/// whether a path gives the height itself.
+namespace motion.path
+
+/// A path under way. Keep one for a unit and `set` it anew: it keeps its memory.
+pub struct Track {
+    points: Vec<[f32; 3]> = [],
+    /// The length of all straight lines between the points.
+    length: f32 = 0.0,
+    /// When we heard of it, and how much of it was over by then.
+    since_ms: u64 = 0,
+    passed_ms: u32 = 0,
+    duration_ms: u32 = 0,
+    /// The server's number for the path.
+    pub id: u32 = 0,
+    /// Whether the points give the height. Otherwise the unit walks on the ground beneath them.
+    pub flying: bool = false,
+    smooth: bool = false,
+    /// The transport in whose frame the points are, or 0.
+    pub deck: u64 = 0,
+    pub ending: proto.monster_move.Ending = proto.monster_move.Ending.Ahead,
+}
+
+/// Where a unit is on its path. Where the path is a point or goes straight up it has no facing, and
+/// the unit keeps the one it had.
+@derive(Copy, Eq, Show)
+pub struct Step { pub at: [f32; 3], pub facing: Option<f32>, pub pitch: f32 }
+
+/// Puts a unit on a new path. `body` is the packet `p` was read from. One that was already under way
+/// is joined where the server has it now. False when there is nothing to follow: the unit stops, and
+/// stands at the start of `p`.
+pub fn Track.set(mut t: Track, p: proto.monster_move.Path, body: [u8], now_ms: u64) -> bool {
+    t.stop()
+    if !p.plain() { return false }
+    // Object updates give the first and the last point twice. A step of no length has no direction,
+    // and an arrived unit would forget which way it went.
+    for i in 0u64..p.points {
+        let at = p.point(body, i)
+        if i == 0 || t.points[t.points.len() - 1] != at { t.points.push(at) }
+    }
+    t.length = 0.0
+    for i in 1u64..t.points.len() { t.length = t.length + motion.distance(t.points[i - 1], t.points[i]) }
+    t.since_ms = now_ms
+    t.passed_ms = p.passed_ms
+    t.duration_ms = p.duration_ms
+    t.id = p.id
+    t.flying = p.flying()
+    t.smooth = p.smooth()
+    t.deck = p.deck
+    t.ending = p.ending
+    true
+}
+
+/// Leaves the path.
+pub fn Track.stop(mut t: Track) { t.points.clear() }
+
+pub fn Track.under_way(t: Track) -> bool { !t.points.is_empty() }
+
+/// When the unit arrives.
+pub fn Track.ends(t: Track) -> u64 { t.since_ms + (t.duration_ms - t.passed_ms).to_u64() }
+
+/// How fast the unit goes, in yards a second.
+pub fn Track.speed(t: Track) -> f32 { if t.under_way() { t.length / (t.duration_ms.to_f32() / 1000.0) } else { 0.0 } }
+
+/// Where the unit is. After the end it is at the last point. A track without a path is at 0, 0, 0,
+/// so ask `under_way` first.
+pub fn Track.at(t: Track, now_ms: u64) -> Step {
+    if !t.under_way() { return Step { at: [0.0f32; 3], facing: .None, pitch: 0.0 } }
+    if !(t.length > std.f32.EPSILON) { return Step { at: t.points[0], facing: .None, pitch: 0.0 } }
+    let gone = t.passed_ms.to_u64() + now_ms.saturating_sub(t.since_ms)
+    let part = (gone.to_f32() / t.duration_ms.to_f32()).min(1.0)
+    let left = part * t.length
+    let last = t.points.len() - 2
+    for i in 0u64..last + 1 {
+        let long = motion.distance(t.points[i], t.points[i + 1])
+        if left <= long || i == last {
+            let u = if long > std.f32.EPSILON { (left / long).min(1.0) } else { 0.0 }
+            return along(t.points, i, u, t.smooth)
+        }
+        left = left - long
+    }
+    Step { at: t.points[last + 1], facing: .None, pitch: 0.0 }
+}
+
+/// Which way the unit faces once it has arrived. `target` is where the unit is that it wants to look
+/// at, if we know. `.None` leaves it as the path did.
+pub fn Track.last_facing(t: Track, target: Option<[f32; 3]>) -> Option<f32> {
+    if !t.under_way() { return .None }
+    ending_facing(t.ending, t.points[t.points.len() - 1], target)
+}
+
+/// Which way a unit at `at` faces at the end of a path. A stop has no ending.
+pub fn ending_facing(e: proto.monster_move.Ending, at: [f32; 3], target: Option<[f32; 3]>) -> Option<f32> {
+    match e {
+        .Ahead => .None,
+        .Angle { facing } => .Some(motion.facing(facing)),
+        .Spot { at: spot } => motion.bearing(at, spot),
+        .Target { .. } => motion.bearing(at, target?),
+    }
+}
+
+/// The place `u` of the way from point `i` to the next, with the direction of travel there.
+priv fn along(points: [[f32; 3]], i: u64, u: f32, smooth: bool) -> Step {
+    let a = points[i]
+    let b = points[i + 1]
+    let at: [f32; 3] = [0.0f32; 3]
+    let dir: [f32; 3] = [0.0f32; 3]
+    // A curve starts and ends as if its first and last points were there twice.
+    let before = if i == 0 { a } else { points[i - 1] }
+    let after = if i + 2 < points.len() { points[i + 2] } else { b }
+    for k in 0u64..3u64 {
+        if smooth {
+            // Catmull-Rom.
+            let c1 = b[k] - before[k]
+            let c2 = 2.0 * before[k] - 5.0 * a[k] + 4.0 * b[k] - after[k]
+            let c3 = 3.0 * a[k] - before[k] - 3.0 * b[k] + after[k]
+            at[k] = 0.5 * (2.0 * a[k] + c1 * u + c2 * u * u + c3 * u * u * u)
+            dir[k] = 0.5 * (c1 + 2.0 * c2 * u + 3.0 * c3 * u * u)
+        } else {
+            at[k] = a[k] + (b[k] - a[k]) * u
+            dir[k] = b[k] - a[k]
+        }
+    }
+    let long = dir[0].hypot(dir[1]).hypot(dir[2])
+    let pitch = if long > std.f32.EPSILON { (dir[2] / long).clamp(-1.0, 1.0).asin() } else { 0.0 }
+    Step { at, facing: motion.bearing([0.0f32; 3], dir), pitch }
+}

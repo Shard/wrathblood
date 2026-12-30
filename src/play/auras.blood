@@ -1,0 +1,185 @@
+/// The auras on every unit in view.
+///
+/// From WrathPlus: wrathplus-app-net/src/net/wrath_auras.rs, and the own auras of
+/// wrathplus-app-ui/src/ui_aura.rs. Left out: the order of the buff frame, icons and names.
+///
+/// A row takes 28 bytes and rows of all units lie in one list, because most sessions never look at
+/// most of them. A unit's rows go when it leaves the view: the server sends nothing for a unit that
+/// comes back without auras.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum AuraNote {
+    /// The auras of this unit changed.
+    Changed { unit: u64 },
+}
+
+@derive(Copy)
+priv struct AuraRow {
+    caster_low: u32,
+    caster_high: u32,
+    spell: u32,
+    /// The end on the session's clock, of which this is the low half.
+    until: u32,
+    full: u32,
+    /// Its place in `units`.
+    unit: u32,
+    slot: u8,
+    flags: u8,
+    level: u8,
+    stacks: u8,
+}
+
+pub struct Auras {
+    rows: Vec<AuraRow>,
+    /// 0 marks a free place.
+    units: Vec<u64>,
+}
+
+/// One aura as others ask for it.
+@derive(Copy, Eq, Show)
+pub struct Aura {
+    /// 0 when the server doesn't say who cast it.
+    pub caster: u64,
+    pub spell: u32,
+    /// 0 for one that doesn't end by itself.
+    pub full_ms: u32,
+    pub left_ms: u32,
+    pub slot: u8,
+    /// See `proto.auras`.
+    pub flags: u8,
+    pub level: u8,
+    /// Charges or stacks.
+    pub stacks: u8,
+}
+
+pub fn Aura.helpful(a: Aura) -> bool { a.flags & (proto.auras.HELPFUL | proto.auras.HARMFUL) == proto.auras.HELPFUL }
+
+/// A broken server can't fill our memory: past this many rows new ones are dropped.
+const MAX_AURAS: u64 = 16_384
+
+pub fn Auras.new() -> Auras { Auras { rows: [], units: [] } }
+pub fn Auras.clear(mut a: Auras) { a = Auras.new() }
+/// How many rows are kept in all.
+pub fn Auras.count(a: Auras) -> u64 { a.rows.len() }
+
+priv fn Auras.place(a: Auras, unit: u64) -> Option<u32> {
+    if unit == 0 { return .None }
+    for i in 0u64..a.units.len() { if a.units[i] == unit { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn Auras.open(mut a: Auras, unit: u64) -> u32 {
+    if a.place(unit) is .Some(i) { return i }
+    for i in 0u64..a.units.len() {
+        if a.units[i] == 0 {
+            a.units[i] = unit
+            return i.to_u32()
+        }
+    }
+    a.units.push(unit)
+    a.units.len().to_u32() - 1
+}
+
+@overflow(wrap)
+priv fn seen(r: AuraRow, now_ms: u64) -> Aura {
+    // The difference of two low halves is right as long as it is under 24 days.
+    let rest = (r.until - now_ms.to_u32()).to_i32()
+    Aura {
+        caster: r.caster_low.to_u64() | (r.caster_high.to_u64() << 32),
+        spell: r.spell,
+        full_ms: r.full,
+        left_ms: if r.full == 0 || rest < 0 { 0 } else { rest.to_u32() },
+        slot: r.slot, flags: r.flags, level: r.level, stacks: r.stacks,
+    }
+}
+
+/// Every aura of a unit, in no order.
+pub fn Auras.each(a: Auras, unit: u64, now_ms: u64, on: |Aura| -> ()) {
+    let .Some(u) = a.place(unit) else { return }
+    for r in a.rows { if r.unit == u { on(seen(r, now_ms)) } }
+}
+
+/// Every aura of a unit by slot, as the client lists them.
+pub fn Auras.list(a: Auras, unit: u64, now_ms: u64, mut out: Vec<Aura>) {
+    out.clear()
+    a.each(unit, now_ms, { x =>
+        out.push(x)
+        let i = out.len() - 1
+        while i > 0 && out[i - 1].slot > x.slot {
+            out[i] = out[i - 1]
+            i -= 1
+        }
+        out[i] = x
+    })
+}
+
+pub fn Auras.find(a: Auras, unit: u64, spell: u32, now_ms: u64) -> Option<Aura> {
+    let .Some(u) = a.place(unit) else { return .None }
+    for r in a.rows { if r.unit == u && r.spell == spell { return .Some(seen(r, now_ms)) } }
+    .None
+}
+
+/// Forgets a unit that is gone.
+pub fn Auras.leave(mut a: Auras, unit: u64) {
+    let .Some(u) = a.place(unit) else { return }
+    a.units[u.to_u64()] = 0
+    a.rows.retain({ r => r.unit != u })
+    // Free places at the end go, so that the list stays short.
+    while a.units.len() > 0 && a.units[a.units.len() - 1] == 0 { let _ = a.units.try_pop() }
+    // After a crowd, give the memory back.
+    if a.rows.cap() > 64 && a.rows.len() * 4 < a.rows.cap() {
+        let small: Vec<AuraRow> = Vec.with_capacity(a.rows.len() * 2)
+        for r in a.rows { small.push(r) }
+        a.rows = move small
+    }
+}
+
+/// Forgets every unit that isn't in view any more.
+pub fn Auras.sweep(mut a: Auras, see: See) {
+    let i = a.units.len()
+    while i > 0 {
+        i -= 1
+        if i < a.units.len() {
+            let unit = a.units[i]
+            if unit != 0 && !see.known(unit) { a.leave(unit) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Auras.set(mut a: Auras, u: u32, x: proto.auras.Aura, unit: u64, now_ms: u64) {
+    // A unit that casts on itself is not named again.
+    let caster = if x.flags & proto.auras.SELF_CAST != 0 { unit } else { x.caster }
+    let row = AuraRow {
+        caster_low: caster.to_u32(), caster_high: (caster >> 32).to_u32(), spell: x.spell,
+        until: now_ms.to_u32() + x.left_ms, full: x.full_ms, unit: u,
+        slot: x.slot, flags: x.flags, level: x.level, stacks: x.stacks,
+    }
+    for i in 0u64..a.rows.len() {
+        if a.rows[i].unit == u && a.rows[i].slot == x.slot {
+            // A slot whose spell is 0 is empty.
+            if x.spell == 0 { let _ = try a.rows.swap_remove(i) } else { a.rows[i] = row }
+            return
+        }
+    }
+    if x.spell != 0 && a.rows.len() < MAX_AURAS { a.rows.push(row) }
+}
+
+pub fn Auras.packet(mut a: Auras, op: u16, body: [u8], now_ms: u64, mut notes: Notes) -> bool {
+    if op != wire.SMSG_AURA_UPDATE && op != wire.SMSG_AURA_UPDATE_ALL { return false }
+    let .Some(list) = proto.auras.read(body) else { return notes.spoiled() }
+    if list.unit == 0 { return true }
+    if op == wire.SMSG_AURA_UPDATE_ALL {
+        if a.place(list.unit) is .Some(u) { a.rows.retain({ r => r.unit != u }) }
+    }
+    if list.count > 0 {
+        let u = a.open(list.unit)
+        list.each({ x => a.set(u, x, list.unit, now_ms) })
+    }
+    notes.add(.Auras(.Changed { unit: list.unit }))
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Auras.heap(a: Auras) -> u64 { a.rows.cap() * std.mem.size_of<AuraRow>() + a.units.cap() * 8 }

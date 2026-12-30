@@ -1,0 +1,365 @@
+/// Every variant draws once, on one sheet to look at (GFX_OUT), and some answers checked to the byte.
+namespace gfx
+
+priv const TILE_W: u32 = 160
+priv const TILE_H: u32 = 100
+priv const COLUMNS: u32 = 10
+
+/// One vertex with everything any layout wants.
+priv struct Corner { at: [f32; 3], normal: [f32; 3], uv: [f32; 2], colour: [f32; 4] }
+
+priv fn byte4(c: [f32; 4]) -> u32 {
+    let w: u32 = 0
+    for i in 0u32..4 { w = w | ((c[i.to_u64()] * 255.0 + 0.5).to_u32() << (i * 8)) }
+    w
+}
+
+priv fn floats(mut to: Vec<u32>, f: [f32]) { for x in f { to.push(x.to_bits()) } }
+
+// Packs a vertex as `vertices(m)` says.
+priv fn put(mut to: Vec<u32>, m: Mesh, c: Corner) {
+    floats(mut to, c.at)
+    match m {
+        .Static => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.colour); to.push(1 | 0x10000 | 0x20000 | 0x200000); floats(mut to, [0.0, 0.0, 0.0]) }
+        // Terrain reads four layers from the colour, and the layers of its two maps from the second coordinate.
+        .Plain => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, [0.0, 1.0]); floats(mut to, c.colour) }
+        .Model => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.uv); to.push(byte4(c.colour)) }
+        .Rig => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.uv); to.push(byte4(c.colour)); to.push(0x0000_0100); to.push(0x0000_7f80) }
+        .Merged => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.uv); to.push(byte4(c.colour)); floats(mut to, [0.0, 0.0, 0.0, 1.0]); to.push(1) }
+        .Effect | .Quad => { floats(mut to, c.uv); to.push(byte4(c.colour)) }
+        .Node => { floats(mut to, c.uv); floats(mut to, c.colour); to.push(1); floats(mut to, [16.0, 4.0, 30.0, 4.0]); floats(mut to, [0.0, 0.0, 0.0, 0.0]); floats(mut to, [120.0, 70.0]); floats(mut to, [c.at[0] - 80.0, c.at[1] - 50.0]) }
+        .Slice => { floats(mut to, c.uv); floats(mut to, c.colour); for _ in 0u64..2 { floats(mut to, [0.25, 0.25, 0.75, 0.75]) }; floats(mut to, [1.0, 1.0, 3.0, 2.0]); floats(mut to, [0.0, 0.0, 1.0, 1.0]) }
+        .Panel => { floats(mut to, c.uv); floats(mut to, [120.0, 70.0]); for _ in 0u64..8 { floats(mut to, [0.0]) } }
+        .Screen => {}
+        .ModelShadow => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.uv); to.push(byte4(c.colour)) }
+        .RigShadow => { floats(mut to, c.normal); floats(mut to, c.uv); floats(mut to, c.uv); to.push(byte4(c.colour)); to.push(0x0000_0100); to.push(0x0000_7f80) }
+    }
+}
+
+// A ball around the origin, seen from outside.
+priv fn ball(m: Mesh, r: f32, mut words: Vec<u32>, mut index: Vec<u32>) {
+    let (n, k) = (24u32, 12u32)
+    let pi: f32 = 3.1415927
+    let colour: [f32; 4] = if m is .Plain && r < 100.0 { [0.0, 1.0, 2.0, 3.0] } else { [1.0, 1.0, 1.0, 1.0] }
+    for y in 0u32..=k {
+        for x in 0u32..=n {
+            let a = x.to_f32() / n.to_f32() * pi * 2.0
+            let b = y.to_f32() / k.to_f32() * pi
+            let d = [b.sin() * a.sin(), b.cos(), b.sin() * a.cos()]
+            put(mut words, m, Corner { at: [d[0] * r, d[1] * r, d[2] * r], normal: d, uv: [x.to_f32() / n.to_f32() * 2.0, y.to_f32() / k.to_f32()], colour })
+            if x < n && y < k {
+                let i = y * (n + 1) + x
+                for j in [i, i + n + 1, i + 1, i + 1, i + n + 1, i + n + 2] { index.push(j) }
+            }
+        }
+    }
+}
+
+priv fn quad(m: Mesh, corners: [[f32; 3]; 4], mut words: Vec<u32>, mut index: Vec<u32>) {
+    let uv: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+    for i in 0u64..4 { put(mut words, m, Corner { at: corners[i], normal: [0.0, 0.0, 1.0], uv: uv[i], colour: [1.0, 0.9, 0.7, 0.9] }) }
+    for j in [0u32, 1, 2, 0, 2, 3] { index.push(j) }
+}
+
+/// What the shaders read, by the names they give it.
+priv struct Art { bound: Vec<(str, Bound)>, flat: Buffer, blend: Buffer, tone: [Buffer; 3] }
+
+// A model's own numbers. `kind` 128 is Mod and 256 Mod2x.
+priv fn params(d: Device, kind: f32) -> Buffer needs { Gpu } fails { Failed } {
+    let v = [0.0f32; 44]
+    v[2] = kind
+    v[8] = 1.0
+    for i in 12u64..15 { v[i] = 1.0 }
+    d.buffer_of_floats("model", v, UNIFORM)?
+}
+
+priv fn art(d: Device) -> Art needs { Gpu } fails { Failed } {
+    let eye = Camera.looking([0.0, 0.6, 3.4], 0.0, -0.17, TILE_W, TILE_H)
+    let bound: Vec<(str, Bound)> = []
+    bound.push(("view", .Buffer(d.buffer_of_floats("view", eye.view(), UNIFORM)?)))
+    bound.push(("globals", .Buffer(d.buffer_of_floats("globals", [0.3, 0.016, 0.0, 0.0], UNIFORM)?)))
+
+    let light = d.buffer("light", LIGHT_BONES * 16 + 4 * 48, STORAGE)?
+    d.write_floats(light, 0, [
+        0.35, 0.38, 0.45, 1.0, 0.85, 0.8, 0.7, 1.0, -0.4, -0.8, -0.45, 0.0, 1.0, 1.0, 1.0, 20.0,
+        // A thin fog, then the lobes that stay zero.
+        0.55, 0.65, 0.8, 1.0, 0.0, 40.0, 0.0, 0.0,
+    ])?
+    // Water: a river's shallow and deep, the sea's.
+    d.write_floats(light, 13 * 16, [0.35, 0.55, 0.55, 0.5, 0.1, 0.25, 0.4, 0.9, 0.3, 0.6, 0.6, 0.6, 0.05, 0.2, 0.45, 1.0])?
+    // One orange point light to the left.
+    d.write_floats(light, LIGHT_POINT_COUNT * 16, [1.0, 0.0, 0.0, 0.0, -1.8, 0.2, 0.8, 30.0, 1.6, 0.7, 0.1, 0.0])?
+    // Two bones: one leaves things alone, one leans to the right.
+    d.write_floats(light, LIGHT_BONES * 16, [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ])?
+    bound.push(("wow_light", .Buffer(light)))
+    bound.push(("w", .Buffer(d.buffer_of_floats("liquid", [0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0], UNIFORM)?)))
+    bound.push(("cell", .Buffer(d.buffer("cell", 16, UNIFORM)?)))
+    bound.push(("recs", .Buffer(d.buffer_of_words("recs", [0, 0, 0, 0, 2, 0, 0, 0], STORAGE)?)))
+    bound.push(("mesh", .Buffer(d.buffer_of_words("mesh", instance([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, 0), STORAGE)?)))
+    bound.push(("t", .Buffer(d.buffer_of_floats("terrain", [4.0, 0.0, 0.0, 0.0], UNIFORM)?)))
+    bound.push(("sky", .Buffer(d.buffer_of_floats("sky", [
+        0.1, 0.2, 0.6, 1.0, 0.2, 0.4, 0.8, 1.0, 0.4, 0.6, 0.9, 1.0, 0.7, 0.7, 0.8, 1.0, 0.9, 0.7, 0.5, 1.0, 0.55, 0.65, 0.8, 1.0, 0.6, 0.0, 0.0, 0.0,
+    ], UNIFORM)?)))
+    bound.push(("celestial", .Buffer(d.buffer_of_floats("celestial", [4.0, 1.0, 0.0, 1.0], UNIFORM)?)))
+    bound.push(("span", .Buffer(d.buffer_of_floats("span", [0.0, 0.4, 0.0, 0.0], UNIFORM)?)))
+    bound.push(("wow_params", .Buffer(d.buffer("effect", 32, UNIFORM)?)))
+    bound.push(("ffx", .Buffer(d.buffer_of_floats("ffx", [0.4, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0, 0.0], UNIFORM)?)))
+    bound.push(("ramp", .Buffer(d.buffer_of_floats("ramp", [1.0, 0.0, 0.0, 0.0], UNIFORM)?)))
+    bound.push(("rect", .Buffer(d.buffer_of_floats("rect", [0.0, 0.0, 1.0, 1.0], UNIFORM)?)))
+    // Turned around, so it holds nothing back.
+    bound.push(("uv_clamp", .Buffer(d.buffer_of_floats("uv_clamp", [1.0, 1.0, 0.0, 0.0], UNIFORM)?)))
+    let zero = d.buffer("zero", 256, UNIFORM)?
+    for name in ["additive", "circular", "mask_rect", "desaturate", "premultiplied", "alpha_ref", "gamma_texel"] { bound.push((name.clone(), .Buffer(zero))) }
+
+    // Four layers of checkers whose alpha fades to the right, and one white texel.
+    let texels: Vec<u8> = []
+    let base: [[u8; 3]; 4] = [[90, 160, 70], [190, 120, 70], [110, 120, 190], [210, 200, 130]]
+    for l in 0u64..4 {
+        for y in 0u64..64 {
+            for x in 0u64..64 {
+                for c in 0u64..3 { texels.push(if ((x >> 3) ^ (y >> 3)) & 1 == 0 { base[l][c] } else { base[l][c] / 2 }) }
+                texels.push(255 - (x * 2).to_u8())
+            }
+        }
+    }
+    let layers = d.texture(TextureDesc { label: "layers", w: 64, h: 64, layers: 4, format: .Rgba8, usage: SAMPLED | COPY_IN })?
+    d.upload(layers, Region { layers: 4 }, texels)?
+    let picture = d.texture(TextureDesc { label: "picture", w: 64, h: 64, format: .Rgba8Srgb, usage: SAMPLED | COPY_IN })?
+    d.upload(picture, .{}, texels.view_of()[64 * 64 * 4..64 * 64 * 8])?
+    let repeat = d.sampler("repeat", .{})?
+    for name in ["tex_array", "layer_array", "alpha_array", "shadow_array", "frames"] { bound.push((name.clone(), .Texture(layers))) }
+    for name in ["base_color_texture", "second_texture", "effect_texture", "in_tex", "blur_tex", "wave_tex", "cloud_tex", "quad_texture", "mask_texture", "texture", "sprite_texture", "screen_texture"] { bound.push((name.clone(), .Texture(picture))) }
+    let half = d.texture(TextureDesc { label: "occlusion", w: TILE_W, h: TILE_H, format: .R8, usage: SAMPLED | COPY_IN })?
+    // Dark on the right half.
+    let shade: Vec<u8> = []
+    for _ in 0u32..TILE_H { for x in 0u32..TILE_W { shade.push(if x < TILE_W / 2 { 255 } else { 60 }) } }
+    d.upload(half, .{}, shade)?
+    for name in ["gx_ambient_occlusion", "screen_space_ambient_occlusion_texture"] { bound.push((name.clone(), .Texture(half))) }
+    bound.push(("sampler", .Sampler(repeat)))
+
+    Art {
+        bound, flat: d.buffer_of_words("material", material([1.0, 1.0, 1.0, 1.0], .Opaque, true, false), UNIFORM)?,
+        blend: d.buffer_of_words("material", material([1.0, 1.0, 1.0, 1.0], .Blend, true, true), UNIFORM)?,
+        tone: [params(d, 0.0)?, params(d, 128.0)?, params(d, 256.0)?],
+    }
+}
+
+priv fn groups(d: Device, p: Program, a: Art, v: Variant, flat: Buffer) -> Vec<Group> needs { Gpu } fails { Failed } {
+    let out: Vec<Group> = []
+    let glass = v.blend.is_some()
+    for g in 0u64..p.layouts.len() {
+        let bound: Vec<(u32, Bound)> = []
+        for s in p.slots {
+            if s.group.to_u64() != g { continue }
+            // Light is called `w` in one shader, and liquid's numbers are in another.
+            let name = if s.binding == 90 { "wow_light" } else if s.kind is .Sampler { "sampler" } else { s.name.clone() }
+            let b: Option<Bound> = if name == "view" && !(v.depth.is_some()) { .Some(.Buffer(flat)) }
+                else if name == "material" { .Some(.Buffer(if glass { a.blend } else { a.flat })) }
+                else if name == "m" { .Some(.Buffer(a.tone[if v.name.ends_with("mod") { 1u64 } else if v.name.ends_with("mod2x") { 2u64 } else { 0u64 }])) }
+                else { find(a.bound, name) }
+            let .Some(x) = b else { fail Failed { call: "group", label: v.name.clone(), why: "the test has nothing for ${s.name}" } }
+            bound.push((s.binding, x))
+        }
+        out.push(d.group(v.name, p.layouts[g], bound)?)
+    }
+    out
+}
+
+priv fn find(all: Vec<(str, Bound)>, name: str) -> Option<Bound> {
+    for (n, b) in all { if n == name { return .Some(b) } }
+    .None
+}
+
+// Shows a tile as bytes, and depth as grey.
+priv const SHOW: str = "@group(0) @binding(0) var t: texture_2d<f32>;\n@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }\n@group(0) @binding(1) var z: texture_depth_2d;\n@group(0) @binding(2) var<uniform> how: vec4<f32>;\n@fragment fn fragment(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { let at = vec2<i32>(p.xy - how.xy); if (how.z > 0.5) { return vec4<f32>(vec3<f32>(textureLoad(z, at, 0) * 14.0), 1.0); } return vec4<f32>(clamp(textureLoad(t, at, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }\n"
+
+test "sheet: every variant draws" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("every variant draws") else { return }
+        defer d.close()
+        let a = art(d)?
+        let flat = d.buffer_of_floats("flat", flat_view(TILE_W, TILE_H), UNIFORM)?
+        let all = variants()
+        let rows = (all.len().to_u32() + COLUMNS - 1) / COLUMNS
+        let (w, h) = (COLUMNS * TILE_W, rows * TILE_H)
+        let sheet = d.texture(TextureDesc { label: "sheet", w, h, format: .Rgba8, usage: TARGET | COPY_OUT })?
+        let show = d.program("show", prepare([("show", SHOW)], "", [])?, [])?
+        let shown = d.pipeline(show, PipelineDesc { label: "show", targets: [Target { format: .Rgba8 }] })?
+        let f = d.frame("sheet")?
+        f.pass("blank", [Colour { to: sheet.whole(), clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .None)?.end()
+        for i in 0..all.len() {
+            let v = all[i]
+            let p = d.load(v.name, v.files, v.defines, [])?
+            let x = d.variant(p, v, .Rgba16Float, 1)?
+            let gs = groups(d, p, a, v, flat)?
+            let words: Vec<u32> = []
+            let index: Vec<u32> = []
+            match v.mesh {
+                .Effect => quad(v.mesh, [[-1.2, 0.5, -3.4], [-1.2, -1.2, -3.4], [1.2, -1.2, -3.4], [1.2, 0.5, -3.4]], mut words, mut index),
+                .Quad | .Node | .Slice | .Panel => quad(v.mesh, [[20.0, 15.0, 0.0], [20.0, 85.0, 0.0], [140.0, 85.0, 0.0], [140.0, 15.0, 0.0]], mut words, mut index),
+                .Screen => {}
+                // The distant hills begin behind the near ones, and the sky is a ball seen from inside.
+                _ => ball(v.mesh, if v.files.len() == 2 { 500.0 } else { 1.0 }, mut words, mut index),
+            }
+            let t = d.texture(TextureDesc { label: v.name.clone(), w: TILE_W, h: TILE_H, format: .Rgba16Float, usage: TARGET | SAMPLED })?
+            let z = d.texture(TextureDesc { label: v.name.clone(), w: TILE_W, h: TILE_H, format: .Depth32, usage: TARGET | SAMPLED })?
+            let colours: Vec<Colour> = [Colour { to: t.whole(), clear: .Some([0.25, 0.3, 0.4, 1.0]) }]
+            // What only writes depth has no colour target; the tile is still cleared for `show`.
+            if !v.colour { f.pass("clear", colours, .None)?.end() }
+            let s = f.pass(v.name, if v.colour { colours } else { Vec.new<Colour>() }, if v.depth.is_some() { .Some(DepthTo { to: z.whole(), store: true }) } else { .None })?
+            s.pipeline(x)
+            for g in 0..gs.len() { s.bind(g.to_u32(), gs[g]) }
+            if index.is_empty() { s.draw(0, 3) } else {
+                s.vertices(0, d.buffer_of_words(v.name, words, VERTICES)?, 0)
+                s.indices(d.buffer_of_words(v.name, index, INDICES)?, true, 0)
+                s.draw_indexed(Indexed { count: index.len().to_u32() })
+            }
+            s.end()
+            if v.depth.is_none() { f.pass("no depth", [], .Some(DepthTo { to: z.whole(), store: true }))?.end() }
+            let (left, top) = ((i.to_u32() % COLUMNS) * TILE_W, i.to_u32() / COLUMNS * TILE_H)
+            let how = d.buffer_of_floats("how", [left.to_f32(), top.to_f32(), if v.colour { 0.0 } else { 1.0 }, 0.0], UNIFORM)?
+            let q = f.pass("show", [Colour { to: sheet.whole() }], .None)?
+            q.pipeline(shown)
+            q.bind(0, d.group("show", show.layouts[0], [(0, .Texture(t)), (1, .Texture(z)), (2, .Buffer(how))])?)
+            q.viewport(left.to_f32(), top.to_f32(), TILE_W.to_f32(), TILE_H.to_f32())
+            q.scissor(left, top, TILE_W, TILE_H)
+            q.draw(0, 3)
+            q.end()
+        }
+        f.submit()?
+        let got = d.read(sheet, w, h, .Rgba8)?
+        keep_picture("sheet", w, h, .Rgba8, got)?
+        // Something other than the clear colour in every tile but those that draw nothing on purpose.
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let v = all[i]
+            let empty: [u8; 3] = if v.colour { [64, 77, 102] } else { [0, 0, 0] }
+            let drawn = 0u64
+            for y in 0u64..TILE_H.to_u64() {
+                for x in 0u64..TILE_W.to_u64() {
+                    if !near(got, w.to_u64(), (i % 10) * 160 + x, i / 10 * 100 + y, empty, 1) { drawn = drawn + 1 }
+                }
+            }
+            if v.name.ends_with("excluded") != (drawn == 0) || (drawn > 0 && drawn < 200) { wrong.push("${v.name}: $drawn") }
+        }
+        for x in wrong { std.sys.Stdio.eprintln(x) }
+        assert wrong.is_empty()
+    }
+}
+
+// Draws one instance of a quad facing the viewer and gives the pixel in the middle.
+priv fn middle(d: Device, defines: [str], shape: Mesh, rows: [f32; 12], tag: u32, light: [(u64, [f32; 12])]) -> [f32; 4] needs { Gpu } fails { Failed } {
+    let v = world("one", "wow_model", defines, shape)
+    let p = d.load("one", v.files, v.defines, [])?
+    let x = d.pipeline(p, PipelineDesc { label: "one", vertices: vertices(shape), targets: [Target { format: .Rgba32Float }], depth: .Some(.{}) })?
+    let a = art(d)?
+    for i in 0..a.bound.len() {
+        let (name, b) = a.bound[i].clone()
+        if name == "mesh" { a.bound[i] = ("mesh", .Buffer(d.buffer_of_words("mesh", instance(rows, tag, 0), STORAGE)?)) }
+        if name == "wow_light" && b is .Buffer(to) { for (row, what) in light { d.write_floats(to, row * 16, what)? } }
+    }
+    let gs = groups(d, p, a, v, a.flat)?
+    let words: Vec<u32> = []
+    let index: Vec<u32> = []
+    quad(shape, [[-3.0, 3.0, 0.0], [-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [3.0, 3.0, 0.0]], mut words, mut index)
+    let t = d.texture(TextureDesc { label: "one", w: TILE_W, h: TILE_H, format: .Rgba32Float, usage: TARGET | COPY_OUT })?
+    let z = d.texture(TextureDesc { label: "one", w: TILE_W, h: TILE_H, format: .Depth32, usage: TARGET })?
+    let f = d.frame("one")?
+    let s = f.pass("one", [Colour { to: t.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .Some(DepthTo { to: z.whole() }))?
+    s.pipeline(x)
+    for g in 0..gs.len() { s.bind(g.to_u32(), gs[g]) }
+    s.vertices(0, d.buffer_of_words("one", words, VERTICES)?, 0)
+    s.indices(d.buffer_of_words("one", index, INDICES)?, true, 0)
+    s.draw_indexed(Indexed { count: 6 })
+    s.end()
+    f.submit()?
+    let got = d.read(t, TILE_W, TILE_H, .Rgba32Float)?
+    let at = (TILE_H / 2 * TILE_W + TILE_W / 2).to_u64() * 16
+    let c = [0.0f32; 4]
+    for i in 0u64..4 { c[i] = f32.from_bits(std.bytes.load_u32_le(got, at + i * 4)) }
+    c
+}
+
+priv fn is(got: [f32; 4], x: f32, y: f32, z: f32) -> bool {
+    (got[0] - x).abs() < 1e-5 && (got[1] - y).abs() < 1e-5 && (got[2] - z).abs() < 1e-5 && got[3] == 1.0
+}
+
+test "card: instances and skins turn normals as Bevy's inverse transpose does" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("normals") else { return }
+        defer d.close()
+        let show: [str; 8] = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B", "VERTEX_COLORS", "VERTEX_OUTPUT_INSTANCE_INDEX", "WOW_CAMERA_NORMAL"]
+        // The quad's normal is z; the shader gives n / 2 + 1/2.
+        assert is(middle(d, show, .Model, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, [])?, 0.5, 0.5, 1.0)
+        // Stretched it stays, and mirrored too: the determinant's sign must not turn it around.
+        assert is(middle(d, show, .Model, [5.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0], 0, [])?, 0.5, 0.5, 1.0)
+        assert is(middle(d, show, .Model, [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, [])?, 0.5, 0.5, 1.0)
+        // Leaning, z = z + x: the normal is (-1, 0, 1) / sqrt 2, where the matrix itself would give z.
+        let r = 0.5 * 0.70710678f32
+        assert is(middle(d, show, .Model, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0], 0, [])?, 0.5 - r, 0.5, 0.5 + r)
+        // The same by a bone: rig 3's bones begin at 1, and the vertices hang on its first two alike.
+        let rig: Vec<str> = [s.clone() for s in show]
+        rig.push("WOW_RIG_SKIN")
+        let tables: [(u64, [f32; 12]); 2] = [
+            (LIGHT_RIG_BONES, [0.0, 0.0, 0.0, f32.from_bits(1), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            (LIGHT_BONES + 3, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]),
+        ]
+        let twin: Vec<(u64, [f32; 12])> = [t for t in tables]
+        twin.push((LIGHT_BONES + 6, tables[1].1))
+        assert is(middle(d, rig, .Rig, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3 << 19, twin)?, 0.5 - r, 0.5, 0.5 + r)
+    }
+}
+
+test "card: the interface's bytes come out as they went in" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("the interface's bytes") else { return }
+        defer d.close()
+        // Every byte once, as WrathPlus draws an icon: sRGB texture, ui_quad into half floats, ui_gamma, sRGB target.
+        let bytes: Vec<u8> = []
+        for i in 0u32..256 { bytes.push(i.to_u8()); bytes.push((255 - i).to_u8()); bytes.push((i ^ 85).to_u8()); bytes.push(255) }
+        let icon = d.texture(TextureDesc { label: "icon", w: 256, h: 1, format: .Rgba8Srgb, usage: SAMPLED | COPY_IN })?
+        d.upload(icon, .{}, bytes)?
+        let a = art(d)?
+        for i in 0..a.bound.len() {
+            let name = a.bound[i].0.clone()
+            if name == "quad_texture" { a.bound[i] = ("quad_texture", .Texture(icon)) }
+            if name == "sampler" { a.bound[i] = ("sampler", .Sampler(d.sampler("near", SamplerDesc { mag_linear: false, min_linear: false, mip_linear: false, u: .Clamp, v: .Clamp })?)) }
+        }
+        let half = d.texture(TextureDesc { label: "half", w: 256, h: 1, format: .Rgba16Float, usage: TARGET | SAMPLED })?
+        a.bound.push(("half", .Texture(half)))
+        let out = d.texture(TextureDesc { label: "out", w: 256, h: 1, format: .Bgra8Srgb, usage: TARGET | COPY_OUT })?
+        let flat = d.buffer_of_floats("flat", flat_view(256, 1), UNIFORM)?
+        let all = variants()
+        let last = all[all.len() - 1]
+        let first = all[all.len() - 6]
+        assert first.name == "ui_quad" && last.name == "ui_gamma"
+        let p = d.load("ui_quad", first.files, first.defines, [])?
+        let q = d.load("ui_gamma", last.files, last.defines, [])?
+        let words: Vec<u32> = []
+        for c in [[0.0f32, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [1.0, 0.0]] {
+            put(mut words, .Quad, Corner { at: [c[0] * 256.0, c[1], 0.0], normal: [0.0, 0.0, 0.0], uv: c, colour: [1.0, 1.0, 1.0, 1.0] })
+        }
+        let f = d.frame("icon")?
+        let s = f.pass("icon", [Colour { to: half.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+        s.pipeline(d.variant(p, first, .Rgba16Float, 1)?)
+        let gs = groups(d, p, a, first, flat)?
+        for g in 0..gs.len() { s.bind(g.to_u32(), gs[g]) }
+        s.vertices(0, d.buffer_of_words("quad", words, VERTICES)?, 0)
+        s.draw(0, 6)
+        s.end()
+        for i in 0..a.bound.len() { if a.bound[i].0 == "screen_texture" { a.bound[i] = ("screen_texture", .Texture(half)) } }
+        let t = f.pass("decode", [Colour { to: out.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+        t.pipeline(d.variant(q, last, .Bgra8Srgb, 1)?)
+        t.bind(0, groups(d, q, a, last, flat)?[0])
+        t.draw(0, 3)
+        t.end()
+        f.submit()?
+        let got = d.read(out, 256, 1, .Bgra8Srgb)?
+        let off = 0u64
+        for i in 0u64..256 { for (to, from) in [(2u64, 0u64), (1, 1), (0, 2), (3, 3)] { if got[i * 4 + to] != bytes[i * 4 + from] { off = off + 1 } } }
+        assert off == 0
+    }
+}

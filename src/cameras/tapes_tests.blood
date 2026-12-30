@@ -1,0 +1,77 @@
+/// Tests of recordings as cameras see them. Those with real ones need WB_RECORDINGS, a folder of them, and
+/// WOW_DATA.
+namespace cameras
+
+test "a tape's clock: how fast, from where, and no farther than its end" {
+    let p = Pace { at_ms: 1000, since_ns: 5_000_000, speed: 2.0, end_ms: 4000 }
+    assert p.now(5_000_000) == 1000 && p.now(0) == 1000
+    assert p.now(505_000_000) == 2000 && p.now(5_000_000_000) == 4000
+    assert Pace { at_ms: 7, since_ns: 0, speed: 0.0, end_ms: 10 }.now(1_000_000_000_000) == 7
+}
+
+priv fn hear(mut t: Tapes, mut h: Hosts, said: std.sync.Channel<TapeSaid>, ms: u64, seconds: f64) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * MS
+    while std.sys.Clock.now() < end { if said.recv_timeout(5 * MS) is .Ok(x) { t.hear(mut h, move x, seconds) } }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+test "a recording plays, stands still, and goes elsewhere, and what isn't one says so" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Net.Live } {
+        let (folder, data) = (std.sys.Env.var("WB_RECORDINGS") ?? "", std.sys.Env.var("WOW_DATA") ?? "")
+        let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        let names: Vec<str> = [e.name.clone() for e in list ?? [] if e.name.ends_with(".azbwrpk")]
+        // The largest, which is long enough.
+        names.sort_by({ (a: str, b: str) -> std.Ordering => size_of("$folder/$b").cmp(size_of("$folder/$a")) })
+        if data.is_empty() || names.is_empty() { std.sys.Stdio.eprintln("skipped: WB_RECORDINGS or WOW_DATA isn't set"); return }
+        let path = "$folder/${names[0]}"
+        let asks = std.sync.Channel.new<TapeAsk>(0)
+        defer std.sync.Channel.release(move asks)
+        let said = std.sync.Channel.new<TapeSaid>(0)
+        defer std.sync.Channel.release(move said)
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let up = p.waker(.{ raw: 1 })?
+        defer std.sys.Waker.release(move up)
+        let h = Hosts.new([])
+        let t = Tapes.new()
+        scope {
+            let player = fork { play_tapes(data, asks, said, up) }
+            defer std.tasks.Task.join_ok(move player)
+            defer std.sync.Channel.close(asks)
+            let (tape, k) = t.open(mut h, path, 20_000, 1.0)
+            let (none, none_seat) = t.open(mut h, "$folder/no such thing", 0, 1.0)
+            let (junk, junk_seat) = t.open(mut h, "$data/enUS/realmlist.wtf", 0, 1.0)
+            t.send(asks)
+            // Reading the tables takes a debug build a while.
+            for _ in 0u32..300 { hear(mut t, mut h, said, 200, 50.0); if (h.seats[k].here || !h.seats[k].why.is_empty()) && !h.seats[junk_seat].why.is_empty() { break } }
+            if h.seats[k].why != "" { std.sys.Stdio.eprintln(h.seats[k].why) }
+            assert h.seats[k].here && h.seats[k].why.is_empty()
+            assert h.seats[none_seat].why.ends_with("can't be read") && h.seats[junk_seat].why.ends_with("is no recording")
+            let assert .Some((ms, s)) = t.time(tape, std.sys.Clock.now())
+            assert ms > 20_000 + TAPE_START && ms < 60_000 + TAPE_START && s >= 50.0
+            assert t.turned(tape) && !t.turned(tape)
+            h.views[k].show(ms)
+            assert h.views[k].unit(h.views[k].me) is .Some(_) && h.views[k].silence() < 500
+            let then = h.views[k].time()
+            // Faster is no jump, and the painter's clock goes on.
+            t.go(tape, .None, 0.0)
+            t.send(asks)
+            hear(mut t, mut h, said, 300, 57.0)
+            let assert .Some((still, s2)) = t.time(tape, std.sys.Clock.now())
+            assert t.time(tape, std.sys.Clock.now() + 1_000_000_000) == .Some((still, s2)) && s2 >= s && !t.turned(tape)
+            // Back, and everyone is new.
+            t.go(tape, .Some(10_000), 1.0)
+            t.send(asks)
+            hear(mut t, mut h, said, 400, 58.0)
+            let assert .Some((back, s3)) = t.time(tape, std.sys.Clock.now())
+            assert back >= 10_000 + TAPE_START && back < 12_000 + TAPE_START && s3 >= s2 && t.turned(tape)
+            h.views[k].show(back)
+            assert h.seats[k].here && h.views[k].unit(h.views[k].me) is .Some(_) && h.views[k].time() < then
+            for x in [tape, none, junk] { t.close(mut h, x) }
+            t.send(asks)
+            assert t.time(tape, 0) is .None && h.seats.all({ s => s.by == 0 })
+        }
+        h.close()
+    }
+}

@@ -1,0 +1,155 @@
+/// Two threads that read the game's files, so that drawing never waits for them: one brings land,
+/// models and water to the card, the other the solid world that `ground` answers from.
+///
+/// As in viewer/supply.blood, with many places in turn instead of one.
+///
+/// Each thread has an archive chain of its own, since a chain can't be lent to a fork.
+namespace cameras
+
+/// What the thread that draws asks for. A patch is a piece of the world, see stage.blood.
+enum Ask {
+    /// A loader for the next patch, or the one for all water.
+    Land(scene.Loader)
+    Wet(scene.WaterLoader)
+    /// What a patch should have. Of several the last counts. With a `turn` it is a new place, and News
+    /// say when all of it is there.
+    Go { patch: u64, want: scene.Want, turn: u32 }
+    Water { patch: u64, want: scene.WaterWant }
+}
+
+enum News {
+    /// `done`: with this, all is there that turn `turn` asked for.
+    World { patch: u64, parcel: scene.Parcel, turn: u32, done: bool }
+    Water { patch: u64, news: scene.WaterNews }
+    Trouble(gfx.Failed)
+}
+
+/// Tiles of the solid world.
+struct Plot { map: u32, folder: str, tiles: Vec<ground.TileName> }
+linear struct Loan { name: ground.TileName, lease: ground.Lease }
+
+/// How many tiles come in one parcel when a camera goes to a new place. Taking a parcel in holds up the
+/// thread that draws, so it isn't everything at once.
+const TILES_AT_ONCE: u64 = 3
+
+priv struct Goal { want: Option<scene.Want>, turn: u32 }
+
+/// The loaders, by patch, and the one for water. They go back to be closed.
+struct Shop { land: Vec<scene.Loader>, water: Option<scene.WaterLoader>, goals: Vec<Goal>, next: u64 }
+
+/// Loads land, models and water until the asks end. A failure of the card goes to the thread that draws,
+/// as news. `up` wakes that thread.
+fn bring_world(data: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, up: std.sys.Waker) -> Shop needs { std.sys.Fs, std.tasks.Tasks, gfx.Gpu } {
+    let s = Shop { land: [], water: .None, goals: [], next: 0 }
+    let r: Result<(), gfx.Failed> = try s.run(data, asks, news, up)
+    if move r is .Err(e) { let _ = news.try_send(.Trouble(move e)); std.sys.Waker.wake(up) }
+    move s
+}
+
+priv fn Shop.run(mut s: Shop, data: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, up: std.sys.Waker) needs { std.sys.Fs, std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let c = own_chain(data)?
+    defer archive.Chain.close(move c)
+    while true {
+        if s.goal() is .None { match try asks.recv() { .Ok(a) => s.take(c, move a, news, up)?, .Err(_) => return } }
+        while true { match asks.try_recv() { .Ok(a) => s.take(c, move a, news, up)?, .Err(e) => { if e is .Closed { return }; break } } }
+        let .Some(i) = s.goal() else { continue }
+        s.next = i + 1
+        let (left, turn) = (0u64, s.goals[i].turn)
+        if s.goals[i].want is .Some(want) {
+            let q = s.land[i].load(c, want, if turn != 0 { TILES_AT_ONCE } else { 1 })?
+            left = q.left
+            let _ = news.try_send(.World { patch: i, parcel: move q, turn, done: left == 0 })
+            std.sys.Waker.wake(up)
+        }
+        if left == 0 { s.goals[i] = Goal { want: .None, turn: 0 } }
+    }
+}
+
+/// The patch whose turn it is: a new place before one that only moved on.
+priv fn Shop.goal(s: Shop) -> Option<u64> {
+    let n = s.goals.len()
+    for fresh in [true, false] { for k in 0u64..n { let i = (s.next + k) % n; if s.goals[i].want.is_some() && (s.goals[i].turn != 0) == fresh { return .Some(i) } } }
+    .None
+}
+
+priv fn Shop.take(mut s: Shop, c: archive.Chain, move a: Ask, news: std.sync.Channel<News>, up: std.sys.Waker) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    match move a {
+        .Land(l) => { s.land.push(move l); s.goals.push(Goal { want: .None, turn: 0 }) },
+        .Wet(l) => s.water = .Some(move l),
+        .Go { patch, want, turn } => {
+            // A place that isn't all there yet stays the goal, a little farther on.
+            let turn = if turn == 0 { s.goals[patch].turn } else { turn }
+            s.goals[patch] = Goal { want: .Some(move want), turn }
+        },
+        .Water { patch, want } => {
+            let l = std.mem.take(mut s.water)
+            if move l is .Some(l) {
+                let q = l.load(c, want)?
+                s.water = .Some(move l)
+                let _ = news.try_send(.Water { patch, news: move q })
+                std.sys.Waker.wake(up)
+            }
+        },
+    }
+}
+
+fn own_chain(data: str) -> archive.Chain needs { std.sys.Fs } fails { gfx.Failed } {
+    try { archive.Chain.open(archive.Plan.read(data, archive.Mount.stock("enUS"))?)? } catch { _ => fail gfx.Failed { call: "open", label: data.clone(), why: "the game's archives can't be read" } }
+}
+
+/// How much of the solid world is kept, lent or not.
+const SOLID_BYTES: u64 = 400_000_000
+
+/// Reads tiles of the solid world until the plots end.
+fn bring_ground(data: str, plots: std.sync.Channel<Plot>, loans: std.sync.Channel<Loan>, up: std.sys.Waker) needs { std.sys.Fs } {
+    let opened: Result<archive.Chain, gfx.Failed> = try own_chain(data)
+    if move opened is .Ok(c) {
+        let store = ground.Store.open(SOLID_BYTES, liquids(c))
+        while true {
+            let .Ok(p) = try plots.recv() else { break }
+            for t in p.tiles {
+                let lease = store.tile(p.map, p.folder, t.x, t.y, { name, mut out => scene.read_file(c, name, mut out) })
+                match loans.try_send(Loan { name: t, lease: move lease }) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { let Loan { lease, .. } = move item; ground.Lease.release(move lease) },
+                }
+                std.sys.Waker.wake(up)
+            }
+        }
+        ground.Store.close(move store)
+        archive.Chain.close(move c)
+    }
+}
+
+/// The end of the loans, with what nobody took.
+fn end_loans(move loans: std.sync.Channel<Loan>) {
+    std.sync.Channel.close_drain(move loans) { move l => let Loan { lease, .. } = move l; ground.Lease.release(move lease) }
+}
+
+priv fn liquids(c: archive.Chain) -> ground.Liquids {
+    let b: Vec<u8> = []
+    if scene.read_file(c, "DBFilesClient\\LiquidType.dbc", mut b) {
+        let r: Result<ground.Liquids, gamedata.TableError> = try ground.Liquids.read(b)
+        if move r is .Ok(l) { return move l }
+    }
+    ground.Liquids.stock()
+}
+
+/// What Map.dbc says of a map.
+struct MapRow {
+    /// Its folder in World\Maps.
+    folder: str
+    /// Each group has a copy of it.
+    is_copied: bool
+}
+
+fn read_maps(c: archive.Chain) -> Map<u32, MapRow> {
+    let out: Map<u32, MapRow> = Map.new()
+    let b: Vec<u8> = []
+    if !scene.read_file(c, gamedata.Kind.Map.file(), mut b) { return move out }
+    let read: Result<gamedata.Index, gamedata.TableError> = try gamedata.Index.of(b, gamedata.Kind.Map.fields())
+    let .Ok(ix) = move read else { return move out }
+    let t = gamedata.Table.of(b, ix, 0)
+    for n in 0u64..t.len() { if t.at(n) is .Some(r) { out.insert(r.id(), MapRow { folder: std.text.from_utf8_lossy(r.text(1)), is_copied: r.u32(2) != 0 }) } }
+    out
+}

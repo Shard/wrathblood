@@ -1,0 +1,325 @@
+/// Ships, zeppelins and lifts, and who stands on them. The server says once how far a transport is
+/// in its round, and everyone works out the rest.
+///
+/// From wrathplus-formats/src/transports/mod.rs and elevators.rs, and wrathplus-app-world/src/
+/// transport.rs. Left out: reading the tables from the game files, which `gamedata` does.
+namespace motion.deck
+
+/// A point on a ship's round: a row of TaxiPathNode.dbc.
+@derive(Copy, Eq, Show)
+pub struct Node { pub map: u32, pub at: [f32; 3], pub flags: u32, pub wait_s: u32 }
+
+/// Node flags. After the first the ship vanishes and comes up elsewhere. At the second alone it stops.
+const JUMPS: u32 = 1
+const STOPS: u32 = 2
+
+/// Where a transport is.
+@derive(Copy, Eq, Show)
+pub struct Place { pub map: u32, pub at: [f32; 3], pub facing: f32, pub moving: bool }
+
+/// A point the ship really passes, and its way to the next one.
+@derive(Copy)
+priv struct Frame {
+    map: u32 = 0,
+    at: [f32; 3] = [0.0f32; 3],
+    /// Which way it lies when it is still.
+    facing: f32 = 0.0,
+    stop: bool = false,
+    wait_s: f32 = 0.0,
+    /// Nothing is travelled after it: the ship vanishes, or the round is over.
+    last: bool = false,
+    /// Yards since it last stopped, until it next does, and to the next frame.
+    since: f32 = 0.0,
+    until: f32 = 0.0,
+    next: f32 = 0.0,
+    /// The same as seconds.
+    time_from: f32 = 0.0,
+    time_to: f32 = 0.0,
+    /// When in the round it leaves here and when it is at the next frame, in milliseconds.
+    leaves: u32 = 0,
+    arrives: u32 = 0,
+}
+
+/// A ship's round, worked out once and shared by everyone who sees one. The numbers follow the
+/// server's own, with its rounding, or the ship would drift from where the server has it.
+pub struct Timetable {
+    frames: Vec<Frame> = [],
+    /// How long a round takes, in milliseconds.
+    pub period_ms: u32 = 0,
+    speed: f32 = 0.0,
+    accel: f32 = 0.0,
+}
+
+/// Works out a round. `speed` and `accel` are data1 and data2 of the ship's template. `.None` when
+/// the nodes make no round: the first and the last are never travelled, so it takes three.
+pub fn Timetable.new(nodes: [Node], speed: f32, accel: f32) -> Option<Timetable> {
+    if nodes.len() < 3 || !(speed > 0.0) || !speed.is_finite() || !(accel > 0.0) || !accel.is_finite() { return .None }
+    let f = kept(nodes)
+    let n = f.len()
+    if n == 0 { return .None }
+    let from_prev: Vec<f32> = Vec.filled(n, 0.0f32)
+    // Lengths are added up in double precision and then rounded, one leg between jumps at a time.
+    let sum: f64 = 0.0
+    for j in 1u64..n {
+        if f[j - 1].last { sum = 0.0 } else {
+            let before = sum
+            sum = sum + length(f, j - 1).to_f32().to_f64()
+            from_prev[j] = (sum - before).to_f32()
+            f[j - 1].next = from_prev[j]
+        }
+    }
+
+    let first_stop: u64 = 0
+    let last_stop: u64 = 0
+    let stops: u64 = 0
+    for j in 0u64..n {
+        if f[j].stop {
+            if stops == 0 { first_stop = j }
+            last_stop = j
+            stops = stops + 1
+        }
+    }
+    let gone: f32 = 0.0
+    for i in 0u64..n {
+        let j = (i + last_stop) % n
+        gone = if f[j].stop || j == last_stop { 0.0 } else { gone + from_prev[j] }
+        f[j].since = gone
+    }
+    let ahead: f32 = 0.0
+    for i in 0u64..n {
+        let j = (n - 1 - i + first_stop) % n
+        ahead = ahead + from_prev[(j + 1) % n]
+        f[j].until = ahead
+        if f[j].stop || j == first_stop { ahead = 0.0 }
+    }
+
+    for j in 0u64..n { f[j].time_to = time_to(f[j].since, f[j].until, speed, accel) }
+    let whole: f32 = 0.0
+    for i in 0u64..n {
+        let j = (i + last_stop) % n
+        if f[j].stop || j == last_stop { whole = f[j].time_to }
+        f[j].time_from = whole - f[j].time_to
+    }
+
+    // Seconds are added up as they are, and each sum is cut to whole milliseconds.
+    let clock: f32 = if f[0].stop { f[0].wait_s } else { 0.0 }
+    f[0].leaves = (clock * 1000.0).to_u32()
+    for i in 1u64..n {
+        clock = clock + f[i - 1].time_to
+        if !f[i].stop { clock = clock - f[i].time_to }
+        f[i - 1].arrives = (clock * 1000.0).to_u32()
+        if f[i].stop { clock = clock + f[i].wait_s }
+        f[i].leaves = (clock * 1000.0).to_u32()
+    }
+    let period_ms = f[n - 1].leaves
+    f[n - 1].arrives = period_ms
+    if period_ms == 0u32 { return .None }
+    .Some(Timetable { frames: move f, period_ms, speed, accel })
+}
+
+/// The nodes a ship passes: without those on either side of a jump, and without the two ends.
+priv fn kept(nodes: [Node]) -> Vec<Frame> {
+    let f: Vec<Frame> = []
+    let skip = false
+    let n = nodes.len()
+    for i in 0u64..n {
+        let node = nodes[i]
+        if skip {
+            skip = false
+        } else if i + 1 < n && ((node.flags & JUMPS) != 0u32 || node.map != nodes[i + 1].map) {
+            if f.len() > 0 { f[f.len() - 1].last = true }
+            skip = true
+        } else {
+            let before = nodes[if i == 0 { 0 } else { i - 1 }].at
+            let after = nodes[if i + 1 < n { i + 1 } else { i }].at
+            // Models of ships look backwards.
+            let facing = motion.facing((after[1] - before[1]).atan2(after[0] - before[0]) + std.f32.PI)
+            f.push(Frame { map: node.map, at: node.at, facing, stop: node.flags == STOPS, wait_s: node.wait_s.to_f32() })
+        }
+    }
+    if f.len() >= 2 {
+        let _ = try f.remove(0)
+        let _ = try f.pop()
+    }
+    if f.len() > 0 { f[f.len() - 1].last = true }
+    f
+}
+
+/// How long it takes from a frame to the next stop, in seconds. The ship speeds up from each stop
+/// and slows down to the next.
+priv fn time_to(since: f32, until: f32, speed: f32, accel: f32) -> f32 {
+    let ramp = 0.5 * speed * speed / accel
+    if since + until < 2.0 * ramp {
+        if since < until { 2.0 * ((until + since) / accel).sqrt() - (2.0 * since / accel).sqrt() } else { (2.0 * until / accel).sqrt() }
+    } else if since < ramp {
+        (until + since) / speed + speed / accel - (2.0 * since / accel).sqrt()
+    } else if until < ramp {
+        (2.0 * until / accel).sqrt()
+    } else {
+        until / speed + 0.5 * speed / accel
+    }
+}
+
+/// The four control points of the curve from frame `j` to the next.
+priv fn controls(f: [Frame], j: u64) -> [[f32; 3]; 4] {
+    let a = f[j].at
+    let b = f[j + 1].at
+    // The server's curve begins as if it came from a yard to the west.
+    let before = if j == 0 || f[j - 1].last { [a[0] - 1.0, a[1], a[2]] } else { f[j - 1].at }
+    [before, a, b, if f[j + 1].last { b } else { f[j + 2].at }]
+}
+
+priv fn blend(p: [[f32; 3]; 4], w: [f32; 4]) -> [f32; 3] {
+    let o: [f32; 3] = [0.0f32; 3]
+    for k in 0u64..3u64 { o[k] = p[0][k] * w[0] + p[1][k] * w[1] + p[2][k] * w[2] + p[3][k] * w[3] }
+    o
+}
+
+/// The place `t` of the way along a Catmull-Rom curve, and the direction there.
+priv fn curve(p: [[f32; 3]; 4], t: f32) -> [f32; 3] {
+    let t2 = t * t
+    let t3 = t * t * t
+    blend(p, [-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2])
+}
+priv fn direction(p: [[f32; 3]; 4], t: f32) -> [f32; 3] {
+    let t2 = t * t
+    blend(p, [-1.5 * t2 + 2.0 * t - 0.5, 4.5 * t2 - 5.0 * t, -4.5 * t2 + 4.0 * t + 0.5, 1.5 * t2 - t])
+}
+
+/// How long the curve from frame `j` is, measured over three chords as the server does.
+priv fn length(f: [Frame], j: u64) -> f64 {
+    let p = controls(f, j)
+    let at = f[j].at
+    let sum: f64 = 0.0
+    for i in 1u32..4u32 {
+        let to = curve(p, i.to_f32() / 3.0)
+        let d = [to[0] - at[0], to[1] - at[1], to[2] - at[2]]
+        sum = sum + (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().to_f64()
+        at = to
+    }
+    sum
+}
+
+/// The first frame whose way to the next isn't over.
+priv fn Timetable.frame(t: Timetable, cycle: u32) -> u64 {
+    for j in 0u64..t.frames.len() { if cycle < t.frames[j].arrives { return j } }
+    t.frames.len() - 1
+}
+
+/// Where the ship is. `progress` is how far in its rounds it was when the server last said, plus the
+/// milliseconds since.
+pub fn Timetable.at(t: Timetable, progress: u64) -> Place {
+    let cycle = (progress % t.period_ms.to_u64()).to_u32()
+    let j = t.frame(cycle)
+    let f = t.frames[j]
+    if cycle < f.leaves || f.last || f.next <= 0.0 { return Place { map: f.map, at: f.at, facing: f.facing, moving: false } }
+    let gone = cycle.to_f32() * 0.001 - f.leaves.to_f32() * 0.001
+    let from = f.time_from + gone
+    let to = f.time_to - gone
+    let dist = if from < to { t.ramp(from) - f.since } else { f.until - t.ramp(to) }
+    let p = controls(t.frames, j)
+    let u = dist / f.next
+    let d = direction(p, u)
+    Place { map: f.map, at: curve(p, u), facing: motion.facing(d[1].atan2(d[0]) + std.f32.PI), moving: true }
+}
+
+/// How far a ship gets in its first seconds after a stop.
+priv fn Timetable.ramp(t: Timetable, s: f32) -> f32 {
+    let full = t.speed / t.accel
+    if s < full { 0.5 * t.accel * s * s } else { 0.5 * t.speed * t.speed / t.accel + (s - full) * t.speed }
+}
+
+pub fn Timetable.visits(t: Timetable, map: u32) -> bool { t.frames.any({ f => f.map == map }) }
+
+/// When the ship is next on a map, from a time in its round. After a trip aboard it, that is where it
+/// is until the server says how far it got.
+pub fn Timetable.next_on(t: Timetable, cycle: u32, map: u32) -> Option<u32> {
+    let n = t.frames.len()
+    let first = t.frame(cycle)
+    for k in 0u64..n {
+        let j = (first + k) % n
+        if t.frames[j].map == map { return .Some(if j == 0 { 0u32 } else { t.frames[j - 1].arrives }) }
+    }
+    .None
+}
+
+/// A point in the round of a lift or a tram: a row of TransportAnimation.dbc, whose offset is from
+/// where the lift was put up.
+@derive(Copy, Eq, Show)
+pub struct Key { pub ms: u32, pub off: [f32; 3] }
+
+/// Where a lift is, and whether it moves. `keys` are its rows in order of time, the first at 0, and
+/// the last one's time is how long a round takes. `turn` is GAMEOBJECT_PARENTROTATION: x, y, z, w.
+/// Without two such rows it stays where it was put up.
+pub fn lift(keys: [Key], at: [f32; 3], turn: [f32; 4], progress: u64) -> ([f32; 3], bool) {
+    let n = keys.len()
+    if n < 2 || keys[0].ms != 0u32 || keys[n - 1].ms == 0u32 { return (at, false) }
+    let cycle = (progress % keys[n - 1].ms.to_u64()).to_u32()
+    let hi: u64 = 1
+    while hi + 1 < n && keys[hi].ms <= cycle { hi = hi + 1 }
+    let a = keys[hi - 1]
+    let b = keys[hi]
+    let moving = a.off != b.off && b.ms > a.ms && cycle >= a.ms
+    let off = if moving { motion.lerp(a.off, b.off, (cycle - a.ms).to_f32() / (b.ms - a.ms).to_f32()) } else { a.off }
+    let r = turned(off, turn)
+    ([at[0] + r[0], at[1] + r[1], at[2] + r[2]], moving)
+}
+
+/// A vector turned by a quaternion.
+priv fn turned(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+    let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])]
+    [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
+}
+
+/// Puts a rider where its deck is: the place in the world follows from the one aboard.
+pub fn carry(i: proto.movement.Info, at: [f32; 3], facing: f32) -> proto.movement.Info {
+    let n = i
+    let (s, c) = facing.sin_cos()
+    n.x = at[0] + i.deck.x * c - i.deck.y * s
+    n.y = at[1] + i.deck.x * s + i.deck.y * c
+    n.z = at[2] + i.deck.z
+    n.facing = motion.facing(i.deck.facing + facing)
+    n
+}
+
+/// Steps onto a deck: the place aboard follows from the one in the world.
+pub fn board(i: proto.movement.Info, guid: u64, at: [f32; 3], facing: f32) -> proto.movement.Info {
+    let n = i
+    let (s, c) = facing.sin_cos()
+    let dx = i.x - at[0]
+    let dy = i.y - at[1]
+    n.flags = i.flags | proto.movement.ON_TRANSPORT
+    n.deck = proto.movement.Deck { guid, x: dx * c + dy * s, y: dy * c - dx * s, z: i.z - at[2], facing: motion.facing(i.facing - facing) }
+    n
+}
+
+/// Steps off. The place in the world stays.
+pub fn leave(i: proto.movement.Info) -> proto.movement.Info {
+    let n = i
+    n.flags = i.flags & ~proto.movement.ON_TRANSPORT
+    n.deck = proto.movement.Deck {}
+    n
+}
+
+/// `motion.glide` for a rider: the same movement `ms` later, aboard. `carry` it afterwards. `facing`
+/// is the deck's.
+pub fn glide(i: proto.movement.Info, speeds: [f32; 9], ms: u64, facing: f32) -> proto.movement.Info {
+    let on = i
+    on.x = i.deck.x
+    on.y = i.deck.y
+    on.z = i.deck.z
+    on.facing = i.deck.facing
+    // An arc says its direction in the world.
+    let (s, c) = facing.sin_cos()
+    on.arc.cos = i.arc.cos * c + i.arc.sin * s
+    on.arc.sin = i.arc.sin * c - i.arc.cos * s
+    let there = motion.glide(on, speeds, ms)
+    let n = i
+    n.fall_ms = there.fall_ms
+    n.deck.x = there.x
+    n.deck.y = there.y
+    n.deck.z = there.z
+    n.deck.facing = there.facing
+    n
+}

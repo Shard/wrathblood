@@ -1,0 +1,230 @@
+/// events.rs has these cases. Its waits are tested with the hub.
+namespace port
+
+struct Diary { log: Log, names: Names }
+
+fn Diary.new() -> Diary { Diary { log: Log.new(), names: Names.new() } }
+
+fn Diary.push(mut d: Diary, b: Batch) { d.log.push(mut d.names, b.bytes()) }
+
+/// Logs events without arguments, all at once.
+fn Diary.named(mut d: Diary, names: Vec<str>) {
+    let b = Batch.new()
+    for n in names { b.event(n, 1000) }
+    d.push(b)
+}
+
+fn Diary.read(d: Diary, since: u64, limit: u64, names: str, exclude: str) -> str {
+    let to = std.bytes.Bytes.new()
+    d.log.read(d.names, since, limit, Filter.parse(names, exclude), 0, mut to)
+    std.text.from_utf8_lossy(to)
+}
+
+/// An answer without its events' arguments and times: `1 E0, 2 E1 | missed next`.
+fn brief(answer: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(answer)
+    let out = ""
+    let events = c.field("events")?
+    while events.next_elem()? is .Some(e) {
+        if !out.is_empty() { out.push(", ") }
+        out.push("${e.field("seq")?.as_u64()?} ${e.field("event")?.as_str()?}")
+    }
+    "$out | ${c.field("missed")?.as_u64()?} ${c.field("next")?.as_u64()?}"
+}
+
+test "reads resume from the returned cursor" {
+    let d = Diary.new()
+    d.named(["E0", "E1", "E2"])
+    assert brief(d.read(0, 2, "", ""))? == "1 E0, 2 E1 | 0 3"
+    assert brief(d.read(3, 10, "", ""))? == "3 E2 | 0 4"
+    assert d.read(4, 10, "", "") == "{\"events\":[],\"missed\":0,\"next\":4}"
+    // A cursor from the future, or an empty log, reads back the real one.
+    assert brief(d.read(1_000_000, 10, "", ""))? == " | 0 4"
+    assert brief(d.read(std.u64.MAX, 10, "", ""))? == " | 0 4"
+    assert brief(Diary.new().read(0, 10, "", ""))? == " | 0 1"
+}
+
+test "a reader behind the window is told what it missed" {
+    let d = Diary.new()
+    let b = Batch.new()
+    for i in 0u64..RETAINED + 5 { b.event("E$i", 1000) }
+    d.push(b)
+    assert brief(d.read(1, 1, "", ""))? == "6 E5 | 5 7"
+    assert brief(d.read(0, 1, "", ""))? == "6 E5 | 5 7"
+    let whole = d.read(0, 10_000, "", "")
+    assert brief(whole)?.ends_with("10005 E10004 | 5 10006")
+    assert brief(d.read(10_004, 9, "", ""))? == "10004 E10003, 10005 E10004 | 0 10006"
+}
+
+test "patterns are whole names or prefixes" {
+    let f = Filter.parse("AGENT_, chat_msg_*,PLAYER_DEAD,,", "AGENT_LUA")
+    assert f.matches(b"AGENT_WALK_DONE") && f.matches(b"CHAT_MSG_SAY") && f.matches(b"PLAYER_DEAD")
+    assert !f.matches(b"AGENT_LUA") && !f.matches(b"PLAYER_DEAD_AGAIN") && !f.matches(b"UNIT_HEALTH")
+    let g = Filter.parse("", "COMBAT_LOG*,UNIT_")
+    assert g.matches(b"PLAYER_DEAD") && !g.matches(b"COMBAT_LOG_EVENT_UNFILTERED") && !g.matches(b"UNIT_AURA")
+    assert Filter.parse("*", "").matches(b"ANY") && !Filter.parse("", "*").matches(b"ANY")
+}
+
+test "a filtered read skips the noise and moves the cursor past it" {
+    let d = Diary.new()
+    d.named(["UNIT_HEALTH", "AGENT_WALK_DONE", "COMBAT_LOG_EVENT_UNFILTERED", "CHAT_MSG_SAY", "UNIT_AURA"])
+    let f = "AGENT_,CHAT_MSG_"
+    assert brief(d.read(0, 100, f, ""))? == "2 AGENT_WALK_DONE, 4 CHAT_MSG_SAY | 0 6"
+    assert brief(d.read(0, 1, f, ""))? == "2 AGENT_WALK_DONE | 0 3"
+    assert brief(d.read(3, 1, f, ""))? == "4 CHAT_MSG_SAY | 0 5"
+    assert brief(d.read(0, 100, "QUEST_", ""))? == " | 0 6"
+}
+
+/// The answers for a name are kept while a read lasts, so they have to be that name's own.
+test "a filter tells names apart however often they come" {
+    let d = Diary.new()
+    let want: Vec<str> = []
+    for i in 0u64..300 {
+        let n = i * 7 % 13
+        d.named(["AGENT_N$n"])
+        if n >= 10 && n != 11 { want.push("${i + 1} AGENT_N$n") }
+    }
+    assert brief(d.read(0, 1000, "AGENT_N1*", "AGENT_N11,AGENT_N1"))? == "${std.text.join(want, ", ")} | 0 301"
+    let c = d.log.from(1)
+    assert d.log.any(d.names, c, 1, Filter.parse("AGENT_N12", "")) && !d.log.any(d.names, c, 1, Filter.parse("AGENT_N13", ""))
+    assert d.log.any(d.names, c, 300, Filter.parse("", "")) && !d.log.any(d.names, c, 301, Filter.parse("", ""))
+}
+
+test "every kind of argument reads as in WrathPlus" {
+    let d = Diary.new()
+    let b = Batch.new()
+    // The first event's text is a real client's: AgentSignal('hello', 1, 1.5, 'x', nil, true, {a=1}, {}, 2^40).
+    b.event("AGENT_HELLO", 7307)
+    b.int(1)
+    b.num(1.5)
+    b.text(b"x")
+    b.nil()
+    b.bool(true)
+    b.value(.Table { len: 0, pairs: [Pair { key: txt("a"), value: .Num(1.0) }] })
+    b.value(.Table { len: 0, pairs: [] })
+    b.int(1099511627776)
+    b.event("OTHER", 8000)
+    b.guid(0xF13000000000002A)
+    b.bool(false)
+    b.int(127)
+    b.int(128)
+    b.int(-1)
+    b.int(std.i64.MIN)
+    b.num(3.0)
+    b.num(std.f64.from_bits(0x7ff0000000000000))
+    b.text(b"")
+    b.text(b"a\xff\"")
+    d.push(b)
+    let long = Batch.new()
+    let words: Vec<u8> = Vec.filled(300, 'w')
+    long.event("LONG", 8000)
+    long.text(words)
+    long.text(words[0..63])
+    long.text(words[0..64])
+    d.push(long)
+    assert d.read(0, 2, "", "") == "{\"events\":[{\"args\":[1,1.5,\"x\",null,true,{\"a\":1},{},1099511627776],\"event\":\"AGENT_HELLO\",\"seq\":1,\"time\":7.307},{\"args\":[\"0xF13000000000002A\",false,127,128,-1,-9223372036854775808,3.0,\"inf\",\"\",\"a\u{fffd}\\\"\"],\"event\":\"OTHER\",\"seq\":2,\"time\":8.0}],\"missed\":0,\"next\":3}"
+    let w = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"
+    assert d.read(3, 9, "", "").ends_with("ww\",\"$w\",\"${w}w\"],\"event\":\"LONG\",\"seq\":3,\"time\":8.0}],\"missed\":0,\"next\":4}")
+}
+
+test "names past the shared table are kept with their events" {
+    let d = Diary.new()
+    let b = Batch.new()
+    for i in 0u64..NAMES_MAX + 3 { b.event("AGENT_N$i", 0) }
+    b.event("AGENT_N1", 0)
+    d.push(b)
+    assert d.names.list.len() == NAMES_MAX
+    assert brief(d.read(NAMES_MAX, 9, "", ""))? == "4096 AGENT_N4095, 4097 AGENT_N4096, 4098 AGENT_N4097, 4099 AGENT_N4098, 4100 AGENT_N1 | 0 4101"
+    assert brief(d.read(0, 9, "AGENT_N4098", ""))? == "4099 AGENT_N4098 | 0 4101"
+}
+
+test "huge events are cut and never fill memory" {
+    let d = Diary.new()
+    let big = std.bytes.Bytes.zeroed(60_000)
+    let b = Batch.new()
+    b.event("BIG", 0)
+    b.text(big)
+    b.text(big)
+    b.int(5)
+    d.push(b)
+    assert d.read(0, 1, "", "").ends_with("\\u0000\",\"<too long>\"],\"event\":\"BIG\",\"seq\":1,\"time\":0.0}],\"missed\":0,\"next\":2}")
+    b.clear()
+    for _i in 0u64..200u64 {
+        b.event("BIG", 0)
+        b.text(big)
+    }
+    d.push(b)
+    assert d.log.held() <= LOG_MAX
+    // What had to go is reported as missed.
+    let kept = 202 - d.log.oldest()
+    assert kept > 60 && kept < 71
+    assert brief(d.read(1, 1, "", ""))?.ends_with(" | ${201 - kept} ${203 - kept}")
+}
+
+test "a cut or broken batch adds only its whole events" {
+    let b = Batch.new()
+    b.event("ONE", 5)
+    b.text(b"abc")
+    b.event("TWO", 6)
+    b.guid(7)
+    let all = b.bytes()
+    for n in 0u64..all.len() + 1 {
+        let d = Diary.new()
+        d.log.push(mut d.names, all[0..n])
+        assert d.log.next <= 3 && (d.log.next == 3) == (n == all.len())
+        let _ = d.read(0, 10, "", "")
+    }
+}
+
+test "junk in a batch never traps" (seed: u64) {
+    let s = seed * 2654435761 + 1
+    for _round in 0u64..200u64 {
+        let d = Diary.new()
+        let junk: Vec<u8> = []
+        // Half of it in frames that hold, so the inside is read as well.
+        for _k in 0u64..3u64 {
+            let n = 14 + roll(mut s) % 40
+            junk.push_u32_le(n.to_u32())
+            junk.push_u64_le(roll(mut s))
+            junk.push_u16_le((roll(mut s) % 9).to_u16())
+            for _i in 0u64..n - 10 { junk.push(roll(mut s).to_u8()) }
+        }
+        d.log.push(mut d.names, junk)
+        let answer = d.read(0, 10, "", "")
+        assert answer.starts_with("{\"events\":[") && answer.ends_with("}")
+        let raw = [roll(mut s).to_u8() for _i in 0u64..60u64]
+        let e = Diary.new()
+        e.log.push(mut e.names, raw)
+        let to = std.bytes.Bytes.new()
+        put_args(mut to, raw)
+        assert to.view_of()[to.len() - 1] == ']'
+    }
+}
+
+/// The next of a row of numbers that look random.
+@overflow(wrap)
+fn roll(mut s: u64) -> u64 {
+    s = s + 0x9e3779b97f4a7c15
+    let z = s
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+test "signals get their event's name" {
+    assert signal_name(b"hello") == .Some("AGENT_HELLO") && signal_name(b"Walk_2") == .Some("AGENT_WALK_2")
+    assert signal_name(b"") == .None && signal_name(b"a b") == .None && signal_name(b"\xc3\xa9") == .None
+}
+
+test "an event takes up to 64 KiB" {
+    // Of these go 14 to its head, 3 to its name, and 11 are set aside for a text's kind and length.
+    for (n, kept) in [(65_508u64, true), (65_509u64, false)] {
+        let d = Diary.new()
+        let b = Batch.new()
+        b.event("BIG", 0)
+        b.text(Vec.filled<u8>(n, 'x'))
+        d.push(b)
+        assert d.read(0, 1, "", "").contains("\"<too long>\"") == !kept
+        assert (d.read(0, 1, "", "").len() > n) == kept
+    }
+}

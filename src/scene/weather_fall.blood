@@ -1,0 +1,273 @@
+/// Rain and snow: where drops begin, how they fall, and what they land on.
+///
+/// Drops are made in a slab above the eye that leans into the way the player runs, a packet of 6144
+/// at a time, and a packet shows only when it is complete. So rain is late, as in the client.
+///
+/// From wrathplus-world/src/weather/precip/{mod,pool,wind}.rs, with the client's addresses there.
+namespace scene
+
+/// How the player moves through the weather.
+@derive(Copy)
+priv struct Wind {
+    last: Option<[f32; 3]> = .None
+    /// Steps of the last moments: seconds, and yards north and west. A ring.
+    steps: [[f32; 3]; 32] = [[0.0; 3]; 32]
+    from: u64 = 0
+    count: u64 = 0
+    /// How fast it really went over the last 149 ms.
+    speed: [f32; 2] = [0.0, 0.0]
+    /// The way it goes, or faces when it stands.
+    way: [f32; 2] = [1.0, 0.0]
+    /// How far the tail of a drop leans that way, and the slab in which drops begin: cosine, sine.
+    tail: [f32; 2] = [1.0, 0.0]
+    slab: [f32; 2] = [1.0, 0.0]
+}
+
+priv const WIND_SPAN: f32 = 0.149
+
+/// The slab leans by how fast the player means to run, so that it is level at once when it stops.
+priv fn blow(mut w: Wind, feet: [f32; 3], yaw: f32, speed: f32, passed: f32) {
+    let step = [0.0f32; 2]
+    if w.last is .Some(q) {
+        step = [feet[0] - q[0], feet[1] - q[1]]
+        // A jump to another place is no wind.
+        let far: f32 = 100.0 * passed
+        if !(step[0] * step[0] + step[1] * step[1] <= (far * far).max(100.0)) { w.count = 0; step = [0.0, 0.0] }
+    }
+    w.last = .Some(feet)
+    if w.count == 32 { w.from = (w.from + 1) % 32; w.count -= 1 }
+    w.steps[(w.from + w.count) % 32] = [passed, step[0], step[1]]
+    w.count += 1
+    let sum = [0.0f32; 3]
+    for i in 0u64..w.count { for k in 0u64..3 { sum[k] += w.steps[(w.from + i) % 32][k] } }
+    while w.count > 1 && sum[0] - w.steps[w.from][0] >= WIND_SPAN {
+        for k in 0u64..3 { sum[k] -= w.steps[w.from][k] }
+        w.from = (w.from + 1) % 32
+        w.count -= 1
+    }
+    // The client counts one millisecond too many.
+    let long: f32 = (sum[0] * 1000.0 + 1.0) * 0.001
+    w.speed = [sum[1] / long, sum[2] / long]
+    let real = (w.speed[0] * w.speed[0] + w.speed[1] * w.speed[1]).sqrt()
+    if real >= 1.0 { w.way = [w.speed[0] / real, w.speed[1] / real] } else if yaw.is_finite() { w.way = [yaw.cos(), yaw.sin()] }
+    w.tail = if real * real < 0.001 { [1.0, 0.0] } else { leaning(real / 30.0, 45.0) }
+    w.slab = leaning(speed / 18.0, 65.0)
+}
+
+priv fn leaning(share: f32, most: f32) -> [f32; 2] {
+    if !(share > 0.0) { return [1.0, 0.0] }
+    let a = share.min(1.0) * most * 0.017453292
+    [a.cos(), a.sin()]
+}
+
+/// Tips a direction over: what points up then points along `way` by the angle of `by`.
+@inline
+priv fn tipped(v: [f32; 3], way: [f32; 2], by: [f32; 2]) -> [f32; 3] {
+    let along: f32 = v[0] * way[0] + v[1] * way[1]
+    let (c, s) = (by[0], by[1])
+    let d: f32 = along * c + v[2] * s - along
+    [v[0] + way[0] * d, v[1] + way[1] * d, v[2] * c - along * s]
+}
+
+/// Heights of what lies below, one for each cell of the client's grid. A cell is asked for once,
+/// until the eye climbs or sinks by a storey, since from below a roof one sees another roof.
+priv struct Roofs { cells: Vec<Roof>, from: f32 }
+@derive(Copy)
+priv struct Roof { x: i32, y: i32, z: f32 }
+
+priv const ROOF_CELL: f32 = 1.0416666
+/// How far below lies a place where nothing is.
+priv const NO_ROOF: f32 = 200.0
+/// Cells each way that are kept. All that falls is within 128 of the eye, or nearly.
+priv const ROOF_SIDE: u64 = 256
+
+priv fn no_roofs() -> Roofs { Roofs { cells: [], from: std.f32.INFINITY } }
+
+@inline
+priv fn roof_cell(at: [f32; 3]) -> (i32, i32) { ((at[0] / ROOF_CELL).floor().to_i32(), (at[1] / ROOF_CELL).floor().to_i32()) }
+
+/// Before any question about a picture: all of them look down from one height.
+priv fn look_down_from(mut r: Roofs, z: f32) {
+    if !((r.from - z).abs() <= 8.0) { r.cells.clear(); r.from = z }
+    if r.cells.is_empty() { r.cells = Vec.filled(ROOF_SIDE * ROOF_SIDE, Roof { x: 0x7FFF_FFFF, y: 0, z: 0.0 }) }
+}
+
+@inline
+priv fn roof_at(mut r: Roofs, c: (i32, i32), roof: ([f32; 3]) -> Option<f32>) -> f32 {
+    let slot: u64 = ((c.0 & 255) * 256 + (c.1 & 255)).to_u64()
+    let q = r.cells[slot]
+    if q.x == c.0 && q.y == c.1 { return q.z }
+    let z = roof([(c.0.to_f32() + 0.5) * ROOF_CELL, (c.1.to_f32() + 0.5) * ROOF_CELL, r.from]) ?? r.from - NO_ROOF
+    r.cells[slot] = Roof { x: c.0, y: c.1, z }
+    z
+}
+
+/// One of them on its way down.
+@derive(Copy)
+priv struct Drop { at: [f32; 3], speed: [f32; 3], land: f32, cell: (i32, i32), age: f32 }
+
+/// A drop that landed: a splash, or a flake that fades.
+@derive(Copy)
+priv struct Splash { at: [f32; 3], age: f32, kind: u8 }
+
+/// Drops that were made and don't show yet. The first shows at `shows`, and from then on they follow
+/// each other as they were made.
+priv struct Packet { eye: [f32; 3], opened: f64, shows: f64, times: Vec<f64>, drops: Vec<Drop>, next: u64 }
+
+priv struct Drops {
+    falling: Vec<Drop>, splashes: Vec<Splash>, waiting: Vec<Packet>,
+    /// The packet that is being filled, if there is one.
+    open: Packet, is_open: bool,
+}
+priv fn no_drops() -> Drops { Drops { falling: [], splashes: [], waiting: [], open: new_packet([0.0; 3], 0.0, 0.0), is_open: false } }
+priv fn new_packet(eye: [f32; 3], opened: f64, shows: f64) -> Packet { Packet { eye, opened, shows, times: [], drops: [], next: 0 } }
+
+/// How rain and snow differ.
+@derive(Copy)
+priv struct Fall {
+    snows: bool
+    /// Drops a second at full strength.
+    many: f32
+    /// Half the side of the slab they begin in, and how high it is.
+    half: f32
+    high: f32
+    /// Never more than this at a time. The client has no such end.
+    most: u64
+}
+priv const RAINING: Fall = Fall { snows: false, many: 35000.0, half: 65.0, high: 37.5, most: 0xC000 }
+priv const SNOWING: Fall = Fall { snows: true, many: 14000.0, half: 45.0, high: 30.0, most: 0x20000 }
+
+priv const PACKET: u64 = 6144
+/// WrathPlus was matched against a client at 30 pictures a second, which makes half its drops.
+priv const HALF_RATE: f32 = 0.5
+priv const LONGEST_STEP: f32 = 1.0 / 60.0
+/// Packets that began farther from the eye than this are dropped. Only a jump goes so far.
+priv const LEFT_BEHIND: f32 = 200.0
+priv const SPLASH_SECONDS: f32 = 0.25
+priv const MOST_SPLASHES: u64 = 6144
+/// The way everything drifts, whatever the player does.
+priv const DRIFT_WAY: f32 = -1.57
+
+/// Another weather: what is held back never comes.
+priv fn cut_drops(mut d: Drops, now: f64) {
+    d.is_open = false
+    d.waiting.retain({ p => now > p.shows })
+}
+
+/// How many to make now, rounded as the processor does. With room for one, none: a packet is never
+/// quite full, and ends by its age.
+priv fn drops_now(room: u64, want: f32) -> u64 {
+    let n: f32 = (room.to_f32().min(want) - 0.5).round_ties_even()
+    if n > 0.0 { n.to_u64() } else { 0 }
+}
+
+/// Where one begins and how it falls, from five throws. It is put where it would meet the height of
+/// the eye, and moved back up along its fall.
+priv fn new_drop(f: Fall, density: f32, middle: [f32; 3], w: Wind, r: [f32; 5]) -> ([f32; 3], [f32; 3]) {
+    let side: f32 = 2.0 * f.half
+    let (down, drift, spread): (f32, f32, f32) = if f.snows {
+        (2.0 + 3.5 * density + density * r[2], (r[3] - 0.5 + 5.985) * density + 0.015, 6.2831855 - 5.9341197 * density)
+    } else {
+        (28.0 + 4.0 * density + 2.0 * density * r[2], (2.0 * r[3] - 1.0 + 9.49) * density + 0.01, 0.20944 * density + 0.05236)
+    }
+    let a: f32 = DRIFT_WAY + (r[4] - 0.5) * spread
+    let speed = [a.sin() * drift, a.cos() * drift, -down]
+    let back: f32 = f.high / down
+    let v = tipped([(r[0] - 0.5) * side - speed[0] * back, (r[1] - 0.5) * side - speed[1] * back, f.high], w.way, w.slab)
+    ([middle[0] + v[0], middle[1] + v[1], middle[2] + v[2]], speed)
+}
+
+@inline
+priv fn far_from(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+}
+
+/// The packet that is being filled. It is closed when it is full, old, or due.
+priv fn open_packet(mut d: Drops, now: f64, rate: f32, f: Fall, eye: [f32; 3]) -> (u64, f64) {
+    if d.is_open && (d.open.drops.len() >= PACKET || now - d.open.opened >= (f.many / PACKET.to_f32()).to_f64() || now >= d.open.shows) {
+        d.is_open = false
+        if !d.open.drops.is_empty() { d.waiting.push(std.mem.replace(mut d.open, new_packet(eye, now, now))) }
+    }
+    // The delay is set by the rate as it is now.
+    if !d.is_open { d.open = new_packet(eye, now, now + (PACKET.to_f32() / rate.max(1.0)).to_f64()); d.is_open = true }
+    (PACKET - std.num.min(d.open.drops.len(), PACKET), d.open.shows + (now - d.open.opened))
+}
+
+priv fn drops_waiting(d: Drops) -> u64 {
+    let n: u64 = if d.is_open { d.open.drops.len() } else { 0 }
+    for p in d.waiting { n += p.drops.len() - p.next }
+    n
+}
+
+/// After a jump, none of what fell at the old place is left.
+priv fn leave_behind(mut d: Drops, f: Fall, eye: [f32; 3]) {
+    d.waiting.retain({ p => far_from(p.eye, eye) <= LEFT_BEHIND * LEFT_BEHIND })
+    let far: f32 = LEFT_BEHIND + (2.0 * f.half * f.half + f.high * f.high).sqrt() + 50.0
+    d.falling.retain({ q => far_from(q.at, eye) <= far * far })
+}
+
+/// One step of one kind.
+priv fn let_fall(mut d: Drops, f: Fall, density: f32, now: Moment, w: Wind, mut roofs: Roofs, mut dice: Dice, roof: ([f32; 3]) -> Option<f32>) {
+    if density <= 0.0 && d.falling.is_empty() && d.splashes.is_empty() && d.waiting.is_empty() { return }
+    leave_behind(mut d, f, now.eye)
+    look_down_from(mut roofs, now.eye[2] + f.high)
+    let rate: f32 = now.gain * f.many * density * HALF_RATE
+    let want: f32 = rate * now.passed.min(LONGEST_STEP)
+    if want > 1.0 {
+        let (room, due) = open_packet(mut d, now.seconds, rate, f, now.eye)
+        let there = d.falling.len() + drops_waiting(d)
+        let n = std.num.min(drops_now(room, want), if there < f.most { f.most - there } else { 0 })
+        let middle = [now.eye[0] + w.speed[0] * 1.75, now.eye[1] + w.speed[1] * 1.75, now.eye[2]]
+        for _ in 0u64..n {
+            let r = [throw_dice(mut dice), throw_dice(mut dice), throw_dice(mut dice), throw_dice(mut dice), throw_dice(mut dice)]
+            let (at, speed) = new_drop(f, density, middle, w, r)
+            let cell = roof_cell(at)
+            let land = roof_at(mut roofs, cell, roof)
+            // Under a roof there is no rain.
+            if land < at[2] { d.open.times.push(due); d.open.drops.push(Drop { at, speed, land, cell, age: 0.0 }) }
+        }
+    }
+
+    // Packets whose time has come. A drop that is late starts where it would be by now.
+    for i in 0u64..d.waiting.len() {
+        while d.waiting[i].next < d.waiting[i].drops.len() && d.waiting[i].times[d.waiting[i].next] <= now.seconds {
+            let k = d.waiting[i].next
+            let q = d.waiting[i].drops[k]
+            d.waiting[i].next += 1
+            q.age = (now.seconds - d.waiting[i].times[k]).to_f32()
+            for x in 0u64..3 { q.at[x] += q.speed[x] * q.age }
+            on_new_cell(mut q, mut roofs, roof)
+            if q.at[2] > q.land { d.falling.push(q) }
+        }
+    }
+    d.waiting.retain({ p => p.next < p.drops.len() })
+
+    let kept = 0u64
+    for i in 0u64..d.falling.len() {
+        let q = d.falling[i]
+        for x in 0u64..3 { q.at[x] += q.speed[x] * now.passed }
+        q.age += now.passed
+        on_new_cell(mut q, mut roofs, roof)
+        if q.at[2] > q.land { d.falling[kept] = q; kept += 1; continue }
+        let kind = (throw_dice(mut dice) * 4.0).to_u8() & 3
+        // This step's time is added below.
+        if d.splashes.len() < MOST_SPLASHES { d.splashes.push(Splash { at: [q.at[0], q.at[1], q.land + 0.02], age: -now.passed, kind }) }
+    }
+    d.falling.truncate(kept)
+    kept = 0
+    for i in 0u64..d.splashes.len() {
+        let q = d.splashes[i]
+        q.age += now.passed
+        if q.age < SPLASH_SECONDS { d.splashes[kept] = q; kept += 1 }
+    }
+    d.splashes.truncate(kept)
+}
+
+@inline
+priv fn on_new_cell(mut q: Drop, mut roofs: Roofs, roof: ([f32; 3]) -> Option<f32>) {
+    let cell = roof_cell(q.at)
+    if cell == q.cell { return }
+    q.cell = cell
+    q.land = roof_at(mut roofs, cell, roof)
+}

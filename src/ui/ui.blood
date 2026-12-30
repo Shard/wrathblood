@@ -1,0 +1,158 @@
+/// The game's own interface: frames and what is in them, their Lua, and the list of what to draw.
+/// For whoever plays by hand. A session without one has nothing of this, and `luavm` keeps its light
+/// frames for agents.
+///
+/// Ported from WrathPlus's crates/wrathplus-ui; each file names its part of it. The files, and who
+/// writes them:
+///
+/// - store*: every widget of a session, by number. No Lua in it.
+/// - object*: the widgets as Lua sees them, with the methods of frames, textures and what they share.
+/// - script, event: handlers, the list of what is to do, events, ticks, Show and Hide.
+/// - load*: XML, templates, addons.
+/// - layout, measure, font, markup, order: where things lie, text, and what is drawn in which order.
+/// - button, edit, message, scroll, bar, tooltip, html, animation, model, input, bind: the other
+///   classes, the mouse and the keyboard.
+///
+/// ```blood
+/// let stock = ui.Stock.new(library)                      // once for the process
+/// let names: Vec<str> = []
+/// for n in stock.names.all() { names.push(n.clone()) }   // and after them the names of agentapi
+/// let .Ok(image) = luavm.Image.new(names, chunks) else { .. }
+///
+/// let .Some(vm) = luavm.Vm.new(image, 200_000_000, seed) else { .. }     // for each session
+/// let u = ui.Ui.new(stock, 1024.0, 768.0, seed)
+/// let _ = u.open(vm)
+/// let how = vm.run(.Event, "PLAYER_LOGIN", budget, { v: luavm.Vm, id: u32 =>
+///     if stock.owns(id) { u.answer(stock, v, id) } else { theirs.call(id - stock.count(), ..) } })
+/// for q in u.quads(stock) { .. }
+/// ```
+///
+/// Nothing here may trap, whatever Lua says: see CLAUDE.md. A number from Lua is a `f64` that may be
+/// NaN or 1e300, a text may be 100 MB, and a loop may make frames until it's stopped. What a function
+/// does in a loop that Lua can make long, it adds to `Ui.work`, which counts against Lua's budget.
+namespace ui
+
+/// What all sessions with an interface share. It never changes once they run.
+pub struct Stock {
+    pub names: Names,
+    pub library: Library,
+    /// The loader's way to methods by their names.
+    verbs: Verbs,
+    /// The fonts. The host reads the game's four, Friz Quadrata first, and those of addons before
+    /// the first `Ui.new`.
+    pub faces: Faces,
+    /// How large each picture is.
+    pub sizes: Sizes,
+}
+
+pub fn Stock.new(move library: Library) -> Stock {
+    let names = Names.new()
+    let verbs = Verbs.new(names)
+    Stock { names: move names, verbs: move verbs, library: move library, faces: Faces.new(), sizes: Sizes.new() } }
+
+/// The names of the natives, for `luavm.Image.new`. Those of other packages come after them.
+pub fn Names.all(n: Names) -> [str] { n.names.view_of() }
+
+/// How many natives are ours, and whether number `id` is one: also the questions of luavm itself.
+pub fn Stock.count(s: Stock) -> u32 { s.names.list.len().to_u32() }
+pub fn Stock.owns(s: Stock, id: u32) -> bool { id < s.count() || (id >= luavm.UI_STEP && id <= luavm.UI_LINES) }
+
+/// One session's interface.
+pub struct Ui {
+    pub store: Store,
+    pub words: Words,
+    pub scripts: Scripts,
+    agenda: Agenda,
+    hears: Hears,
+    pub ticking: Ticking,
+    /// Width and height in the units of all rectangles. The game's is 768 high.
+    pub screen: [f32; 2],
+    /// How many pixels of the picture one of them is, and how many the system counts as one point.
+    /// `Ui.resize` changes these three.
+    pub pixels: f32,
+    pub dense: f32,
+    /// Where the mouse is on it.
+    pub cursor: [f32; 2],
+    /// The WorldFrame, once there is one.
+    world: Id,
+    /// A bit for each class Lua has the method table of.
+    classes: u64,
+    /// The natives below this number are ours.
+    own: u32,
+    /// Work done in this native, one for some nanoseconds.
+    pub work: u64,
+    /// Bytes of texts, which Lua's cap doesn't count.
+    held: u64,
+    pub arts: Pool<Art>,
+
+    // The authors' own, each in their files.
+    pub loading: Loading,
+    pub layout: Layout,
+    pub drawn: Drawn,
+    pub lines: Pool<Line>,
+    pub fonts: Fonts,
+    pub input: Input,
+    pub buttons: Pool<Button>,
+    pub parts: Parts,
+    pub plates: Plates,
+}
+
+/// `seed` is any number: it spreads the names in their table.
+pub fn Ui.new(stock: Stock, width: f32, height: f32, seed: u64) -> Ui {
+    Ui {
+        store: Store.new(), words: Words.new(seed), scripts: Scripts.new(), agenda: Agenda.new(), hears: Hears.new(),
+        ticking: Ticking {}, screen: [width, height], pixels: 1.0, dense: 1.0, cursor: [0.0, 0.0], world: NONE, classes: 0, own: stock.count(), work: 0,
+        held: 0, arts: Pool.new(), loading: Loading.new(), layout: Layout.new(), drawn: Drawn.new(), lines: Pool.new(), fonts: Fonts.new(), input: Input {},
+        buttons: Pool.new(), parts: Parts.new(seed), plates: Plates.new(),
+    }
+}
+
+/// Ties it to its Lua, before anything runs there.
+pub fn Ui.open(mut u: Ui, vm: luavm.Vm) -> bool needs { luavm.Lua } {
+    u.classes = 0
+    vm.ui_open()
+}
+
+/// Bytes that all texts of a session may take.
+const MAX_TEXTS: u64 = 64_000_000
+
+/// Ask before keeping a text of `now` bytes in the place of one of `before`. False when there is no
+/// room: answer "not enough memory".
+pub fn Ui.hold(mut u: Ui, now: u64, before: u64) -> bool {
+    if u.held - std.num.min(before, u.held) + now > MAX_TEXTS { return false }
+    u.held = u.held - std.num.min(before, u.held) + now
+    true
+}
+
+/// Is there a file for this picture? The host may know better; until then every path is good.
+pub fn Ui.has_picture(_u: Ui, _path: Word) -> bool { true }
+
+/// Answers every native for which `Stock.owns` is true.
+pub fn Ui.answer(mut u: Ui, stock: Stock, vm: luavm.Vm, id: u32) -> i32 needs { luavm.Lua } {
+    let n: i32 = 0
+    if id == luavm.UI_STEP { n = u.step(stock, vm) }
+    else {
+        // The loop that the host starts takes everything that waits, and what the host itself has
+        // written down comes first.
+        let whole = id == luavm.UI_EVENT || id == luavm.UI_TICK
+        if !whole { u.turn() }
+        let base = if whole { 0u64 } else { u.agenda.steps.len() }
+        if id < u.own { n = u.call(stock, vm, id) }
+        else {
+            match id {
+                luavm.UI_EVENT | luavm.UI_RAISED => u.event(vm),
+                luavm.UI_TICK => u.tick(vm),
+                luavm.UI_CUT => return u.cut(stock, vm),
+                luavm.UI_NAME => n = u.give_name(vm),
+                luavm.UI_TAKE => u.take_name(vm),
+                luavm.UI_NEXT => n = u.next_name(vm),
+                luavm.UI_LINES => n = u.tooltip_lines(stock, vm),
+                _ => return vm.fail("no function $id"),
+            }
+        }
+        if n < 0 { u.forget(vm, base) }
+        else if u.agenda.steps.len() > base { u.turn(); vm.steps_due(base.to_u32()) }
+    }
+    if u.work + u.store.work > 0 { vm.charge(u.work + u.store.work); u.work = 0; u.store.work = 0 }
+    n
+}

@@ -1,0 +1,343 @@
+/// The sums and conditions behind a cast: cost, time, range, form, what must be worn, and what
+/// keeps us from casting at all.
+///
+/// From WrathPlus: wrathplus-app-world/src/spell/{resolve,usable,validator,cast_range,cast_target,
+/// bind_gates,reagents}.rs, wrathplus-ui/src/script/wrath_spell_range.rs and wrathplus-formats/src/
+/// spells/{display,immunity}.rs. Unlike WrathPlus, which knows no auras here, a stun is judged by
+/// the auras on us, so that a trinket that breaks it can be used. Left out: rune costs, which
+/// WrathPlus doesn't check either.
+namespace play
+
+/// Reasons of a SpellCastResult that we give ourselves.
+pub const BAD_IMPLICIT_TARGETS: u8 = 0x0b
+pub const BAD_TARGETS: u8 = 0x0c
+pub const CASTER_AURASTATE: u8 = 0x16
+pub const CASTER_DEAD: u8 = 0x17
+pub const CHARMED: u8 = 0x18
+pub const CONFUSED: u8 = 0x1a
+pub const EQUIPPED_CLASS: u8 = 0x1d
+pub const EQUIPPED_MAIN_HAND: u8 = 0x1e
+pub const EQUIPPED_OFF_HAND: u8 = 0x1f
+pub const FLEEING: u8 = 0x22
+pub const ITEM_NOT_READY: u8 = 0x2d
+pub const MAINHAND_EMPTY: u8 = 0x32
+pub const CAST_MOVING: u8 = 0x33
+pub const NOT_MOUNTED: u8 = 0x40
+pub const SPELL_NOT_READY: u8 = 0x43
+pub const NOT_SHAPESHIFT: u8 = 0x44
+pub const NO_COMBO_POINTS: u8 = 0x4e
+pub const NO_POWER: u8 = 0x55
+pub const ONLY_ABOVEWATER: u8 = 0x58
+pub const ONLY_SHAPESHIFT: u8 = 0x5e
+pub const ONLY_UNDERWATER: u8 = 0x60
+pub const OUT_OF_RANGE: u8 = 0x61
+pub const PACIFIED: u8 = 0x62
+pub const REAGENTS: u8 = 0x64
+pub const SILENCED: u8 = 0x68
+pub const SPELL_IN_PROGRESS: u8 = 0x69
+pub const STUNNED: u8 = 0x6c
+pub const TOO_CLOSE: u8 = 0x80
+pub const TOTEMS: u8 = 0x83
+pub const PREVENTED_BY_MECHANIC: u8 = 0x8d
+
+// --- What a spell is ----------------------------------------------------------------------------
+
+/// Shot from the ranged weapon.
+pub fn is_shot(s: gamedata.Spell) -> bool { s.attributes(2) & 0x20 != 0 || s.attributes(0) & 0x2 != 0 }
+/// Goes on by itself: Auto Shot and the wand's Shoot.
+pub fn repeats(s: gamedata.Spell) -> bool { s.attributes(2) & 0x20 != 0 }
+/// Waits for the next swing: Heroic Strike.
+pub fn is_strike(s: gamedata.Spell) -> bool { s.attributes(0) & 0x404 != 0 }
+/// We start to attack with it.
+pub fn starts_fight(s: gamedata.Spell) -> bool { s.attributes(0) & 0x404 != 0 || s.attributes(1) & 0x200 != 0 || s.attributes(2) & 0x0010_0000 != 0 }
+/// Uses up combo points.
+pub fn is_finisher(s: gamedata.Spell) -> bool { s.attributes(1) & 0x0050_0000 != 0 }
+/// Opens the window of a profession instead of being cast.
+pub fn opens_craft(s: gamedata.Spell) -> bool { s.effect(0) is .Some(e) && e.kind() == 47 }
+/// The wand's shot stops for any other cast. Auto Shot goes on.
+priv fn stops_for_casts(s: gamedata.Spell) -> bool { s.attributes(3) & 0x0040_0000 != 0 }
+
+priv const ENEMY_TARGETS: [u32; 9] = [2, 6, 15, 16, 24, 28, 53, 54, 93]
+priv const FRIEND_TARGETS: [u32; 19] = [3, 4, 5, 20, 21, 27, 29, 30, 31, 33, 34, 35, 45, 56, 57, 58, 59, 61, 62]
+
+/// Whether a spell is for friends. It picks the range for them when no target is given.
+pub fn is_helpful(s: gamedata.Spell) -> bool {
+    if s.targets() & 0x100 != 0 { return true }
+    if s.targets() & 0x80 != 0 { return false }
+    let friendly = false
+    for i in 0u64..3u64 {
+        let .Some(e) = s.effect(i) else { continue }
+        for t in [e.target_a(), e.target_b()] {
+            for x in ENEMY_TARGETS { if x == t { return false } }
+            for x in FRIEND_TARGETS { if x == t { friendly = true } }
+            if t == 1 && e.aura() != 4 { friendly = true }
+        }
+    }
+    friendly
+}
+
+// --- Cost and time ------------------------------------------------------------------------------
+
+/// The level a spell counts with: ours, but no higher than its own highest.
+priv fn spell_level(s: gamedata.Spell, level: u32) -> i32 {
+    std.num.min(if s.max_level() > 0 && s.max_level() < level { s.max_level() } else { level }, 1000u32).to_i32()
+}
+
+/// Rounds half to even, as the processor does.
+priv fn round_even(v: f64) -> i32 {
+    let down = v.floor()
+    let rest = v - down
+    let whole = down.to_i64()
+    let up = rest > 0.5 || (rest == 0.5 && whole % 2 != 0)
+    std.num.min(std.num.max(if up { whole + 1 } else { whole }, -2147483648i64), 2147483647i64).to_i32()
+}
+
+/// How much power a spell takes from us.
+@overflow(wrap)
+pub fn Play.cost(p: Play, s: gamedata.Spell, see: See) -> u32 {
+    let me = see.me()
+    let level = spell_level(s, see.level(me))
+    let cost = (level - s.base_level().to_i32()) * s.mana_cost_per_level().to_i32() + s.mana_cost().to_i32()
+    let base = match s.power_type() {
+        0 => see.field(me, fields.UNIT_BASE_MANA),
+        1 => 1000u32, 2 => 100u32, 3 => 100u32, 5 => 1u32, 6 => 1000u32,
+        0xffff_fffe => see.field(me, fields.UNIT_BASE_HEALTH),
+        _ => 0u32,
+    }
+    cost += base.to_i32() * s.mana_cost_percent().to_i32() / 100
+    let (flat, times, any) = (0i32, 0.0f32, false)
+    for i in 0u16..7u16 {
+        if s.school_mask() & (1u32 << i.to_u32()) == 0 { continue }
+        let f = see.field(me, fields.UNIT_POWER_COST_MODIFIER + i).to_i32()
+        let t = std.f32.from_bits(see.field(me, fields.UNIT_POWER_COST_MULTIPLIER + i))
+        if !any || f < flat { flat = f }
+        if !any || t < times { times = t }
+        any = true
+    }
+    // Kept in 32 bits at each step, which decides some halves.
+    let scaled = round_even(((cost + flat).to_f32().to_f64() * (1.0 + finite(times).to_f64())).to_f32().to_f64())
+    std.num.max(p.spells.changed(s, MOD_COST, see.family(), scaled), 0i32).to_u32()
+}
+
+/// A number the server sent as a fraction, or 0 for one that is none.
+priv fn finite(v: f32) -> f32 { if v > -1000000.0 && v < 1000000.0 { v } else { 0.0 } }
+
+/// Whether we have the power for it.
+pub fn Play.can_pay(p: Play, s: gamedata.Spell, see: See) -> bool {
+    let me = see.me()
+    let kind = s.power_type()
+    let have = if kind >= 0x8000_0000 { see.health(me) } else if kind < 7 { see.field(me, fields.UNIT_POWER + kind.to_u16()) } else { 0 }
+    have >= p.cost(s, see)
+}
+
+/// How long it takes to cast, in milliseconds, after talents. With `haste` also after our speed,
+/// which is what the server will count; the rule about moving goes by the time without it.
+pub fn Play.cast_ms(p: Play, s: gamedata.Spell, haste: bool, see: See) -> u32 {
+    let .Some(t) = see.tables.cast_time(s.cast_time_index()) else { return 0 }
+    let me = see.me()
+    let levels = std.num.min(see.level(me), 1000u32).to_i32() - std.num.min(s.base_level(), 1000u32).to_i32()
+    let raw = std.num.max(t.base.saturating_add(t.per_level.saturating_mul(levels)), t.least)
+    let ms = p.spells.changed(s, MOD_CAST_TIME, see.family(), raw)
+    if haste && ms > 0 && s.attributes(0) & 0x30 == 0 && s.attributes(3) & 0x2000_0000 == 0 {
+        let speed = finite(std.f32.from_bits(see.field(me, fields.UNIT_MOD_CAST_SPEED)))
+        if speed > 0.0 { ms = round_even(ms.to_f64() * speed.to_f64()) }
+    }
+    std.num.max(ms, 0i32).to_u32()
+}
+
+// --- Range --------------------------------------------------------------------------------------
+
+/// One end of a range question.
+@derive(Copy)
+pub struct Reach { pub reach: f32, pub player: bool, pub runs: bool }
+
+pub fn Play.my_reach(p: Play, see: See) -> Reach { Reach { reach: reach_of(see.me(), see), player: true, runs: runs(p.stand.flags, p.stand.speed, p.stand.walk) } }
+
+pub fn unit_reach(guid: u64, see: See) -> Reach {
+    let gait = see.objects.gait(guid)
+    let fast = gait is .Some(g) && runs(g.0, g.1[1], g.1[0])
+    Reach { reach: reach_of(guid, see), player: see.is_player(guid), runs: fast }
+}
+
+priv fn reach_of(guid: u64, see: See) -> f32 {
+    let r = finite(std.f32.from_bits(see.field(guid, fields.UNIT_COMBATREACH)))
+    if r > 0.0 { r } else { 1.5 }
+}
+
+/// The least and the greatest distance for a spell. Without `target` it is what the spell reaches
+/// by itself. `weapon` is the ranged weapon's own reach in per cent.
+pub fn range_limits(s: gamedata.Spell, row: Option<Range>, me: Reach, target: Option<Reach>, friendly: bool, change: Option<Change>, weapon: Option<f32>) -> (f32, f32) {
+    // A strike goes out from anywhere: it waits for a swing.
+    if is_strike(s) { return (0.0, 100.0) }
+    let (least, most, pad) = (0.0f32, 0.0f32, 0.0f32)
+    if row is .Some(r) {
+        let col = if friendly { 1u64 } else { 0u64 }
+        let both = me.reach + (if target is .Some(t) { t.reach } else { me.reach })
+        let melee = std.num.max(both + 1.3333334, 5.0f32)
+        if r.flags & RANGE_MELEE != 0 { pad = melee } else {
+            least = if r.flags & RANGE_RANGED != 0 { melee + r.least[col] } else { r.least[col] }
+            most = r.most[col]
+            if target is .Some(_) {
+                pad = both
+                if least != 0.0 && r.flags & RANGE_RANGED == 0 { least += both }
+            }
+        }
+        // Two that run reach further, or a runner and a player could never hit each other.
+        if target is .Some(t) && me.runs && t.runs && (r.flags & RANGE_MELEE != 0 || t.player) { pad += 2.6666667 }
+    }
+    if s.attributes(0) & 0x2 != 0 && weapon is .Some(w) { most *= w * 0.01 }
+    if change is .Some(c) { most = (c.add.to_f32() + most) * c.percent.to_f32() * 0.01 }
+    (least, most + pad)
+}
+
+/// Why the target is at the wrong distance, if it is.
+pub fn Play.range_refusal(p: Play, s: gamedata.Spell, guid: u64, see: See, shared: Shared) -> Option<u8> {
+    let .Some(at) = see.objects.position(guid) else { return .None }
+    let weapon: Option<f32> = if shared.item(see.entry(see.item_at(At { bag: OURSELVES, slot: RANGED }))) is .Some(t) { .Some(t.range) } else { .None }
+    let (least, most) = range_limits(s, see.tables.range(s.range_index()), p.my_reach(see), .Some(unit_reach(guid, see)),
+        p.can_assist(guid, see, shared, true), p.spells.change(s, MOD_RANGE, see.family()), weapon)
+    let far = apart(p.stand.pose(), at)
+    if far * far < least * least { .Some(TOO_CLOSE) } else if far * far > most * most { .Some(OUT_OF_RANGE) } else { .None }
+}
+
+// --- Form, things worn and carried --------------------------------------------------------------
+
+/// Why our present shape forbids a spell.
+pub fn form_refusal(s: gamedata.Spell, form: u32, see: See) -> Option<u8> {
+    let bit = if form == 0 || form > 32 { 0u32 } else { 1u32 << (form - 1) }
+    if s.stances_not() & bit != 0 { return .Some(NOT_SHAPESHIFT) }
+    if s.stances() & bit != 0 { return .None }
+    // Battle Stance and its like are no change of body.
+    if form != 0 && see.tables.form_flags(form) & 1 == 0 {
+        if s.attributes(0) & 0x0001_0000 != 0 { return .Some(NOT_SHAPESHIFT) }
+        return if s.stances() != 0 { .Some(ONLY_SHAPESHIFT) } else { .None }
+    }
+    if s.stances() != 0 && s.attributes(2) & 0x0008_0000 == 0 { .Some(ONLY_SHAPESHIFT) } else { .None }
+}
+
+/// Why what we wear doesn't do for a spell.
+pub fn worn_refusal(s: gamedata.Spell, see: See, shared: Shared) -> Option<u8> {
+    if s.item_class() < 0 || s.item_subclass_mask() == 0 || s.targets() & 0x10 != 0 { return .None }
+    let (hands, why): (Option<u8>, u8) = if s.attributes(3) & 0x400 != 0 { (.Some(MAIN_HAND), EQUIPPED_MAIN_HAND) } else if s.attributes(3) & 0x0100_0000 != 0 { (.Some(OFF_HAND), EQUIPPED_OFF_HAND) } else { (.None, EQUIPPED_CLASS) }
+    if see.wears(s.item_class(), s.item_subclass_mask(), hands, shared) { .None } else { .Some(why) }
+}
+
+/// Which tool or which used-up item is missing, and the item.
+pub fn lacks(s: gamedata.Spell, see: See) -> Option<(u8, u32)> {
+    for i in 0u64..2u64 { if s.tool(i) != 0 && see.count_item(s.tool(i), .Carried) == 0 { return .Some((TOTEMS, s.tool(i))) } }
+    for i in 0u64..8u64 {
+        if s.reagent(i) != 0 && see.count_item(s.reagent(i), .Carried) < s.reagent_count(i) { return .Some((REAGENTS, s.reagent(i))) }
+    }
+    .None
+}
+
+// --- What holds us back -------------------------------------------------------------------------
+
+/// Which crowd control forbids a cast, and the mechanic it works by (0 for none). A spell that makes
+/// us immune to what holds us may be cast all the same.
+pub fn Play.held_down(p: Play, s: Option<gamedata.Spell>, now_ms: u64, see: See) -> Option<(u8, u32)> {
+    let me = see.me()
+    if see.health(me) == 0 { return .None }
+    let f = see.unit_flags(me)
+    let prevention = if s is .Some(x) { x.prevention() } else { 0u32 }
+    let charmer = see.guid(me, fields.UNIT_CHARMEDBY)
+    // Which aura types cause each: 6 charm, 177 charm by an area, 2 possession, 12 stun, 27
+    // silence, 60 both, 25 pacify, 7 fear, 5 confusion.
+    if charmer != 0 && charmer != me && p.arm([6, 177, 2], CHARMED, s, now_ms, see) is .Some(r) { return .Some(r) }
+    if f & 0x0004_0000 != 0 && p.arm([12, 0, 0], STUNNED, s, now_ms, see) is .Some(r) { return .Some(r) }
+    if f & 0x2000 != 0 && prevention == 1 && p.arm([27, 12, 60], SILENCED, s, now_ms, see) is .Some(r) { return .Some(r) }
+    if f & 0x0002_0000 != 0 && prevention == 2 && p.arm([25, 12, 60], PACIFIED, s, now_ms, see) is .Some(r) { return .Some(r) }
+    if f & 0x0080_0000 != 0 && p.arm([7, 0, 0], FLEEING, s, now_ms, see) is .Some(r) { return .Some(r) }
+    if f & 0x0040_0000 != 0 && p.arm([5, 0, 0], CONFUSED, s, now_ms, see) is .Some(r) { return .Some(r) }
+    .None
+}
+
+/// Looks at the auras of these types on us: whether the spell makes us immune to all of them, else
+/// the mechanic of the first it doesn't.
+priv fn Play.arm(p: Play, types: [u32; 3], why: u8, s: Option<gamedata.Spell>, now_ms: u64, see: See) -> Option<(u8, u32)> {
+    let .Some(cast) = s else { return .Some((why, 0)) }
+    // Hardly any spell grants an immunity that counts here.
+    if cast.attributes(1) & 0x8000 == 0 && p.auras.count() == 0 { return .Some((why, 0)) }
+    let (found, stuck, mechanic) = (false, false, 0u32)
+    for kind in types {
+        if kind == 0 || stuck { continue }
+        p.auras.each(see.me(), now_ms, { a =>
+            if !stuck && see.spell(a.spell) is .Some(aura) {
+                for i in 0u64..3u64 {
+                    if !stuck && aura.effect(i) is .Some(e) && e.aura() == kind {
+                        found = true
+                        if !frees_from(cast, aura, e) {
+                            stuck = true
+                            mechanic = if e.mechanic() != 0 { e.mechanic() } else { aura.mechanic() }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    if found && !stuck { return .None }
+    if mechanic != 0 { .Some((PREVENTED_BY_MECHANIC, mechanic)) } else { .Some((why, 0)) }
+}
+
+/// Whether `cast` makes us immune to one effect of an aura.
+priv fn frees_from(cast: gamedata.Spell, aura: gamedata.Spell, held: gamedata.Effect) -> bool {
+    if cast.attributes(1) & 0x8000 == 0 || aura.attributes(0) & 0x2000_0000 != 0 { return false }
+    for i in 0u64..3u64 {
+        let .Some(e) = cast.effect(i) else { continue }
+        if e.kind() != 6 { continue }
+        // Below 0 it names no single thing, but every school.
+        let what = if e.misc() < 0 { 0xffff_ffffu32 } else { e.misc().to_u32() }
+        let free = match e.aura() {
+            38 => what == held.aura(),
+            39 => aura.attributes(2) & 0x0400_0000 == 0 && what & aura.school_mask() != 0,
+            41 => what == aura.dispel(),
+            77 => what == aura.mechanic() || what == held.mechanic(),
+            _ => false,
+        }
+        if free { return true }
+    }
+    false
+}
+
+/// Whether water, or the lack of it, forbids a spell.
+priv fn water_refusal(s: gamedata.Spell, flags: u32) -> Option<u8> {
+    let swims = flags & SWIMMING != 0
+    let channelled = s.attributes(1) & 0x44 != 0
+    let bits = s.aura_interrupt_flags() | (if channelled { s.channel_interrupt_flags() } else { 0u32 })
+    if !swims && bits & 0x100 != 0 { .Some(ONLY_UNDERWATER) } else if swims && bits & 0x80 != 0 { .Some(ONLY_ABOVEWATER) } else { .None }
+}
+
+/// Whether we would have to stand still for it.
+priv fn breaks_moving(s: gamedata.Spell, flags: u32, cast_ms: u32) -> bool {
+    s.interrupt_flags() & 1 != 0 && flags & MOVING != 0 && !repeats(s)
+        && (cast_ms != 0 || (s.aura_interrupt_flags() | s.channel_interrupt_flags()) & 0x18 != 0)
+}
+
+// --- Whether a button is lit --------------------------------------------------------------------
+
+/// Whether a spell could be cast now, wherever the target is, and whether only power is missing.
+/// This colours a button. A cast asks more, in `Play.cast`.
+pub fn Play.usable(p: Play, s: gamedata.Spell, see: See, shared: Shared) -> (bool, bool) {
+    let me = see.me()
+    if opens_craft(s) { return (true, false) }
+    if see.is_dead_or_ghost(me) && s.attributes(0) & 0x0080_0000 == 0 { return (false, false) }
+    if lacks(s, see) is .Some(_) || worn_refusal(s, see, shared) is .Some(_) { return (false, false) }
+    if is_finisher(s) && p.combat.combo_points == 0 { return (false, false) }
+    if form_refusal(s, see.form(me), see) is .Some(_) { return (false, false) }
+    // Only while stealthed, and only out of combat.
+    if s.attributes(0) & 0x0002_0000 != 0 && see.field(me, fields.UNIT_BYTES1) & 0x0002_0000 == 0 { return (false, false) }
+    if s.attributes(0) & 0x1000_0000 != 0 && see.unit_flags(me) & 0x0008_0000 != 0 { return (false, false) }
+    if s.caster_aura_state() != 0 && !in_state(me, s.caster_aura_state(), see) { return (false, false) }
+    if s.target_aura_state() != 0 {
+        let target = p.targets.now
+        if !see.known(target) || !in_state(target, s.target_aura_state(), see) { return (false, false) }
+        let first = if s.effect(0) is .Some(e) { e.target_a() } else { 0u32 }
+        if first == 6 && !p.can_attack(target, see) { return (false, false) }
+        if first == 21 && !p.can_assist(target, see, shared, false) { return (false, false) }
+    }
+    if held_back(s) && p.cooldowns.holds(s.id(), 0, s.category()) { return (false, false) }
+    if p.can_pay(s, see) { (true, false) } else { (false, true) }
+}
+
+/// Aura states are counted from 1: 2 below 20% health, 1 after a dodge, and so on.
+priv fn in_state(guid: u64, state: u32, see: See) -> bool { state <= 32 && see.field(guid, fields.UNIT_AURA_STATE) & (1u32 << (state - 1)) != 0 }

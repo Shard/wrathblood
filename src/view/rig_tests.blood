@@ -1,0 +1,122 @@
+/// A session without a server that somebody watches: a world, a writer, and a view that reads it.
+namespace view
+
+const ME: u64 = 7
+const FRIEND: u64 = 8
+const WOLF: u64 = 0xf130_0000_0100_0001
+const BOAR: u64 = 0xf130_0000_0200_0002
+const CHEST: u64 = 0xf110_0000_0300_0003
+
+/// The reader's clock runs so far ahead of the session's.
+const APART: u64 = 77_000
+
+struct Yard {
+    w: world.World
+    p: play.Play
+    shared: play.Shared
+    notes: play.Notes
+    tables: play.Tables
+    scratch: world.Scratch
+    now: u64 = 1_000_000
+    map: u32 = 0
+    own: Option<Own> = .None
+    air: Air = Air {}
+    writer: Writer
+    v: View
+    /// The last message.
+    out: std.bytes.Bytes
+}
+
+fn yard() -> Yard {
+    let assert .Some(d) = gamedata.Data.new("enUS")
+    let y = Yard {
+        w: world.World.new(), p: play.Play.new(), shared: play.Shared.new(), notes: play.Notes.new(), tables: play.Tables.new(move d), scratch: world.Scratch.new(),
+        writer: Writer.new(), v: View.new(), out: std.bytes.Bytes.new(),
+    }
+    y.put(ME, .Player, [0.0, 0.0, 0.0], [(fields.UNIT_DISPLAY_ID, 49), (fields.UNIT_MAX_HEALTH, 100), (fields.UNIT_HEALTH, 100)])
+    y
+}
+
+fn Yard.put(mut y: Yard, guid: u64, kind: fields.Kind, at: [f32; 3], words: [(u16, u32)]) {
+    let place = proto.update.Place { placed: true, living: kind is .Unit | .Player, x: at[0], y: at[1], z: at[2], speeds: motion.SPEEDS, own: guid == ME }
+    let assert .Some(slot) = y.w.objects.create(guid, kind, place)
+    for x in words { y.w.objects.set(slot, x.0.to_u64(), x.1) }
+}
+
+fn Yard.set(mut y: Yard, guid: u64, words: [(u16, u32)]) {
+    let assert .Some(slot) = y.w.objects.find(guid)
+    for x in words { y.w.objects.set(slot, x.0.to_u64(), x.1) }
+}
+
+/// A packet, as `game.Game.hear` handles it.
+fn Yard.hear(mut y: Yard, op: u16, body: [u8]) {
+    let _ = y.w.packet(op, body, y.now.to_u32(), mut y.scratch)
+    y.w.objects.clock(y.now)
+    if op == wire.SMSG_MONSTER_MOVE || op == wire.SMSG_MONSTER_MOVE_TRANSPORT { if proto.monster_move.read(op, body) is .Some(p) { let _ = y.w.objects.follow(p, body) } }
+    if proto.movement.is_relay(op) { if proto.movement.relayed(op, body) is .Some(m) { if m.guid != y.w.objects.me() { let _ = y.w.objects.moved(m.guid, m.info) } } }
+    if proto.speeds.is_change(op) { if proto.speeds.change(op, body) is .Some(c) { y.w.objects.speed(c.guid, c.kind, c.speed) } }
+    if op == wire.SMSG_LOGIN_VERIFY_WORLD { if wire.read_verify_world(body) is .Some(p) { y.map = p.map } }
+    if op == wire.SMSG_NEW_WORLD { if proto.transfer.arrival(body) is .Some(p) { y.map = p.map; y.w.clear() } }
+    y.notes.clear()
+    let _ = y.p.packet(op, body, y.now, mut y.notes, play.See { who: 1, objects: y.w.objects, tables: y.tables }, mut y.shared)
+    while y.shared.errand() is .Some(_) {}
+    y.air.hear(op, body, y.now)
+    y.writer.hear(op, body, y.now)
+}
+
+/// A message, without its reader.
+fn Yard.write(mut y: Yard) {
+    y.w.objects.clock(y.now)
+    y.out.clear()
+    let s = Source { see: play.See { who: 1, objects: y.w.objects, tables: y.tables }, play: y.p, shared: y.shared, map: y.map, own: y.own, air: y.air }
+    y.writer.write(s, y.now, mut y.out)
+}
+
+fn Yard.tell(mut y: Yard) {
+    y.write()
+    assert y.v.read(y.out, y.now + APART) == .Ok
+}
+
+/// Goes on for some time with a message every 100 ms and a picture every 10, and `on` for each of them.
+fn Yard.run(mut y: Yard, ms: u64, on: |mut Yard| -> ()) {
+    for i in 1u64..ms / 10 + 1 {
+        y.now += 10
+        if i % 10 == 0 { y.tell() }
+        y.v.show(y.now + APART)
+        on(mut y)
+    }
+}
+
+fn Yard.unit(y: Yard, guid: u64) -> Unit {
+    let assert .Some(u) = y.v.unit(guid)
+    u
+}
+
+/// Another player's packet. `stamp` is the sender's clock.
+fn Yard.relay(mut y: Yard, op: u16, guid: u64, i: proto.movement.Info) {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, guid)
+    proto.movement.put(mut b, i)
+    y.hear(op, b)
+}
+
+/// SMSG_MONSTER_MOVE along straight lines, or a stop. `ending` is its byte and what follows.
+fn Yard.walk(mut y: Yard, guid: u64, points: [[f32; 3]], ms: u32, ending: [u8]) {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, guid)
+    b.push_byte(0)
+    put_place(mut b, points[0])
+    b.push_u32_le(9)
+    b.push_bytes(ending)
+    if ending[0] != 1 {
+        // Two points need no packed ones between them.
+        b.push_u32_le(if points.len() > 2 { proto.monster_move.CATMULL_ROM } else { 0 })
+        b.push_u32_le(ms)
+        b.push_u32_le(points.len().to_u32() - 1)
+        for i in 1u64..points.len() { put_place(mut b, points[i]) }
+    }
+    y.hear(wire.SMSG_MONSTER_MOVE, b)
+}
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+fn close(a: [f32; 3], b: [f32; 3]) -> bool { motion.distance(a, b) < 0.01 }

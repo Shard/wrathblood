@@ -1,0 +1,201 @@
+/// One turn of a process that plays: the game's sockets, the ports' sockets, news, ticks and questions.
+///
+/// Everything here runs on one thread. The only other one finds routes: see pilot.blood. The parts are
+/// arguments and not one struct, because Blood can't lend two fields of a struct to a closure.
+namespace wrathblood
+
+/// What a turn needs besides the parts, and never changes.
+struct Turning {
+    gear: view Gear,
+    limit: view shard.Limiter,
+    /// Questions for the thread that finds routes, and its answers.
+    asked: view std.sync.Channel<game.Wish>,
+    flown: view std.sync.Channel<Flown>,
+}
+
+/// The longest wait when nothing is due.
+const NAP_NS: u64 = 500_000_000
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Waits until something happens, for `longest_ns` at most, and sees to all of it. Returns the sessions
+/// that have come to another stage.
+fn turn(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning, longest_ns: u64) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } fails { std.sys.IoError } {
+    let wait = longest_ns
+    let due = std.num.min(desk.due() ?? std.u64.MAX, seats.ticks.next() ?? std.u64.MAX)
+    if due != std.u64.MAX { wait = std.num.min(wait, std.u64.saturating_sub(due.saturating_mul(1_000_000), std.sys.Clock.now())) }
+    if !crew.mates.kit.news.is_empty() || !desk.asks.is_empty() || s.any_moved() { wait = 0 }
+    s.step_for(w.limit, wait, mut crew)?
+
+    while w.flown.try_recv() is .Ok(a) {
+        let who = a.who
+        let (wanted, next) = seats.turns.done(who)
+        if wanted { crew.answer(who, a.ticket, a.answer) }
+        if move next is .Some(q) { let _ = w.asked.try_send(q) }
+    }
+    desk.turn(mut s, w.gear.index, now_ms())
+    serve_asks(mut s, mut crew, mut seats, mut desk, w)
+
+    let moved = s.take_moved()
+    for i in moved { arrive(i, mut s, mut crew, mut seats, mut desk, w) }
+    seats.sort_news(crew.take_news())
+    for i in std.mem.take(mut seats.touched) {
+        seats.hear_soon(i, w.gear, mut s, mut crew, w.limit)
+        post(i, mut seats, mut desk)
+    }
+    let now = now_ms()
+    while seats.ticks.pop_due(now) is .Some(i) {
+        seats.tick(i, w.gear, mut s, mut crew, w.limit)
+        post(i, mut seats, mut desk)
+    }
+    let wishes = crew.take_wishes()
+    for q in move wishes { fetch(q, mut crew, mut seats, w) }
+    serve_asks(mut s, mut crew, mut seats, mut desk, w)
+    moved
+}
+
+/// Takes a question to the thread that knows the ways.
+priv fn fetch(move q: game.Wish, mut crew: game.Crew, mut seats: Seats, w: Turning) {
+    if w.gear.mmaps.is_empty() {
+        crew.answer(q.who, q.ticket, lost(q))
+        return
+    }
+    match seats.turns.put(q) {
+        .Send(q) => { let _ = w.asked.try_send(q) },
+        .Later => (),
+        .Refuse(q) => crew.answer(q.who, q.ticket, if q.ask is .Route(_) { .NoRoute(.Unreadable) } else { .Landing(.None) }),
+    }
+}
+
+/// Puts the events that a session caused into its log.
+priv fn post(i: u64, mut seats: Seats, mut desk: Desk) needs { std.sys.Clock } {
+    if seats.batch.is_empty() { return }
+    if seats.has(i) { desk.hub.push(seats.at(i).room, seats.batch.bytes(), now_ms(), mut desk.out) }
+    seats.batch.clear()
+}
+
+/// A session has come to another stage.
+priv fn arrive(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !seats.has(i) { return }
+    let stage = s.session(i).stage()
+    desk.hub.screen(seats.at(i).room, screen_of(stage))
+    if !(stage is .Choosing) || seats.at(i).character.is_empty() { return }
+    // The one that was asked for goes in, once. After a logout its player chooses. After a lost
+    // connection the session goes in again by itself and doesn't stop here.
+    let name = std.mem.take(mut seats.list[i][0].character)
+    seats.lend(i, mut s, mut crew, w.limit, { mut c, _ =>
+        for x in c.session.roster() {
+            if std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(x.name), name) {
+                c.wants.push(.Enter { guid: x.guid })
+                break
+            }
+        }
+    })
+}
+
+/// Answers what clients want to know, until nobody asks.
+fn serve_asks(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    while true {
+        desk.flush(mut s, w.gear.index, now_ms())
+        let .Some(a) = desk.asks.pop_front() else { return }
+        let i = seats.by_room.lookup(a.session) ?? std.u64.MAX
+        let r = if seats.has(i) { reply(a.what, i, mut s, mut crew, mut seats, w) } else { port.Reply.Gone }
+        desk.hub.answer(w.gear.index, a.ticket, r, now_ms(), mut desk.out)
+        if seats.has(i) { post(i, mut seats, mut desk) }
+    }
+}
+
+priv fn reply(what: port.What, i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, w: Turning) -> port.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let folder = seats.at(i).folder.clone()
+    match what {
+        .Status => {
+            let contract = seats.at(i).contract
+            let got: Option<port.Status> = .None
+            seats.lend(i, mut s, mut crew, w.limit, { mut c, _ => got = .Some(status(mut c, w.gear.mmaps, contract)) })
+            if got is .Some(status) { .Status { status } } else { .Gone }
+        },
+        .Lua { code, budget } => .Lua { reply: seats.eval(i, code, budget ?? port.DEFAULT_BUDGET, w.gear, mut s, mut crew, w.limit) },
+        .Nearby { yards } => {
+            let got: Option<port.Nearby> = .None
+            seats.lend(i, mut s, mut crew, w.limit, { mut c, _ => got = .Some(around(mut c, yards)) })
+            if got is .Some(nearby) { .Nearby { nearby } } else { .Gone }
+        },
+        .Quests => {
+            let got: Option<port.QuestLog> = .None
+            seats.lend(i, mut s, mut crew, w.limit, { mut c, _ => got = .Some(if c.game.is_here() { agentapi.quest_log(mut c, w.gear.names.goods) } else { port.QuestLog { count: 0, quests: [] } }) })
+            if got is .Some(log) { .Quests { log } } else { .Gone }
+        },
+        .Globals => {
+            if !seats.wake(i, w.gear, mut s, mut crew, w.limit) { return .Failed { why: "no memory for the UI's Lua" } }
+            .Globals { names: std.text.join(seats.at(i).agent[0].vm.functions(), "\n") }
+        },
+        .ListModules => .Names { names: list_modules(folder) },
+        .ReadModule { name } => if read_module(folder, name) is .Ok(text) { .Module { text } } else { .Missing },
+        .ReadModules => {
+            let all: Vec<port.Module> = []
+            for name in list_modules(folder) { if read_module(folder, name) is .Ok(text) { all.push(port.Module { name: name.clone(), text }) } }
+            .Modules { modules: all }
+        },
+        .SaveModule { name, text } => if save_module(folder, name, text) is .Some(why) { .Failed { why } } else { .Done },
+        .DropModule { name } => if drop_module(folder, name) { .Done } else { .Missing },
+        .Start { .. } => .Failed { why: "sessions are started at the host's own port" },
+        .Stop => .Failed { why: "sessions are ended at the host's own port" },
+    }
+}
+
+/// A session to add.
+struct Newcomer {
+    name: str,
+    token: str,
+    port: u16,
+    folder: str,
+    contract: Option<port.Contract>,
+    character: str,
+    login: session.Login,
+}
+
+/// Adds a session: its room at the hub, its own port, and its place in the shard. Returns its number.
+fn admit(move n: Newcomer, mut s: shard.Shard, mut seats: Seats, mut desk: Desk, gear: Gear) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let member = port.Member { name: n.name.clone(), token: n.token, folder: n.folder.clone(), contract: n.contract, port: n.port, log_bytes: gear.limits.log_bytes }
+    // The hub wants to know the port, and the door needs the hub's number, so the port comes first.
+    let found = try desk.doors.open(mut s, port.FLEET, n.port)
+    let (door, own) = match found { .Ok(x) => x, .Err(e) => fail Refused { why: "can't open port ${n.port}: ${e.kind}" } }
+    member.port = own
+    let room = match desk.hub.add(member, now_ms()) {
+        .Ok(room) => room,
+        .Err(why) => {
+            desk.doors.close_door(mut s, door)
+            fail Refused { why }
+        },
+    }
+    desk.doors.give(door, room)
+    let realm = n.login.realm.clone()
+    let i = s.add(n.login)
+    let one = Seat {
+        name: n.name, room, door: .Some(door), port: own, realm, folder: n.folder, contract: n.contract, character: n.character,
+        agent: [], news: [], dropped: 0, pace: PACE, leaving: false,
+    }
+    one.agent.push(one.fresh())
+    seats.sit(i, one)
+    i
+}
+
+/// Ends a session's port and forgets the session. It hangs up if it is still there.
+fn dismiss(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    if !seats.has(i) { return }
+    let room = seats.at(i).room
+    if seats.at(i).door is .Some(door) { desk.doors.close_door(mut s, door) }
+    let _ = desk.hub.drop(room, now_ms(), mut desk.out)
+    s.remove(i, w.limit, mut crew)
+    // What it still had to tell is nobody's.
+    let news = crew.take_news()
+    seats.rise(i)
+    seats.sort_news(news)
+    seats.turns.leave(i.to_u32())
+}

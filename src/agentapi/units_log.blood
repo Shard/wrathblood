@@ -1,0 +1,375 @@
+/// COMBAT_LOG_EVENT_UNFILTERED and COMBAT_LOG_EVENT: entries of the combat log with all their arguments.
+///
+/// From wrathplus-app-ui/src/combat_log/{native,native_flags,native_miss}.rs and
+/// wrathplus-ui/src/script/wrath_combat_log.rs. `game.Blow` is what a packet said; here it gets the names,
+/// the flags of both sides and the rules about what may show.
+///
+/// Every event has: time of day in seconds, the event's name, then GUID, name and flags of the source and
+/// of the destination. Then for a spell its id, name and school, and then what belongs to the event.
+///
+/// Different from WrathPlus: a spell of two schools has both in its mask, a unit that is our focus has that
+/// flag, and COMBAT_LOG_EVENT goes to Lua's frames only and not into the log of `GET /events`, where every
+/// entry would stand twice.
+///
+/// Left out: the list of past entries behind CombatLogGetCurrentEntry and its kin. Nobody could afford it
+/// for thousands of clients, and handlers get the entry as arguments.
+namespace agentapi
+
+const AS_MINE: u32 = 0x1
+const AS_PARTY: u32 = 0x2
+const AS_RAID: u32 = 0x4
+const AS_OUTSIDER: u32 = 0x8
+const AS_FRIENDLY: u32 = 0x10
+const AS_NEUTRAL: u32 = 0x20
+const AS_HOSTILE: u32 = 0x40
+const BY_PLAYER: u32 = 0x100
+const BY_NPC: u32 = 0x200
+const AS_PLAYER: u32 = 0x400
+const AS_NPC: u32 = 0x800
+const AS_PET: u32 = 0x1000
+const AS_GUARDIAN: u32 = 0x2000
+const AS_OBJECT: u32 = 0x4000
+const AS_TARGET: u32 = 0x1_0000
+const AS_FOCUS: u32 = 0x2_0000
+const AS_MAIN_TANK: u32 = 0x4_0000
+const AS_MAIN_ASSIST: u32 = 0x8_0000
+const AS_MARKED: u32 = 0x10_0000
+
+/// GAMEOBJECT_CREATED_BY, which `fields` doesn't name.
+const OBJECT_MAKER: u16 = 6
+
+priv fn is_player_guid(g: u64) -> bool { wire.kind_of(g) is .Some(k) && k == .Player }
+
+/// Who gave a unit or an object its orders: whoever charmed it, or else made it.
+priv fn maker_of(c: game.Call, who: u64) -> u64 {
+    if c.see.is_unit(who) {
+        let by = c.see.guid(who, fields.UNIT_CHARMEDBY)
+        if by != 0 { return by }
+        return c.see.guid(who, fields.UNIT_CREATEDBY)
+    }
+    if wire.kind_of(who) is .Some(k) && k == .GameObject && c.see.known(who) { return c.see.guid(who, OBJECT_MAKER) }
+    0
+}
+
+/// The flags of a unit in the log, COMBATLOG_OBJECT_*. 0 for nobody.
+fn log_flags(c: game.Call, m: Mind, who: u64, target: bool) -> u32 {
+    if who == 0 { return 0 }
+    let me = c.see.me()
+    let master = maker_of(c, who)
+    if master == 0 { master = who }
+    if master != who && !is_player_guid(master) {
+        let next = maker_of(c, master)
+        if next != 0 { master = next }
+    }
+    let f = if master == me { AS_MINE | AS_FRIENDLY } else { 0 }
+    let kind = wire.kind_of(who)
+    if kind is .Some(k) && (k == .Player || k == .Unit || k == .Vehicle || k == .Pet) {
+        if master == who { f = f | (if k == .Player { AS_PLAYER } else if k == .Pet { AS_PET } else { AS_NPC }) }
+        else if c.see.is_unit(who) && (c.see.guid(who, fields.UNIT_CHARMEDBY) != 0 || c.see.guid(who, fields.UNIT_SUMMONEDBY) != 0) { f = f | AS_PET }
+        else { f = f | AS_GUARDIAN }
+    } else { f = f | AS_OBJECT }
+    f = f | (if is_player_guid(master) { BY_PLAYER } else { BY_NPC })
+    let party = c.game.play.party
+    let grouped = party.members.len() != 0
+    if master != me {
+        if c.see.is_unit(who) {
+            let feels = c.game.play.reaction(who, me, c.see)
+            if feels > 3 { f = f | AS_FRIENDLY } else if feels <= 1 { f = f | AS_HOSTILE }
+        }
+        if grouped {
+            if c.game.play.in_party(master) { f = f | AS_PARTY | AS_FRIENDLY }
+            else if party.is_raid() && party.has(master) { f = f | AS_RAID | AS_FRIENDLY }
+        }
+        if f & 0xf == 0 { f = f | AS_OUTSIDER }
+        if f & 0xf0 == 0 { f = f | AS_NEUTRAL }
+    }
+    if target { f = f | AS_TARGET }
+    if who == m.units.focus { f = f | AS_FOCUS }
+    if !grouped { return f }
+    if f & AS_PLAYER != 0 && (f & (AS_PARTY | AS_RAID) != 0 || who == me) {
+        let role = if who == me { party.flags } else { 0u8 }
+        for x in party.members { if x.who == who { role = x.flags } }
+        if role & 2 != 0u8 { f = f | AS_MAIN_TANK } else if role & 4 != 0u8 { f = f | AS_MAIN_ASSIST }
+    }
+    let mark = party.mark_of(who)
+    if mark >= 1u8 && mark <= 8u8 { f = f | (AS_MARKED << (mark - 1u8).to_u32()) }
+    f
+}
+
+const MISSES: [str; 12] = ["", "MISS", "RESIST", "DODGE", "PARRY", "BLOCK", "EVADE", "IMMUNE", "IMMUNE", "DEFLECT", "ABSORB", "REFLECT"]
+const HAZARDS: [str; 6] = ["FATIGUE", "DROWNING", "FALLING", "LAVA", "SLIME", "FIRE"]
+
+/// The name of an entry's event, or "" when its spell doesn't belong into the log.
+priv fn log_event(c: game.Call, b: game.Blow) -> str {
+    let (ranged, passive, stacks) = (false, false, false)
+    if b.spell != 0 && b.kind != .World {
+        let .Some(s) = c.see.spell(b.spell) else { return "" }
+        if s.attributes(0) & 0x180 != 0 || s.name().is_empty() { return "" }
+        ranged = s.attributes(3) & 0x8000 != 0
+        passive = s.attributes(0) & 0x40 != 0
+        stacks = s.max_stack() > 1
+    }
+    match b.kind {
+        .SwingMissed => "SWING_MISSED",
+        .SpellMissed => if ranged && b.n[0] != game.RESISTED_PROC.to_u32() { "RANGE_MISSED" } else { "SPELL_MISSED" },
+        .ShieldMissed => "DAMAGE_SHIELD_MISSED",
+        .PeriodicMissed => "SPELL_PERIODIC_MISSED",
+        .Swing => "SWING_DAMAGE",
+        .Spell => if ranged { "RANGE_DAMAGE" } else { "SPELL_DAMAGE" },
+        .Periodic => "SPELL_PERIODIC_DAMAGE",
+        .Shield => "DAMAGE_SHIELD",
+        .Split => "DAMAGE_SPLIT",
+        .World => "ENVIRONMENTAL_DAMAGE",
+        .Heal => "SPELL_HEAL",
+        .PeriodicHeal => "SPELL_PERIODIC_HEAL",
+        .Energize => "SPELL_ENERGIZE",
+        .PeriodicEnergize => "SPELL_PERIODIC_ENERGIZE",
+        .Drain => "SPELL_DRAIN",
+        .PeriodicLeech => "SPELL_PERIODIC_LEECH",
+        .CastStart => "SPELL_CAST_START",
+        .CastSuccess => "SPELL_CAST_SUCCESS",
+        .CastFailed => if b.n[0] == 0 || b.n[0].to_u64() > CAST_FAILURES.len() { "" } else { "SPELL_CAST_FAILED" },
+        .AuraApplied => if passive { "" } else { "SPELL_AURA_APPLIED" },
+        .AuraRefresh => if passive { "" } else { "SPELL_AURA_REFRESH" },
+        // The dead lose their auras in silence.
+        .AuraRemoved => if passive || (c.see.is_unit(b.to) && c.see.health(b.to) == 0) { "" } else { "SPELL_AURA_REMOVED" },
+        .AuraAppliedDose => if stacks { "SPELL_AURA_APPLIED_DOSE" } else { "" },
+        .AuraRemovedDose => if stacks { "SPELL_AURA_REMOVED_DOSE" } else { "" },
+        .Dispel => "SPELL_DISPEL",
+        .Stolen => "SPELL_STOLEN",
+        .DispelFailed => "SPELL_DISPEL_FAILED",
+        .Interrupt => "SPELL_INTERRUPT",
+        .ExtraAttacks => "SPELL_EXTRA_ATTACKS",
+        .Durability => "SPELL_DURABILITY_DAMAGE",
+        .DurabilityAll => "SPELL_DURABILITY_DAMAGE_ALL",
+        .Resurrect => "SPELL_RESURRECT",
+        .Summon => "SPELL_SUMMON",
+        .Create => "SPELL_CREATE",
+        .Instakill => "SPELL_INSTAKILL",
+        .PartyKill => "PARTY_KILL",
+        .EnchantApplied => if enchantment_row(c, b.n[0]) is .Some(_) { "ENCHANT_APPLIED" } else { "" },
+        .EnchantRemoved => if enchantment_row(c, b.n[0]) is .Some(_) { "ENCHANT_REMOVED" } else { "" },
+        .Died => death_word(c, b.to),
+    }
+}
+
+/// An enchantment that shows.
+priv fn enchantment_row(c: game.Call, id: u32) -> Option<gamedata.Row> {
+    let r = c.see.tables.table(.Enchantments).find(id)?
+    if r.u32(32) & 0x2 != 0 { .None } else { .Some(r) }
+}
+
+/// Clouds of gas dissipate, totems are destroyed, and the rest dies.
+priv fn death_word(c: game.Call, who: u64) -> str {
+    if c.kit.shared.creature(c.see.entry(who)) is .Some(k) && k.kind == 13 { return "UNIT_DISSIPATES" }
+    if c.see.spell(c.see.field(who, fields.UNIT_CREATED_BY_SPELL)) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 28 {
+        if c.see.tables.table(.Summons).find(e.misc_b().to_u32()) is .Some(r) && r.u32(4) >= 1 && r.u32(4) <= 4 { return "UNIT_DESTROYED" }
+    }
+    "UNIT_DIED"
+}
+
+/// The name of somebody in the log. Empty while the server hasn't told it, which it is asked for.
+priv fn log_name(mut c: game.Call, who: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if who == 0 { return out }
+    let (what, key): (play.What, u64) = match wire.kind_of(who) {
+        .Some(.Player) => (.Player, who),
+        .Some(.Pet) => (.Pet, (wire.pet_number(who) ?? 0).to_u64()),
+        .Some(.Unit) | .Some(.Vehicle) => (.Creature, c.see.entry(who).to_u64()),
+        .Some(.GameObject) => (.Object, c.see.entry(who).to_u64()),
+        _ => { return out },
+    }
+    if key == 0 || !c.ask(what, key, who) { return out }
+    match what {
+        .Player => if c.kit.shared.player(who) is .Some(x) { out.push_bytes(x.name) },
+        .Pet => if c.kit.shared.pet(key.to_u32()) is .Some(x) { out.push_bytes(x.name) },
+        .Creature => if c.kit.shared.creature(key.to_u32()) is .Some(x) { out.push_bytes(x.name) },
+        .Object => if c.kit.shared.object(key.to_u32()) is .Some(x) { out.push_bytes(x.name) },
+        _ => (),
+    }
+    out
+}
+
+/// Both sides of an entry as they go into its events.
+priv struct Sides { by: std.bytes.Bytes, to: std.bytes.Bytes, by_flags: u32, to_flags: u32 }
+
+/// Makes the events of one entry.
+fn Mind.struck(mut m: Mind, b: game.Blow, mut c: game.Call) {
+    let word = log_event(c, b)
+    if word == "" { return }
+    let s = Sides { by: log_name(mut c, b.by), to: log_name(mut c, b.to), by_flags: log_flags(c, m, b.by, b.marks & game.BY_TARGET != 0u8), to_flags: log_flags(c, m, b.to, b.marks & game.TO_TARGET != 0u8) }
+    if m.units.listens && m.units.admits(word, b, s, c) {
+        m.events.add_unlogged("COMBAT_LOG_EVENT", c.now)
+        m.log_args(word, b, s, c)
+    }
+    m.events.add("COMBAT_LOG_EVENT_UNFILTERED", c.now)
+    m.log_args(word, b, s, c)
+}
+
+priv fn Mind.log_side(mut m: Mind, who: u64, name: [u8], flags: u32) {
+    m.events.guid(who)
+    if name.is_empty() { m.events.nil() } else { m.events.bytes(name) }
+    m.events.int(flags.to_i64())
+}
+
+priv fn Mind.log_spell(mut m: Mind, id: u32, c: game.Call) {
+    m.events.int(id.to_i64())
+    if c.see.spell(id) is .Some(s) {
+        m.events.bytes(s.name())
+        m.events.int(s.school_mask().to_i64())
+    } else {
+        m.events.str("")
+        m.events.int(0)
+    }
+}
+
+/// A figure that is nil when it is 0.
+priv fn Mind.log_some(mut m: Mind, x: u32) { if x == 0 { m.events.nil() } else { m.events.int(x.to_i64()) } }
+priv fn Mind.log_mark(mut m: Mind, on: bool) { if on { m.events.int(1) } else { m.events.nil() } }
+
+priv fn Mind.log_damage(mut m: Mind, b: game.Blow) {
+    for i in 0u64..3u64 { m.events.int(b.n[i].to_i64()) }
+    for i in 3u64..6u64 { m.log_some(b.n[i]) }
+    for bit in [game.CRITICAL, game.GLANCING, game.CRUSHING] { m.log_mark(b.marks & bit != 0u8) }
+}
+
+priv fn Mind.log_args(mut m: Mind, word: str, b: game.Blow, s: Sides, c: game.Call) {
+    m.events.time_of_day()
+    m.events.str(word)
+    m.log_side(b.by, s.by, s.by_flags)
+    m.log_side(b.to, s.to, s.to_flags)
+    if b.kind == .World { m.events.str(HAZARDS[std.num.min(b.spell, 5).to_u64()]) } else if b.spell != 0 { m.log_spell(b.spell, c) }
+    let aura = if b.marks & game.HARMFUL != 0u8 { "DEBUFF" } else { "BUFF" }
+    match b.kind {
+        .SwingMissed | .SpellMissed | .ShieldMissed | .PeriodicMissed => {
+            if b.n[0] == game.RESISTED_PROC.to_u32() {
+                m.events.str("RESIST")
+                m.events.int(0)
+            } else {
+                m.events.str(MISSES[std.num.min(b.n[0], 11).to_u64()])
+                if b.n[1] != 0 { m.events.int(b.n[1].to_i64()) }
+            }
+        },
+        .Swing | .Spell | .Periodic | .Shield | .Split | .World => m.log_damage(b),
+        .Heal | .PeriodicHeal => {
+            for i in 0u64..3u64 { m.events.int(b.n[i].to_i64()) }
+            m.log_mark(b.marks & game.CRITICAL != 0u8)
+        },
+        .Energize | .PeriodicEnergize => {
+            m.events.int(b.n[0].to_i64())
+            m.events.int(b.n[1].to_i64())
+        },
+        .Drain | .PeriodicLeech => {
+            m.events.int(b.n[0].to_i64())
+            m.events.int(b.n[1].to_i64())
+            m.log_some(b.n[2])
+        },
+        .CastFailed => m.events.say("SPELL_FAILED_${CAST_FAILURES[b.n[0].to_u64() - 1]}"),
+        .AuraApplied | .AuraRemoved | .AuraRefresh => m.events.str(aura),
+        .AuraAppliedDose | .AuraRemovedDose => {
+            m.events.str(aura)
+            m.events.int(b.n[0].to_i64())
+        },
+        .Dispel | .Stolen => {
+            m.log_spell(b.n[0], c)
+            m.events.str(aura)
+        },
+        .DispelFailed | .Interrupt => m.log_spell(b.n[0], c),
+        .ExtraAttacks => m.events.int(b.n[0].to_i64()),
+        .Durability => {
+            m.events.int(b.n[0].to_i64())
+            m.events.nil()
+        },
+        .EnchantApplied | .EnchantRemoved => {
+            if enchantment_row(c, b.n[0]) is .Some(r) && !r.local(14).is_empty() { m.events.bytes(r.local(14)) } else { m.events.nil() }
+            m.events.int(b.n[1].to_i64())
+            m.events.nil()
+        },
+        .CastStart | .CastSuccess | .DurabilityAll | .Resurrect | .Summon | .Create | .Instakill | .PartyKill | .Died => (),
+    }
+}
+
+// --- The time of day ----------------------------------------------------------------------------
+
+/// Learns the time of day, in whole seconds, and whether Lua is there to hear anything.
+@overflow(wrap)
+fn UnitsMind.learn_time(mut u: UnitsMind, now_ms: u64, unix: i64, listens: bool) {
+    // The true difference is this one or up to a second more, so the greatest that was seen is the best.
+    let ahead = unix * 1000 - now_ms.to_i64()
+    if ahead > u.ahead_ms || u.ahead_ms - ahead > 2_000 { u.ahead_ms = ahead }
+    u.listens = listens
+}
+
+// --- Filters ------------------------------------------------------------------------------------
+
+/// What `CombatLogAddFilter` lets through to COMBAT_LOG_EVENT.
+struct LogFilter {
+    /// Names of events, each with a space before and after it. Empty for all of them.
+    events: str,
+    every: bool,
+    by: LogSide,
+    to: LogSide,
+    spell: u32,
+    spell_name: Vec<u8>,
+}
+
+@derive(Copy)
+enum LogSide { Who(u64), Flags(u32) }
+
+/// Whether flags name a kind of unit: a special bit, or one of each group.
+fn is_kind_of_unit(v: u32) -> bool { v & 0xffff_0000 != 0 || (v & 0xf != 0 && v & 0xf0 != 0 && v & 0x300 != 0 && v & 0xfc00 != 0) }
+
+priv fn LogSide.takes(x: LogSide, who: u64, flags: u32) -> bool { match x { .Who(g) => g == who, .Flags(f) => is_kind_of_unit(f & flags) } }
+
+/// Without any filter everything gets through.
+priv fn UnitsMind.admits(u: UnitsMind, word: str, b: game.Blow, s: Sides, c: game.Call) -> bool {
+    if u.filters.is_empty() { return true }
+    for f in u.filters {
+        if !f.every && !f.events.contains(" $word ") { continue }
+        if !f.by.takes(b.by, s.by_flags) || !f.to.takes(b.to, s.to_flags) { continue }
+        let spell = if b.kind == .World { 0 } else { b.spell }
+        if f.spell != 0 && f.spell != spell { continue }
+        if !f.spell_name.is_empty() && !(c.see.spell(spell) is .Some(x) && same_text(x.name(), f.spell_name)) { continue }
+        return true
+    }
+    false
+}
+
+/// A side of a filter: flags as a number, a GUID as a text, and anybody for the rest.
+priv fn log_side_at(vm: luavm.Vm, at: i32) -> Option<LogSide> needs { luavm.Lua } {
+    if vm.kind(at) is .Num {
+        let n = (whole(vm.num(at)) ?? 0).to_u64() & 0xffff_ffff
+        return if is_kind_of_unit(n.to_u32()) { .Some(.Flags(n.to_u32())) } else { .None }
+    }
+    if vm.kind(at) is .Text {
+        let g = guid_of(vm.text(at) ?? "")
+        return .Some(if g == 0 { .Flags(0) } else { .Who(g) })
+    }
+    .Some(.Flags(0xffff_ffff))
+}
+
+/// `CombatLogAddFilter([events[, source[, destination[, spell]]]])`
+fn log_add_filter(mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(by) = log_side_at(vm, 2) else { return vm.fail("CombatLogAddFilter(): incomplete filter for srcMask") }
+    let .Some(to) = log_side_at(vm, 3) else { return vm.fail("CombatLogAddFilter(): incomplete filter for dstMask") }
+    let f = LogFilter { events: "", every: true, by, to, spell: 0, spell_name: [] }
+    if vm.text(1) is .Some(t) {
+        f.every = false
+        f.events = " ${t.upper().replace(",", " ").replace(" ", "  ")} "
+    }
+    if vm.kind(4) is .Num { f.spell = ((whole(vm.num(4)) ?? 0).to_u64() & 0xffff_ffff).to_u32() }
+    else if vm.bytes(4) is .Some(b) && vm.kind(4) is .Text { f.spell_name = b.view_of().to_vec() }
+    if m.units.filters.len() < 64 { m.units.filters.push(move f) }
+    0
+}
+
+fn log_reset_filter(mut m: Mind) -> i32 {
+    m.units.filters = []
+    0
+}
+
+/// `CombatLog_Object_IsA(flags, mask) -> 1 | nil`
+fn log_is_a(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (a, b) = (nearest_whole(vm.num(1)) ?? 0, nearest_whole(vm.num(2)) ?? 0)
+    flag(vm, is_kind_of_unit((a.to_u64() & b.to_u64() & 0xffff_ffff).to_u32()))
+}

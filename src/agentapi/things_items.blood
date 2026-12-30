@@ -1,0 +1,818 @@
+/// Items: what a template says, links, counts, cooldowns, and what is worn.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{item_stats,item_arg,item_link,wrath_item_use,
+/// wrath_item_count,wrath_item_lookups,wrath_item_gems,wrath_item_spell,wrath_items,char_stats}.rs,
+/// and wrathplus-app-ui/src/ui_items. An answer that needs a template asks for it and says nothing
+/// until it is there; `Note.Answered` follows, and Lua's GET_ITEM_INFO_RECEIVED with it.
+///
+/// Differences: a name is looked for only among the items that we have or that a window shows, not
+/// among all that were ever seen. Items worn by others have links without gems.
+namespace agentapi
+
+// --- Numbers ------------------------------------------------------------------------------------
+
+/// A number as most functions of the client take it: cut toward zero. What doesn't fit an i32 is its
+/// lowest one, as a processor of 2008 has it.
+fn cut_number(n: f64) -> i32 { if n > -2_147_483_649.0 && n < 2_147_483_648.0 { n.to_i32() } else { -2_147_483_648i32 } }
+
+/// The same, but to the nearest number, and from the middle to the even one.
+fn near_number(n: f64) -> i32 {
+    if !(n > -2_147_483_649.0 && n < 2_147_483_648.0) { return -2_147_483_648i32 }
+    let low = n.floor()
+    let over = n - low
+    let odd = low / 2.0 != (low / 2.0).floor()
+    cut_number(if over > 0.5 || (over == 0.5 && odd) { low + 1.0 } else { low })
+}
+
+/// Argument `at` as a whole number, `.None` when it is none.
+fn whole_at(vm: luavm.Vm, at: i32) -> Option<i32> needs { luavm.Lua } { .Some(cut_number(vm.num(at)?)) }
+
+/// 1 or nil, as the client says yes and no.
+fn push_flag(vm: luavm.Vm, yes: bool) needs { luavm.Lua } { if yes { vm.push(1.0) } else { vm.push_nil() } }
+
+/// Whether an optional argument means yes: 1 and true do, 0, nil and false don't.
+fn flag_at(vm: luavm.Vm, at: i32) -> bool needs { luavm.Lua } { if vm.num(at) is .Some(n) { n != 0.0 } else { vm.truth(at) } }
+
+/// Digits after an optional minus, up to the first other character. More than fits is the most.
+fn read_digits(b: [u8]) -> i64 {
+    let minus = b.len() > 0 && b[0] == 0x2du8
+    let i: u64 = if minus { 1 } else { 0 }
+    let n: i64 = 0
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        n = std.num.min(n * 10 + (b[i] - 0x30u8).to_i64(), 0xffff_ffffi64)
+        i += 1
+    }
+    if minus { -n } else { n }
+}
+
+// --- Item arguments -----------------------------------------------------------------------------
+
+/// Where `item:` ends in a text.
+priv fn after_item(b: [u8]) -> Option<u64> {
+    let mark = std.bytes.of_str("item:")
+    let i: u64 = 0
+    while i + 5 <= b.len() {
+        if b[i..i + 5] == mark { return .Some(i + 5) }
+        i += 1
+    }
+    .None
+}
+
+/// Field `n` of an item's text, counted from 0: `id:enchantment:gem:gem:gem:gem:suffix:unique:level`.
+priv fn item_field(b: [u8], n: u64) -> i64 {
+    let from = after_item(b) ?? b.len()
+    let (at, seen) = (from, 0u64)
+    let start = from
+    while at <= b.len() {
+        let ends = at == b.len() || b[at] == 0x7cu8 || b[at] == 0x5bu8
+        if ends || b[at] == 0x3au8 {
+            if seen == n { return read_digits(b[start..at]) }
+            if ends { return 0 }
+            seen += 1
+            start = at + 1
+        }
+        at += 1
+    }
+    0
+}
+
+/// The entry of an item with this name, the lowest of several, or 0. It looks through what we wear, carry
+/// and have in the bank, and through the windows of merchants, loot and quests.
+fn item_named(c: game.Call, name: [u8]) -> u32 {
+    if name.is_empty() { return 0 }
+    let want = std.text.from_utf8_lossy(name).lower()
+    let best = 0u32
+    c.see.each_item(.Everywhere, { _, guid =>
+        best = better_named(c, c.see.entry(guid), want, best)
+        true
+    })
+    for w in c.game.play.shop.wares { best = better_named(c, w.item, want, best) }
+    for r in c.game.play.loot.rows { best = better_named(c, r.item, want, best) }
+    best
+}
+
+priv fn better_named(c: game.Call, entry: u32, want: str, best: u32) -> u32 {
+    if entry == 0 || (best != 0 && entry >= best) { return best }
+    let .Some(t) = c.kit.shared.item(entry) else { return best }
+    if t.known && std.text.from_utf8_lossy(t.name).lower() == want { entry } else { best }
+}
+
+/// The item that argument `at` means: a number, a link, or a name. 0 for anything else.
+fn item_arg(c: game.Call, vm: luavm.Vm, at: i32) -> u32 needs { luavm.Lua } {
+    if vm.num(at) is .Some(n) { return near_number(n).to_u32() }
+    if vm.kind(at) != .Text { return 0 }
+    let b = vm.bytes(at) ?? std.bytes.Bytes.new()
+    if after_item(b.view_of()) is .Some(_) { return item_field(b.view_of(), 0).to_u32() }
+    item_named(c, b.view_of())
+}
+
+/// Whether the template of an item is here. If not, the question goes out.
+fn has_template(mut c: game.Call, entry: u32) -> bool {
+    if entry == 0 || entry.to_i32() < 0 { return false }
+    c.ask(.Item, entry.to_u64(), 0) && template_of(c, entry) is .Some(_)
+}
+
+/// The template of an item, if it is here and there is such an item.
+fn template_of(c: game.Call, entry: u32) -> Option<proto.items.Template> {
+    let t = c.kit.shared.item(entry)?
+    if t.known { .Some(t) } else { .None }
+}
+
+// --- Links --------------------------------------------------------------------------------------
+
+/// How the client colors a quality in text, and its red, green and blue.
+priv fn quality_look(q: u32) -> (str, u32) {
+    match q {
+        0 => ("|cff9d9d9d", 0x9d9d9d),
+        2 => ("|cff1eff00", 0x1eff00),
+        3 => ("|cff0070dd", 0x0070dd),
+        4 => ("|cffa335ee", 0xa335ee),
+        5 => ("|cffff8000", 0xff8000),
+        6 | 7 => ("|cffe6cc80", 0xe6cc80),
+        _ => ("|cffffffff", 0xffffff),
+    }
+}
+
+/// What a link says about one copy of an item.
+@derive(Copy)
+struct LinkWords { pub enchant: i32 = 0, pub gems: [i32; 3] = [0, 0, 0], pub roll: i32 = 0, pub unique: i32 = 0 }
+
+/// The words of an item that we can see. A wrapped one tells nothing.
+fn link_words(see: play.See, item: u64) -> LinkWords {
+    if see.field(item, fields.ITEM_FLAGS) & 8 != 0 { return LinkWords {} }
+    LinkWords {
+        enchant: enchant_in(see, item, 0),
+        gems: [enchant_in(see, item, 2), enchant_in(see, item, 3), enchant_in(see, item, 4)],
+        roll: see.field(item, fields.ITEM_RANDOM_PROPERTIES_ID).to_i32(),
+        unique: see.field(item, fields.ITEM_PROPERTY_SEED).to_i32(),
+    }
+}
+
+/// The enchantment in a slot of an item: 0 the lasting one, 1 the temporary one, 2 to 4 the gems.
+fn enchant_in(see: play.See, item: u64, slot: u16) -> i32 { see.field(item, fields.ITEM_ENCHANTMENT + slot * 3).to_i32() }
+
+/// A name with what its roll adds, such as "of the Monkey". As WrathPlus, only for rows of
+/// ItemRandomProperties, which have positive numbers.
+fn put_rolled_name(mut b: std.bytes.Bytes, tables: play.Tables, name: [u8], roll: i32) {
+    b.push_bytes(name)
+    if roll > 0 && tables.table(.RandomProperties).find(roll.to_u32()) is .Some(row) && !row.local(7).is_empty() {
+        b.push_byte(0x20u8)
+        b.push_bytes(row.local(7))
+    }
+}
+
+/// `|cff1eff00|Hitem:id:enchant:gem:gem:gem:0:roll:unique:level|h[Name]|h|r`. `level` is ours.
+fn item_link(tables: play.Tables, entry: u32, w: LinkWords, level: u32, name: [u8], quality: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(quality_look(quality).0)
+    b.push_str("|Hitem:$entry:${w.enchant}:${w.gems[0]}:${w.gems[1]}:${w.gems[2]}:0:${w.roll}:${w.unique}:$level|h[")
+    put_rolled_name(mut b, tables, name, w.roll)
+    b.push_str("]|h|r")
+    b
+}
+
+/// The link of an item we can see, or `.None` until its template is here. Then the question is out.
+fn link_of(mut c: game.Call, item: u64) -> Option<std.bytes.Bytes> {
+    let entry = c.see.entry(item)
+    if item == 0 || !has_template(mut c, entry) { return .None }
+    let t = template_of(c, entry)?
+    .Some(item_link(c.see.tables, entry, link_words(c.see, item), c.see.level(c.see.me()), t.name, t.quality))
+}
+
+/// A link for an item that is only known by its number, with the roll a window told.
+fn link_to(mut c: game.Call, entry: u32, roll: i32, unique: i32) -> Option<std.bytes.Bytes> { plain_link(mut c, entry, LinkWords { roll, unique }, 0) }
+
+/// The same with all words and a level.
+fn plain_link(mut c: game.Call, entry: u32, w: LinkWords, level: u32) -> Option<std.bytes.Bytes> {
+    if !has_template(mut c, entry) { return .None }
+    let t = template_of(c, entry)?
+    .Some(item_link(c.see.tables, entry, w, level, t.name, t.quality))
+}
+
+fn push_link(vm: luavm.Vm, link: Option<std.bytes.Bytes>) needs { luavm.Lua } {
+    if link is .Some(b) { vm.push_bytes(b) } else { vm.push_nil() }
+}
+
+/// Pushes the path of an item's icon, or nil.
+fn push_icon(vm: luavm.Vm, goods: Goods, display: u32) needs { luavm.Lua } {
+    let name = goods.icon(display)
+    if name.is_empty() {
+        vm.push_nil()
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Interface\\Icons\\")
+    b.push_bytes(name)
+    vm.push_bytes(b)
+}
+
+/// The icon of an item by its entry, or nil. It asks for the template.
+fn push_icon_of(mut c: game.Call, goods: Goods, vm: luavm.Vm, entry: u32) needs { luavm.Lua } {
+    if has_template(mut c, entry) && template_of(c, entry) is .Some(t) { push_icon(vm, goods, t.display) } else { vm.push_nil() }
+}
+
+// --- GetItemInfo --------------------------------------------------------------------------------
+
+const PLACES: [str; 29] = [
+    "", "INVTYPE_HEAD", "INVTYPE_NECK", "INVTYPE_SHOULDER", "INVTYPE_BODY", "INVTYPE_CHEST", "INVTYPE_WAIST", "INVTYPE_LEGS",
+    "INVTYPE_FEET", "INVTYPE_WRIST", "INVTYPE_HAND", "INVTYPE_FINGER", "INVTYPE_TRINKET", "INVTYPE_WEAPON", "INVTYPE_SHIELD",
+    "INVTYPE_RANGED", "INVTYPE_CLOAK", "INVTYPE_2HWEAPON", "INVTYPE_BAG", "INVTYPE_TABARD", "INVTYPE_ROBE",
+    "INVTYPE_WEAPONMAINHAND", "INVTYPE_WEAPONOFFHAND", "INVTYPE_HOLDABLE", "INVTYPE_AMMO", "INVTYPE_THROWN",
+    "INVTYPE_RANGEDRIGHT", "INVTYPE_QUIVER", "INVTYPE_RELIC",
+]
+
+/// The row of ItemSubClass for a kind of item.
+fn subclass_row(tables: play.Tables, class: u32, subclass: u32) -> Option<gamedata.Row> {
+    let t = tables.table(.ItemSubClasses)
+    for i in 0u64..t.len() {
+        let row = t.at(i)?
+        if row.u32(0) == class && row.u32(1) == subclass { return .Some(row) }
+    }
+    .None
+}
+
+/// "One-Handed Swords", or the short name where there is no long one.
+fn subclass_name(tables: play.Tables, class: u32, subclass: u32) -> [u8] {
+    let .Some(row) = subclass_row(tables, class, subclass) else { return [] }
+    if row.local(27).is_empty() { row.local(10) } else { row.local(27) }
+}
+
+fn class_name(tables: play.Tables, class: u32) -> [u8] {
+    if tables.table(.ItemClasses).find(class) is .Some(row) { row.local(3) } else { [] }
+}
+
+/// What `GetItemInfo` and `GetItemUniqueness` take. `.None` for a wrong kind of argument.
+priv fn info_arg(c: game.Call, vm: luavm.Vm) -> Option<(i64, LinkWords)> needs { luavm.Lua } {
+    if vm.num(1) is .Some(n) { return .Some((if n > -1.0e15 && n < 1.0e15 { n.to_i64() } else { -1 }, LinkWords {})) }
+    if vm.kind(1) != .Text { return .None }
+    let b = vm.bytes(1)?
+    if after_item(b.view_of()) is .None { return .Some((item_named(c, b.view_of()).to_i64(), LinkWords {})) }
+    let w = LinkWords {
+        enchant: item_field(b.view_of(), 1).to_i32(),
+        roll: item_field(b.view_of(), 6).to_i32(),
+        unique: item_field(b.view_of(), 7).to_i32(),
+    }
+    .Some((item_field(b.view_of(), 0), w))
+}
+
+/// name, link, quality, itemLevel, requiredLevel, type, subType, stack, place, icon, sellPrice. Nothing
+/// while the template isn't here.
+fn get_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(asked) = info_arg(c, vm) else { return vm.fail("Usage: GetItemInfo(itemID|\"name\"|\"itemlink\")") }
+    if asked.0 <= 0 || asked.0 > 0x7fff_ffffi64 { return 0 }
+    let entry = asked.0.to_u32()
+    if !has_template(mut c, entry) { return 0 }
+    let .Some(t) = template_of(c, entry) else { return 0 }
+    vm.push_bytes(t.name)
+    // The link has the roll, the name in it hasn't: so WrathPlus.
+    let link = item_link(c.see.tables, entry, LinkWords {}, c.see.level(c.see.me()), t.name, t.quality)
+    if asked.1.enchant != 0 || asked.1.roll != 0 || asked.1.unique != 0 { link = bare_link(entry, asked.1, c.see.level(c.see.me()), t.name, t.quality) }
+    vm.push_bytes(link)
+    vm.push(t.quality.to_f64())
+    vm.push(t.item_level.to_f64())
+    vm.push(t.level.to_f64())
+    vm.push_bytes(class_name(c.see.tables, t.class))
+    vm.push_bytes(subclass_name(c.see.tables, t.class, t.subclass))
+    vm.push(t.stack.to_f64())
+    vm.push_text(if t.worn < 29 { PLACES[t.worn.to_u64()] } else { "" })
+    push_icon(vm, goods, t.display)
+    vm.push(t.sell_price.to_f64())
+    11
+}
+
+/// A link whose name leaves out what the roll adds.
+fn bare_link(entry: u32, w: LinkWords, level: u32, name: [u8], quality: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(quality_look(quality).0)
+    b.push_str("|Hitem:$entry:${w.enchant}:${w.gems[0]}:${w.gems[1]}:${w.gems[2]}:0:${w.roll}:${w.unique}:$level|h[")
+    b.push_bytes(name)
+    b.push_str("]|h|r")
+    b
+}
+
+fn get_item_quality_color(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = vm.num(1) else { return vm.fail("Usage: GetItemQualityColor(index)") }
+    let (hex, rgb) = quality_look(cut_number(n).to_u32())
+    vm.push((rgb >> 16).to_f64() / 255.0)
+    vm.push(((rgb >> 8) & 0xff).to_f64() / 255.0)
+    vm.push((rgb & 0xff).to_f64() / 255.0)
+    vm.push_text(hex)
+    4
+}
+
+/// Known for every item of the client's own list, whether the server has told of it or not.
+fn get_item_icon(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let look = goods.look_of(item_arg(c, vm, 1))
+    if look == 0 { return 0 }
+    push_icon(vm, goods, look)
+    1
+}
+
+/// The name and rank of the spell that an item casts when it is used, or nil, nil.
+fn get_item_spell(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    if has_template(mut c, entry) && template_of(c, entry) is .Some(t) && play.use_spell(t) is .Some(use) && c.see.spell(use.id) is .Some(s) {
+        vm.push_bytes(s.name())
+        vm.push_bytes(s.rank())
+        return 2
+    }
+    vm.push_nil()
+    vm.push_nil()
+    2
+}
+
+fn get_item_family(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(t) = template_of(c, item_arg(c, vm, 1)) else { return 0 }
+    vm.push(t.bag_family.to_f64())
+    1
+}
+
+fn is_equippable_item(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, template_of(c, item_arg(c, vm, 1)) is .Some(t) && t.worn != 0)
+    1
+}
+
+fn get_item_uniqueness(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(asked) = info_arg(c, vm) else { return vm.fail("Usage: GetItemUniqueness(itemID|\"name\"|\"itemlink\")") }
+    if asked.0 <= 0 || asked.0 > 0x7fff_ffffi64 { return 0 }
+    let .Some(t) = template_of(c, asked.0.to_u32()) else { return 0 }
+    if t.flags & 0x8_0000 != 0 {
+        vm.push(-1.0)
+        vm.push(1.0)
+        return 2
+    }
+    if t.limit_category == 0 { return 0 }
+    let .Some(most) = goods.limit(t.limit_category) else { return 0 }
+    vm.push(t.limit_category.to_f64())
+    vm.push(most.to_f64())
+    2
+}
+
+// --- Counting -----------------------------------------------------------------------------------
+
+/// Broken, or marked by the server: such an item isn't counted.
+fn item_skipped(see: play.See, item: u64) -> bool {
+    let flags = see.field(item, fields.ITEM_FLAGS)
+    let broken = flags & 8 == 0 && see.field(item, fields.ITEM_MAXDURABILITY) != 0 && see.field(item, fields.ITEM_DURABILITY) == 0
+    broken || flags & 0x10 != 0
+}
+
+/// How many of an item we have on us, and with `bank` also there. Entry 0xffffffff is any item.
+fn count_of(see: play.See, entry: u32, bank: bool, all: bool) -> u32 {
+    if entry == 0 { return 0 }
+    let n = 0u32
+    see.each_item(if bank { .Everywhere } else { .OnUs }, { _, guid =>
+        if (see.entry(guid) == entry || entry == 0xffff_ffffu32) && (all || !item_skipped(see, guid)) { n = n.saturating_add(see.stack(guid)) }
+        true
+    })
+    // Tokens lie in a bag of their own.
+    for i in 0u16..32u16 {
+        let guid = see.guid(see.me(), fields.PLAYER_CURRENCYTOKEN_SLOT1 + i * 2)
+        if guid != 0 && (see.entry(guid) == entry || entry == 0xffff_ffffu32) { n = n.saturating_add(see.stack(guid)) }
+    }
+    n
+}
+
+fn get_item_count(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    let (bank, charges) = (flag_at(vm, 2), flag_at(vm, 3))
+    let n = if c.see.me() == 0 { 0u32 } else { count_of(c.see, entry, bank, charges) }
+    if n != 0 && charges && template_of(c, entry) is .Some(t) && t.stack < 2 && play.use_spell(t) is .Some(use) {
+        if use.charges < 0 {
+            n = 0
+            c.see.each_item(if bank { .Everywhere } else { .OnUs }, { _, guid =>
+                if c.see.entry(guid) == entry {
+                    for i in 0u16..5u16 {
+                        let left = c.see.field(guid, fields.ITEM_SPELL_CHARGES + i).to_i32().to_i64()
+                        n = n.saturating_add((if left < 0 { -left } else { left }).to_u32())
+                    }
+                }
+                true
+            })
+        }
+        let casts = casts_left(c, use.id)
+        if casts != 0 { n = casts }
+    }
+    vm.push(n.to_f64())
+    1
+}
+
+/// For how many casts of a spell its reagents last. 0 when it needs none.
+fn casts_left(c: game.Call, spell: u32) -> u32 {
+    let .Some(s) = c.see.spell(spell) else { return 0 }
+    let best: Option<u32> = .None
+    for i in 0u64..8u64 {
+        let (id, need) = (s.reagent(i), s.reagent_count(i))
+        if id == 0 || need == 0 { continue }
+        let n = count_of(c.see, id, false, false) / need
+        if best is .Some(b) && b <= n { continue }
+        best = .Some(n)
+    }
+    best ?? 0
+}
+
+// --- Use ----------------------------------------------------------------------------------------
+
+/// Pushes start, duration and 1, or 0 for a cooldown that waits. Without a spell three zeros, and 0, 0, 1
+/// when it is ready.
+fn push_item_wait(c: game.Call, vm: luavm.Vm, entry: u32) -> i32 needs { luavm.Lua } {
+    let .Some(t) = template_of(c, entry) else { return push_three(vm, 0.0, 0.0, 0.0) }
+    let .Some(use) = play.use_spell(t) else { return push_three(vm, 0.0, 0.0, 0.0) }
+    push_wait(vm, c.game.play.cooldowns.of(use.id, entry, use.category, c.now, c.see))
+}
+
+fn push_wait(vm: luavm.Vm, w: play.Wait) -> i32 needs { luavm.Lua } {
+    if w.left_ms == 0 { return push_three(vm, 0.0, 0.0, 1.0) }
+    push_three(vm, w.start.to_f64() / 1000.0, w.full_ms.to_f64() / 1000.0, if w.running { 1.0 } else { 0.0 })
+}
+
+fn push_three(vm: luavm.Vm, a: f64, b: f64, c: f64) -> i32 needs { luavm.Lua } {
+    vm.push(a)
+    vm.push(b)
+    vm.push(c)
+    3
+}
+
+fn get_item_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    let _ = has_template(mut c, entry)
+    push_item_wait(c, vm, entry)
+}
+
+/// usable, notEnoughMana, 1 or nil each. Only for what we have on us. What has no use at all counts as
+/// usable, and nothing asks whether we could wear it.
+fn is_usable_item(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    let (usable, poor) = (false, false)
+    if c.see.me() != 0 && entry.to_i32() > 0 && count_of(c.see, entry, false, false) != 0 {
+        // Emblems and the like lie in no bag, and count as nothing one could use.
+        usable = !(template_of(c, entry) is .Some(t) && t.bag_family & 8192 != 0)
+        if has_template(mut c, entry) && template_of(c, entry) is .Some(t) && play.use_spell(t) is .Some(use) {
+            if arena_forbids(c, t, use) { usable = false } else if c.see.spell(use.id) is .Some(s) {
+                let r = c.game.play.usable(s, c.see, c.kit.shared)
+                usable = r.0
+                poor = r.1
+            }
+        }
+    }
+    push_flag(vm, usable)
+    push_flag(vm, poor)
+    2
+}
+
+/// In an arena no item works that is used up or waits longer than a quarter of an hour.
+priv fn arena_forbids(c: game.Call, t: proto.items.Template, use: proto.items.Spell) -> bool {
+    if t.flags & 0x20_0000 != 0 { return false }
+    let arena = c.see.tables.data.map(c.game.map) is .Some(m) && m.instance_type() == 4
+    arena && (use.charges < 0 || use.cooldown_ms > 900_000 || use.category_ms > 900_000)
+}
+
+/// Whether we may wear or use an item: level, class, race, training, skill, honor and reputation.
+fn item_usable(c: game.Call, t: proto.items.Template) -> bool {
+    let me = c.see.me()
+    if c.see.level(me) == 0 { return true }
+    if t.level > c.see.level(me) { return false }
+    let (class, race) = (c.see.class(me), c.see.race(me))
+    if class == 0 || class > 32 || t.classes.to_u32() & (1u32 << (class - 1)) == 0 { return false }
+    if race == 0 || race > 32 || t.races.to_u32() & (1u32 << (race - 1)) == 0 { return false }
+    let may = if t.class == 2 { c.game.play.progress.weapons } else if t.class == 4 { c.game.play.progress.armor } else { 0 }
+    if may != 0 && (t.subclass >= 32 || may & (1u32 << t.subclass) == 0) { return false }
+    if t.skill != 0 {
+        let .Some(x) = play.skill_of(c.see, t.skill) else { return false }
+        if x.0.to_i64() + x.1.to_i64() < t.skill_rank.to_i64() { return false }
+    }
+    if t.spell != 0 && !c.game.play.spells.has(t.spell) { return false }
+    if t.city_rank != 0 { return false }
+    if t.honor_rank != 0 && (c.see.field(me, fields.PLAYER_FIELD_BYTES) >> 24) < t.honor_rank { return false }
+    if t.faction != 0 {
+        let rank = c.game.play.progress.forced_rank(t.faction) ?? (if c.game.play.progress.reputation(t.faction, c.see) is .Some(x) { gamedata.reputation_rank(x.1) } else { 0 })
+        if rank < t.faction_rank { return false }
+    }
+    true
+}
+
+/// The same by entry. An item whose template isn't here counts as usable.
+fn entry_usable(c: game.Call, entry: u32) -> bool { if template_of(c, entry) is .Some(t) { item_usable(c, t) } else { true } }
+
+fn is_consumable_item(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let yes = false
+    if template_of(c, item_arg(c, vm, 1)) is .Some(t) {
+        yes = t.worn == 24 || t.worn == 25
+        for use in t.spells {
+            if use.id == 0 || use.trigger != 0 { continue }
+            let .Some(s) = c.see.spell(use.id) else { continue }
+            yes = yes || use.charges < 0
+            for i in 0u64..8u64 { yes = yes || (s.reagent(i) != 0 && s.reagent_count(i) > 0) }
+        }
+    }
+    push_flag(vm, yes)
+    1
+}
+
+/// Whether a spell is for enemies. One that is not may be for friends, or for neither.
+fn for_enemies(s: gamedata.Spell) -> bool {
+    if s.targets() & 0x100 != 0 { return false }
+    if s.targets() & 0x80 != 0 { return true }
+    for i in 0u64..3u64 {
+        let .Some(e) = s.effect(i) else { continue }
+        for t in [e.target_a(), e.target_b()] { match t { 2 | 6 | 15 | 16 | 24 | 28 | 53 | 54 | 93 => return true, _ => {} } }
+    }
+    false
+}
+
+/// `IsHelpfulItem` and `IsHarmfulItem`.
+fn is_item_for(mut c: game.Call, vm: luavm.Vm, friends: bool) -> i32 needs { luavm.Lua } {
+    let yes = template_of(c, item_arg(c, vm, 1)) is .Some(t) && play.use_spell(t) is .Some(use) && c.see.spell(use.id) is .Some(s) && (if friends { play.is_helpful(s) } else { for_enemies(s) })
+    push_flag(vm, yes)
+    1
+}
+
+/// 1 while a spell of ours that this item began is under way.
+fn is_current_item(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    let busy = c.game.play.casting.busy(c.now)
+    let yes = entry != 0 && busy != 0 && count_of(c.see, entry, false, true) != 0 && template_of(c, entry) is .Some(t) && play.use_spell(t) is .Some(use) && use.id == busy
+    push_flag(vm, yes)
+    1
+}
+
+/// Whether the use of an item has a range at all: 1 or nil.
+fn item_has_range(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let yes = false
+    if template_of(c, item_arg(c, vm, 1)) is .Some(t) && play.use_spell(t) is .Some(use) && c.see.spell(use.id) is .Some(s) && c.see.tables.range(s.range_index()) is .Some(r) {
+        yes = r.most[0] > 0.0 || r.most[1] > 0.0
+    }
+    push_flag(vm, yes)
+    1
+}
+
+/// 1 when the unit is in range of what the item does, 0 when not, nil when that makes no sense.
+fn is_item_in_range(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = if vm.kind(2) == .Text { unit_at(c, m, vm, 2) } else { c.game.play.targets.now }
+    if who != 0 && template_of(c, item_arg(c, vm, 1)) is .Some(t) && play.use_spell(t) is .Some(use) && c.see.spell(use.id) is .Some(s) && in_range(c, s, who) is .Some(near) {
+        vm.push(if near { 1.0 } else { 0.0 })
+    } else { vm.push_nil() }
+    1
+}
+
+// --- What is worn -------------------------------------------------------------------------------
+
+/// The names of the places on a character, their numbers, and their pictures.
+priv const SLOTS: [(str, i32, str); 36] = [
+    ("AmmoSlot", 0, "Ranged"), ("HeadSlot", 1, "Head"), ("NeckSlot", 2, "Neck"), ("ShoulderSlot", 3, "Shoulder"),
+    ("ShirtSlot", 4, "Shirt"), ("ChestSlot", 5, "Chest"), ("WaistSlot", 6, "Waist"), ("LegsSlot", 7, "Legs"),
+    ("FeetSlot", 8, "Feet"), ("WristSlot", 9, "Wrists"), ("HandsSlot", 10, "Hands"), ("Finger0Slot", 11, "Finger"),
+    ("Finger1Slot", 12, "Finger"), ("Trinket0Slot", 13, "Trinket"), ("Trinket1Slot", 14, "Trinket"), ("BackSlot", 15, "Chest"),
+    ("MainHandSlot", 16, "MainHand"), ("SecondaryHandSlot", 17, "SecondaryHand"), ("RangedSlot", 18, "Ranged"),
+    ("TabardSlot", 19, "Tabard"), ("Bag0Slot", 20, "Bag"), ("Bag1Slot", 21, "Bag"), ("Bag2Slot", 22, "Bag"), ("Bag3Slot", 23, "Bag"),
+    ("Bag1", 64, "Bag"), ("Bag2", 65, "Bag"), ("Bag3", 66, "Bag"), ("Bag4", 67, "Bag"), ("Bag5", 68, "Bag"), ("Bag6", 69, "Bag"),
+    ("Bag7", 70, "Bag"), ("Bag8", 71, "Bag"), ("Bag9", 72, "Bag"), ("Bag10", 73, "Bag"), ("Bag11", 74, "Bag"), ("Bag12", 75, "Bag"),
+]
+
+/// The row of `SLOTS` with this name.
+priv fn slot_named(name: str) -> Option<u64> {
+    for i in 0u64..SLOTS.len() { if std.text.eq_ignore_ascii_case(SLOTS[i].0, name) { return .Some(i) } }
+    .None
+}
+
+fn get_inventory_slot_info(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(i) = slot_named(vm.text(1) ?? "") else { return vm.fail("Invalid inventory slot in GetInventorySlotInfo") }
+    let id = SLOTS[i].1
+    vm.push((if id >= 64 { id + 4 } else { id }).to_f64())
+    vm.push_text("interface\\paperdoll\\UI-PaperDoll-Slot-${SLOTS[i].2}.blp")
+    push_flag(vm, id == 18)
+    3
+}
+
+/// An inventory slot as Lua counts, 1 to 23, the bank from 40, its bags from 68, the keys from 87, and 0 for ammo.
+/// A name is the slot after it, and anything else the head, as in the client. `.None` for a number without a slot.
+fn slot_arg(vm: luavm.Vm, at: i32) -> Option<i32> needs { luavm.Lua } {
+    let slot = 1i32
+    if vm.num(at) is .Some(n) { slot = cut_number(n) }
+    else if vm.text(at) is .Some(t) && slot_named(t) is .Some(i) { slot = SLOTS[i].1 + 1 }
+    if (slot >= 0 && slot <= 23) || (slot >= 40 && slot <= 74) || (slot >= 87 && slot <= 118) { .Some(slot) } else { .None }
+}
+
+/// The unit's item in a slot: its GUID if it is ours, else its entry as others see it.
+@derive(Copy)
+enum Worn { Nothing, Ours(u64), Ammo(u32), Theirs { entry: u32, enchant: u32 } }
+
+fn worn_by(c: game.Call, who: u64, slot: i32) -> Worn {
+    let me = c.see.me()
+    if who == 0 || me == 0 { return .Nothing }
+    if who == me {
+        if slot == 0 {
+            let ammo = c.see.field(me, fields.PLAYER_AMMO_ID)
+            return if ammo == 0 { .Nothing } else { .Ammo(ammo) }
+        }
+        let item = c.see.item_at(play.At { bag: play.OURSELVES, slot: (slot - 1).to_u8() })
+        return if item == 0 { .Nothing } else { .Ours(item) }
+    }
+    // The client only knows what a character wears whom it inspects.
+    if c.game.play.inspecting.who() != who || slot < 1 || slot > 19 { return .Nothing }
+    let at = fields.PLAYER_VISIBLE_ITEMS + (slot - 1).to_u16() * 2
+    let entry = c.see.field(who, at)
+    if entry == 0 { .Nothing } else { .Theirs { entry, enchant: c.see.field(who, at + 1) & 0xffff } }
+}
+
+fn worn_entry(c: game.Call, w: Worn) -> u32 {
+    match w { .Nothing => 0, .Ours(item) => c.see.entry(item), .Ammo(entry) => entry, .Theirs { entry, .. } => entry }
+}
+
+/// The first two arguments of the `GetInventoryItem..` functions. `.Err` is a wrong unit.
+priv fn worn_args(c: game.Call, m: Mind, vm: luavm.Vm) -> Result<Option<(Worn, i32)>, bool> needs { luavm.Lua } {
+    if vm.text(1) is .None { return .Err(true) }
+    let .Some(slot) = slot_arg(vm, 2) else { return .Ok(.None) }
+    .Ok(.Some((worn_by(c, unit_at(c, m, vm, 1), slot), slot)))
+}
+
+enum WornFact { Link, Id, Texture, Quality, Count, Broken, Cooldown, Durability }
+
+fn get_inventory_item(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, fact: WornFact) -> i32 needs { luavm.Lua } {
+    let name = match fact { .Link => "Link", .Id => "ID", .Texture => "Texture", .Quality => "Quality", .Count => "Count", .Broken => "Broken", .Cooldown => "Cooldown", .Durability => "Durability" }
+    let .Ok(found) = worn_args(c, m, vm) else { return vm.fail("Usage: GetInventoryItem$name(unit, slot)") }
+    let .Some(x) = found else { return 0 }
+    let entry = worn_entry(c, x.0)
+    match fact {
+        .Link => {
+            let link: Option<std.bytes.Bytes> = match x.0 {
+                .Nothing => .None,
+                .Ours(item) => link_of(mut c, item),
+                .Ammo(e) => plain_link(mut c, e, LinkWords {}, c.see.level(c.see.me())),
+                .Theirs { entry: e, enchant } => plain_link(mut c, e, LinkWords { enchant: enchant.to_i32() }, c.see.level(c.see.me())),
+            }
+            let .Some(b) = link else { return 0 }
+            vm.push_bytes(b)
+        },
+        .Id => {
+            if entry == 0 { return 0 }
+            vm.push(entry.to_f64())
+        },
+        .Texture => push_icon_of(mut c, goods, vm, entry),
+        .Quality => if has_template(mut c, entry) && template_of(c, entry) is .Some(t) { vm.push(t.quality.to_f64()) } else { vm.push_nil() },
+        .Count => {
+            let n: u32 = match x.0 {
+                .Nothing => 1,
+                .Ours(item) => {
+                    let size = c.see.field(item, fields.CONTAINER_NUM_SLOTS)
+                    if x.1 >= 20 && size != 0 { if x.1 > 23 { 0u32 } else { quiver_count(c, item) } } else { c.see.stack(item) }
+                },
+                .Ammo(e) => count_of(c.see, e, false, false),
+                .Theirs { .. } => 1,
+            }
+            vm.push(n.to_f64())
+        },
+        .Broken => {
+            let yes = false
+            if x.0 is .Ours(item) {
+                let flags = c.see.field(item, fields.ITEM_FLAGS)
+                yes = flags & 8 == 0 && (flags & 0x10 != 0 || (c.see.field(item, fields.ITEM_MAXDURABILITY) != 0 && c.see.field(item, fields.ITEM_DURABILITY) == 0))
+            }
+            push_flag(vm, yes)
+        },
+        .Cooldown => return push_item_wait(c, vm, if x.1 == 0 { 0 } else { entry }),
+        .Durability => return 0,
+    }
+    1
+}
+
+/// What a quiver holds. Other bags count as 0.
+priv fn quiver_count(c: game.Call, bag: u64) -> u32 {
+    let n = 0u32
+    if template_of(c, c.see.entry(bag)) is .Some(t) && t.class == 11 {
+        for i in 0u16..std.num.min(c.see.field(bag, fields.CONTAINER_NUM_SLOTS), 36u32).to_u16() {
+            n = n.saturating_add(c.see.stack(c.see.guid(bag, fields.CONTAINER_SLOT1 + i * 2)))
+        }
+    }
+    n
+}
+
+/// How whole an item is and could be, or nil, nil for one that doesn't wear.
+fn push_durability(c: game.Call, vm: luavm.Vm, item: u64) -> i32 needs { luavm.Lua } {
+    let most = if item == 0 { 0u32 } else { c.see.field(item, fields.ITEM_MAXDURABILITY) }
+    if most == 0 {
+        vm.push_nil()
+        vm.push_nil()
+    } else {
+        vm.push(c.see.field(item, fields.ITEM_DURABILITY).to_f64())
+        vm.push(most.to_f64())
+    }
+    2
+}
+
+fn get_inventory_item_durability(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetInventoryItemDurability(slot)") }
+    let item = if (n >= 1 && n <= 23) || (n >= 40 && n <= 74) || (n >= 87 && n <= 118) { c.see.item_at(play.At { bag: play.OURSELVES, slot: (n - 1).to_u8() }) } else { 0 }
+    push_durability(c, vm, item)
+}
+
+/// The state of one of the twelve places that wear: 0 fine, 1 five points or less, 2 broken. The twelfth is ammo.
+fn get_inventory_alert_status(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let places: [u8; 11] = [1, 3, 5, 6, 7, 8, 9, 10, 16, 17, 18]
+    let n = whole_at(vm, 1) ?? 0
+    let state = 0u32
+    if n >= 1 && n <= 11 {
+        let item = c.see.item_at(play.At { bag: play.OURSELVES, slot: places[(n - 1).to_u64()] - 1 })
+        let (most, left, flags) = (c.see.field(item, fields.ITEM_MAXDURABILITY), c.see.field(item, fields.ITEM_DURABILITY), c.see.field(item, fields.ITEM_FLAGS))
+        state = if item == 0 { 0 } else if flags & 0x10 != 0 { 2 } else if flags & 8 != 0 || most == 0 || left > 5 { 0 } else if left == 0 { 2 } else { 1 }
+    }
+    if n == 12 {
+        let ammo = c.see.field(c.see.me(), fields.PLAYER_AMMO_ID)
+        if ammo != 0 && count_of(c.see, ammo, false, false) <= 20 { state = 1 }
+    }
+    vm.push(state.to_f64())
+    1
+}
+
+fn offhand_has_weapon(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = c.see.entry(c.see.item_at(play.At { bag: play.OURSELVES, slot: play.OFF_HAND }))
+    push_flag(vm, has_template(mut c, entry) && template_of(c, entry) is .Some(t) && t.class == 2)
+    1
+}
+
+/// Whether something of this kind is worn: a place such as `INVTYPE_CLOAK`, or a kind such as "Shields".
+fn is_equipped_item_type(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let want = (vm.text(1) ?? "").lower()
+    if want.is_empty() { return vm.fail("Usage: IsEquippedItemType(\"type\")") }
+    let place = 0u32
+    for i in 1u64..29u64 {
+        if place == 0 && (PLACES[i].lower() == want || std.text.from_utf8_lossy(goods.text(PLACES[i])).lower() == want) { place = i.to_u32() }
+    }
+    let yes = false
+    c.see.each_item(.Worn, { _, guid =>
+        if !item_skipped(c.see, guid) && template_of(c, c.see.entry(guid)) is .Some(t) {
+            if place != 0 { yes = yes || t.worn == place } else {
+                let row = subclass_row(c.see.tables, t.class, t.subclass)
+                yes = yes || std.text.from_utf8_lossy(class_name(c.see.tables, t.class)).lower() == want
+                    || std.text.from_utf8_lossy(subclass_name(c.see.tables, t.class, t.subclass)).lower() == want
+                    || (row is .Some(r) && std.text.from_utf8_lossy(r.local(10)).lower() == want)
+                    || goods.mask_named(t.class, t.subclass, want)
+            }
+        }
+        !yes
+    })
+    push_flag(vm, yes)
+    1
+}
+
+/// Whether we wear this item: an id, a link or a name.
+fn is_equipped_item(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    let yes = false
+    c.see.each_item(.Worn, { _, guid =>
+        yes = entry != 0 && c.see.entry(guid) == entry && !item_skipped(c.see, guid)
+        !yes
+    })
+    push_flag(vm, yes)
+    1
+}
+
+// --- Gems ---------------------------------------------------------------------------------------
+
+/// The gem that an enchantment came from, or 0.
+fn gem_of(tables: play.Tables, enchant: i32) -> u32 {
+    if enchant <= 0 { return 0 }
+    if tables.table(.Enchantments).find(enchant.to_u32()) is .Some(row) { row.u32(33) } else { 0 }
+}
+
+/// Pushes the three gems in an item, nil for an empty socket.
+fn push_gems(c: game.Call, vm: luavm.Vm, item: u64) -> i32 needs { luavm.Lua } {
+    for i in 2u16..5u16 {
+        let gem = if item == 0 { 0 } else { gem_of(c.see.tables, enchant_in(c.see, item, i)) }
+        if gem == 0 { vm.push_nil() } else { vm.push(gem.to_f64()) }
+    }
+    3
+}
+
+fn get_inventory_item_gems(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetInventoryItemGems(slot)") }
+    if n < 1 || n > 23 { return 0 }
+    let item = c.see.item_at(play.At { bag: play.OURSELVES, slot: (n - 1).to_u8() })
+    if item == 0 { 0 } else { push_gems(c, vm, item) }
+}
+
+/// The name and link of a gem in a link, or in the first of our items whose name begins so.
+fn get_item_gem(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let usage = "Usage: GetItemGem(\"name\"|\"itemlink\", index)"
+    let .Some(b) = vm.bytes(1) else { return vm.fail(usage) }
+    let .Some(n) = whole_at(vm, 2) else { return vm.fail(usage) }
+    if n < 1 || n > 3 { return 0 }
+    let enchant = 0i32
+    if after_item(b.view_of()) is .Some(_) {
+        if item_field(b.view_of(), 0) > 0 { enchant = item_field(b.view_of(), (n + 1).to_u64()).to_i32() }
+    } else if !b.is_empty() {
+        let want = std.text.from_utf8_lossy(b.view_of()).lower()
+        c.see.each_item(.OnUs, { _, guid =>
+            if !item_skipped(c.see, guid) && template_of(c, c.see.entry(guid)) is .Some(t) && std.text.from_utf8_lossy(t.name).lower().starts_with(want) {
+                enchant = enchant_in(c.see, guid, (n + 1).to_u16())
+                return false
+            }
+            true
+        })
+    }
+    let gem = gem_of(c.see.tables, enchant)
+    let .Some(t) = template_of(c, gem) else { return 0 }
+    vm.push_bytes(t.name)
+    vm.push_bytes(bare_link(gem, LinkWords {}, c.see.level(c.see.me()), t.name, t.quality))
+    2
+}

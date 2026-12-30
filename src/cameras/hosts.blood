@@ -1,0 +1,248 @@
+/// The hosts that play characters: who is there, and what those see that a camera looks at.
+///
+/// Each host listens at a socket of its own (`record.Doorway`), in a folder that is looked through every
+/// second. A camera asks for a client by its name and gets a seat, whose view goes on as long as somebody
+/// has it. Of a client in whom no camera is interested the host hears nothing at all.
+///
+/// A recording has a seat too. Its messages come from the thread in tapes.blood instead of a socket.
+namespace cameras
+
+/// A client that may be watched.
+struct Person { host: u64, who: u32, name: str, token: str, contract: str, opened_ms: u64 }
+
+priv linear struct Host {
+    fd: Option<std.os.Fd>
+    path: str
+    line: view.Line
+    /// It didn't take all we said.
+    waits: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Source { Nobody, Guest { host: u64, who: u32 }, Tape(u32) }
+
+/// Somebody who is looked at, by one or more cameras.
+struct Seat {
+    source: Source
+    /// How many views have it.
+    by: u32
+    /// It is in a world, as far as anybody knows.
+    here: bool
+    /// It will never come back: its host or its session has ended.
+    gone: bool
+    /// We have asked for a whole view and wait for it.
+    waits: bool
+    /// What the recording said that can't be played.
+    why: str
+}
+
+linear struct Hosts {
+    /// Folders to look through, or sockets.
+    places: Vec<str>
+    /// Where the streams are, so that hosts can send people there.
+    port: u16
+    hosts: Vec<Host>
+    people: Vec<Person>
+    seats: Vec<Seat>
+    /// Of each seat what it sees.
+    views: Vec<view.View>
+    /// Where everyone was a second ago, when somebody wants to know.
+    spots: Vec<(u64, view.Place)>
+    surveys: bool
+    /// Pictures that control ports want: host, ticket, whose and how.
+    asks: Vec<(u64, u32, u32, str)>
+    /// Changes when somebody comes or goes.
+    edition: u64
+    looked_ms: u64
+    buf: std.bytes.Bytes
+}
+
+/// Its sockets have these numbers in the poller.
+const HOSTS: u64 = 1 << 40
+
+fn Hosts.new(move places: Vec<str>) -> Hosts {
+    Hosts { places: move places, port: 0, hosts: Vec.new_linear(), people: [], seats: [], views: [], spots: [], surveys: false, asks: [], edition: 0, looked_ms: 0, buf: std.bytes.Bytes.new() }
+}
+
+fn Hosts.close(move h: Hosts) needs { std.sys.Net } {
+    let Hosts { hosts, .. } = move h
+    Vec.drain_with(move hosts) { move x => let Host { fd, .. } = move x; if move fd is .Some(open) { std.sys.Net.close_quiet(move open) } }
+}
+
+/// Looks for hosts that have begun since the last time, once a second.
+fn Hosts.look(mut h: Hosts, mut p: std.sys.Poller, now_ms: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    if h.looked_ms != 0 && now_ms < h.looked_ms + 1000 { return }
+    h.looked_ms = now_ms
+    let found: Vec<str> = []
+    for x in h.places {
+        if x.ends_with(".view") { found.push(x.clone()); continue }
+        let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(x)
+        for e in list ?? [] { if e.name.ends_with(".view") { found.push("$x/${e.name}") } }
+    }
+    for path in found {
+        let known = false
+        for i in 0u64..h.hosts.len_linear() { if h.hosts[i].fd is .Some(_) && h.hosts[i].path == path { known = true } }
+        // A socket that a dead host left refuses.
+        if !known { if (try std.sys.Unix.connect(path)) is .Ok(fd) { h.join(mut p, move fd, path) } }
+    }
+}
+
+priv fn Hosts.join(mut h: Hosts, mut p: std.sys.Poller, move fd: std.os.Fd, path: str) needs { std.sys.Net, std.sys.Poll } {
+    let i = h.hosts.len_linear()
+    for k in 0u64..h.hosts.len_linear() { if h.hosts[k].fd is .None { i = k; break } }
+    let ok: Option<()> = try { std.sys.Net.set_nonblocking(fd, true)?; std.sys.Poll.register_fd(mut p, fd.borrow(), .{ raw: HOSTS + i }, std.sys.Interest.of(.Readable))?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+    if ok is .None { std.sys.Net.close_quiet(move fd); return }
+    let line = view.Line.new(h.port)
+    if h.surveys { line.survey(true) }
+    let new = Host { fd: .Some(move fd), path: path.clone(), line: move line, waits: false }
+    if i == h.hosts.len_linear() { h.hosts.push_linear(move new) } else {
+        let Host { fd, .. } = std.mem.replace(mut h.hosts[i], move new)
+        if move fd is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+}
+
+/// Something happened to one of its sockets. False when it isn't its own. `now_ms` is the clock on which views
+/// are shown.
+fn Hosts.event(mut h: Hosts, mut p: std.sys.Poller, e: std.sys.PollEvent, now_ms: u64, clock_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if e.token.raw < HOSTS || e.token.raw >= HOSTS * 2 { return false }
+    let i = e.token.raw - HOSTS
+    if i >= h.hosts.len_linear() { return true }
+    if e.writable { h.hosts[i].waits = false }
+    if !(e.readable || e.hangup || e.error) { return true }
+    h.buf.clear()
+    let got = if h.hosts[i].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut h.buf, 262_144) } else { return true }
+    let ok = match got { .Ok(0) => false, .Ok(_) => true, .Err(x) => x.kind is .WouldBlock }
+    if ok && !h.buf.is_empty() {
+        let b = std.mem.take(mut h.buf)
+        h.hosts[i].line.take(b)
+        h.buf = move b
+        while h.hosts[i].line.next() is .Some(x) { h.said(i, move x, now_ms, clock_ms) }
+        ok = !h.hosts[i].line.is_broken
+    }
+    if !ok { h.lose(mut p, i) }
+    true
+}
+
+priv fn Hosts.lose(mut h: Hosts, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut h.hosts[i].fd, .None) is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    h.people.retain({ x => x.host != i })
+    h.spots.retain({ x => x.0 != i })
+    h.asks.retain({ x => x.0 != i })
+    for k in 0u64..h.seats.len() { if h.seats[k].source is .Guest { host, .. } && host == i { h.seats[k].gone = true; h.seats[k].here = false } }
+    h.edition += 1
+}
+
+priv fn Hosts.said(mut h: Hosts, i: u64, move x: view.Said, now_ms: u64, clock_ms: u64) {
+    match move x {
+        .Guest { who, name, token, contract, age_ms } => {
+            h.people.retain({ p => p.host != i || p.who != who })
+            // It goes into addresses.
+            if is_name(name) { h.people.push(Person { host: i, who, name: move name, token: move token, contract: move contract, opened_ms: clock_ms.saturating_sub(age_ms) }) }
+            h.edition += 1
+        },
+        .Parted(who) => {
+            h.people.retain({ p => p.host != i || p.who != who })
+            if h.seat_of(.Guest { host: i, who }) is .Some(k) { h.seats[k].gone = true; h.seats[k].here = false }
+            h.edition += 1
+        },
+        .Places(all) => {
+            h.spots.retain({ s => s.0 != i })
+            for p in all { h.spots.push((i, p)) }
+        },
+        .View { who, message } => {
+            let .Some(k) = h.seat_of(.Guest { host: i, who }) else { return }
+            if h.reads(k, message, now_ms) && !h.seats[k].waits { h.seats[k].waits = true; h.hosts[i].line.again(who) }
+        },
+        .Away(who) => if h.seat_of(.Guest { host: i, who }) is .Some(k) { h.seats[k].here = false },
+        .Still { ticket, who, query } => h.asks.push((i, ticket, who, move query)),
+    }
+}
+
+/// Takes a message for a seat. True when a whole view is needed instead.
+fn Hosts.reads(mut h: Hosts, k: u64, message: [u8], now_ms: u64) -> bool {
+    let how = h.views[k].read(message, now_ms)
+    if how is .Ok { h.seats[k].here = true; h.seats[k].waits = false; return false }
+    true
+}
+
+/// Sends what is to be said to hosts.
+fn Hosts.send(mut h: Hosts, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0u64..h.hosts.len_linear() {
+        if h.hosts[i].waits || h.hosts[i].line.unsent().is_empty() { continue }
+        let got = if h.hosts[i].fd is .Some(fd) { try std.sys.Net.send_vectored2(fd, h.hosts[i].line.unsent(), []) } else { continue }
+        match got {
+            .Ok(n) => h.hosts[i].line.sent(n),
+            .Err(x) => if !(x.kind is .WouldBlock) { h.lose(mut p, i); continue },
+        }
+        let left = !h.hosts[i].line.unsent().is_empty()
+        h.hosts[i].waits = left
+        let what = std.sys.Interest.of(.Readable)
+        if left { what = what.with(.Writable) }
+        if h.hosts[i].fd is .Some(fd) { let _ = try std.sys.Poll.modify_fd(mut p, fd.borrow(), .{ raw: HOSTS + i }, what) }
+    }
+}
+
+/// How many hosts are connected.
+fn Hosts.count(h: Hosts) -> u64 { let n = 0u64; for i in 0u64..h.hosts.len_linear() { if h.hosts[i].fd is .Some(_) { n += 1 } }; n }
+
+/// The answer to one of `asks`.
+fn Hosts.still(mut h: Hosts, host: u64, ticket: u32, s: Option<view.Still>) { if host < h.hosts.len_linear() && h.hosts[host].fd is .Some(_) { h.hosts[host].line.still(ticket, s) } }
+
+// ---- seats ----
+
+priv fn Hosts.seat_of(h: Hosts, s: Source) -> Option<u64> { h.seats.find_index({ x => x.source == s && !x.gone }) }
+
+/// A seat with the client of this name, or `.None` when there is none now. Give it back with `rise`.
+fn Hosts.sit(mut h: Hosts, name: str) -> Option<u64> {
+    let i = h.people.find_index({ p => p.name == name })?
+    .Some(h.sit_with(h.people[i].host, h.people[i].who))
+}
+fn Hosts.sit_with(mut h: Hosts, host: u64, who: u32) -> u64 {
+    let (k, new) = h.take_seat(.Guest { host, who })
+    if new { h.hosts[host].line.watch(who) }
+    k
+}
+
+/// A seat of this source, and whether it is a new one.
+fn Hosts.take_seat(mut h: Hosts, s: Source) -> (u64, bool) {
+    if h.seat_of(s) is .Some(k) { h.seats[k].by += 1; return (k, false) }
+    let new = Seat { source: s, by: 1, here: false, gone: false, waits: false, why: "" }
+    let k = h.seats.find_index({ x => x.by == 0 }) ?? h.seats.len()
+    if k == h.seats.len() { h.seats.push(move new); h.views.push(view.View.new()) } else { h.seats[k] = move new; h.views[k] = view.View.new() }
+    (k, true)
+}
+
+/// A view has done with a seat. True when nobody has it any more.
+fn Hosts.rise(mut h: Hosts, k: u64) -> bool {
+    if h.seats[k].by == 0 { return false }
+    h.seats[k].by -= 1
+    if h.seats[k].by > 0 { return false }
+    if h.seats[k].source is .Guest { host, who } && !h.seats[k].gone { h.hosts[host].line.leave(who) }
+    h.seats[k].source = .Nobody
+    h.seats[k].here = false
+    h.views[k] = view.View.new()
+    true
+}
+
+/// Whether anybody wants to know where everyone is.
+fn Hosts.survey(mut h: Hosts, on: bool) {
+    if h.surveys == on { return }
+    h.surveys = on
+    if !on { h.spots.clear() }
+    for i in 0u64..h.hosts.len_linear() { if h.hosts[i].fd is .Some(_) { h.hosts[i].line.survey(on) } }
+}
+
+/// How far from a place a client may be to show what is there, and how many are asked at most.
+const NEAR: f32 = 300.0
+const NEAR_MOST: u64 = 24
+
+/// The clients near a place, the nearest first.
+fn Hosts.near(h: Hosts, map: u32, at: [f32; 3]) -> Vec<(u64, u32)> {
+    let all: Vec<(u32, u64, u32)> = []
+    for s in h.spots { if s.1.map == map { let d = apart(s.1.at, at); if d <= NEAR { all.push((d.to_bits(), s.0, s.1.who)) } } }
+    all.sort()
+    [(x.1, x.2) for x in all[0..std.num.min(all.len(), NEAR_MOST)]]
+}

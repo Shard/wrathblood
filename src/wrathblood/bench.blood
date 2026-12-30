@@ -1,0 +1,203 @@
+/// `wrathblood bench`: many sessions against a realm on this machine, and what they cost.
+///
+/// Only this machine, because it opens thousands of connections. The check here is for a clear
+/// message. The one that counts is in the shard, since the realm list decides where the second
+/// connection goes.
+namespace wrathblood
+
+@derive(cli.Command)
+struct BenchArgs {
+    @cli.Command(value_name: "HOST:PORT", help: "The logon server, which must be on this machine.")
+    realm: str = "127.0.0.1:3724",
+    @cli.Command(value_name: "N", help: "How many sessions.")
+    sessions: u32 = 500,
+    @cli.Command(value_name: "S", help: "How long to stay once everyone is in the world.")
+    seconds: u64 = 10,
+    @cli.Command(value_name: "K", help: "Threads to spread the sessions over.")
+    shards: u32 = 1,
+    @cli.Command(value_name: "N", help: "Dials in flight at once, over all threads.")
+    dials: u32 = 32,
+    @cli.Command(value_name: "S", help: "Stop waiting for logins after so long.")
+    patience: u64 = 60,
+    @cli.Command(value_name: "NAME", help: "Accounts are called this and a number from 0.")
+    accounts: str = "BENCH",
+    @cli.Command(value_name: "NAME", help: "The environment variable with the password of all accounts. Unset, it is BENCH.")
+    password_env: str = "WRATHBLOOD_PASSWORD",
+}
+
+/// The line it prints. Bytes are resident memory of the whole process.
+@derive(std.Json)
+struct Report {
+    sessions: u32,
+    in_world: u32,
+    shards: u32,
+    /// Until everyone was in the world or had failed, and the processor time that took.
+    login_s: f64,
+    login_cpu_s: f64,
+    /// The time after that. `cores` is processor time by the clock.
+    seconds: f64,
+    cpu_s: f64,
+    cores: f64,
+    packets: u64,
+    packets_per_s: f64,
+    /// Over the whole run: malformed packets, and ones nobody reads.
+    bad: u64,
+    skipped: u64,
+    /// Objects in view of all sessions at the end.
+    objects: u64,
+    dials_at_once: u32,
+    rss_before: u64,
+    rss: u64,
+    /// This counts what the program costs anyway. The slope between two runs doesn't.
+    bytes_per_session: u64,
+    /// Why sessions aren't in the world, and how many for each reason.
+    failed: Map<str, u64>,
+}
+
+/// What the shards share.
+struct Board {
+    limit: shard.Limiter,
+    /// Sessions that are in the world or over.
+    settled: std.sync.Atomic<u32>,
+    /// When all were, or patience ran out, in nanoseconds. 0 until then.
+    since: std.sync.Atomic<u64>,
+}
+
+@derive(Copy)
+struct Sample { ns: u64, cpu_us: u64, rss: u64, packets: u64 }
+
+struct Tally { first: Sample, last: Sample, in_world: u32, bad: u64, skipped: u64, objects: u64, failed: Map<str, u64> }
+
+/// Returns 1 unless every session is in the world at the end and read every packet.
+fn bench(a: BenchArgs) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks, Posix } fails { std.sys.IoError, Refused } {
+    if a.sessions == 0 || a.shards == 0 || a.shards > 64 { fail Refused { why: "it takes a session at least, and 1 to 64 shards" } }
+    if !shard.is_local(a.realm) { fail Refused { why: "${a.realm} isn't on this machine, and bench goes nowhere else" } }
+    let word = password(a.password_env, .None, .Some("BENCH"))?
+    // Each session has one connection at a time. A few more files are open anyway.
+    let files = std.os.nofile_soft_limit()
+    if files < a.sessions.to_u64() + 64 {
+        fail Refused { why: "${a.sessions} sessions need more than the $files open files allowed: try ulimit -n" }
+    }
+    let board = Board { limit: shard.Limiter.new(a.dials), settled: std.sync.Atomic.new(0u32), since: std.sync.Atomic.new(0u64) }
+    let before = Sample { ns: std.sys.Clock.now(), cpu_us: cpu_us(), rss: std.perf.rss_bytes() ?? 0, packets: 0 }
+    let parts = std.tasks.run_workers(a.shards.to_u64(), { k => try work(k, a, word, board) })
+
+    let r = Report {
+        sessions: a.sessions, in_world: 0, shards: a.shards, login_s: 0.0, login_cpu_s: 0.0, seconds: 0.0, cpu_s: 0.0, cores: 0.0,
+        packets: 0, packets_per_s: 0.0, bad: 0, skipped: 0, objects: 0, dials_at_once: board.limit.peak(), rss_before: before.rss, rss: 0,
+        bytes_per_session: 0, failed: Map.new(),
+    }
+    let k: u32 = 0
+    for part in move parts {
+        let t = match move part { .Ok(t) => move t, .Err(e) => fail e }
+        if k == 0 {
+            // Time, processor time and memory are the whole process's, so one shard's word is enough.
+            r.login_s = seconds(before.ns, t.first.ns, 1e9)
+            r.login_cpu_s = seconds(before.cpu_us, t.first.cpu_us, 1e6)
+            r.seconds = seconds(t.first.ns, t.last.ns, 1e9)
+            r.cpu_s = seconds(t.first.cpu_us, t.last.cpu_us, 1e6)
+            r.rss = t.last.rss
+        }
+        k = k + 1
+        r.in_world = r.in_world + t.in_world
+        r.packets = r.packets + t.last.packets - t.first.packets
+        r.bad = r.bad + t.bad
+        r.skipped = r.skipped + t.skipped
+        r.objects = r.objects + t.objects
+        t.failed.for_each { why, n => r.failed.insert(why.clone(), (r.failed.lookup(why) ?? 0) + n) }
+    }
+    if r.seconds > 0.0 {
+        r.cores = r.cpu_s / r.seconds
+        r.packets_per_s = r.packets.to_f64() / r.seconds
+    }
+    r.bytes_per_session = std.u64.saturating_sub(r.rss, r.rss_before) / a.sessions.to_u64()
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+    if r.in_world == a.sessions && r.bad == 0 { 0 } else { 1 }
+}
+
+priv fn seconds(from: u64, to: u64, unit: f64) -> f64 { std.u64.saturating_sub(to, from).to_f64() / unit }
+
+/// One thread's share of the sessions.
+fn work(k: u64, a: BenchArgs, word: str, board: Board) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Posix } fails { std.sys.IoError } {
+    let s = shard.Shard.open(.{})?
+    let r = try stay(mut s, k, a, word, board)
+    s.close(board.limit)
+    r?
+}
+
+priv fn stay(mut s: shard.Shard, k: u64, a: BenchArgs, word: str, board: Board) -> Tally
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Posix } fails { std.sys.IoError } {
+    for i in 0u64..a.sessions.to_u64() {
+        if i % a.shards.to_u64() != k { continue }
+        let _ = s.add(session.Login {
+            account: "${a.accounts}$i", password: word.clone(), realm: "", character: "", seed: fresh_seed()?, logon: a.realm.clone(),
+        })
+    }
+    let give_up = after(std.sys.Clock.now(), a.patience)
+    let settled: u32 = 0
+    let first: Option<Sample> = .None
+    let end: u64 = 0
+    loop {
+        s.step(board.limit, 50_000_000)?
+        let now = std.sys.Clock.now()
+        if first is .Some(f) {
+            // The first shard measures the process, so the others stay until it has.
+            if now >= end.saturating_add(if k == 0 { 0 } else { 100_000_000 }) { return tally(s, f) }
+            continue
+        }
+        let mine = s.in_world() + s.over()
+        // The sum of the shards' counts, which can go down as well, so this has to wrap.
+        let _ = board.settled.fetch_add(mine.wrapping_sub(settled), .AcqRel)
+        settled = mine
+        if board.settled.load(.Acquire) >= a.sessions || now >= give_up {
+            let _ = board.since.compare_exchange(0, now, .AcqRel, .Acquire)
+        }
+        let since = board.since.load(.Acquire)
+        if since != 0 {
+            first = .Some(sample(s))
+            // With nobody in the world there is nothing to wait for.
+            end = if mine == s.over() { 0 } else { after(since, a.seconds) }
+        }
+    }
+}
+
+priv fn sample(s: shard.Shard) -> Sample needs { std.sys.Clock, Posix } {
+    let packets: u64 = 0
+    for i in 0u64..s.len() { packets = packets + s.session(i).stats().received.to_u64() }
+    Sample { ns: std.sys.Clock.now(), cpu_us: cpu_us(), rss: std.perf.rss_bytes() ?? 0, packets }
+}
+
+priv fn tally(s: shard.Shard, first: Sample) -> Tally needs { std.sys.Clock, Posix } {
+    let t = Tally { first, last: sample(s), in_world: s.in_world(), bad: 0, skipped: 0, objects: 0, failed: Map.new() }
+    for i in 0u64..s.len() {
+        let one = s.session(i)
+        t.bad = t.bad + one.stats().bad.to_u64()
+        t.skipped = t.skipped + one.stats().skipped.to_u64()
+        t.objects = t.objects + one.world.objects.count()
+        if one.stage() is .InWorld { continue }
+        let why = reason(s, i)
+        let n = t.failed.lookup(why) ?? 0
+        t.failed.insert(move why, n + 1)
+    }
+    move t
+}
+
+/// Why a session isn't in the world.
+fn reason(s: shard.Shard, i: u64) -> str {
+    let one = s.session(i)
+    let why = match one.why() { .Some(w) => plain("$w"), .None => plain("still at ${one.stage()}") }
+    let more = s.trouble(i)
+    if more is .None { why } else { "$why, ${plain("$more")}" }
+}
+
+/// Takes the types' names out of a printed value.
+fn plain(text: str) -> str { text.replace("Stage.", "").replace("Why.", "").replace("Trouble.", "") }
+
+/// Secret bytes for one session.
+fn fresh_seed() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Ok(d) = try std.sys.Random.bytes(32) else { fail std.sys.io(.Invalid, "random bytes") }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..std.num.min(d.len(), 32) { seed[i] = d[i] }
+    seed
+}

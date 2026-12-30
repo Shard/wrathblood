@@ -1,0 +1,309 @@
+namespace wire
+
+struct Packet { op: u32, body: Vec<u8> }
+
+/// The key of the OpenSSL vectors in srp: 00 01 .. 27.
+priv fn counting_key() -> [u8; 40] {
+    let k: [u8; 40] = [0u8; 40]
+    for i in 0u64..40u64 { k[i] = i.to_u8() }
+    k
+}
+
+priv fn client(key: [u8; 40]) -> Frames {
+    let f = Frames.new()
+    f.encrypt(srp.client_out(key), srp.client_in(key))
+    f
+}
+
+priv fn server(key: [u8; 40]) -> ServerFrames {
+    let f = ServerFrames.new()
+    f.encrypt(srp.client_in(key), srp.client_out(key))
+    f
+}
+
+priv fn same(a: [Packet], b: [Packet]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i].op != b[i].op || a[i].body != b[i].body { return false } }
+    true
+}
+
+/// Body lengths around every edge: none, small, and both sides of the five-byte header.
+priv fn packets(mut d: Dice, count: u64, longest: u64) -> Vec<Packet> {
+    let edges = [0u64, 1, 2, 3, 4, 5, 255, 256, 0x7ffc, 0x7ffd, 0x7ffe, 0x8000, 0xffff, 0x10000, 0x12345]
+    let out: Vec<Packet> = []
+    for _i in 0u64..count {
+        let n = if d.below(3) == 0 { edges[d.below(15)] } else { d.below(60) }
+        out.push(Packet { op: d.below(0x51f).to_u32(), body: d.bytes(std.num.min(n, longest)) })
+    }
+    out
+}
+
+/// Cuts `stream` at random and collects what a client makes of it.
+priv fn client_reads(mut d: Dice, mut f: Frames, stream: [u8], piece: u64) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let n = std.num.min(1 + d.below(piece), stream.len() - at)
+        assert f.feed(stream[at..at + n], { op, body =>
+            out.push(Packet { op: op.to_u32(), body: body.to_vec() })
+            true
+        }) is .Ok(_)
+        at = at + n
+    }
+    out
+}
+
+priv fn server_reads(mut d: Dice, mut f: ServerFrames, stream: [u8], piece: u64) -> Vec<Packet> {
+    let out: Vec<Packet> = []
+    let at: u64 = 0
+    while at < stream.len() {
+        let n = std.num.min(1 + d.below(piece), stream.len() - at)
+        assert f.feed(stream[at..at + n], { op, body =>
+            out.push(Packet { op, body: body.to_vec() })
+            true
+        }) is .Ok(_)
+        at = at + n
+    }
+    out
+}
+
+test "any split of a server stream gives the same packets" (seed: u64) {
+    let d = Dice { s: seed }
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0u64..40u64 { key[i] = d.next().to_u8() }
+    let sent = packets(mut d, 60, 0x12345)
+    let stream = std.bytes.Bytes.new()
+    let s = server(key)
+    for p in sent { assert s.seal(mut stream, p.op.to_u16(), p.body) }
+    for piece in [1u64, 2, 7, 40, 1460, 65536, 1000000] {
+        let f = client(key)
+        assert same(client_reads(mut d, mut f, stream, piece), sent)
+        assert f.kept() == 0
+    }
+}
+
+test "any split of a client stream gives the same packets" (seed: u64) {
+    let d = Dice { s: seed + 100 }
+    let key = counting_key()
+    let sent = packets(mut d, 60, CLIENT_BODY_MAX)
+    let stream = std.bytes.Bytes.new()
+    let c = client(key)
+    for p in sent { assert c.seal(mut stream, p.op, p.body) }
+    for piece in [1u64, 2, 7, 40, 1460, 65536, 1000000] {
+        let f = server(key)
+        assert same(server_reads(mut d, mut f, stream, piece), sent)
+    }
+}
+
+/// Every single cut of a short stream, plain and encrypted, five-byte header included.
+test "a cut at any byte changes nothing" {
+    let sent = [Packet { op: 0x1234, body: hx("aabb") }, Packet { op: 0x0dd, body: [] }, Packet { op: 0x5678, body: Vec.filled<u8>(0x8000, 0xa5u8) }, Packet { op: 0x3b, body: hx("01") }]
+    for secret in [false, true] {
+        let stream = std.bytes.Bytes.new()
+        let s = if secret { server(counting_key()) } else { ServerFrames.new() }
+        for p in sent { assert s.seal(mut stream, p.op.to_u16(), p.body) }
+        for cut in 0u64..stream.len() + 1 {
+            // The long body is all alike, so a few cuts inside it are enough.
+            if cut > 40 && cut < 0x7ff0 { continue }
+            let f = if secret { client(counting_key()) } else { Frames.new() }
+            let got: Vec<Packet> = []
+            for piece in [stream.view_range(0, cut), stream.view_range(cut, stream.len())] {
+                assert f.feed(piece, { op, body =>
+                    got.push(Packet { op: op.to_u32(), body: body.to_vec() })
+                    true
+                }) is .Ok(_)
+            }
+            assert same(got, sent)
+        }
+    }
+}
+
+/// wrath_world.rs, `server_headers_support_small_and_large_sizes`.
+test "server headers have four or five bytes" {
+    let small = Frames.new()
+    let at: u64 = 0
+    let d = hx("01023412")
+    d.resize_u8(4 + 0x100, 7u8)
+    assert small.next(d, mut at) == .Ok(.Here { op: 0x1234, from: 4, to: 0x104 })
+
+    let big = Frames.new()
+    at = 0
+    d = hx("8123453412")
+    d.resize_u8(5 + 0x12343, 7u8)
+    assert big.next(d, mut at) == .Ok(.Here { op: 0x1234, from: 5, to: 5 + 0x12343 })
+
+    // Without its fifth byte the header isn't complete.
+    let short = Frames.new()
+    at = 0
+    assert short.next(hx("80000234"), mut at) == .Ok(.More) && at == 4
+}
+
+/// The reverse: what the realm writes, byte for byte. Sizes from wrath_world.rs again.
+test "the realm writes both kinds of header" {
+    let b = std.bytes.Bytes.new()
+    let s = ServerFrames.new()
+    assert s.seal(mut b, 0x1234, Vec.filled<u8>(0x100, 7u8)) && b.view_range(0, 5) == [1u8, 2u8, 0x34u8, 0x12u8, 7u8]
+    b.clear()
+    assert s.seal(mut b, 0x1234, Vec.filled<u8>(0x12343, 7u8)) && b.view_range(0, 6) == [0x81u8, 0x23u8, 0x45u8, 0x34u8, 0x12u8, 7u8]
+    // 0x7fff is the last size that fits four bytes.
+    b.clear()
+    assert s.seal(mut b, 0x1234, Vec.filled<u8>(0x7ffd, 7u8)) && b.len() == 4 + 0x7ffd && b.byte(0) == 0x7fu8
+    b.clear()
+    assert s.seal(mut b, 0x1234, Vec.filled<u8>(0x7ffe, 7u8)) && b.len() == 5 + 0x7ffe && b.byte(0) == 0x80u8
+}
+
+/// wrath_world.rs, `character_create_has_exact_wrath_wire_order_and_client_header` and
+/// `player_login_is_full_little_endian_guid_packet`.
+test "client headers count the opcode and are big endian only in size" {
+    let b = std.bytes.Bytes.new()
+    let f = Frames.new()
+    assert f.seal(mut b, CMSG_PLAYER_LOGIN, whole_guid(0x0102030405060708))
+    assert b.view_of() == hx("000c 3d000000 0807060504030201").view_of()
+    b.clear()
+    let at = f.begin(mut b)
+    assert put_create(mut b, Create { name: "Arthas", race: 1, class: 2, gender: 0, skin: 3, face: 4, hair: 5, hair_color: 6, beard: 7 })
+    assert f.finish(mut b, at, CMSG_CHAR_CREATE)
+    assert b.view_of() == hx("0014 36000000 41727468617300 01 02 00 03 04 05 06 07 00").view_of()
+}
+
+/// Printed by WrathPlus's own `send_raw` for the counting key.
+test "encrypted client headers match wrathplus" {
+    let b = std.bytes.Bytes.new()
+    let f = client(counting_key())
+    assert f.seal(mut b, CMSG_CHAR_ENUM, [])
+    assert f.seal(mut b, CMSG_PLAYER_LOGIN, whole_guid(0x0102030405060708))
+    assert f.seal(mut b, CMSG_PING, ping(1, 0))
+    assert b.view_of() == hx("e653bfe6a6ce 47896dd66e87 0807060504030201 b5cfc2df4a57 0100000000000000").view_of()
+}
+
+test "an oversized packet writes nothing and keeps the stream in step" {
+    let b = std.bytes.Bytes.new()
+    let f = client(counting_key())
+    let huge = Vec.filled<u8>(CLIENT_BODY_MAX + 1, 1u8)
+    assert !f.seal(mut b, 0x37, huge) && b.is_empty()
+    let at = f.begin(mut b)
+    b.push_bytes(huge)
+    assert !f.finish(mut b, at, 0x37) && b.is_empty()
+    assert f.seal(mut b, 0x95, huge[1..])
+    let s = server(counting_key())
+    let pos: u64 = 0
+    assert s.next(b, mut pos) == .Ok(.Here { op: 0x95, from: 6, to: 6 + CLIENT_BODY_MAX })
+
+    let to = std.bytes.Bytes.new()
+    assert !s.seal(mut to, 1, Vec.filled<u8>(SERVER_BODY_MAX + 1, 1u8)) && to.is_empty()
+}
+
+/// wrath_world.rs, `decrypted_invalid_header_poisons_reader` and
+/// `invalid_extended_size_fails_closed_without_allocating_body`.
+test "a size below its opcode breaks the stream for good" {
+    for (bytes, size) in [("00013412", 1u32), ("00003412", 0u32), ("8000013412", 1u32)] {
+        let d = hx(bytes)
+        let c = srp.client_in(counting_key())
+        c.apply(mut d)
+        let f = client(counting_key())
+        let at: u64 = 0
+        assert f.next(d, mut at) == .Err(.Small { size }) && f.kept() == 0
+        at = 0
+        assert f.next(hx("00023412"), mut at) == .Err(.Small { size }) && at == 0
+        assert f.feed(hx("00023412"), { _op, _body => true }) == .Err(.Small { size })
+    }
+    let s = ServerFrames.new()
+    let at: u64 = 0
+    assert s.next(hx("0003 37000000"), mut at) == .Err(.Small { size: 3 })
+    assert s.next(hx("0004 37000000"), mut at) == .Err(.Small { size: 3 })
+}
+
+test "a whole packet is lent from the read buffer and only an unfinished one is kept" {
+    let s = server(counting_key())
+    let stream = std.bytes.Bytes.new()
+    for n in [10u64, 0, 500] { assert s.seal(mut stream, 0xa9, Vec.filled<u8>(n, 3u8)) }
+    let f = client(counting_key())
+    let whole = stream.len() - 100
+    let at: u64 = 0
+    let before = std.perf.heap_allocs()
+    assert f.next(stream.view_range(0, whole), mut at) == .Ok(.Here { op: 0xa9, from: 4, to: 14 })
+    assert f.next(stream.view_range(0, whole), mut at) == .Ok(.Here { op: 0xa9, from: 18, to: 18 })
+    assert std.perf.heap_allocs() == before && f.kept() == 0
+    // The third lacks 100 bytes. It gets exactly the room it will need.
+    assert f.next(stream.view_range(0, whole), mut at) == .Ok(.More) && at == whole
+    assert f.kept() >= 500 && f.kept() < 600
+    at = 0
+    assert f.next(stream.view_range(whole, stream.len()), mut at) == .Ok(.Kept { op: 0xa9 }) && at == 100
+    assert f.take() == Vec.filled<u8>(500, 3u8) && f.kept() == 0
+}
+
+test "a body that nobody takes doesn't leak into the next packet" {
+    let s = ServerFrames.new()
+    let stream = std.bytes.Bytes.new()
+    for n in [6u64, 6, 6] { assert s.seal(mut stream, 5, Vec.filled<u8>(n, 3u8)) }
+    let f = Frames.new()
+    let at: u64 = 0
+    assert f.next(stream.view_range(0, 7), mut at) == .Ok(.More)
+    at = 0
+    let rest = stream.view_range(7, stream.len())
+    assert f.next(rest, mut at) == .Ok(.Kept { op: 5 })
+    assert f.next(rest, mut at) == .Ok(.Here { op: 5, from: 7, to: 13 }) && f.kept() == 0
+}
+
+/// How a session answers from inside its handler, and starts the cipher between two packets.
+test "a handler may seal and encrypt between packets" {
+    let key = counting_key()
+    let s = ServerFrames.new()
+    let stream = std.bytes.Bytes.new()
+    assert s.seal(mut stream, SMSG_AUTH_CHALLENGE, auth_challenge(9, [0u8; 32]))
+    s.encrypt(srp.client_in(key), srp.client_out(key))
+    assert s.seal(mut stream, SMSG_AUTH_RESPONSE, auth_ok(2)) && s.seal(mut stream, SMSG_PONG, pong(4))
+
+    let f = Frames.new()
+    let tx = std.bytes.Bytes.new()
+    let ops: Vec<u16> = []
+    let at: u64 = 0
+    while true {
+        match f.next(stream, mut at) {
+            .Ok(.Here { op, .. }) => {
+                ops.push(op)
+                assert f.seal(mut tx, 0x37, [])
+                if op == SMSG_AUTH_CHALLENGE { f.encrypt(srp.client_out(key), srp.client_in(key)) }
+            },
+            other => {
+                assert other == .Ok(.More)
+                break
+            },
+        }
+    }
+    assert ops == [SMSG_AUTH_CHALLENGE, SMSG_AUTH_RESPONSE, SMSG_PONG]
+    // Our first answer went out plain, and the two after it encrypted.
+    let plain = ServerFrames.new()
+    at = 0
+    assert tx.len() == 18 && plain.next(tx.view_range(0, 6), mut at) == .Ok(.Here { op: 0x37, from: 6, to: 6 })
+    assert s.next(tx, mut at) == .Ok(.Here { op: 0x37, from: 12, to: 12 }) && s.next(tx, mut at) == .Ok(.Here { op: 0x37, from: 18, to: 18 })
+}
+
+test "feed stops when its handler says so" {
+    let s = ServerFrames.new()
+    let stream = std.bytes.Bytes.new()
+    for op in [1u16, 2, 3] { assert s.seal(mut stream, op, []) }
+    let seen: u64 = 0
+    let f = Frames.new()
+    assert f.feed(stream, { op, _body =>
+        seen = seen + 1
+        op != 2u16
+    }) is .Ok(_)
+    assert seen == 2
+}
+
+test "noise never traps the framing" (seed: u64) {
+    let d = Dice { s: seed }
+    for _i in 0u64..300u64 {
+        let f = if d.below(2) == 0 { Frames.new() } else { client(counting_key()) }
+        let s = if d.below(2) == 0 { ServerFrames.new() } else { server(counting_key()) }
+        for _k in 0u64..10u64 {
+            let n = d.below(200)
+            let junk = d.bytes(n)
+            let _ = f.feed(junk, { _op, _body => true })
+            let _ = s.feed(junk, { _op, _body => true })
+        }
+        // A header may claim 8 MiB. We don't set that aside on its word.
+        assert f.kept() <= 65536
+    }
+}

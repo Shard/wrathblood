@@ -1,0 +1,124 @@
+/// Tests of the cameras' end of the line to a host. The host's end is a `view.Door` behind a real socket.
+namespace cameras
+
+/// Lets both sides talk until they have nothing more to say.
+priv fn talk(mut h: Hosts, mut p: std.sys.Poller, mut d: view.Door, fd: std.os.Fd, c: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let b = std.bytes.Bytes.new()
+    for _ in 0u32..6 {
+        h.send(mut p)
+        b.clear()
+        if (try std.sys.Net.recv_upto(fd, mut b, 65536)) is .Ok(_) && !b.is_empty() { assert d.take(c, b, 100) }
+        if d.unsent(c).len() > 0 { let n = std.sys.Net.send_vectored2(fd, d.unsent(c), [])?; d.sent(c, n) }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(2_000_000))?
+        for e in events { assert h.event(mut p, e, 100, 5000) }
+    }
+}
+
+priv fn names(h: Hosts) -> Vec<str> { [p.name.clone() for p in h.people] }
+
+test "hosts: who is there, who is watched, and what is left when a host dies" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemEnv } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wc${std.perf.now_ns() % 1_000_000}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let door = std.sys.Unix.listen("$dir/1.view", 8)?
+        defer std.sys.Net.close_quiet(move door)
+        // One that a dead host has left behind.
+        std.sys.Net.close_quiet(std.sys.Unix.listen("$dir/2.view", 8)?)
+        let h = Hosts.new([dir.clone(), "$dir/none"])
+        h.port = 77
+        defer h.close()
+        h.look(mut p, 1)
+        assert h.count() == 1
+        // Found once, and not looked for again within a second.
+        h.look(mut p, 500)
+        h.look(mut p, 1002)
+        assert h.count() == 1
+        {
+            let fd = std.sys.Unix.accept(door)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            let d = view.Door.new()
+            let c = d.open()
+            d.admit(view.Guest { who: 3, name: "alice", token: "tok", contract: "x/1", opened_ms: 40 }, 100)
+            // No name for an address.
+            d.admit(view.Guest { who: 4, name: "../etc" }, 100)
+            d.admit(view.Guest { who: 5, name: "bob" }, 100)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert names(h) == ["alice", "bob"] && h.people[0].token == "tok" && h.people[0].contract == "x/1"
+            // Sixty milliseconds before, on our clock.
+            assert h.people[0].opened_ms == 4940
+            assert d.stream("alice", "fps=5") == .Some("http://127.0.0.1:77/s/alice/stream?fps=5")
+            // The host hears of the first to look and of the last to leave.
+            let assert .Some(k) = h.sit("alice")
+            assert h.sit("alice") == .Some(k) && h.sit("nobody") is .None && h.seats[k].by == 2
+            talk(mut h, mut p, mut d, fd, c)?
+            assert d.is_on(3) && !d.is_on(5)
+            assert !h.rise(k)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert d.is_on(3)
+            assert h.rise(k) && !h.rise(k)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert !d.is_on(3)
+            // Where everyone is, for who looks at a place.
+            h.survey(true)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert d.surveys(5000)
+            d.survey([view.Place { who: 3, map: 0, at: [10.0, 0.0, 0.0] }, view.Place { who: 5, map: 0, at: [5.0, 0.0, 0.0] }], 5000)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert h.near(0, [0.0; 3]) == [(0, 5), (0, 3)] && h.near(0, [306.0, 0.0, 0.0]) == [(0, 3)] && h.near(1, [0.0; 3]).is_empty()
+            // A picture for a control port, and its way back.
+            let ticket = d.still(5, "format=png")
+            assert ticket is .Some(_)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert h.asks.len() == 1 && h.asks[0].2 == 5 && h.asks[0].3 == "format=png"
+            h.still(h.asks[0].0, h.asks[0].1, .Some(view.Still { mime: "image/png", w: 2, h: 1, bytes: [1, 2, 3] }))
+            talk(mut h, mut p, mut d, fd, c)?
+            let back = d.take_stills()
+            assert back.len() == 1 && ticket == .Some(back[0].0) && back[0].1 is .Some(_)
+            // One goes.
+            assert h.sit("bob") is .Some(_)
+            let e = h.edition
+            d.dismiss(5)
+            talk(mut h, mut p, mut d, fd, c)?
+            assert names(h) == ["alice"] && h.edition != e && h.seats[0].gone
+            let _ = h.rise(0)
+            assert h.sit("alice") is .Some(_)
+        }
+        // The host dies.
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(100_000_000))?
+        for e in events { assert h.event(mut p, e, 200, 6000) }
+        assert h.count() == 0 && h.people.is_empty() && h.spots.is_empty() && h.sit("alice") is .None
+        h.still(0, 1, .None)
+    }
+}
+
+test "hosts: one that talks nonsense is hung up on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemEnv } {
+        let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wn${std.perf.now_ns() % 1_000_000}.view"
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let door = std.sys.Unix.listen(path, 8)?
+        defer { std.sys.Net.close_quiet(move door); let _ = try std.sys.Fs.remove(path) }
+        let h = Hosts.new([path.clone()])
+        defer h.close()
+        let rng = std.rand.Rng { state: 9 }
+        let events: Vec<std.sys.PollEvent> = []
+        for round in 0u64..60 {
+            h.look(mut p, 1 + round * 1001)
+            assert h.count() == 1
+            let fd = std.sys.Unix.accept(door)?
+            let junk: Vec<u8> = [rng.below(256).to_u8() for _ in 0u64..400]
+            // Small enough to be read as frames.
+            if round % 2 == 0 { for i in 0u64..80 { junk[i * 5] = 1; junk[i * 5 + 1] = 0; junk[i * 5 + 2] = 0; junk[i * 5 + 3] = 0 } }
+            let _ = try std.sys.Net.send(fd, junk)
+            std.sys.Net.close_quiet(move fd)
+            for _ in 0u32..5 { let _ = std.sys.Poll.wait(mut p, mut events, .Some(5_000_000))?; for e in events { assert h.event(mut p, e, 1, 1) }; if h.count() == 0 { break } }
+            assert h.count() == 0
+        }
+    }
+}

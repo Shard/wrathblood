@@ -1,0 +1,194 @@
+/// What watchers ask for, and what they are answered. All of it is text in and text out.
+///
+/// From `Ask` and `part` in wrathplus-agent/src/stream.rs, `admit`, `refuse` and `stream` in
+/// stream_port.rs, and `stream` and `contract_refusal` in server.rs. New here is that one port
+/// serves many clients, each under its own name and token.
+namespace feed
+
+/// Frames a second unless the watcher asks, and the most it can ask for.
+const DEFAULT_FPS: f64 = 30.0
+const MAX_FPS: f64 = 60.0
+
+const BOUNDARY: str = "wrathplus-frame"
+
+/// Who may watch a camera, and under which name.
+pub struct Gate {
+    /// The client's name, as in the fleet port's `/s/<name>/`.
+    pub name: str,
+    /// The token of its control port.
+    pub token: str,
+    /// The name of the contract it keeps to, or empty.
+    pub contract: str = "",
+    pub camera: u64,
+    /// When its control port opened. The frames' `time` counts from here, as all its times do.
+    pub opened_ms: u64,
+}
+
+/// What a watcher asks for: `fps` (1 to 60, else 30), `scale` (up to 1) and JPEG `quality` (1 to
+/// 100, else 75).
+@derive(Copy)
+struct Ask { fps: f64, scale: f32, quality: u8 }
+
+fn Ask.parse(query: [u8]) -> Ask {
+    let fps = DEFAULT_FPS
+    if param(query, "fps") is .Some(v) && real(v) is .Some(f) && f > 0.0 && f <= std.f64.MAX { fps = f }
+    Ask { fps: rate(fps), scale: scale_of(param(query, "scale")), quality: quality_of(param(query, "quality"), 75) }
+}
+
+/// The nearest rate we serve.
+fn rate(fps: f64) -> f64 { if fps >= MAX_FPS { MAX_FPS } else if fps >= 1.0 { fps } else { 1.0 } }
+
+fn scale_of(v: Option<[u8]>) -> f32 {
+    let .Some(v) = v else { return 1.0 }
+    let .Some(s) = real(v) else { return 1.0 }
+    let s = s.to_f32()
+    if s > 0.0 && s <= 1.0 { s } else { 1.0 }
+}
+
+fn quality_of(v: Option<[u8]>, otherwise: u8) -> u8 {
+    let .Some(v) = v else { return otherwise }
+    let d = if v.len() > 1 && v[0] == '+' { v[1..] } else { v }
+    if d.is_empty() { return otherwise }
+    let q: u32 = 0
+    for c in d {
+        if c < '0' || c > '9' { return otherwise }
+        q = q * 10 + (c - '0').to_u32()
+        if q > 255 { return otherwise }
+    }
+    std.num.clamp(q, 1, 100).to_u8()
+}
+
+priv fn real(v: [u8]) -> Option<f64> {
+    let .Ok(s) = try std.bytes.to_str(v) else { return .None }
+    (try std.num.parse_f64(s)).ok()
+}
+
+/// The value of the first `name=value` in a query.
+fn param(query: [u8], name: str) -> Option<[u8]> from { query } {
+    let n: [u8] = name
+    let at: u64 = 0
+    while at <= query.len() {
+        let end = std.bytes.find_byte(query, at, query.len(), '&')
+        let eq = std.bytes.find_byte(query, at, end, '=')
+        if eq < end && query[at..eq] == n { return .Some(query[eq + 1..end]) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Why a request is refused.
+struct Refusal { status: u16, why: str, fallback: bool = false }
+
+/// Which gate a request may pass, and what it asks for. `head` is its first line and its headers.
+/// `operator` is the token that opens every gate by its name; empty, there is none.
+fn admit(head: [u8], gates: [Gate], operator: str) -> Result<(u64, Ask), Refusal> {
+    let end = line_end(head, 0)
+    let a = std.bytes.find_byte(head, 0, end, ' ')
+    let from = std.num.min(a + 1, end)
+    let b = std.bytes.find_byte(head, from, end, ' ')
+    let q = std.bytes.find_byte(head, from, b, '?')
+    let path = head[from..q]
+    let auth = header(head, "authorization") ?? b""
+    let token = if auth.starts_with(b"Bearer ") { auth[7..] } else { b"" }
+    let found: Option<u64> = .None
+    let route = path
+    if path.starts_with(b"/s/") {
+        // As on the fleet port: `/s/<name>/stream`.
+        let end = std.bytes.find_byte(path, 3, path.len(), '/')
+        let boss = same(token, operator)
+        let whom = ""
+        std.enc.push_percent_decode_lossy(mut whom, std.text.from_utf8_lossy(path[3..end]))
+        for i in 0u64..gates.len() {
+            if gates[i].name == whom && (boss || same(token, gates[i].token)) { found = .Some(i) }
+        }
+        route = path[end..]
+    } else {
+        for i in 0u64..gates.len() { if found is .None && same(token, gates[i].token) { found = .Some(i) } }
+    }
+    let .Some(gate) = found else { return .Err(.{ status: 401, why: "missing or wrong bearer token" }) }
+    if header(head, "x-agent-contract") is .Some(wanted) && refusal(wanted, gates[gate].contract) is .Some(why) {
+        return .Err(.{ status: 409, why })
+    }
+    if head[0..a] != b"GET" || route != b"/stream" { return .Err(.{ status: 404, why: "this port serves GET /stream only" }) }
+    .Ok((gate, Ask.parse(head[std.num.min(q + 1, b)..b])))
+}
+
+/// Compares in the same time wherever they differ. No token is ever empty.
+priv fn same(given: [u8], token: str) -> bool { !token.is_empty() && std.crypto.ct_eq(given, token) }
+
+priv fn line_end(d: [u8], from: u64) -> u64 { std.bytes.find(d, from, d.len(), b"\r\n") }
+
+/// The value of the first header of this name, which is in lower case here.
+priv fn header(head: [u8], name: str) -> Option<[u8]> from { head } {
+    let at = std.num.min(line_end(head, 0) + 2, head.len())
+    while at < head.len() {
+        let end = line_end(head, at)
+        let colon = std.bytes.find_byte(head, at, end, ':')
+        if colon < end {
+            let k = std.bytes.trim_ascii(head[at..colon])
+            if std.bytes.eq_ignore_ascii_case(k, 0, k.len(), name) { return .Some(std.bytes.trim_ascii(head[colon + 1..end])) }
+        }
+        at = std.num.min(end + 2, head.len())
+    }
+    .None
+}
+
+/// Why a caller that expects the contract `wanted` is refused by a client that keeps `kept`.
+priv fn refusal(wanted: [u8], kept: str) -> Option<str> {
+    let want = std.text.from_utf8_lossy(wanted).trim().ascii_lower_str()
+    if !kept.is_empty() && want == kept { return .None }
+    let keeps = if kept.is_empty() { "no contract" } else { "contract $kept" }
+    .Some("the caller expects contract $want, but this client keeps $keeps: start it with --agent-contract $want (or WOW_AGENT_CONTRACT=$want)")
+}
+
+/// An answer without a stream. The connection ends with it.
+fn put_refusal(mut to: std.bytes.Bytes, r: Refusal) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"error\":")
+    std.json.push_str(mut body, r.why)
+    if r.fallback { body.push_str(",\"fallback\":\"/screenshot\"") }
+    body.push_byte('}')
+    let reason = match r.status { 401 => "Unauthorized", 404 => "Not Found", 409 => "Conflict", _ => "Service Unavailable" }
+    to.push_str("HTTP/1.1 ${r.status} $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    to.push_bytes(body)
+}
+
+/// The head of a stream.
+fn put_head(mut to: std.bytes.Bytes, fps: f64) {
+    to.push_str("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=$BOUNDARY\r\nCache-Control: no-store\r\nConnection: close\r\nX-Stream-Fps: ")
+    let text = "$fps"
+    to.push_str(if text.ends_with(".0") { text[0..text.len() - 2] } else { text })
+    to.push_str("\r\n\r\n")
+}
+
+/// What stands before a frame's `length` bytes of JPEG. After them comes an empty line.
+fn put_part(mut to: std.bytes.Bytes, length: u64, number: u64, time_ms: u64, w: u32, h: u32) {
+    to.push_str("--$BOUNDARY\r\nContent-Type: image/jpeg\r\nContent-Length: $length\r\nX-Agent-Frame: {\"frame\":$number,\"height\":$h,\"time\":")
+    put_seconds(mut to, time_ms)
+    to.push_str(",\"width\":$w}\r\n\r\n")
+}
+
+/// Milliseconds as WrathPlus's JSON shows seconds: 12.0, 0.05, 3.125.
+priv fn put_seconds(mut to: std.bytes.Bytes, ms: u64) {
+    to.push_u64(ms / 1000)
+    to.push_byte('.')
+    let left = ms % 1000
+    let unit: u64 = 100
+    while true {
+        to.push_byte('0' + (left / unit).to_u8())
+        left = left % unit
+        unit = unit / 10
+        if left == 0 { return }
+    }
+}
+
+/// The end of a stream that has nothing more to show.
+fn put_end(mut to: std.bytes.Bytes) { to.push_str("--$BOUNDARY--\r\n") }
+
+/// What a control port answers to `GET /stream`: status 307 with this `Location`, and
+/// `{"stream":"<location>"}` as its body.
+pub fn moved(port: u16, name: str, query: [u8]) -> str {
+    let (q, whom) = (std.text.from_utf8_lossy(query), "")
+    std.enc.push_percent(mut whom, name, .Component)
+    if q.is_empty() { "http://127.0.0.1:$port/s/$whom/stream" } else { "http://127.0.0.1:$port/s/$whom/stream?$q" }
+}

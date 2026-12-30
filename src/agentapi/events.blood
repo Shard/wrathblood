@@ -1,0 +1,195 @@
+/// Events on their way to Lua and into the log.
+namespace agentapi
+
+@derive(Copy)
+priv enum Arg {
+    Nil, Bool(bool), Int(i64), Num(f64), Guid(u64), Text { from: u32, to: u32 },
+    /// A text of the client by its key. The next `fills` arguments go into it and are none of the event's.
+    Say { from: u32, to: u32, fills: u32 },
+    /// A value of Lua's, by its place in `values`. Only the log gets it.
+    Value { at: u32 },
+    /// The time of day at which it happened, in seconds since 1970.
+    Clock,
+}
+
+@derive(Copy)
+priv struct Head { from: u32, to: u32, args: u32, end: u32, at_ms: u64, quiet: bool, unlogged: bool }
+
+/// Events in order. `add` begins one, and the calls after it give its arguments.
+pub struct Events { heads: Vec<Head> = [], args: Vec<Arg> = [], text: Vec<u8> = [], values: Vec<port.Value> = [], ahead_ms: i64 = 0 }
+
+pub fn Events.is_empty(e: Events) -> bool { e.heads.is_empty() }
+pub fn Events.len(e: Events) -> u64 { e.heads.len() }
+
+/// Empties it. It keeps its memory.
+pub fn Events.clear(mut e: Events) {
+    e.heads.clear()
+    e.args.clear()
+    e.text.clear()
+    e.values.clear()
+}
+
+/// Begins an event that happened at `at_ms`.
+pub fn Events.add(mut e: Events, name: str, at_ms: u64) { e.begin(name, at_ms, false) }
+
+/// Begins one that only the log gets. Lua's frames don't know it.
+pub fn Events.add_quiet(mut e: Events, name: str, at_ms: u64) { e.begin(name, at_ms, true) }
+
+/// Begins one that only Lua's frames get, and not the log.
+pub fn Events.add_unlogged(mut e: Events, name: str, at_ms: u64) {
+    e.begin(name, at_ms, false)
+    e.heads[e.heads.len() - 1].unlogged = true
+}
+
+priv fn Events.begin(mut e: Events, name: str, at_ms: u64, quiet: bool) {
+    let from = e.text.len().to_u32()
+    e.text.push_bytes(std.bytes.of_str(name))
+    let args = e.args.len().to_u32()
+    e.heads.push(Head { from, to: e.text.len().to_u32(), args, end: args, at_ms, quiet, unlogged: false })
+}
+
+priv fn Events.arg(mut e: Events, a: Arg) {
+    if e.heads.is_empty() { return }
+    e.args.push(a)
+    e.heads[e.heads.len() - 1].end = e.args.len().to_u32()
+}
+
+pub fn Events.nil(mut e: Events) { e.arg(.Nil) }
+pub fn Events.bool(mut e: Events, x: bool) { e.arg(.Bool(x)) }
+pub fn Events.int(mut e: Events, x: i64) { e.arg(.Int(x)) }
+pub fn Events.num(mut e: Events, x: f64) { e.arg(.Num(x)) }
+/// The time of day at which the event happened. Known when it is told: `ahead_ms` says what to add to `at_ms`.
+pub fn Events.time_of_day(mut e: Events) { e.arg(.Clock) }
+@overflow(wrap)
+priv fn Events.clock(e: Events, i: u64) -> f64 { (e.heads[i].at_ms.to_i64() + e.ahead_ms).to_f64() / 1000.0 }
+/// A GUID, which Lua sees as text.
+pub fn Events.guid(mut e: Events, x: u64) { e.arg(.Guid(x)) }
+pub fn Events.str(mut e: Events, x: str) { e.bytes(std.bytes.of_str(x)) }
+/// Text as the server sent it.
+pub fn Events.bytes(mut e: Events, x: [u8]) {
+    let from = e.text.len().to_u32()
+    e.text.push_bytes(x)
+    e.arg(.Text { from, to: e.text.len().to_u32() })
+}
+
+/// A text of the client by its key in GlobalStrings.lua. `with` and `with_int`, right after it, fill its
+/// `%s` and `%d`. It is looked up when the event is told, so whoever makes events needs no texts.
+pub fn Events.say(mut e: Events, key: str) {
+    let from = e.text.len().to_u32()
+    e.text.push_bytes(std.bytes.of_str(key))
+    e.arg(.Say { from, to: e.text.len().to_u32(), fills: 0 })
+}
+
+pub fn Events.with(mut e: Events, x: [u8]) {
+    if !e.filling() { return }
+    e.bytes(x)
+}
+
+pub fn Events.with_int(mut e: Events, x: i64) {
+    if !e.filling() { return }
+    e.arg(.Int(x))
+}
+
+/// Counts one more fill for the text that was said last. False when the last argument was none.
+priv fn Events.filling(mut e: Events) -> bool {
+    let i = e.args.len()
+    while i > 0 {
+        i -= 1
+        if e.args[i] is .Say { from, to, fills } {
+            if i + 1 + fills.to_u64() != e.args.len() { return false }
+            e.args[i] = .Say { from, to, fills: fills + 1 }
+            return true
+        }
+    }
+    false
+}
+
+/// Any value of Lua's, for `AgentSignal`. Lua's own frames get nil in its place.
+fn Events.value(mut e: Events, move v: port.Value) {
+    e.values.push(move v)
+    e.arg(.Value { at: (e.values.len() - 1).to_u32() })
+}
+
+pub fn Events.name(e: Events, i: u64) -> [u8] { e.text[e.heads[i].from.to_u64()..e.heads[i].to.to_u64()] }
+fn Events.quiet(e: Events, i: u64) -> bool { e.heads[i].quiet }
+
+/// Whether it holds little memory, whatever is in it.
+fn Events.is_small(e: Events) -> bool { e.args.cap() <= 32 && e.text.cap() <= 512 && e.values.cap() == 0 }
+
+/// Whether event `i` is a line whose text the client has none for. It shows nothing then.
+fn Events.mute(e: Events, i: u64, goods: Goods) -> bool {
+    let at = e.heads[i].args.to_u64()
+    if at >= e.heads[i].end.to_u64() || goods.text("OKAY").is_empty() { return false }
+    let .Say { from, to, .. } = e.args[at] else { return false }
+    let name = std.text.from_utf8_lossy(e.name(i))
+    (name.starts_with("UI_") || name.starts_with("CHAT_")) && goods.text(std.text.from_utf8_lossy(e.text[from.to_u64()..to.to_u64()])).is_empty()
+}
+
+/// The text behind a `Say` at place `i`, filled. Without the client's texts it is the key.
+priv fn Events.said(e: Events, i: u64, goods: Goods) -> std.bytes.Bytes {
+    let .Say { from, to, fills } = e.args[i] else { return std.bytes.Bytes.new() }
+    let with: Vec<Fill> = []
+    for n in 1u64..fills.to_u64() + 1 {
+        match e.args[i + n] {
+            .Int(x) => with.push(.Num(x)),
+            .Text { from, to } => with.push(.Text(e.text[from.to_u64()..to.to_u64()])),
+            _ => (),
+        }
+    }
+    let key = e.text[from.to_u64()..to.to_u64()]
+    let text = goods.text(std.text.from_utf8_lossy(key))
+    if text.is_empty() {
+        let out = std.bytes.Bytes.new()
+        // Nothing is said by an empty text either, but a key at least tells which one is missing.
+        out.push_bytes(key)
+        return out
+    }
+    // Without the word that belongs there, the client leaves it out.
+    while with.len() < 4 { with.push(.Text(b"")) }
+    fill_text(text, with)
+}
+
+/// How many entries the argument at `i` takes.
+priv fn Arg.long(a: Arg) -> u64 { if a is .Say { fills, .. } { fills.to_u64() + 1 } else { 1 } }
+
+/// Pushes the arguments of event `i` for Lua. Returns how many.
+fn Events.push(e: Events, i: u64, goods: Goods, vm: luavm.Vm) -> u32 needs { luavm.Lua } {
+    let n: u32 = 0
+    let at = e.heads[i].args.to_u64()
+    while at < e.heads[i].end.to_u64() {
+        match e.args[at] {
+            .Nil | .Value { .. } => vm.push_nil(),
+            .Bool(x) => vm.push_bool(x),
+            .Int(x) => vm.push(x.to_f64()),
+            .Num(x) => vm.push(x),
+            .Clock => vm.push(e.clock(i)),
+            .Guid(x) => push_guid(vm, x),
+            .Text { from, to } => vm.push_bytes(e.text[from.to_u64()..to.to_u64()]),
+            .Say { .. } => vm.push_bytes(e.said(at, goods).view_of()),
+        }
+        at += e.args[at].long()
+        n += 1
+    }
+    n
+}
+
+/// Writes event `i` into the log's batch.
+fn Events.log(e: Events, i: u64, goods: Goods, mut log: port.Batch) {
+    if e.heads[i].unlogged { return }
+    log.event(e.name(i), e.heads[i].at_ms)
+    let at = e.heads[i].args.to_u64()
+    while at < e.heads[i].end.to_u64() {
+        match e.args[at] {
+            .Nil => log.nil(),
+            .Bool(x) => log.bool(x),
+            .Int(x) => log.int(x),
+            .Num(x) => log.num(x),
+            .Clock => log.num(e.clock(i)),
+            .Guid(x) => log.guid(x),
+            .Text { from, to } => log.text(e.text[from.to_u64()..to.to_u64()]),
+            .Say { .. } => log.text(e.said(at, goods).view_of()),
+            .Value { at: v } => log.value(e.values[v.to_u64()]),
+        }
+        at += e.args[at].long()
+    }
+}

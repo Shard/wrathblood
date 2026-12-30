@@ -1,0 +1,642 @@
+/// Our party or raid: who is in, how they are, the marks over heads, ready checks and invitations.
+///
+/// From WrathPlus's app_core/group.rs, app_core/raid_rows.rs and ui_party/. Differences: names stay
+/// in `Shared`, which is asked for every member as WrathPlus's name cache is; a member's record
+/// starts with the first packet about them, and until then `look` answers with the 1 of 1 health
+/// that WrathPlus seats; when a member leaves our view the server is asked how they are, but their
+/// last fields aren't copied, since `world` has let them go by then. Left out: the `/partytest`
+/// sandbox, instance locks, and the event texts, which the notes stand for.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum PartyNote {
+    /// The game says this. An `_S` in it is the name of `who`, or `Party.named` when that is 0.
+    Says { line: Say, who: u64 },
+    /// `Party.named` invites us. PARTY_INVITE_REQUEST, and PARTY_INVITE_CANCEL when it is over.
+    Invited, InviteOver,
+    /// Somebody sat down in our party, or we did: a chime.
+    Chime,
+    /// The dungeon finder's part of a list: LFG_UPDATE and PARTY_LFG_RESTRICTED.
+    Finder, FinderRestricts,
+    BecameRaid,
+    /// PARTY_MEMBERS_CHANGED, once for each list, whatever it changed.
+    Changed,
+    Leader, LootMethod,
+    /// RAID_ROSTER_UPDATE.
+    RaidChanged,
+    Marks, Roles,
+    /// A member's record moved; `has` says which fields, as `proto.group.HAS_*`.
+    Stats { who: u64, has: u32 },
+    /// Somebody asks whether all are ready. `ours` when it was us: then the game asks us nothing.
+    ReadyCheck { who: u64, ours: bool },
+    Ready { who: u64, ready: bool },
+    ReadyOver,
+    Ping { who: u64 },
+    Rolled(proto.group.Roll),
+    /// We are in a raid instance without a raid and will be sent home.
+    Eviction(proto.group.Eviction),
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartyMember {
+    pub who: u64,
+    /// As in the last list, `proto.group.IS_*`. Their record knows better.
+    pub status: u8,
+    pub subgroup: u8,
+    pub flags: u8,
+    pub roles: u8,
+    /// We can see them, so their fields are in `world`.
+    priv seen: bool,
+}
+
+/// What a member looks like from afar.
+pub struct PartyRecord {
+    pub who: u64,
+    pub status: u16,
+    pub level: u16,
+    pub health: u32,
+    pub max_health: u32,
+    pub power_kind: u8,
+    pub power: u16,
+    pub max_power: u16,
+    pub zone: u16,
+    /// World x and y in yards.
+    pub x: i16,
+    pub y: i16,
+    pub seat: u32,
+    /// By slot.
+    pub auras: Vec<proto.group.Aura>,
+    /// None or one.
+    pub pet: Vec<PartyPet>,
+}
+
+pub struct PartyPet {
+    pub who: u64,
+    pub name: str,
+    pub display: u16,
+    pub health: u32,
+    pub max_health: u32,
+    pub power_kind: u8,
+    pub power: u16,
+    pub max_power: u16,
+    pub auras: Vec<proto.group.Aura>,
+}
+
+pub struct Party {
+    /// Bits `proto.group.KIND_*` of the last list.
+    pub kind: u8,
+    pub subgroup: u8,
+    pub flags: u8,
+    /// Our roles in a dungeon group.
+    pub roles: u8,
+    /// 0 when we are alone.
+    pub leader: u64,
+    /// The others, as the server lists them.
+    pub members: Vec<PartyMember>,
+    pub loot: proto.group.Loot,
+    /// The name in the last packet that had one: who invites us, who said no, who leads now.
+    pub named: str,
+    /// `named` when somebody invites us and we haven't answered.
+    pub inviter: str,
+    priv records: Vec<PartyRecord>,
+    /// Whom each mark is on, from the star to the skull. Empty while there is none.
+    priv marks: Vec<u64>,
+    /// We left or were thrown out, and the list that says so is still to come: nobody is to be
+    /// named as gone then.
+    priv emptied: bool,
+    priv checking: bool,
+    /// The last group that wasn't a battleground's had somebody in our subgroup, and was a raid.
+    priv real: (bool, bool),
+}
+
+const NO_LOOT: proto.group.Loot = proto.group.Loot { method: 0, master: 0, threshold: 0, dungeon_difficulty: 0, raid_difficulty: 0, dynamic: 0 }
+
+pub fn Party.new() -> Party {
+    Party {
+        kind: 0, subgroup: 0, flags: 0, roles: 0, leader: 0, members: [], loot: NO_LOOT, named: "", inviter: "",
+        records: [], marks: [], emptied: false, checking: false, real: (false, false),
+    }
+}
+
+pub fn Party.grouped(p: Party) -> bool { p.leader != 0 }
+pub fn Party.is_raid(p: Party) -> bool { p.leader != 0 && (p.kind & proto.group.KIND_RAID) != 0u8 }
+pub fn Party.has(p: Party, who: u64) -> bool { p.members.find_index({ m => m.who == who }) is .Some(_) }
+
+/// "party1" to "party4": the first four others of our subgroup. `i` counts from 0.
+pub fn Party.slot(p: Party, i: u64) -> Option<u64> {
+    let left = i
+    if i >= 4 { return .None }
+    for m in p.members {
+        if m.subgroup != p.subgroup { continue }
+        if left == 0 { return .Some(m.who) }
+        left = left - 1
+    }
+    .None
+}
+
+/// "raid1" and on: first us, then the others as listed. `i` counts from 0. `.None` outside a raid.
+pub fn Party.raid_slot(p: Party, me: u64, i: u64) -> Option<u64> {
+    if !p.is_raid() { return .None }
+    if i == 0 { return .Some(me) }
+    if i - 1 < p.members.len() { .Some(p.members[i - 1].who) } else { .None }
+}
+
+/// 2 for the leader, 1 for an assistant, else 0.
+pub fn Party.rank(p: Party, me: u64, who: u64) -> u8 {
+    if who == p.leader { return 2 }
+    let flags: u8 = if who == me { p.flags } else if p.members.find_index({ m => m.who == who }) is .Some(i) { p.members[i].flags } else { 0u8 }
+    if (flags & proto.group.IS_ASSISTANT) != 0u8 { 1 } else { 0 }
+}
+
+/// A unit's mark, 1 for the star to 8 for the skull, or 0.
+pub fn Party.mark_of(p: Party, who: u64) -> u8 {
+    if who == 0 { return 0 }
+    if p.marks.find_index({ g => g == who }) is .Some(i) { i.to_u8() + 1u8 } else { 0 }
+}
+
+/// What the server last said of a member. `.None` while it has said nothing but the list.
+pub fn Party.record(p: Party, who: u64) -> Option<view PartyRecord> {
+    let i = p.records.find_index({ r => r.who == who })?
+    .Some(p.records[i])
+}
+
+/// How a member is whom we can't see. Somebody never heard of has 1 of 1 health, not 0 of 0.
+@derive(Copy, Eq, Show)
+pub struct PartyLook { pub online: bool, pub dead: bool, pub ghost: bool, pub level: u16, pub health: u32, pub max_health: u32, pub power: u16, pub max_power: u16 }
+
+pub fn Party.look(p: Party, who: u64) -> Option<PartyLook> {
+    if p.record(who) is .Some(r) {
+        let scale: u16 = if r.power_kind == 1u8 || r.power_kind == 6u8 { 10 } else { 1 }
+        return .Some(PartyLook {
+            online: (r.status & 1u16) != 0u16, dead: (r.status & 4u16) != 0u16, ghost: (r.status & 8u16) != 0u16,
+            level: r.level, health: r.health, max_health: r.max_health, power: r.power / scale, max_power: r.max_power / scale,
+        })
+    }
+    let i = p.members.find_index({ m => m.who == who })?
+    .Some(PartyLook {
+        online: (p.members[i].status & proto.group.IS_ONLINE) != 0u8, dead: false, ghost: false, level: 0, health: 1, max_health: 1,
+        power: 0, max_power: 0,
+    })
+}
+
+/// The owner of a pet we can't see, while they are online.
+pub fn Party.pet_owner(p: Party, pet: u64) -> Option<u64> {
+    if pet == 0 { return .None }
+    for r in p.records { if (r.status & 1u16) != 0u16 && !r.pet.is_empty() && r.pet[0].who == pet { return .Some(r.who) } }
+    .None
+}
+
+/// The pet of a member we can't see. "partypet1" is only there while its owner is online, and
+/// "raidpet1" always.
+pub fn Party.pet_of(p: Party, who: u64, online_only: bool) -> Option<u64> {
+    let r = p.record(who)?
+    if online_only && (r.status & 1u16) == 0u16 { return .None }
+    if !r.pet.is_empty() { .Some(r.pet[0].who) } else { .None }
+}
+
+/// The auras of a member or a member's pet whom we can't see. Nobody offline has any.
+pub fn Party.auras_of(p: Party, who: u64) -> Option<[proto.group.Aura]> {
+    for r in p.records {
+        let online = (r.status & 1u16) != 0u16
+        if r.who == who { return if online { .Some(r.auras.view_of()) } else { .None } }
+    }
+    for r in p.records { if (r.status & 1u16) != 0u16 && !r.pet.is_empty() && r.pet[0].who == who { return .Some(r.pet[0].auras.view_of()) } }
+    .None
+}
+
+pub fn Party.packet(mut p: Party, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_GROUP_LIST => {
+            let .Some(g) = proto.group.roster(body) else { return notes.spoiled() }
+            p.list(g, now_ms, mut notes, see, mut shared)
+        },
+        wire.SMSG_PARTY_MEMBER_STATS | wire.SMSG_PARTY_MEMBER_STATS_FULL => {
+            let full = op == wire.SMSG_PARTY_MEMBER_STATS_FULL
+            let .Some(s) = proto.group.stats(body, full) else { return notes.spoiled() }
+            p.stats(s, full, mut notes)
+        },
+        wire.SMSG_GROUP_INVITE => {
+            let .Some(i) = proto.group.invitation(body) else { return notes.spoiled() }
+            p.named = std.text.from_utf8_lossy(i.from)
+            if i.free {
+                p.inviter = p.named.clone()
+                notes.says(.InvitedToGroup, 0)
+                notes.add(.Party(.Invited))
+            } else { notes.says(.InvitedWhileGrouped, 0) }
+        },
+        wire.SMSG_GROUP_DECLINE => {
+            let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
+            p.named = std.text.from_utf8_lossy(name)
+            notes.says(.DeclinedGroup, 0)
+        },
+        wire.SMSG_GROUP_UNINVITE => {
+            notes.says(.Uninvited, 0)
+            p.leave(mut notes)
+        },
+        wire.SMSG_GROUP_DESTROYED => {
+            if p.grouped() { notes.says(.Disbanded, 0) }
+            p.empty(mut notes)
+        },
+        wire.SMSG_GROUP_SET_LEADER => {
+            let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
+            p.named = std.text.from_utf8_lossy(name)
+            let ours = shared.player(see.me()) is .Some(me) && me.name == name
+            notes.says(if ours { .NewLeaderYou } else { .NewLeader }, 0)
+        },
+        wire.SMSG_PARTY_COMMAND_RESULT => {
+            let .Some(o) = proto.group.outcome(body) else { return notes.spoiled() }
+            p.named = std.text.from_utf8_lossy(o.who)
+            if o.result == proto.group.RESULT_OK && o.asked == proto.group.ASKED_LEAVE { p.empty(mut notes) }
+            if outcome_line(o) is .Some(line) { notes.says(line, 0) }
+        },
+        wire.MSG_RAID_TARGET_UPDATE => {
+            let .Some(i) = proto.group.icons(body) else { return notes.spoiled() }
+            p.mark(i, mut notes)
+        },
+        wire.MSG_RAID_READY_CHECK => {
+            let .Some(who) = proto.npc.only_guid(body) else { return notes.spoiled() }
+            let ours = who == see.me()
+            p.checking = true
+            // An assistant may ask too, but the line names the leader.
+            if !ours { notes.says(.ReadyCheck, p.leader) }
+            notes.add(.Party(.ReadyCheck { who, ours }))
+        },
+        wire.MSG_RAID_READY_CHECK_CONFIRM => {
+            let .Some(r) = proto.group.ready(body) else { return notes.spoiled() }
+            notes.add(.Party(.Ready { who: r.who, ready: r.ready }))
+        },
+        wire.MSG_RAID_READY_CHECK_FINISHED => {
+            p.checking = false
+            notes.add(.Party(.ReadyOver))
+        },
+        wire.MSG_MINIMAP_PING => {
+            let .Some(x) = proto.group.ping(body) else { return notes.spoiled() }
+            notes.add(.Party(.Ping { who: x.who }))
+        },
+        wire.MSG_RANDOM_ROLL => {
+            let .Some(r) = proto.group.roll(body) else { return notes.spoiled() }
+            notes.add(.Party(.Rolled(r)))
+        },
+        wire.SMSG_RAID_GROUP_ONLY => {
+            let .Some(e) = proto.group.eviction(body) else { return notes.spoiled() }
+            notes.add(.Party(.Eviction(e)))
+        },
+        // Others may read these too.
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT | wire.SMSG_DESTROY_OBJECT => {
+            p.watch(mut notes.tx, see)
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn Notes.says(mut n: Notes, line: Say, who: u64) { n.add(.Party(.Says { line, who })) }
+
+/// Results past 9 and answers to other requests are silent, as in the game.
+priv fn outcome_line(o: proto.group.Outcome) -> Option<Say> {
+    match o.result {
+        0 => match o.asked {
+            0 if !o.who.is_empty() => .Some(.InvitedPlayer),
+            2 => .Some(.LeftGroupYou),
+            _ => .None,
+        },
+        1 => .Some(.BadName),
+        2 => .Some(.NotInOurGroup),
+        4 => .Some(.GroupFull),
+        5 => .Some(.AlreadyGrouped),
+        6 => .Some(.NotInGroup),
+        7 => .Some(.NotLeader),
+        8 => .Some(.WrongFaction),
+        9 => .Some(.IgnoresYou),
+        _ => .None,
+    }
+}
+
+/// The whole group anew. The lines come in the game's order: who sat down in our party, the group
+/// we formed, who left it, then the raid's.
+priv fn Party.list(mut p: Party, g: proto.group.Roster, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    let now: Vec<PartyMember> = Vec.with_capacity(g.members.len())
+    let rows = g.members
+    while rows.next() is .Some(m) {
+        let _ = shared.ask(.Player, m.who, 0, see.who, now_ms, mut notes.tx)
+        now.push(PartyMember { who: m.who, status: m.status, subgroup: m.subgroup, flags: m.flags, roles: m.roles, seen: false })
+    }
+    // Who leads next is told by name, and we have to know our own.
+    if !now.is_empty() && see.me() != 0 { let _ = shared.ask(.Player, see.me(), 0, see.who, now_ms, mut notes.tx) }
+    let raid = (g.kind & proto.group.KIND_RAID) != 0u8
+    let raid_held = p.is_raid()
+    let before = (p.leader, p.loot, !p.marks.is_empty(), !p.inviter.is_empty())
+
+    // Those who sat with us, and those who do now.
+    let held: Vec<u64> = []
+    if !p.emptied { for i in 0u64..4 { if p.slot(i) is .Some(w) { held.push(w) } } }
+    let was_grouped = !held.is_empty() || raid_held
+    let seated: Vec<u64> = []
+    for m in now { if m.subgroup == g.subgroup && seated.len() < 4 { seated.push(m.who) } }
+    let chime = false
+    for w in seated {
+        if !was_grouped { chime = true } else if !raid && !held.contains(w) {
+            notes.says(.JoinedGroup, w)
+            chime = true
+        }
+    }
+    if !was_grouped && see.me() != 0 && see.me() == g.leader && !now.is_empty() { notes.says(.JoinedGroup, now[now.len() - 1].who) }
+    if !raid { for w in held { if !seated.contains(w) { notes.says(.LeftGroup, w) } } }
+    if raid && raid_held {
+        for m in now { if !p.has(m.who) { notes.says(.RaidAdded, m.who) } }
+        for m in p.members { if now.find_index({ n => n.who == m.who }) is .None { notes.says(.RaidRemoved, m.who) } }
+    } else if raid { notes.says(.RaidJoined, 0) } else if raid_held { notes.says(.RaidLeft, 0) }
+    if chime { notes.add(.Party(.Chime)) }
+
+    if (g.kind & proto.group.KIND_LFG) != 0u8 && g.lfg_dungeon != 0u32 { notes.add(.Party(.Finder)) }
+    if (g.kind & 4u8) != 0u8 { notes.add(.Party(.FinderRestricts)) }
+    // A battleground's list leaves our own group as it was.
+    let real = if g.leader == 0 { (false, false) } else if (g.kind & proto.group.KIND_BATTLEGROUND) != 0u8 { p.real } else { (!seated.is_empty(), raid && !now.is_empty()) }
+    if real.1 && p.real.0 && !p.real.1 { notes.add(.Party(.BecameRaid)) }
+
+    let roles: u8 = if now.is_empty() { 0 } else { g.roles }
+    let role_signals = (if raid || raid_held || seated.is_empty() { 1 } else { 0 }) + (if roles != p.roles { 1u32 } else { 0u32 })
+    if g.leader == 0 { p.clear(mut notes) } else {
+        if raid_held && !raid { p.marks = [] }
+        p.records.retain({ r => now.find_index({ m => m.who == r.who }) is .Some(_) })
+        for i in 0u64..now.len() {
+            let m = now[i]
+            for r in mut p.records { if r.who == m.who { r.status = (r.status & 0xfffeu16) | (m.status & 1u8).to_u16() } }
+            now[i].seen = see.objects.kind(m.who) is .Some(_)
+            // How somebody new is whom we can't see, only the server knows.
+            if !p.has(m.who) && !now[i].seen { send_guid(mut notes.tx, wire.CMSG_REQUEST_PARTY_MEMBER_STATS, m.who) }
+        }
+        p.kind = g.kind
+        p.subgroup = g.subgroup
+        p.flags = g.flags
+        p.leader = g.leader
+        p.loot = g.loot
+        p.members = move now
+        p.emptied = false
+    }
+    p.roles = roles
+    p.real = real
+    notes.add(.Party(.Changed))
+    if p.leader != before.0 { notes.add(.Party(.Leader)) }
+    if p.loot != before.1 { notes.add(.Party(.LootMethod)) }
+    if raid || raid_held { notes.add(.Party(.RaidChanged)) }
+    if before.2 && p.marks.is_empty() { notes.add(.Party(.Marks)) }
+    for _ in 0u32..role_signals { notes.add(.Party(.Roles)) }
+    if before.3 && p.inviter.is_empty() { notes.add(.Party(.InviteOver)) }
+}
+
+/// Forgets the group.
+priv fn Party.clear(mut p: Party, mut notes: Notes) {
+    if p.checking { notes.add(.Party(.ReadyOver)) }
+    let named = std.mem.take(mut p.named)
+    let real = p.real
+    p = Party.new()
+    p.named = move named
+    p.real = real
+}
+
+/// Forgets the group between lists, so whoever listens is told here.
+priv fn Party.leave(mut p: Party, mut notes: Notes) {
+    let before = (p.leader, p.loot, !p.marks.is_empty(), !p.inviter.is_empty())
+    p.clear(mut notes)
+    p.real = (false, false)
+    if before.0 != 0 { notes.add(.Party(.Leader)) }
+    if before.1 != NO_LOOT { notes.add(.Party(.LootMethod)) }
+    if before.2 { notes.add(.Party(.Marks)) }
+    notes.add(.Party(.Roles))
+    if before.3 { notes.add(.Party(.InviteOver)) }
+}
+
+/// Our seats are empty, but the raid stays until the next list.
+priv fn Party.empty(mut p: Party, mut notes: Notes) {
+    p.emptied = true
+    p.roles = 0
+    notes.add(.Party(.Roles))
+}
+
+priv fn Party.stats(mut p: Party, s: proto.group.Stats, full: bool, mut notes: Notes) {
+    let .Some(m) = p.members.find_index({ m => m.who == s.who }) else { return }
+    let at = p.records.find_index({ r => r.who == s.who }) ?? p.records.len()
+    if at == p.records.len() || full {
+        // Without a whole record, what the packet leaves out is as good as new: 1 of 1.
+        let one: u32 = if full { 0 } else { 1 }
+        let r = PartyRecord {
+            who: s.who, status: if full { 0u16 } else { (p.members[m].status & 1u8).to_u16() }, level: 0, health: one, max_health: one,
+            power_kind: 0, power: 0, max_power: 0, zone: 0, x: 0, y: 0, seat: 0, auras: [], pet: [],
+        }
+        if at == p.records.len() { p.records.push(move r) } else { p.records[at] = move r }
+    }
+    for r in mut p.records { if r.who == s.who { r.patch(s) } }
+    notes.add(.Party(.Stats { who: s.who, has: s.has }))
+}
+
+priv fn PartyRecord.patch(mut r: PartyRecord, s: proto.group.Stats) {
+    let has = s.has
+    if (has & proto.group.HAS_STATUS) != 0u32 { r.status = s.status }
+    if (has & proto.group.HAS_HEALTH) != 0u32 { r.health = s.health }
+    if (has & proto.group.HAS_MAX_HEALTH) != 0u32 { r.max_health = s.max_health }
+    if (has & proto.group.HAS_POWER_KIND) != 0u32 { r.power_kind = s.power_kind }
+    if (has & proto.group.HAS_POWER) != 0u32 { r.power = s.power }
+    if (has & proto.group.HAS_MAX_POWER) != 0u32 { r.max_power = s.max_power }
+    if (has & proto.group.HAS_LEVEL) != 0u32 { r.level = s.level }
+    if (has & proto.group.HAS_ZONE) != 0u32 { r.zone = s.zone }
+    if (has & proto.group.HAS_POSITION) != 0u32 {
+        r.x = s.x
+        r.y = s.y
+    }
+    if (has & proto.group.HAS_SEAT) != 0u32 { r.seat = s.seat }
+    if (has & proto.group.HAS_AURAS) != 0u32 { patch_auras(mut r.auras, s.auras) }
+    // Most members have no pet, and the server says so field by field.
+    if (has & proto.group.HAS_PET) != 0u32 {
+        if s.pet.who == 0 { r.pet = [] } else if !r.pet.is_empty() { r.pet[0].who = s.pet.who } else {
+            r.pet = Vec.with_capacity(1)
+            r.pet.push(PartyPet { who: s.pet.who, name: "", display: 0, health: 0, max_health: 0, power_kind: 0, power: 0, max_power: 0, auras: [] })
+        }
+    }
+    for pet in mut r.pet {
+        if (has & proto.group.HAS_PET_NAME) != 0u32 { pet.name = std.text.from_utf8_lossy(s.pet.name) }
+        if (has & proto.group.HAS_PET_DISPLAY) != 0u32 { pet.display = s.pet.display }
+        if (has & proto.group.HAS_PET_HEALTH) != 0u32 { pet.health = s.pet.health }
+        if (has & proto.group.HAS_PET_MAX_HEALTH) != 0u32 { pet.max_health = s.pet.max_health }
+        if (has & proto.group.HAS_PET_POWER_KIND) != 0u32 { pet.power_kind = s.pet.power_kind }
+        if (has & proto.group.HAS_PET_POWER) != 0u32 { pet.power = s.pet.power }
+        if (has & proto.group.HAS_PET_MAX_POWER) != 0u32 { pet.max_power = s.pet.max_power }
+        if (has & proto.group.HAS_PET_AURAS) != 0u32 { patch_auras(mut pet.auras, s.pet.auras) }
+    }
+}
+
+/// Only the slots in the packet change. Spell 0 empties one.
+priv fn patch_auras(mut all: Vec<proto.group.Aura>, changes: proto.group.Auras) {
+    let c = changes
+    while c.next() is .Some(a) {
+        all.retain({ x => x.slot != a.slot })
+        if a.spell == 0u32 { continue }
+        all.push(a)
+        let at = all.len() - 1
+        while at > 0 && all[at - 1].slot > all[at].slot {
+            all.swap(at - 1, at)
+            at -= 1
+        }
+    }
+}
+
+priv fn Party.mark(mut p: Party, i: proto.group.Icons, mut notes: Notes) {
+    let board = [0u64; 8]
+    if !i.all { for at in 0u64..p.marks.len() { board[at] = p.marks[at] } }
+    let rows = i.icons
+    while rows.next() is .Some(x) { if x.icon < 8u8 { board[x.icon.to_u64()] = x.on } }
+    let moved = false
+    let any = false
+    for at in 0u64..8 {
+        if board[at] != 0 { any = true }
+        if board[at] != (if p.marks.is_empty() { 0u64 } else { p.marks[at] }) { moved = true }
+    }
+    if !moved { return }
+    p.marks = if any { board.to_vec() } else { [] }
+    notes.add(.Party(.Marks))
+}
+
+/// Asks how a member is who has just left our view.
+priv fn Party.watch(mut p: Party, mut tx: std.bytes.Bytes, see: See) {
+    for m in mut p.members {
+        let seen = see.objects.kind(m.who) is .Some(_)
+        if m.seen && !seen { send_guid(mut tx, wire.CMSG_REQUEST_PARTY_MEMBER_STATS, m.who) }
+        m.seen = seen
+    }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+// The server decides who may do what, and says so. We only refuse what has no meaning.
+
+pub fn Party.accept(mut p: Party, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_GROUP_ACCEPT)
+    tx.push_u32_le(0)
+    end(mut tx, at)
+    p.inviter = ""
+}
+
+pub fn Party.decline(mut p: Party, mut tx: std.bytes.Bytes) {
+    send_empty(mut tx, wire.CMSG_GROUP_DECLINE)
+    p.inviter = ""
+}
+
+pub fn Party.invite(_p: Party, name: [u8], mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_GROUP_INVITE)
+    proto.group.put_invite(mut tx, name)
+    end(mut tx, at)
+}
+
+/// We leave.
+pub fn Party.quit(_p: Party, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GROUP_DISBAND) }
+
+/// Throws somebody out. `reason` is only shown in a dungeon finder's vote.
+pub fn Party.kick(_p: Party, who: u64, reason: [u8], mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_GROUP_UNINVITE_GUID)
+    proto.group.put_uninvite(mut tx, who, reason)
+    end(mut tx, at)
+}
+
+pub fn Party.kick_named(_p: Party, name: [u8], mut tx: std.bytes.Bytes) { send_text(mut tx, wire.CMSG_GROUP_UNINVITE, name) }
+
+pub fn Party.make_leader(_p: Party, who: u64, mut tx: std.bytes.Bytes) { send_guid(mut tx, wire.CMSG_GROUP_SET_LEADER, who) }
+
+pub fn Party.make_assistant(_p: Party, who: u64, on: bool, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_GROUP_ASSISTANT_LEADER)
+    proto.group.put_assistant(mut tx, who, on)
+    end(mut tx, at)
+}
+
+/// `what` is `proto.group.ASSIGN_*`.
+pub fn Party.assign(_p: Party, what: u8, on: bool, who: u64, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.MSG_PARTY_ASSIGNMENT.to_u32())
+    proto.group.put_assignment(mut tx, what, on, who)
+    end(mut tx, at)
+}
+
+pub fn Party.make_raid(_p: Party, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GROUP_RAID_CONVERT) }
+
+/// How loot is shared, `proto.group.LOOT_*`. `master` only counts for a master looter, and is us when
+/// it names nobody of the group. Without a threshold the old one stays.
+pub fn Party.share_loot(p: Party, me: u64, method: u8, master: u64, threshold: Option<u8>, mut tx: std.bytes.Bytes) {
+    let who: u64 = if method != proto.group.LOOT_MASTER { 0 } else if p.has(master) { master } else { me }
+    let least: u8 = threshold ?? (if p.loot.threshold >= 2u8 { p.loot.threshold } else { 2u8 })
+    let at = begin(mut tx, wire.CMSG_LOOT_METHOD)
+    proto.group.put_loot(mut tx, method, who, least)
+    end(mut tx, at)
+}
+
+/// Only the threshold changes.
+pub fn Party.share_from(p: Party, threshold: u8, mut tx: std.bytes.Bytes) {
+    let alone = p.members.is_empty()
+    let at = begin(mut tx, wire.CMSG_LOOT_METHOD)
+    proto.group.put_loot(mut tx, if alone { proto.group.LOOT_GROUP } else { p.loot.method }, if alone { 0u64 } else { p.loot.master }, threshold)
+    end(mut tx, at)
+}
+
+/// Puts mark 1 to 8 on somebody, or with 0 takes away the one they have.
+pub fn Party.put_mark(p: Party, who: u64, mark: u8, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let icon = if mark == 0u8 { p.mark_of(who) } else { mark }
+    if icon == 0u8 || icon > 8u8 { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.MSG_RAID_TARGET_UPDATE.to_u32())
+    proto.group.put_icon(mut tx, icon - 1u8, if mark == 0u8 { 0u64 } else { who })
+    end(mut tx, at)
+    .None
+}
+
+pub fn Party.ask_marks(_p: Party, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.MSG_RAID_TARGET_UPDATE.to_u32())
+    proto.group.put_icons_query(mut tx)
+    end(mut tx, at)
+}
+
+/// Moves somebody of the raid, or us, to subgroup 1 to 8. The server wants the name.
+pub fn Party.move_to(p: Party, me: u64, who: u64, subgroup: u8, shared: Shared, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if subgroup == 0u8 || subgroup > 8u8 || !(p.is_raid() && (who == me || p.has(who))) { return .Some(.NoSuch) }
+    let .Some(x) = shared.player(who) else { return .Some(.NoName) }
+    let at = begin(mut tx, wire.CMSG_GROUP_CHANGE_SUB_GROUP)
+    proto.group.put_move(mut tx, x.name, subgroup - 1u8)
+    end(mut tx, at)
+    .None
+}
+
+pub fn Party.swap(p: Party, me: u64, one: u64, other: u64, shared: Shared, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if !p.is_raid() || !(one == me || p.has(one)) || !(other == me || p.has(other)) { return .Some(.NoSuch) }
+    let .Some(a) = shared.player(one) else { return .Some(.NoName) }
+    let .Some(b) = shared.player(other) else { return .Some(.NoName) }
+    let at = begin(mut tx, wire.CMSG_GROUP_SWAP_SUB_GROUP)
+    proto.group.put_swap(mut tx, a.name, b.name)
+    end(mut tx, at)
+    .None
+}
+
+pub fn Party.ask_ready(_p: Party, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.MSG_RAID_READY_CHECK.to_u32()) }
+
+pub fn Party.answer_ready(_p: Party, ready: bool, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.MSG_RAID_READY_CHECK.to_u32())
+    tx.push_byte(if ready { 1u8 } else { 0u8 })
+    end(mut tx, at)
+}
+
+/// Points at a place on the minimap, in world yards.
+pub fn Party.ping(_p: Party, x: f32, y: f32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.MSG_MINIMAP_PING.to_u32())
+    proto.group.put_ping(mut tx, x, y)
+    end(mut tx, at)
+}
+
+pub fn Party.roll(_p: Party, low: u32, high: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.MSG_RANDOM_ROLL.to_u32())
+    proto.group.put_roll(mut tx, low, high)
+    end(mut tx, at)
+}
+
+/// Bytes on the heap, to account for a session's memory.
+pub fn Party.heap(p: Party) -> u64 {
+    let n = p.members.cap() * std.mem.size_of<PartyMember>() + p.records.cap() * std.mem.size_of<PartyRecord>() + p.marks.cap() * 8
+    for r in p.records {
+        n = n + r.auras.cap() * std.mem.size_of<proto.group.Aura>()
+        for x in r.pet { n = n + std.mem.size_of<PartyPet>() + x.auras.cap() * std.mem.size_of<proto.group.Aura>() }
+    }
+    n
+}

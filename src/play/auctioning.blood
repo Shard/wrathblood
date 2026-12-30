@@ -1,0 +1,374 @@
+/// The auction house: searching, bidding, selling, and our own lots and bids.
+///
+/// From wrathplus-app-ui/src/ui_auction/{mod,net}.rs and wrathplus-ui/src/script/auction/wrath.rs. The window
+/// opens by the server's answer to the auctioneer's hello, which `Play.talk_to` sends. Lists are kept as
+/// their packets came, 148 bytes a row, and only while the window is open. Left out: sorting, the tree
+/// of item classes, and who bid on ours by name.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum AuctionNote {
+    /// AUCTION_HOUSE_SHOW and AUCTION_HOUSE_CLOSED.
+    Opened, Closed,
+    /// AUCTION_HOUSE_DISABLED: the realm has its auction houses closed, and no window opens.
+    Disabled,
+    /// A list came: see `House.list`.
+    Listed { list: LotList },
+    Says(Line),
+    /// The same about an item, whose name belongs into the line.
+    SaysOf { line: Line, item: u32 },
+    /// So many of the lots we are putting up one after the other are there, and then all, or it failed.
+    PutUp { done: u32, of: u32 },
+    PutUpFailed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LotList {
+    /// What we searched for, what we sell, and what we bid on.
+    Found, Ours, Bids,
+}
+
+priv fn LotList.place(l: LotList) -> u64 { match l { .Found => 0, .Ours => 1, .Bids => 2 } }
+
+pub struct Auctions {
+    /// The open window, or `.None`.
+    pub house: Option<Box<House>>,
+}
+
+pub fn Auctions.new() -> Auctions { Auctions { house: .None } }
+
+pub struct House {
+    pub auctioneer: u64,
+    /// A row of AuctionHouse: its fees.
+    pub id: u32,
+    lists: [Vec<u8>; 3],
+    /// When we may search again.
+    search_from_ms: u64,
+    sale: Vec<Sale>,
+}
+
+/// Several lots of the same thing, put up one after the other.
+priv struct Sale { pool: Vec<(u64, u32)>, size: u32, left: u32, of: u32, start: u32, buyout: u32, minutes: u32 }
+
+/// The game waits this long between two searches.
+pub const SEARCH_WAIT_MS: u64 = 5000
+
+/// The bytes of a row, and where the first begins.
+const LOT_BYTES: u64 = 148
+const FIRST_LOT: u64 = 4
+
+/// How long a lot stands: 12 hours, 24 or 48.
+@derive(Copy, Eq, Show)
+pub enum Run { Half, Day, TwoDays }
+
+pub fn Run.minutes(r: Run) -> u32 { match r { .Half => 720, .Day => 1440, .TwoDays => 2880 } }
+
+// --- Lists --------------------------------------------------------------------------------------
+
+/// How many rows of a list we have, and how many there are on all pages. Both 0 before it came.
+pub fn House.size(h: House, list: LotList) -> (u64, u32) {
+    if proto.auctions.read_list(h.lists[list.place()]) is .Some(l) { (l.lots.len(), l.total) } else { (0, 0) }
+}
+
+pub fn House.lot(h: House, list: LotList, row: u64) -> Option<proto.auctions.Lot> {
+    // Only whole lists are kept, and the twelve bytes beside the rows are less than a row.
+    let body = h.lists[list.place()].view_of()
+    if row >= body.len() / LOT_BYTES { return .None }
+    let at = FIRST_LOT + row * LOT_BYTES
+    proto.auctions.Lot.read(body, mut at)
+}
+
+/// The least that the next bid can be.
+pub fn next_bid(l: proto.auctions.Lot) -> u32 { if l.bid == 0u32 { l.start } else { l.bid.saturating_add(l.step) } }
+
+/// How long it still stands, as the game shows it: 1 under half an hour, 2 under two hours, 3 under
+/// eight, 4 longer. A time of a week or more is one that has run out.
+pub fn time_left(ms: u32) -> u8 {
+    if ms >= 604_800_000u32 || ms < 1_800_000u32 { return 1 }
+    if ms < 7_200_000u32 { 2 } else if ms < 28_800_000u32 { 3 } else { 4 }
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+pub fn Auctions.packet(mut a: Auctions, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.MSG_AUCTION_HELLO => {
+            let .Some(h) = proto.auctions.read_hello(body) else { return notes.spoiled() }
+            // WrathPlus doesn't look at `open`. The client doesn't open the window then (0x59ff40).
+            if !h.open {
+                notes.add(.Auctions(.Disabled))
+                return true
+            }
+            if a.who() == h.auctioneer { return true }
+            if a.house is .Some(_) { notes.add(.Auctions(.Closed)) }
+            a.house = .Some(Box.new(House { auctioneer: h.auctioneer, id: h.house, lists: [[], [], []], search_from_ms: 0, sale: [] }))
+            notes.add(.Auctions(.Opened))
+        },
+        wire.SMSG_AUCTION_LIST_RESULT => { return a.listed(.Found, body, now_ms, mut notes, see, mut shared) },
+        wire.SMSG_AUCTION_OWNER_LIST_RESULT => { return a.listed(.Ours, body, now_ms, mut notes, see, mut shared) },
+        wire.SMSG_AUCTION_BIDDER_LIST_RESULT => { return a.listed(.Bids, body, now_ms, mut notes, see, mut shared) },
+        wire.SMSG_AUCTION_COMMAND_RESULT => {
+            let .Some(r) = proto.auctions.read_result(body) else { return notes.spoiled() }
+            a.told(r, mut notes)
+        },
+        wire.SMSG_AUCTION_BIDDER_NOTIFICATION => {
+            let .Some(o) = proto.auctions.read_outbid(body) else { return notes.spoiled() }
+            let _ = shared.ask(.Item, o.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Auctions(.SaysOf { line: if o.bid == 0u32 { .LotWon } else { .LotOutbid }, item: o.item }))
+            a.again(.Bids, mut notes.tx)
+        },
+        wire.SMSG_AUCTION_OWNER_NOTIFICATION => {
+            let .Some(s) = proto.auctions.read_sold(body) else { return notes.spoiled() }
+            // A new bid on ours isn't announced.
+            if s.bidder == 0 {
+                let _ = shared.ask(.Item, s.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+                notes.add(.Auctions(.SaysOf { line: if s.bid != 0u32 { .LotSold } else { .LotExpired }, item: s.item }))
+            }
+            a.again(.Ours, mut notes.tx)
+        },
+        wire.SMSG_AUCTION_REMOVED_NOTIFICATION => {
+            let .Some(x) = proto.auctions.read_removed(body) else { return notes.spoiled() }
+            let _ = shared.ask(.Item, x.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Auctions(.SaysOf { line: .LotRemoved, item: x.item }))
+            a.again(.Bids, mut notes.tx)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// A list came. One that comes after the window closed is dropped.
+priv fn Auctions.listed(mut a: Auctions, list: LotList, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    let .Some(l) = proto.auctions.read_list(body) else { return notes.spoiled() }
+    if a.house is .None { return true }
+    let lots = l.lots
+    let asked = 0u64
+    while asked < MOST_ASKED && lots.next() is .Some(x) {
+        asked += 1
+        let _ = shared.ask(.Item, x.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+    }
+    alter(mut a.house, { mut h => h.lists[list.place()] = body.to_vec() })
+    notes.add(.Auctions(.Listed { list }))
+    true
+}
+
+priv fn Auctions.told(mut a: Auctions, r: proto.auctions.Result, mut notes: Notes) {
+    if r.error == 0u32 {
+        match r.action {
+            proto.auctions.PUT_UP => {
+                notes.add(.Auctions(.Says(.LotPutUp)))
+                a.next_lot(mut notes)
+                a.again(.Ours, mut notes.tx)
+            },
+            proto.auctions.TAKEN_BACK => {
+                notes.add(.Auctions(.Says(.LotTakenBack)))
+                a.again(.Ours, mut notes.tx)
+            },
+            proto.auctions.BID => {
+                notes.add(.Auctions(.Says(.LotBid)))
+                a.again(.Bids, mut notes.tx)
+            },
+            _ => {},
+        }
+        return
+    }
+    if r.action == proto.auctions.PUT_UP {
+        let ended = false
+        alter(mut a.house, { mut h =>
+            ended = !h.sale.is_empty()
+            h.sale = []
+        })
+        if ended { notes.add(.Auctions(.PutUpFailed)) }
+    }
+    match r.error {
+        // Someone bid more: another packet says so.
+        5 => a.again(.Bids, mut notes.tx),
+        3 => notes.add(.Auctions(.Says(.LotNoMoney))),
+        7 => notes.add(.Auctions(.Says(.LotLowBid))),
+        10 => notes.add(.Auctions(.Says(.LotOwn))),
+        _ => notes.add(.Auctions(.Says(.LotError))),
+    }
+}
+
+/// Asks for a list again that has changed, if we hold it.
+priv fn Auctions.again(a: Auctions, list: LotList, mut tx: std.bytes.Bytes) {
+    let .Some(b) = a.house else { return }
+    let h = b.view_of()[0]
+    if !h.lists[list.place()].is_empty() { h.ask_list(list, 0, mut tx) }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Whose window is open, or 0.
+pub fn Auctions.who(a: Auctions) -> u64 {
+    let .Some(b) = a.house else { return 0 }
+    b.view_of()[0].auctioneer
+}
+
+/// Closing sends nothing.
+pub fn Auctions.close(mut a: Auctions, mut notes: Notes) {
+    if a.house is .None { return }
+    a.house = .None
+    notes.add(.Auctions(.Closed))
+}
+
+/// Searches. Only one every five seconds goes out. `page` counts from 0 and `s.from` doesn't matter.
+pub fn Auctions.search(mut a: Auctions, s: proto.auctions.Search, page: u32, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if a.house is .None { return .Some(.NotOpen) }
+    if s.name.len() > 63 { return .Some(.BadText) }
+    let early = false
+    alter(mut a.house, { mut h =>
+        early = now_ms < h.search_from_ms
+        if !early {
+            h.search_from_ms = later(now_ms, SEARCH_WAIT_MS)
+            let at = begin(mut tx, wire.CMSG_AUCTION_LIST_ITEMS)
+            proto.auctions.put_search(mut tx, h.auctioneer, proto.auctions.Search { from: page.saturating_mul(proto.auctions.PAGE), ..s })
+            end(mut tx, at)
+        }
+    })
+    if early { .Some(.TooSoon) } else { .None }
+}
+
+/// Asks what we sell or bid on.
+pub fn Auctions.ask(a: Auctions, list: LotList, page: u32, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(b) = a.house else { return .Some(.NotOpen) }
+    if list is .Found { return .Some(.NoSuch) }
+    b.view_of()[0].ask_list(list, page.saturating_mul(proto.auctions.PAGE), mut tx)
+    .None
+}
+
+priv fn House.ask_list(h: House, list: LotList, from: u32, mut tx: std.bytes.Bytes) {
+    if list is .Ours {
+        let at = begin(mut tx, wire.CMSG_AUCTION_LIST_OWNER_ITEMS)
+        proto.auctions.put_one(mut tx, h.auctioneer, from)
+        end(mut tx, at)
+    } else if list is .Bids {
+        let at = begin(mut tx, wire.CMSG_AUCTION_LIST_BIDDER_ITEMS)
+        proto.auctions.put_bids(mut tx, h.auctioneer, from, [])
+        end(mut tx, at)
+    }
+}
+
+/// Bids on a lot of a list. The buyout's price or more buys it, for that price (0x59da40). For our
+/// own lots the game has no button.
+pub fn Auctions.bid(a: Auctions, list: LotList, row: u64, price: u32, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(b) = a.house else { return .Some(.NotOpen) }
+    let h = b.view_of()[0]
+    let .Some(l) = h.lot(list, row) else { return .Some(.NoSuch) }
+    if l.owner == see.me() { return .Some(.Says(.LotOwn)) }
+    let buys = l.buyout != 0u32 && price >= l.buyout
+    let bid = if buys { l.buyout } else { price }
+    if bid < l.start { return .Some(.Says(.LotUnderStart)) }
+    if bid <= l.bid { return .Some(.Says(.LotHigherBid)) }
+    if !buys && l.bid != 0u32 && bid < next_bid(l) { return .Some(.Says(.LotLowBid)) }
+    // What we have bid already comes back to us.
+    let need = if l.bidder == see.me() { bid - l.bid } else { bid }
+    if need > see.field(see.me(), fields.PLAYER_COINAGE) { return .Some(.Says(.LotNoMoney)) }
+    let at = begin(mut tx, wire.CMSG_AUCTION_PLACE_BID)
+    proto.auctions.put_bid(mut tx, h.auctioneer, l.id, bid)
+    end(mut tx, at)
+    .None
+}
+
+/// Takes back a lot of ours. If someone has bid, it costs a part of that.
+pub fn Auctions.take_back(a: Auctions, row: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(b) = a.house else { return .Some(.NotOpen) }
+    let h = b.view_of()[0]
+    let .Some(l) = h.lot(.Ours, row) else { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_AUCTION_REMOVE_ITEM)
+    proto.auctions.put_one(mut tx, h.auctioneer, l.id)
+    end(mut tx, at)
+    .None
+}
+
+/// What is to be sold: `lots` lots of `size` each, at a price for one lot. A buyout of 0 is none.
+@derive(Copy, Eq, Show)
+pub struct Offer { pub size: u32, pub lots: u32 = 1, pub start: u32, pub buyout: u32 = 0, pub run: Run = .Day }
+
+/// Puts up an item. Several lots go one after the other, each after the server took the last. They
+/// are made from all such items that we carry, the last places first.
+pub fn Auctions.sell(mut a: Auctions, item: u64, o: Offer, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if a.house is .None { return .Some(.NotOpen) }
+    let entry = see.entry(item)
+    if entry == 0u32 || o.size == 0u32 || o.lots == 0u32 { return .Some(.NoSuch) }
+    // The game's window has no button for these.
+    if o.start == 0u32 || (o.buyout != 0u32 && o.buyout < o.start) { return .Some(.Says(.LotUnderStart)) }
+    let sale = Sale { pool: [], size: o.size, left: o.lots, of: o.lots, start: o.start, buyout: o.buyout, minutes: o.run.minutes() }
+    if o.lots == 1u32 && o.size <= see.stack(item) { sale.pool.push((item, see.stack(item))) } else {
+        see.each_item(.Carried, { _, guid =>
+            if see.entry(guid) == entry { sale.pool.push((guid, see.stack(guid))) }
+            true
+        })
+    }
+    let have = 0u64
+    for (_, n) in sale.pool { have += n.to_u64() }
+    if have < o.size.to_u64() * o.lots.to_u64() { return .Some(.Says(.LotNotEnough)) }
+    if a.sells() { return .Some(.TooSoon) }
+    sale.put_up(a.who(), mut tx)
+    if o.lots > 1u32 {
+        let next: Vec<Sale> = [move sale]
+        alter(mut a.house, { mut h => std.mem.swap(mut h.sale, mut next) })
+    }
+    .None
+}
+
+/// Whether lots are still being put up.
+pub fn Auctions.sells(a: Auctions) -> bool {
+    let .Some(b) = a.house else { return false }
+    !b.view_of()[0].sale.is_empty()
+}
+
+/// Takes one lot from the end of the pool and puts it up. The pool has enough.
+priv fn Sale.put_up(mut s: Sale, auctioneer: u64, mut tx: std.bytes.Bytes) {
+    let stacks: Vec<(u64, u32)> = []
+    let need = s.size
+    while need > 0u32 && s.pool.try_pop() is .Some((guid, count)) {
+        let taken = std.num.min(count, need)
+        stacks.push((guid, taken))
+        need -= taken
+        if count > taken { s.pool.push((guid, count - taken)) }
+    }
+    s.left = s.left.saturating_sub(1u32)
+    let at = begin(mut tx, wire.CMSG_AUCTION_SELL_ITEM)
+    proto.auctions.put_sell(mut tx, auctioneer, stacks, s.start, s.buyout, s.minutes)
+    end(mut tx, at)
+}
+
+/// The server took a lot. If more are to follow, the next goes out.
+priv fn Auctions.next_lot(mut a: Auctions, mut notes: Notes) {
+    alter(mut a.house, { mut h =>
+        if h.sale.is_empty() { return }
+        let (left, of) = (h.sale[0].left, h.sale[0].of)
+        notes.add(.Auctions(.PutUp { done: of - left, of }))
+        if left == 0u32 { h.sale = [] } else { h.sale[0].put_up(h.auctioneer, mut notes.tx) }
+    })
+}
+
+/// What it costs to put up a lot, given back when it sells. `price` is what a vendor pays for one.
+pub fn Auctions.deposit(a: Auctions, price: u32, count: u32, run: Run, see: See) -> u32 {
+    let .Some(b) = a.house else { return 0 }
+    let .Some(row) = see.tables.table(.AuctionHouses).find(b.view_of()[0].id) else { return 0 }
+    deposit_of(row.u32(2), price.wrapping_mul(count), run.minutes())
+}
+
+/// The client multiplies in 32 bits, and with a factor that is a little off.
+fn deposit_of(rate: u32, value: u32, minutes: u32) -> u32 {
+    let factor: f32 = 1.0f32 / 240.0f32
+    let base = rate.wrapping_mul(value) / 100u32
+    std.num.max((base.to_f64() * minutes.to_f64() * factor.to_f64()).to_i64().to_u32(), 100u32)
+}
+
+/// The window closes when we walk away.
+fn Auctions.settle(mut a: Auctions, here: world.Pose, see: See, mut notes: Notes) {
+    if a.house is .None { return }
+    if out_of_reach(a.who(), here, SERVICE_RANGE, see) { a.close(mut notes) }
+}
+
+pub fn Auctions.heap(a: Auctions) -> u64 {
+    let .Some(b) = a.house else { return 0 }
+    let h = b.view_of()[0]
+    let n = std.mem.size_of<House>() + h.sale.cap() * std.mem.size_of<Sale>()
+    for l in h.lists { n += l.cap() }
+    for s in h.sale { n += s.pool.cap() * 16 }
+    n
+}

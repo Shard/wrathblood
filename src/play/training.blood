@@ -1,0 +1,180 @@
+/// Trainers.
+///
+/// From WrathPlus's ui_trainer/{mod,net,reeval}.rs. The server sends its list once. After that the
+/// client works out by itself what can be learned now, and so does `Play.lesson_state`. Difference:
+/// what was known when the list came, or was bought from it, stays known. WrathPlus finds out about
+/// replaced ranks from SkillLineAbility.dbc instead, which `gamedata` doesn't have. Left out: the
+/// headings, icons and descriptions of the window.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TrainingNote {
+    /// TRAINER_SHOW, TRAINER_UPDATE and TRAINER_CLOSED.
+    Opened, Changed, Closed,
+    Learned { spell: u32 },
+    /// `reason` is one of `proto.trainer.FAIL_*`. The game shows nothing.
+    Refused { spell: u32, reason: u32 },
+}
+
+pub struct Training {
+    /// Whose window is open, or 0.
+    pub trainer: u64,
+    /// 0 a class, 1 riding, 2 a profession, 3 pets.
+    pub kind: u32,
+    /// `state` is the server's word at the time. Ask `Play.lesson_state` for today's.
+    pub lessons: Vec<proto.trainer.Lesson>,
+    pub greeting: str,
+    /// Our money, level and skills when the list came, and as they are now.
+    priv then: u64,
+    priv now: u64,
+}
+
+pub fn Training.new() -> Training { Training { trainer: 0, kind: 0, lessons: [], greeting: "", then: 0, now: 0 } }
+
+pub fn Training.packet(mut t: Training, op: u16, body: [u8], _now_ms: u64, mut notes: Notes, see: See, mut _shared: Shared) -> bool {
+    match op {
+        wire.SMSG_TRAINER_LIST => {
+            let .Some(l) = proto.trainer.lessons(body) else { return notes.spoiled() }
+            let before = t.trainer
+            if before != 0 && before != l.trainer { notes.add(.Training(.Closed)) }
+            let all: Vec<proto.trainer.Lesson> = Vec.with_capacity(l.all.len())
+            let rows = l.all
+            while rows.next() is .Some(x) { all.push(x) }
+            let now = what_we_have(see)
+            t = Training { trainer: l.trainer, kind: l.kind, lessons: move all, greeting: std.text.from_utf8_lossy(l.greeting), then: now, now }
+            notes.add(.Training(if before == l.trainer { .Changed } else { .Opened }))
+        },
+        wire.SMSG_TRAINER_BUY_SUCCEEDED => {
+            let .Some(l) = proto.trainer.learned(body) else { return notes.spoiled() }
+            if l.trainer == t.trainer {
+                for i in 0u64..t.lessons.len() { if t.lessons[i].spell == l.spell { t.lessons[i].state = proto.trainer.KNOWN } }
+            }
+            notes.add(.Training(.Learned { spell: l.spell }))
+        },
+        wire.SMSG_TRAINER_BUY_FAILED => {
+            let .Some(r) = proto.trainer.not_learned(body) else { return notes.spoiled() }
+            notes.add(.Training(.Refused { spell: r.spell, reason: r.reason }))
+        },
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => {
+            if t.trainer != 0 {
+                let now = what_we_have(see)
+                if now != t.now {
+                    t.now = now
+                    notes.add(.Training(.Changed))
+                }
+            }
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn Training.close(mut t: Training, mut notes: Notes) {
+    if t.trainer == 0 { return }
+    t = Training.new()
+    notes.add(.Training(.Closed))
+}
+
+/// Learns one of the listed spells. As in the game nothing else is looked at: the server refuses.
+pub fn Training.learn(t: Training, spell: u32, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if t.trainer == 0 { return .Some(.NotOpen) }
+    if !t.lessons.any({ x => x.spell == spell }) { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_TRAINER_BUY_SPELL)
+    proto.trainer.put_learn(mut tx, t.trainer, spell)
+    end(mut tx, at)
+    .None
+}
+
+/// One number for our money, level and skills, to see whether any of them changed.
+priv fn what_we_have(see: See) -> u64 {
+    let me = see.me()
+    let h = blend(blend(0xcbf2_9ce4_8422_2325, see.field(me, fields.PLAYER_COINAGE)), see.level(me))
+    for i in 0u16..384u16 { h = blend(h, see.field(me, fields.PLAYER_SKILL_INFO11 + i)) }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn blend(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 }
+
+/// A skill of ours: how far its rank goes, and its value with what always adds to it.
+pub fn skill_of(see: See, skill: u32) -> Option<(u32, i32)> {
+    let me = see.me()
+    if skill == 0u32 { return .None }
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        let first = see.field(me, at)
+        if (first & 0xffffu32) != skill { continue }
+        let value = (see.field(me, at + 1) & 0xffffu32).to_i32()
+        // The upper half is signed.
+        let bonus = see.field(me, at + 2).to_i32() >> 16
+        return .Some((first >> 16, if value == 0i32 { 0i32 } else { value + bonus }))
+    }
+    .None
+}
+
+/// Whether a listed spell can be learned now: `proto.trainer.CAN_LEARN`, `CANNOT_YET` or `KNOWN`.
+pub fn Play.lesson_state(p: Play, x: proto.trainer.Lesson, see: See) -> u8 {
+    if x.state == proto.trainer.KNOWN { return x.state }
+    let .Some(s) = see.spell(x.spell) else { return x.state }
+    if lesson_known(p, x.spell, s, see) { return proto.trainer.KNOWN }
+    // The server's word holds until something of ours changes.
+    if p.training.then == p.training.now { return x.state }
+    if x.skill != 0u32 && skill_of(see, x.skill) is .Some(k) && k.1 < x.skill_value.to_i32() { return proto.trainer.CANNOT_YET }
+    for n in x.needs { if n != 0u32 && !p.spells.has(n) && !taught_here(p, n, see) { return proto.trainer.CANNOT_YET } }
+    if x.level > 1u8 && see.level(see.me()) < x.level.to_u32() { return proto.trainer.CANNOT_YET }
+    if see.field(see.me(), fields.PLAYER_CHARACTER_POINTS2) < x.profession_points { return proto.trainer.CANNOT_YET }
+    proto.trainer.CAN_LEARN
+}
+
+const EFFECT_LEARN_SPELL: u32 = 36
+const EFFECT_SKILL_STEP: u32 = 44
+
+/// All that a lesson teaches is known. A lesson that teaches nothing is itself the spell.
+priv fn lesson_known(p: Play, id: u32, s: gamedata.Spell, see: See) -> bool {
+    let (counted, known) = (0u32, 0u32)
+    let (teaches, other) = (false, false)
+    for i in 0u64..gamedata.EFFECTS {
+        let .Some(e) = s.effect(i) else { continue }
+        match e.kind() {
+            0 => (),
+            EFFECT_LEARN_SPELL => {
+                teaches = true
+                counted += 1
+                if p.spells.has(e.trigger_spell()) { known += 1 }
+            },
+            EFFECT_SKILL_STEP => {
+                counted += 1
+                let step = e.base_points().saturating_add(e.die_sides())
+                if skill_of(see, e.misc().to_u32()) is .Some(k) && k.0.to_i32() >= step { known += 1 }
+            },
+            _ => { other = true },
+        }
+    }
+    if other && !teaches {
+        counted += 1
+        if p.spells.has(id) { known += 1 }
+    }
+    counted > 0u32 && known == counted
+}
+
+/// Whether the list itself says that we know what this needs: a higher rank may have taken its
+/// place in our book.
+priv fn taught_here(p: Play, spell: u32, see: See) -> bool {
+    for x in p.training.lessons {
+        if x.state != proto.trainer.KNOWN { continue }
+        if x.spell == spell { return true }
+        if see.spell(x.spell) is .Some(s) {
+            for i in 0u64..gamedata.EFFECTS {
+                if s.effect(i) is .Some(e) && e.kind() == EFFECT_LEARN_SPELL && e.trigger_spell() == spell { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Bytes on the heap.
+pub fn Training.heap(t: Training) -> u64 {
+    t.lessons.cap() * std.mem.size_of<proto.trainer.Lesson>() + (if t.greeting.len() > 23 { t.greeting.len() } else { 0u64 })
+}

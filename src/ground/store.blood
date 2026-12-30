@@ -1,0 +1,372 @@
+/// The ground of all maps for the whole process: every tile, building and hull is read once, lent to
+/// whoever asks, and dropped, the longest unused first, when all of them pass the memory limit.
+///
+/// A store has one owner. Where several threads need ground, let one of them own the store and send
+/// the leases round, each through a `std.sync.Channel`. Using a lease takes no lock.
+namespace ground
+
+/// A tile on loan, with the models that stand in it. Give it to a `Land`, which gives it back.
+pub linear struct Lease {
+    priv tile: std.sync.Shared<Tile>
+    priv halls: Vec<Hall>
+    /// First those of the tile's own doodads, then those of each building.
+    priv hulls: Vec<std.sync.Shared<Hull>>
+}
+priv linear struct Hall { building: std.sync.Shared<Building>, first_hull: u64 }
+
+pub fn Lease.share(l: Lease) -> Lease {
+    let halls = Vec.with_capacity<Hall>(l.halls.len_linear())
+    for i in 0u64..l.halls.len_linear() {
+        let h = l.halls.view_linear()[i]
+        halls.push_linear(Hall { building: h.building.share(), first_hull: h.first_hull })
+    }
+    Lease { tile: l.tile.share(), halls: move halls, hulls: shares(l.hulls) }
+}
+priv fn shares(hulls: Vec<std.sync.Shared<Hull>>) -> Vec<std.sync.Shared<Hull>> {
+    let out = Vec.with_capacity<std.sync.Shared<Hull>>(hulls.len_linear())
+    for i in 0u64..hulls.len_linear() { out.push_linear(hulls.view_linear()[i].share()) }
+    move out
+}
+
+pub fn Lease.release(move l: Lease) {
+    let Lease { tile, halls, hulls } = move l
+    std.sync.Shared.release(move tile)
+    Vec.drain_with(move halls) { move h => let Hall { building, .. } = move h; std.sync.Shared.release(move building) }
+    release_hulls(move hulls)
+}
+priv fn release_hulls(move hulls: Vec<std.sync.Shared<Hull>>) { Vec.drain_with(move hulls) { move h => std.sync.Shared.release(move h) } }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// In memory now, whether lent or not.
+    pub tiles: u64
+    pub buildings: u64
+    pub hulls: u64
+    pub bytes: u64
+    /// How much of it is tiles; the rest is models.
+    pub tile_bytes: u64
+    /// Tiles since the start.
+    pub read: u64
+    pub dropped: u64
+}
+
+/// What the store remembers of a row that may be dropped.
+@derive(Copy)
+priv struct Use { bytes: u64, used: u64 }
+
+priv linear struct HullRow { name: str, hull: std.sync.Shared<Hull> }
+priv linear struct BuildingRow { name: str, building: std.sync.Shared<Building>, hulls: Vec<std.sync.Shared<Hull>> }
+priv linear struct TileRow { key: u64, lease: Lease }
+
+/// A file that the world goes on without. `why` is `.None` for one that isn't there.
+pub struct BadFile { pub name: str, pub why: Option<Damage> }
+
+priv struct MapRow { map: u32, folder: str, tiles: Vec<u64>, building: Option<Whole> }
+/// A map that is one building.
+priv struct Whole { name: str, frame: Frame, name_set: u32, set: u32 }
+
+pub linear struct Store {
+    priv limit: u64
+    priv liquids: Liquids
+    priv maps: Vec<MapRow>
+    priv tiles: Vec<TileRow>
+    priv tile_use: Vec<Use>
+    priv tile_at: Map<u64, u32>
+    priv buildings: Vec<BuildingRow>
+    priv building_use: Vec<Use>
+    /// `NONE` for a file that is missing, broken or hollow, so that it isn't tried again.
+    priv building_at: Map<str, u32>
+    priv hulls: Vec<HullRow>
+    priv hull_use: Vec<Use>
+    priv hull_at: Map<str, u32>
+    priv turn: u64
+    priv stats: Stats
+    priv bad: Vec<BadFile>
+}
+
+priv const NONE: u32 = 0xFFFF_FFFF
+/// How many refused files are remembered by name.
+priv const MAX_BAD: u64 = 64
+
+/// `limit` is how many bytes to keep. What is lent stays, even beyond the limit.
+pub fn Store.open(limit: u64, move liquids: Liquids) -> Store {
+    Store {
+        limit, liquids: move liquids, maps: [], tiles: Vec.new_linear<TileRow>(), tile_use: [], tile_at: Map.new(),
+        buildings: Vec.new_linear<BuildingRow>(), building_use: [], building_at: Map.new(), hulls: Vec.new_linear<HullRow>(),
+        hull_use: [], hull_at: Map.new(), turn: 0,
+        stats: Stats { tiles: 0, buildings: 0, hulls: 0, bytes: 0, tile_bytes: 0, read: 0, dropped: 0 }, bad: [],
+    }
+}
+
+/// Leases that are still out stay good.
+pub fn Store.close(move s: Store) {
+    let Store { tiles, buildings, hulls, .. } = move s
+    Vec.drain_with(move tiles) { move r => release_tile(move r) }
+    Vec.drain_with(move buildings) { move r => release_building(move r) }
+    Vec.drain_with(move hulls) { move r => release_hull(move r) }
+}
+priv fn release_tile(move r: TileRow) { let TileRow { lease, .. } = move r; Lease.release(move lease) }
+priv fn release_building(move r: BuildingRow) {
+    let BuildingRow { building, hulls, .. } = move r
+    std.sync.Shared.release(move building)
+    release_hulls(move hulls)
+}
+priv fn release_hull(move r: HullRow) { let HullRow { hull, .. } = move r; std.sync.Shared.release(move hull) }
+
+pub fn Store.stats(s: Store) -> Stats {
+    Stats { tiles: s.tiles.len_linear(), buildings: s.buildings.len_linear(), hulls: s.hulls.len_linear(), ..s.stats }
+}
+/// The first files that were missing or broken.
+pub fn Store.bad_files(s: Store) -> [BadFile] { s.bad }
+
+priv fn tile_key(map: u32, tx: u32, ty: u32) -> u64 { map.to_u64() << 16 | (ty * 128 + tx).to_u64() }
+
+/// Lends a tile, reading it first if need be. `folder` is the map's in World\Maps, and `read` fills
+/// a buffer with a file, or says that there is none: from archives,
+/// `{ name, mut out => (try chain.read(name, mut unpacker, mut out)) is .Ok(_) }`.
+///
+/// A tile that the map doesn't have, or whose file is broken, is lent too, as an empty one: there is
+/// nothing to ask for again. A map that is one building is the same tile everywhere.
+pub fn Store.tile(mut s: Store, map: u32, folder: str, tx: u32, ty: u32, read: |str, mut Vec<u8>| -> bool) -> Lease {
+    s.turn += 1
+    let m = map_row(mut s, map, folder, read)
+    let whole = s.maps[m].building is .Some(_)
+    let there = tx < TILES && ty < TILES && s.maps[m].tiles[std.num.min(ty, 63).to_u64()] >> std.num.min(tx, 63).to_u64() & 1 != 0
+    // Everything that is empty is one tile too.
+    let key = if whole { tile_key(map, 64, 64) } else if there { tile_key(map, tx, ty) } else { tile_key(0xFFFF, 65, 65) }
+    if (try s.tile_at.get(key)) is .Ok(at) {
+        s.tile_use[at.to_u64()].used = s.turn
+        return s.tiles.view_linear()[at.to_u64()].lease.share()
+    }
+    let lease = if whole { read_whole(mut s, map, m, read) } else if there { read_tile(mut s, map, folder, tx, ty, read) } else { empty_lease(bare_tile(map, tx, ty)) }
+    let bytes = std.sync.Shared.with(lease.tile, { t => t.bytes() }) + (lease.halls.len_linear() * 2 + lease.hulls.len_linear()) * 8
+    s.tile_at.insert(key, s.tiles.len_linear().to_u32())
+    let lent = lease.share()
+    s.tiles.push_linear(TileRow { key, lease: move lease })
+    s.tile_use.push(Use { bytes, used: s.turn })
+    s.stats.bytes += bytes
+    s.stats.tile_bytes += bytes
+    s.stats.read += 1
+    trim(mut s)
+    move lent
+}
+
+priv fn empty_lease(move t: Tile) -> Lease {
+    Lease { tile: std.sync.Shared.new(move t), halls: Vec.new_linear<Hall>(), hulls: Vec.new_linear<std.sync.Shared<Hull>>() }
+}
+
+priv fn refused(mut s: Store, name: str, why: Option<Damage>) { if s.bad.len() < MAX_BAD { s.bad.push(BadFile { name: name.clone(), why }) } }
+
+/// The row of a map, read on first use.
+priv fn map_row(mut s: Store, map: u32, folder: str, read: |str, mut Vec<u8>| -> bool) -> u64 {
+    for i in 0u64..s.maps.len() { if s.maps[i].map == map { return i } }
+    let row = MapRow { map, folder: folder.clone(), tiles: Vec.filled<u64>(64, 0), building: .None }
+    let name = map_file(folder, "wdt")
+    let b: Vec<u8> = []
+    let why: Option<Damage> = .None
+    let good = read(name, mut b) && try {
+        let w = Wdt.read(b)?
+        for ty in 0u32..TILES { for tx in 0u32..TILES { if w.has_tile(tx, ty) { row.tiles[ty.to_u64()] |= 1u64 << tx.to_u64() } } }
+        if w.building() is .Some(p) {
+            row.building = .Some(Whole { name: path_of(p.name), frame: frame_of(p), name_set: p.name_set.to_u32(), set: p.doodad_set.to_u32() })
+        }
+        true
+    } catch { e => { why = .Some(e); false } }
+    if !good { refused(mut s, name, why) }
+    s.maps.push(move row)
+    s.maps.len() - 1
+}
+
+/// The row of a hull, or `.None` for a model that one walks through.
+priv fn hull_row(mut s: Store, name: str, read: |str, mut Vec<u8>| -> bool, mut b: Vec<u8>) -> Option<u64> {
+    let file = model_file(name)
+    if (try s.hull_at.get(file)) is .Ok(at) {
+        if at == NONE { return .None }
+        s.hull_use[at.to_u64()].used = s.turn
+        return .Some(at.to_u64())
+    }
+    b.clear()
+    let hull: Option<Hull> = .None
+    let why: Option<Damage> = .None
+    let good = read(file, mut b) && try { hull = Hull.read(b)?; true } catch { e => { why = .Some(e); false } }
+    if !good { refused(mut s, file, why) }
+    let .Some(h) = move hull else { s.hull_at.insert(file, NONE); return .None }
+    let at = s.hulls.len_linear()
+    let bytes = h.bytes()
+    s.hull_at.insert(file.clone(), at.to_u32())
+    s.hulls.push_linear(HullRow { name: file, hull: std.sync.Shared.new(move h) })
+    s.hull_use.push(Use { bytes, used: s.turn })
+    s.stats.bytes += bytes
+    .Some(at)
+}
+
+/// The row of a building, or `.None` for one whose file can't be read.
+priv fn building_row(mut s: Store, name: str, read: |str, mut Vec<u8>| -> bool) -> Option<u64> {
+    let file = std.text.ascii_lower_str(name)
+    if (try s.building_at.get(file)) is .Ok(at) {
+        if at == NONE { return .None }
+        s.building_use[at.to_u64()].used = s.turn
+        return .Some(at.to_u64())
+    }
+    let hulls = Vec.new_linear<std.sync.Shared<Hull>>()
+    let made: Option<Building> = .None
+    let b: Vec<u8> = []
+    let why: Option<Damage> = .None
+    let good = read(file, mut b) && try { made = .Some(read_building(mut s, file, WmoRoot.read(b)?, mut hulls, read)); true } catch { e => { why = .Some(e); false } }
+    if !good { refused(mut s, file, why) }
+    let .Some(x) = move made else { release_hulls(move hulls); s.building_at.insert(file, NONE); return .None }
+    let at = s.buildings.len_linear()
+    let bytes = x.bytes() + hulls.len_linear() * 8
+    s.building_at.insert(file.clone(), at.to_u32())
+    s.buildings.push_linear(BuildingRow { name: file, building: std.sync.Shared.new(move x), hulls: move hulls })
+    s.building_use.push(Use { bytes, used: s.turn })
+    s.stats.bytes += bytes
+    .Some(at)
+}
+
+priv fn read_building(mut s: Store, file: str, root: WmoRoot, mut hulls: Vec<std.sync.Shared<Hull>>, read: |str, mut Vec<u8>| -> bool) -> Building {
+    let b: Vec<u8> = []
+    let m = start_building()
+    for i in 0u64..root.groups {
+        b.clear()
+        let name = group_file(file, i)
+        let group: Option<WmoGroup> = .None
+        let why: Option<Damage> = .None
+        if read(name, mut b) { group = try { Option.Some(WmoGroup.read(b)?) } catch { e => { why = .Some(e); .None } } }
+        if group is .None { refused(mut s, name, why) }
+        add_group(mut m, root, group, s.liquids)
+    }
+    // The doodads' hulls, each model once.
+    let of: Vec<Option<(u32, Box)>> = Vec.filled<Option<(u32, Box)>>(root.doodad_count(), .None)
+    let known: Map<str, Option<(u32, Box)>> = Map.new()
+    for i in 0u64..root.doodad_count() {
+        let .Some(d) = root.doodad(i) else { continue }
+        let name = path_of(d.name)
+        if name.is_empty() { continue }
+        if (try known.get(name)) is .Ok(h) { of[i] = h; continue }
+        if hull_row(mut s, name, read, mut b) is .Some(at) {
+            of[i] = .Some((hulls.len_linear().to_u32(), std.sync.Shared.with(s.hulls.view_linear()[at].hull, { h => h.solid.box })))
+            hulls.push_linear(s.hulls.view_linear()[at].hull.share())
+        }
+        known.insert(name, of[i])
+    }
+    finish_building(move m, root, of)
+}
+
+/// Puts a building's handles into a lease and returns its number there.
+priv fn add_hall(s: Store, at: u64, mut halls: Vec<Hall>, mut hulls: Vec<std.sync.Shared<Hull>>) -> u32 {
+    let row = s.buildings.view_linear()[at]
+    halls.push_linear(Hall { building: row.building.share(), first_hull: hulls.len_linear() })
+    for i in 0u64..row.hulls.len_linear() { hulls.push_linear(row.hulls.view_linear()[i].share()) }
+    (halls.len_linear() - 1).to_u32()
+}
+priv fn box_of(s: Store, at: u64) -> Box { std.sync.Shared.with(s.buildings.view_linear()[at].building, { b => b.box }) }
+
+priv fn read_whole(mut s: Store, map: u32, m: u64, read: |str, mut Vec<u8>| -> bool) -> Lease {
+    let t = bare_tile(map, TILES, TILES)
+    let halls = Vec.new_linear<Hall>()
+    let hulls = Vec.new_linear<std.sync.Shared<Hull>>()
+    let .Some(w) = s.maps[m].building.clone() else { return Lease { tile: std.sync.Shared.new(move t), halls: move halls, hulls: move hulls } }
+    if building_row(mut s, w.name, read) is .Some(at) {
+        let building = add_hall(s, at, mut halls, mut hulls)
+        t.sites.push(Site { frame: w.frame, box: turned_box(w.frame, box_of(s, at)), id: 0, building, name_set: w.name_set, set: w.set })
+    }
+    Lease { tile: std.sync.Shared.new(move t), halls: move halls, hulls: move hulls }
+}
+
+priv fn read_tile(mut s: Store, map: u32, folder: str, tx: u32, ty: u32, read: |str, mut Vec<u8>| -> bool) -> Lease {
+    let t = bare_tile(map, tx, ty)
+    let halls = Vec.new_linear<Hall>()
+    let hulls = Vec.new_linear<std.sync.Shared<Hull>>()
+    let name = tile_file(folder, tx, ty)
+    let b: Vec<u8> = []
+    let why: Option<Damage> = .None
+    let good = read(name, mut b) && try { fill_tile(mut s, mut t, Adt.read(b)?, mut halls, mut hulls, read); true } catch { e => { why = .Some(e); false } }
+    if !good { refused(mut s, name, why) }
+    Lease { tile: std.sync.Shared.new(move t), halls: move halls, hulls: move hulls }
+}
+
+priv fn fill_tile(mut s: Store, mut t: Tile, a: Adt, mut halls: Vec<Hall>, mut hulls: Vec<std.sync.Shared<Hull>>, read: |str, mut Vec<u8>| -> bool) {
+    lay_ground(mut t, a, s.liquids)
+    // By the number of the model's name: `NONE` when it isn't known yet, or its number here.
+    let known: Map<u32, Option<u32>> = Map.new()
+    let b: Vec<u8> = []
+    let props: Vec<Prop> = []
+    let boxes: Vec<Box> = []
+    for i in 0u64..a.doodad_count() {
+        let .Some(p) = a.doodad(i) else { continue }
+        if !known.contains(p.model) {
+            let here: Option<u32> = .None
+            if hull_row(mut s, path_of(p.name), read, mut b) is .Some(at) {
+                here = .Some(hulls.len_linear().to_u32())
+                boxes.push(std.sync.Shared.with(s.hulls.view_linear()[at].hull, { h => h.solid.box }))
+                hulls.push_linear(s.hulls.view_linear()[at].hull.share())
+            }
+            known.insert(p.model, here)
+        }
+        let .Some(hull) = known.get(p.model) ?? .None else { continue }
+        let frame = frame_of(p)
+        if is_sound(frame) { props.push(Prop { frame, hull, id: p.id }) }
+    }
+    stand(mut t, props, boxes)
+    let rows: Map<u64, u32> = Map.new()
+    for i in 0u64..a.wmo_count() {
+        let .Some(p) = a.wmo(i) else { continue }
+        let frame = frame_of(p)
+        if !is_sound(frame) { continue }
+        let .Some(at) = building_row(mut s, path_of(p.name), read) else { continue }
+        let building = if (try rows.get(at)) is .Ok(here) { here } else {
+            let here = add_hall(s, at, mut halls, mut hulls)
+            rows.insert(at, here)
+            here
+        }
+        t.sites.push(Site { frame, box: turned_box(frame, box_of(s, at)), id: p.id, building, name_set: p.name_set.to_u32(), set: p.doodad_set.to_u32() })
+    }
+}
+
+/// Drops what nobody holds, the longest unused first, until the rest is within the limit. Models go
+/// once no tile that is left has them.
+priv fn trim(mut s: Store) {
+    while s.stats.bytes > s.limit {
+        let (kind, row, oldest) = (0u32, 0u64, s.turn)
+        for i in 0u64..s.tile_use.len() {
+            if s.tile_use[i].used < oldest && s.tiles.view_linear()[i].lease.tile.strong_count() == 1 { kind = 1; row = i; oldest = s.tile_use[i].used }
+        }
+        for i in 0u64..s.building_use.len() {
+            if s.building_use[i].used < oldest && s.buildings.view_linear()[i].building.strong_count() == 1 { kind = 2; row = i; oldest = s.building_use[i].used }
+        }
+        for i in 0u64..s.hull_use.len() {
+            if s.hull_use[i].used < oldest && s.hulls.view_linear()[i].hull.strong_count() == 1 { kind = 3; row = i; oldest = s.hull_use[i].used }
+        }
+        if kind == 0 { return }
+        if kind == 1 { drop_tile(mut s, row) } else if kind == 2 { drop_building(mut s, row) } else { drop_hull(mut s, row) }
+    }
+}
+
+priv fn drop_tile(mut s: Store, row: u64) {
+    let bytes = s.tile_use[row].bytes
+    let .Ok(r) = try s.tiles.swap_remove(row) else { return }
+    let _ = try s.tile_use.swap_remove(row)
+    let _ = s.tile_at.remove(r.key)
+    release_tile(move r)
+    if row < s.tiles.len_linear() { s.tile_at.insert(s.tiles.view_linear()[row].key, row.to_u32()) }
+    s.stats.bytes -= bytes
+    s.stats.tile_bytes -= bytes
+    s.stats.dropped += 1
+}
+priv fn drop_building(mut s: Store, row: u64) {
+    s.stats.bytes -= s.building_use[row].bytes
+    let .Ok(r) = try s.buildings.swap_remove(row) else { return }
+    let _ = try s.building_use.swap_remove(row)
+    let _ = s.building_at.remove(r.name)
+    release_building(move r)
+    if row < s.buildings.len_linear() { s.building_at.insert(s.buildings.view_linear()[row].name.clone(), row.to_u32()) }
+}
+priv fn drop_hull(mut s: Store, row: u64) {
+    s.stats.bytes -= s.hull_use[row].bytes
+    let .Ok(r) = try s.hulls.swap_remove(row) else { return }
+    let _ = try s.hull_use.swap_remove(row)
+    let _ = s.hull_at.remove(r.name)
+    release_hull(move r)
+    if row < s.hulls.len_linear() { s.hull_at.insert(s.hulls.view_linear()[row].name.clone(), row.to_u32()) }
+}

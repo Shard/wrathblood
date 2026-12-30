@@ -1,0 +1,423 @@
+/// Our pet, or whatever else obeys us through the pet's bar: a charmed or possessed unit, a vehicle.
+///
+/// From wrathplus-app-ui/src/{ui_pet/,ui_pet_stats.rs}, wrathplus-app-core/src/app_core/cooldowns.rs
+/// (seed_wrath_pet) and wrathplus-app-world/src/spell/{net,native_control}.rs. The orders are in
+/// `pets_orders.blood`, what a pet learns in `pets_growth.blood`. Left out: icons, dragging buttons
+/// about with a cursor, a pet's modifiers of health and power, and its portrait.
+///
+/// The server sends a whole bar and answers no press, so what a press changes is kept here until
+/// the next bar. Nothing is held while there is no bar.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum PetNote {
+    /// A bar came, or went when `pet` is 0. PET_BAR_UPDATE, and UNIT_PET if it is `new`.
+    Bar { pet: u64, new: bool },
+    /// A stance, a command or a button changed.
+    Changed,
+    /// Some cooldown of the pet's started, ended or moved.
+    Cooldowns,
+    /// PET_ATTACK_START and PET_ATTACK_STOP.
+    Fights { on: bool },
+    /// It has another name. The server was asked for it.
+    Renamed,
+    /// 1 unhappy, 2 content, 3 happy.
+    Happiness { level: u8 },
+    Experience { now: u32, next: u32 },
+    Learned { spell: u32 },
+    Unlearned { spell: u32 },
+    /// It won't do what we said: see `pet_refusal_key`.
+    Refused { reason: u8 },
+    /// `reason` is a SpellCastResult.
+    CastFailed { spell: u32, reason: u8 },
+    /// See `tame_failure_key`.
+    TameFailed { reason: u8 },
+    /// See `bad_name_key`.
+    BadName { reason: u32 },
+    /// It ran away: ERR_PET_BROKEN.
+    RanAway,
+    /// Its voice: 0 when it casts, 1 when it attacks.
+    Barks { talk: u32 },
+    /// The sound of a pet that is dismissed, with this model.
+    Leaves { model: u32 },
+    /// PET_BAR_UPDATE_USABLE.
+    Combo { target: u64, points: u8 },
+}
+
+/// A bar and what we know of its owner. There is one at most.
+pub struct PetBar {
+    pub pet: u64,
+    /// The row of `CreatureFamily` that came with the bar.
+    pub family: u16,
+    /// 0 passive, 1 defensive, 2 aggressive. Ask `PetBar.stance` what to show.
+    stance: u8,
+    /// 0 stay, 1 follow, 2 attack.
+    command: u8,
+    flags: u16,
+    /// What the ten buttons hold: see `proto.pets.act`.
+    pub words: [u32; 10],
+    /// Whether it attacks for us, by its own flag and by what we last said.
+    pub attacking: bool,
+    /// Its flag at the last look, once it was in view.
+    fights: Option<bool>,
+    /// When it leaves us, 0 for never.
+    pub until: u64,
+    /// At the last look: when it got its name, its happiness and its experience.
+    named: u32,
+    happiness: u8,
+    experience: (u32, u32),
+    /// Its book, in the form of the buttons.
+    pub spells: Vec<u32>,
+    pub cooldowns: Cooldowns,
+}
+
+pub struct Pets { bars: Vec<PetBar> }
+
+pub fn Pets.new() -> Pets { Pets { bars: [] } }
+
+/// Whom the bar belongs to, or 0 when there is none.
+pub fn Pets.guid(p: Pets) -> u64 { if p.bars.is_empty() { 0 } else { p.bars[0].pet } }
+
+/// The bar: a list of one, or an empty one.
+pub fn Pets.bar(p: Pets) -> [PetBar] { p.bars }
+
+/// The stance that lights up. A bar that obeys nobody shows passive.
+pub fn PetBar.stance(b: PetBar) -> u8 { if b.is_off() { 0u8 } else { b.stance } }
+
+/// The command that lights up, `.None` when the bar obeys nobody. `attacking` lights Attack beside it.
+pub fn PetBar.command(b: PetBar) -> Option<u8> { if b.is_off() { .None } else { .Some(b.command) } }
+
+/// The server has switched the bar off.
+pub fn PetBar.is_off(b: PetBar) -> bool { b.flags & proto.pets.DISABLED != 0 }
+
+/// What the owner of a bar is to us.
+@derive(Copy, Eq, Show)
+pub enum PetKind {
+    /// Not in view.
+    Unseen,
+    Pet,
+    Charmed,
+    /// We see through its eyes and move it.
+    Possessed,
+    Vehicle,
+}
+
+const POSSESSED: u32 = 0x0100_0000
+/// Stunned, confused or fleeing.
+const HELPLESS: u32 = 0x00c4_0000
+const IN_COMBAT: u32 = 0x0800
+
+pub fn Pets.kind(p: Pets, see: See) -> PetKind {
+    let guid = p.guid()
+    if !see.known(guid) { return .Unseen }
+    if p.bars[0].is_vehicle() { return .Vehicle }
+    if p.possessed(see) { return .Possessed }
+    if see.guid(guid, fields.UNIT_CHARMEDBY) == see.me() { .Charmed } else { .Pet }
+}
+
+/// Whether we act through it and not beside it. A vehicle that we steer is possessed too.
+fn Pets.possessed(p: Pets, see: See) -> bool {
+    see.unit_flags(p.guid()) & POSSESSED != 0 && see.guid(p.guid(), fields.UNIT_CHARMEDBY) == see.me()
+}
+
+/// Whether it is the bar of a vehicle. Its buttons say so, even empty ones: each has a kind of its own,
+/// from 8. The server always sends such a bar switched off, which is about stances and commands.
+pub fn PetBar.is_vehicle(b: PetBar) -> bool { is_seat_button(b.words[0]) }
+
+fn is_seat_button(word: u32) -> bool {
+    let kind = word >> 24 & 0x3f
+    kind >= 8 && kind <= 17
+}
+
+/// Who charmed it, else who summoned it. Who made it doesn't count here.
+fn See.master(s: See, guid: u64) -> u64 {
+    let charmer = s.guid(guid, fields.UNIT_CHARMEDBY)
+    if charmer != 0 { charmer } else { s.guid(guid, fields.UNIT_SUMMONEDBY) }
+}
+
+/// Whether the pet takes orders now. Everything else asks this first, as in the client.
+pub fn Pets.obeys(p: Pets, see: See) -> bool {
+    if p.bars.is_empty() || p.bars[0].is_off() { return false }
+    let (me, pet) = (see.me(), p.bars[0].pet)
+    if me == 0 || !see.known(me) || see.guid(me, fields.UNIT_CHARMEDBY) != 0 { return false }
+    // Whoever looks through the eyes of something else has no pet's bar.
+    let eyes = see.guid(me, fields.PLAYER_FARSIGHT)
+    if eyes != 0 && eyes != pet { return false }
+    see.known(pet) && see.master(pet) == me && see.unit_flags(pet) & HELPLESS == 0
+}
+
+/// How long until the pet can cast this spell.
+pub fn Pets.wait(p: Pets, spell: u32, now_ms: u64, see: See) -> Wait {
+    if p.bars.is_empty() { return Wait { start: now_ms, left_ms: 0, full_ms: 0, running: true } }
+    p.bars[0].cooldowns.of(spell, 0, 0, now_ms, see)
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// A cooldown that was under way when the bar came.
+fn Cooldowns.seed_pet(mut c: Cooldowns, x: proto.pets.Cooldown, now_ms: u64, see: See) {
+    let r = cooling(x.spell, now_ms)
+    r.ms = x.ms
+    r.category = x.category.to_u32()
+    r.category_ms = x.category_ms & 0x7fff_ffff
+    r.held = x.category_ms & 0x8000_0000 != 0
+    r.everyone = see.spell(x.spell) is .Some(s) && shared_by_all(see, s.category())
+    c.records.push(r)
+}
+
+/// Makes a cooldown of the pet's longer or shorter.
+fn Cooldowns.stretch(mut c: Cooldowns, spell: u32, by_ms: i32) {
+    for i in 0u64..c.records.len() {
+        let x = c.records[i]
+        if x.spell == spell && x.ms != 0 { c.records[i].ms = std.num.max(0i64, std.num.min(x.ms.to_i64() + by_ms.to_i64(), 0xffff_ffffi64)).to_u32() }
+    }
+}
+
+priv fn Pets.take(mut p: Pets, b: proto.pets.Bar, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let old = p.guid()
+    if b.pet == 0 {
+        p.bars = []
+        if old != 0 { notes.add(.Pets(.Bar { pet: 0, new: true })) }
+        return
+    }
+    if old != b.pet {
+        p.bars = Vec.with_capacity(1)
+        p.bars.push(PetBar {
+            pet: b.pet, family: 0, stance: 0, command: 0, flags: 0, words: b.words, attacking: false, fights: .None, until: 0,
+            named: 0, happiness: 0, experience: (0, 0), spells: [], cooldowns: Cooldowns.new(),
+        })
+    }
+    p.bars[0].family = b.family
+    p.bars[0].stance = b.stance
+    p.bars[0].command = b.command
+    p.bars[0].flags = b.flags
+    p.bars[0].words = b.words
+    p.bars[0].until = if b.ms == 0 { 0 } else { later(now_ms, b.ms.to_u64()) }
+    p.bars[0].attacking = see.unit_flags(b.pet) & IN_COMBAT != 0
+    let spells: Vec<u32> = Vec.with_capacity(b.count.to_u64())
+    b.each_spell({ word => spells.push(word) })
+    p.bars[0].spells = move spells
+    let cooldowns = Cooldowns.new()
+    b.each_cooldown({ c => cooldowns.seed_pet(c, now_ms, see) })
+    p.bars[0].cooldowns = move cooldowns
+    notes.add(.Pets(.Bar { pet: b.pet, new: old != b.pet }))
+    p.settle(now_ms, see, mut shared, mut notes)
+}
+
+/// After objects changed: what the pet's own fields tell.
+fn Pets.settle(mut p: Pets, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    if p.bars.is_empty() { return }
+    let pet = p.bars[0].pet
+    if !see.known(pet) {
+        p.bars[0].fights = .None
+        return
+    }
+    let number = see.field(pet, fields.UNIT_PETNUMBER)
+    let named = see.field(pet, fields.UNIT_PET_NAME_TIMESTAMP)
+    if p.bars[0].fights is .None {
+        // It has just come into view. Its family is in the template, its name a question of its own.
+        p.bars[0].named = named
+        if see.entry(pet) != 0 { let _ = shared.ask(.Creature, see.entry(pet).to_u64(), pet, see.who, now_ms, mut notes.tx) }
+        if number != 0 { let _ = shared.ask(.Pet, number.to_u64(), pet, see.who, now_ms, mut notes.tx) }
+    } else if p.bars[0].named != named {
+        p.bars[0].named = named
+        if number != 0 {
+            shared.forget_pet(number)
+            let _ = shared.ask(.Pet, number.to_u64(), pet, see.who, now_ms, mut notes.tx)
+        }
+        if see.master(pet) == see.me() { notes.add(.Pets(.Renamed)) }
+    }
+    let fights = see.unit_flags(pet) & IN_COMBAT != 0
+    if see.master(pet) == see.me() && p.bars[0].fights != .Some(fights) {
+        p.bars[0].attacking = fights
+        notes.add(.Pets(.Fights { on: fights }))
+    }
+    p.bars[0].fights = .Some(fights)
+    if !is_beast_of(pet, see) { return }
+    let happy = pet_mood(pet, see).0
+    if happy != p.bars[0].happiness {
+        p.bars[0].happiness = happy
+        if happy != 0u8 { notes.add(.Pets(.Happiness { level: happy })) }
+    }
+    let xp = (see.field(pet, fields.UNIT_PETEXPERIENCE), see.field(pet, fields.UNIT_PETNEXTLEVELEXP))
+    if xp != p.bars[0].experience {
+        p.bars[0].experience = xp
+        notes.add(.Pets(.Experience { now: xp.0, next: xp.1 }))
+    }
+}
+
+/// Its name has changed, so the one we have is wrong. One that is awaited will be the new one.
+fn Shared.forget_pet(mut s: Shared, number: u32) {
+    let k = slot_key(.Pet, number.to_u64())
+    if !s.awaited.contains(k) { let _ = s.entries.remove(k) }
+}
+
+/// Whether a spell's caster is the owner of our bar. Most spells in view are other people's.
+priv fn Pets.casts(p: Pets, body: [u8]) -> bool {
+    if p.bars.is_empty() { return false }
+    let r = std.bytes.Reader.new(body)
+    // An item or the caster itself, then the caster.
+    let _ = wire.packed(mut r)
+    wire.packed(mut r) is .Some(caster) && caster == p.bars[0].pet
+}
+
+/// Reads what is about the pet. The parts for our own spells ask only after our own character, so
+/// this one has to come before them.
+pub fn Pets.packet(mut p: Pets, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_PET_SPELLS => {
+            let .Some(b) = proto.pets.read_bar(body) else { return notes.spoiled() }
+            p.take(b, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_SPELL_COOLDOWN | wire.SMSG_COOLDOWN_EVENT | wire.SMSG_CLEAR_COOLDOWN | wire.SMSG_MODIFY_COOLDOWN | wire.SMSG_COOLDOWN_CHEAT => {
+            return p.cools(op, body, now_ms, see, mut notes)
+        },
+        wire.SMSG_SPELL_GO => {
+            // `Casting` reads it too: it has the bars over all heads.
+            if p.casts(body) && proto.spells.read_go(body) is .Some(g) && see.spell(g.spell) is .Some(s) {
+                p.bars[0].cooldowns.start(g.spell, s, 0, now_ms, see, .None)
+                notes.add(.Pets(.Cooldowns))
+            }
+            return false
+        },
+        wire.SMSG_PET_CAST_FAILED => {
+            let .Some(r) = proto.spells.read_refused(body) else { return notes.spoiled() }
+            if !p.bars.is_empty() {
+                p.bars[0].cooldowns.clear_global(r.spell, now_ms)
+                notes.add(.Pets(.Cooldowns))
+            }
+            notes.add(.Pets(.CastFailed { spell: r.spell, reason: r.reason }))
+        },
+        wire.SMSG_PET_ACTION_FEEDBACK => {
+            let .Some(reason) = proto.pets.read_reason(body) else { return notes.spoiled() }
+            notes.add(.Pets(.Refused { reason }))
+        },
+        wire.SMSG_PET_TAME_FAILURE => {
+            let .Some(reason) = proto.pets.read_reason(body) else { return notes.spoiled() }
+            notes.add(.Pets(.TameFailed { reason }))
+        },
+        wire.SMSG_PET_NAME_INVALID => {
+            let .Some(b) = proto.pets.read_bad_name(body) else { return notes.spoiled() }
+            notes.add(.Pets(.BadName { reason: b.reason }))
+        },
+        wire.SMSG_PET_BROKEN => {
+            if proto.pets.read_broken(body) is .None { return notes.spoiled() }
+            notes.add(.Pets(.RanAway))
+        },
+        wire.SMSG_PET_LEARNED_SPELL => {
+            let .Some(spell) = proto.pets.read_spell(body) else { return notes.spoiled() }
+            notes.add(.Pets(.Learned { spell }))
+        },
+        wire.SMSG_PET_UNLEARNED_SPELL => {
+            let .Some(spell) = proto.pets.read_spell(body) else { return notes.spoiled() }
+            notes.add(.Pets(.Unlearned { spell }))
+        },
+        wire.SMSG_PET_ACTION_SOUND => {
+            let .Some(b) = proto.pets.read_bark(body) else { return notes.spoiled() }
+            if see.known(b.pet) { notes.add(.Pets(.Barks { talk: b.talk })) }
+        },
+        wire.SMSG_PET_DISMISS_SOUND => {
+            let .Some(f) = proto.pets.read_farewell(body) else { return notes.spoiled() }
+            notes.add(.Pets(.Leaves { model: f.model }))
+        },
+        wire.SMSG_PET_UPDATE_COMBO_POINTS => {
+            let .Some(c) = proto.pets.read_combo(body) else { return notes.spoiled() }
+            if c.pet != 0 && c.pet == p.guid() { notes.add(.Pets(.Combo { target: c.target, points: c.points })) }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// A cooldown packet about the pet. False when it is about somebody else.
+priv fn Pets.cools(mut p: Pets, op: u16, body: [u8], now_ms: u64, see: See, mut notes: Notes) -> bool {
+    if p.bars.is_empty() { return false }
+    let pet = p.bars[0].pet
+    match op {
+        wire.SMSG_SPELL_COOLDOWN => {
+            let .Some(list) = proto.spells.read_cooldowns(body) else { return false }
+            if list.unit != pet { return false }
+            // As many as there is room for. Each looks through all others.
+            let n = 0u64
+            list.each({ spell, ms =>
+                n += 1
+                if n <= MAX_COOLING { p.bars[0].cooldowns.told(spell, ms, now_ms, see) }
+            })
+        },
+        wire.SMSG_COOLDOWN_EVENT | wire.SMSG_CLEAR_COOLDOWN => {
+            let .Some(x) = proto.spells.read_spell_of(body) else { return false }
+            if x.unit != pet { return false }
+            if op == wire.SMSG_COOLDOWN_EVENT { p.bars[0].cooldowns.release(x.spell, now_ms) } else { p.bars[0].cooldowns.forget(x.spell) }
+        },
+        wire.SMSG_MODIFY_COOLDOWN => {
+            let .Some(x) = proto.spells.read_shifted(body) else { return false }
+            if x.unit != pet { return false }
+            p.bars[0].cooldowns.stretch(x.spell, x.ms)
+        },
+        _ => {
+            let r = std.bytes.Reader.new(body)
+            if r.u64_le() != .Some(pet) { return false }
+            p.bars[0].cooldowns.clear()
+        },
+    }
+    notes.add(.Pets(.Cooldowns))
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Pets.heap(p: Pets) -> u64 {
+    let n = p.bars.cap() * std.mem.size_of<PetBar>()
+    for b in p.bars { n += b.spells.cap() * 4 + b.cooldowns.heap() }
+    n
+}
+
+// --- Texts --------------------------------------------------------------------------------------
+// The names of the game's own lines, as `GlobalStrings.lua` has them.
+
+/// For `PetNote.Refused`. The client says nothing for any other reason.
+pub fn pet_refusal_key(reason: u8) -> Option<str> {
+    match reason {
+        1 => .Some("ERR_PET_SPELL_DEAD"),
+        2 => .Some("ERR_NO_ATTACK_TARGET"),
+        3 => .Some("ERR_INVALID_ATTACK_TARGET"),
+        4 => .Some("ERR_PET_SPELL_NOPATH"),
+        _ => .None,
+    }
+}
+
+/// For `PetNote.TameFailed`.
+pub fn tame_failure_key(reason: u8) -> str {
+    match reason {
+        1 => "PETTAME_INVALIDCREATURE",
+        2 => "PETTAME_TOOMANY",
+        3 => "PETTAME_CREATUREALREADYOWNED",
+        4 => "PETTAME_NOTTAMEABLE",
+        5 => "PETTAME_ANOTHERSUMMONACTIVE",
+        6 => "PETTAME_UNITSCANTTAME",
+        7 => "PETTAME_NOPETAVAILABLE",
+        8 => "PETTAME_INTERNALERROR",
+        9 => "PETTAME_TOOHIGHLEVEL",
+        10 => "PETTAME_DEAD",
+        11 => "PETTAME_NOTDEAD",
+        _ => "PETTAME_UNKNOWNERROR",
+    }
+}
+
+/// For `PetNote.BadName`.
+pub fn bad_name_key(reason: u32) -> str {
+    match reason {
+        2 => "ERR_NAME_NO_NAME",
+        3 => "ERR_NAME_TOO_SHORT",
+        4 => "ERR_NAME_TOO_LONG",
+        6 => "ERR_NAME_MIXED_LANGUAGES",
+        7 => "ERR_NAME_PROFANE",
+        8 => "ERR_NAME_RESERVED",
+        0xb => "ERR_NAME_THREE_CONSECUTIVE",
+        0xc => "ERR_NAME_INVALID_SPACE",
+        0xd => "ERR_NAME_CONSECUTIVE_SPACES",
+        0xe => "ERR_NAME_RUSSIAN_CONSECUTIVE_SILENT_CHARACTERS",
+        0xf => "ERR_NAME_RUSSIAN_SILENT_CHARACTER_AT_BEGINNING_OR_END",
+        0x10 => "ERR_NAME_DECLENSION_DOESNT_MATCH_BASE_NAME",
+        _ => "ERR_NAME_INVALID",
+    }
+}

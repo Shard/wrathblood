@@ -1,0 +1,271 @@
+// Expected values are WrathPlus's, from ui_lfg/l2_tests.rs and script/wrath_lfg/{requests,queue}.rs.
+namespace play
+
+const MATE: u64 = 8
+
+/// A dungeon, a heroic one, a raid and a random one, as entries.
+const DEADMINES: u32 = 0x0100_0105
+const RAID_LIST: u32 = 0x0200_001e
+
+/// SMSG_LFG_UPDATE_PLAYER: our own state, or none.
+priv fn alone_now(kind: u8, queued: Option<u8>, entries: [u32], comment: [u8]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.byte(kind)
+    if queued is .Some(q) {
+        for x in [1u8, q, 0u8, 0u8, entries.len().to_u8()] { b.byte(x) }
+        b.words(entries)
+        b.text(comment)
+    } else { b.byte(0) }
+    b.b
+}
+
+/// SMSG_LFG_UPDATE_PARTY.
+priv fn group_now(kind: u8, joined: u8, entries: [u32]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    for x in [kind, 1u8, joined, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, entries.len().to_u8()] { b.byte(x) }
+    b.words(entries)
+    b.text(b"")
+    b.b
+}
+
+priv fn a_queue(needs: [u8; 3]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([DEADMINES, 0xffff_ffff, 30, 5, 6, 7])
+    for x in needs { b.byte(x) }
+    b.words([40])
+    b.b
+}
+
+/// Rows of who, whether he is ready, and his roles.
+priv fn a_check(state: u32, begins: u8, rows: [(u64, u8, u32)]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([state])
+    b.byte(begins)
+    b.byte(1)
+    b.words([DEADMINES])
+    b.byte(rows.len().to_u8())
+    for (who, ready, roles) in rows {
+        b.guid(who)
+        b.byte(ready)
+        b.words([roles])
+        b.byte(80)
+    }
+    b.b
+}
+
+/// Seats of whether it is us, of our group, and whether he answered and how.
+priv fn a_group(id: u32, silent: u8, seats: [[u8; 3]]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([DEADMINES])
+    b.byte(0)
+    b.words([id, 0])
+    b.byte(silent)
+    b.byte(seats.len().to_u8())
+    for s in seats {
+        b.words([2])
+        for x in [s[0], 0u8, 1u8, s[1], s[2]] { b.byte(x) }
+    }
+    b.b
+}
+
+priv fn a_vote(open: u8, voted: u8, agrees: u32) -> std.bytes.Bytes {
+    let b = Ink.new()
+    for x in [open, voted, 1u8] { b.byte(x) }
+    b.guid(MATE)
+    b.words([4, agrees, 60, 3])
+    b.text(b"afk")
+    b.b
+}
+
+/// We are a warrior and know four dungeons.
+priv fn a_finder() -> Desk {
+    let d = Desk.new()
+    d.set(ME, [(fields.UNIT_BYTES0, 0x0101u32)])
+    d.learns(.FinderDungeons, [(261u32, [(26u64, 1u32)]), (262u32, [(26u64, 5u32)]), (30u32, [(26u64, 2u32)]), (258u32, [(26u64, 6u32)]), (31u32, [(26u64, 2u32)])])
+    d
+}
+
+priv fn Desk.hears(mut d: Desk, op: u16, body: [u8]) -> Vec<Note> {
+    assert d.got(op, body)
+    assert d.notes.bad == 0u32
+    d.notes.list.clone()
+}
+
+test "nobody pays for a finder that says there is nothing" {
+    let d = a_finder()
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(7, .None, [], b"")).is_empty() && d.hears(wire.SMSG_LFG_UPDATE_PARTY, [7u8, 0u8]).is_empty()
+    assert d.play.finder.heap() == 0 && d.play.finder.leave(mut d.tx) == .Some(.NoSuch) && d.play.finder.answer(true, d.now, mut d.tx) == .Some(.NoSuch)
+    d.play.finder.forget()
+}
+
+test "joining, the same again, and leaving" {
+    let d = a_finder()
+    let into = alone_now(5, .Some(1), [DEADMINES], b"hi")
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, into) == [Note.Finder(.Says(.FinderJoined)), .Finder(.Changed)]
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, into).is_empty()
+    let entries: Vec<u32> = []
+    d.play.finder.with_side(d.play.party, { s => if s.queued && s.active && s.comment == b"hi" { for e in s.entries { entries.push(e) } } })
+    assert entries == [DEADMINES]
+
+    // Three empty needs mean one who deals damage, and the wait began 40 seconds ago.
+    assert d.hears(wire.SMSG_LFG_QUEUE_STATUS, a_queue([0u8, 0u8, 0u8])) == [Note.Finder(.Waits)]
+    assert d.play.finder.queue(d.now + 5000) is .Some(x) && x.0.damagers == 1u8 && x.0.average == -1 && x.1 == 45
+    assert d.hears(wire.SMSG_LFG_QUEUE_STATUS, a_queue([1u8, 0u8, 0u8])).len() == 1 && d.play.finder.queue(d.now) is .Some(x) && x.0.damagers == 0u8
+
+    // The group is made: the proposal has done its work and the queue is over.
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 0u8, 0u8]])).len() == 2
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(10, .None, [], b"")) == [Note.Finder(.ProposalMade), .Finder(.Changed)]
+    assert d.play.finder.queue(d.now) is .None
+
+    // A raid stands in a list.
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(5, .Some(0), [RAID_LIST], b"")) == [Note.Finder(.Says(.FinderJoinedList)), .Finder(.Changed)]
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(7, .None, [], b"")) == [Note.Finder(.Says(.FinderLeftList)), .Finder(.Changed)]
+    d.play.finder.forget()
+    assert d.play.finder.heap() == 0
+    // In a group our own state is kept, and counts for nothing.
+    d.grouped(ME, 0, 1, 0, 0)
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, into) == [Note.Finder(.Says(.FinderJoined))]
+}
+
+test "of a group it is the byte that says whether it joined" {
+    let d = a_finder()
+    d.grouped(ME, 0, 1, 0, 0)
+    assert d.hears(wire.SMSG_LFG_UPDATE_PARTY, group_now(5, 0, [DEADMINES])) == [Note.Finder(.Changed)]
+    assert d.hears(wire.SMSG_LFG_UPDATE_PARTY, group_now(5, 1, [DEADMINES])) == [Note.Finder(.Says(.FinderJoined)), .Finder(.Changed)]
+    let e = a_finder()
+    assert e.hears(wire.SMSG_LFG_UPDATE_PARTY, group_now(5, 1, [])).is_empty()
+}
+
+test "a proposal is shown once, and fails when one declines" {
+    let d = a_finder()
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 0u8, 0u8]])) == [Note.Finder(.ProposalChanged), .Finder(.Proposed)]
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 1u8, 1u8]])) == [Note.Finder(.ProposalChanged)]
+    assert d.play.finder.answer(true, d.now, mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_PROPOSAL_RESULT, [9u8, 0u8, 0u8, 0u8, 1u8])
+    // An answer is given once.
+    assert d.play.finder.answer(false, d.now, mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 1u8, 1u8], [0u8, 1u8, 0u8]])) == [Note.Finder(.ProposalChanged), .Finder(.Says(.FinderDeclinedGroup)), .Finder(.ProposalFailed)]
+    let any = false
+    d.play.finder.with_proposal({ _ => any = true })
+    assert !any
+    // A silent one is told, not shown. Refusing it puts it away.
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(10, 1, [[1u8, 0u8, 0u8]])) == [Note.Finder(.ProposalChanged)]
+    assert d.play.finder.answer(false, d.now, mut d.tx) is .None && d.play.finder.answer(true, d.now, mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(10, 1, [[1u8, 1u8, 0u8]])) == [Note.Finder(.ProposalChanged), .Finder(.Says(.FinderDeclinedSelf)), .Finder(.ProposalFailed)]
+    // Someone else's refusal puts us back into the queue.
+    let _ = d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(11, 0, [[1u8, 0u8, 0u8]]))
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(9, .Some(1), [DEADMINES], b"")) == [Note.Finder(.Says(.FinderFailed)), .Finder(.ProposalFailed), .Finder(.Says(.FinderJoined)), .Finder(.Changed)]
+}
+
+test "the leader wants to queue and asks for roles" {
+    let d = a_finder()
+    d.name(MATE, b"Mate")
+    assert d.play.finder.pick_roles(2, d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_ROLE_CHECK_UPDATE, a_check(2, 1, [(MATE, 1u8, 10u32), (ME, 0u8, 0u32)]))
+        == [Note.Finder(.Says(.FinderRolesBegun)), .Finder(.RolePicked { player: MATE, roles: 10 }), .Finder(.RolesChanged), .Finder(.RolesAsked)]
+    // A warrior can't heal, and leading alone is no role.
+    assert d.play.finder.pick_roles(proto.finder.HEALER | proto.finder.LEADER, d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.FinderNoRole)) && d.tx.is_empty()
+    assert d.play.finder.pick_roles(0x0f, d.now, eyes(d.world, d.tables), mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_SET_ROLES, [0x0bu8])
+    d.tx.clear()
+    assert d.play.finder.pick_roles(0, d.now, eyes(d.world, d.tables), mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_SET_ROLES, [0u8])
+    assert d.hears(wire.SMSG_LFG_ROLE_CHOSEN, [8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == [Note.Finder(.SaysWho { line: .FinderDeclinedRoles, player: MATE })]
+    assert d.hears(wire.SMSG_LFG_ROLE_CHECK_UPDATE, a_check(5, 0, [(ME, 0u8, 0u32)])) == [Note.Finder(.RolesChanged), .Finder(.Says(.FinderRolesStopped)), .Finder(.RolesOver)]
+    assert d.play.finder.pick_roles(2, d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.NoSuch)
+}
+
+test "how joining the finder went, votes, and the finder switched off" {
+    let d = a_finder()
+    for (result, detail, line) in [(1u32, 3u32, Line.FinderRolesTimeout), (1u32, 4u32, Line.FinderRolesUnfit), (1u32, 0u32, Line.FinderRolesFailed), (12u32, 0u32, Line.FinderDeserter)] {
+        assert d.hears(wire.SMSG_LFG_JOIN_RESULT, words_of([result, detail])) == [Note.Finder(.Says(line))]
+    }
+    assert d.hears(wire.SMSG_LFG_JOIN_RESULT, words_of([0, 0])).is_empty() && d.play.finder.heap() == 0
+    assert d.hears(wire.SMSG_LFG_OFFER_CONTINUE, words_of([DEADMINES])) == [Note.Finder(.GoOn { entry: DEADMINES })]
+    assert d.hears(wire.SMSG_OPEN_LFG_DUNGEON_FINDER, words_of([261])) == [Note.Finder(.Opened { dungeon: 261 })]
+    assert d.hears(wire.SMSG_LFG_TELEPORT_DENIED, words_of([7])).is_empty() && d.hears(wire.SMSG_LFG_TELEPORT_DENIED, words_of([8])) == [Note.Finder(.Says(.LockedOut))]
+
+    assert d.play.finder.vote(true, d.now, mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 0, 1)) == [Note.Finder(.Vote)] && d.play.finder.vote_left(d.now + 10_000) == 50
+    assert d.play.finder.vote(true, d.now, mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_SET_BOOT_VOTE, [1u8]) && d.play.finder.vote(false, d.now, mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 1, 2)) == [Note.Finder(.Vote)] && d.play.finder.vote(false, d.now, mut d.tx) == .Some(.NoSuch)
+    assert d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(0, 1, 2)) == [Note.Finder(.SaysWho { line: .VoteFailed, player: MATE }), .Finder(.Vote)]
+    assert d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(0, 1, 3)) == [Note.Finder(.SaysWho { line: .VotePassed, player: MATE }), .Finder(.Vote)] && d.play.finder.vote_left(d.now) == 0
+    assert d.hears(wire.SMSG_LFG_DISABLED, []) == [Note.Finder(.Changed), .Finder(.Says(.FinderOff))] && d.play.finder.heap() == 0
+}
+
+test "asking to join, with what fits together" {
+    let d = a_finder()
+    let damage = proto.finder.DAMAGE
+    assert d.play.join_finder(damage, [], b"", d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.FinderNoDungeon))
+    assert d.play.join_finder(damage, [999u32], b"", d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.NoSuch)
+    for mix in [[261u32, 30u32], [30u32, 262u32], [258u32, 261u32]] { assert d.play.join_finder(damage, mix, b"", d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.FinderMixed)) }
+    assert d.play.join_finder(proto.finder.HEALER, [261u32], b"", d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.FinderNoRole))
+    assert d.play.join_finder(damage, [261u32], b"a\x00b", d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.BadText) && d.tx.is_empty() && d.play.finder.heap() == 0
+    assert d.play.join_finder(0x0f, [261u32, 262u32, 261u32], b"hi", d.now, eyes(d.world, d.tables), mut d.tx) is .None
+    let want = std.bytes.Bytes.new()
+    proto.finder.put_join(mut want, 0x0b, [DEADMINES, 0x0500_0106u32], b"hi")
+    assert is_just(d.tx, wire.CMSG_LFG_JOIN, want)
+    // Three requests, and the next ten seconds after the first.
+    for _i in 0u32..2u32 { assert d.play.join_finder(damage, [30u32, 31u32], b"", d.now, eyes(d.world, d.tables), mut d.tx) is .None }
+    assert d.play.join_finder(damage, [258u32], b"", d.now + 9999, eyes(d.world, d.tables), mut d.tx) == .Some(.TooSoon) && d.play.join_finder(damage, [258u32], b"", d.now + 10_000, eyes(d.world, d.tables), mut d.tx) is .None
+    d.tx.clear()
+    assert d.play.finder.leave(mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_LEAVE, []) && d.play.finder.leave(mut d.tx) == .Some(.NoSuch)
+    d.grouped(0x1000, 0, 1, 0, 0)
+    assert d.play.join_finder(damage, [261u32], b"", d.now + 60_000, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.NotLeader))
+
+    d.tx.clear()
+    assert d.play.finder.comment(b"tank here", d.now, mut d.tx) is .None && is_just(d.tx, wire.CMSG_SET_LFG_COMMENT, b"tank here\x00")
+    for _i in 0u32..2u32 { assert d.play.finder.comment(b"x", d.now, mut d.tx) is .None }
+    assert d.play.finder.comment(b"x", d.now + 1999, mut d.tx) == .Some(.TooSoon) && d.play.finder.comment(b"x", d.now + 2000, mut d.tx) is .None
+    d.tx.clear()
+    assert d.play.finder.ask_choices(d.now, mut d.tx) is .None && d.play.finder.ask_locks(d.now, mut d.tx) is .None
+    d.play.finder.ask_status(mut d.tx)
+    assert ops_in(d.tx) == [wire.CMSG_LFD_PLAYER_LOCK_INFO_REQUEST, wire.CMSG_LFD_PARTY_LOCK_INFO_REQUEST, wire.CMSG_LFG_GET_STATUS]
+}
+
+test "into the dungeon and out of it" {
+    let d = a_finder()
+    assert d.play.finder_teleport(false, d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.NoSuch)
+    d.grouped(ME, proto.group.KIND_LFG, 1, 0, 0)
+    d.play.stand.flags = proto.movement.FALLING
+    assert d.play.finder_teleport(false, d.now, eyes(d.world, d.tables), mut d.tx) == .Some(.Says(.Falling)) && d.tx.is_empty()
+    d.play.stand.flags = 0
+    assert d.play.finder_teleport(true, d.now, eyes(d.world, d.tables), mut d.tx) is .None && is_just(d.tx, wire.CMSG_LFG_TELEPORT, [1u8])
+}
+
+priv fn some_choices() -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.byte(1)
+    b.words([0x0600_0102])
+    b.byte(0)
+    b.words([100, 200, 3, 4])
+    b.byte(1)
+    b.words([49426, 9, 2])
+    b.words([1, DEADMINES, 1])
+    b.b
+}
+
+test "broken packets of the finder change nothing" {
+    let d = a_finder()
+    d.holds(wire.SMSG_LFG_PLAYER_INFO, some_choices())
+    let prizes = 0u64
+    d.play.finder.with_choices({ c =>
+        let rows = c.randoms
+        while rows.next() is .Some(x) { prizes += x.prizes.len() }
+    })
+    assert prizes == 1
+    let locks = Ink.new()
+    locks.byte(1)
+    locks.guid(MATE)
+    locks.words([1, DEADMINES, 7])
+    d.holds(wire.SMSG_LFG_PARTY_INFO, locks.b)
+    let locked = 0u64
+    d.play.finder.each_locked({ x => locked += x.locks.len() })
+    assert locked == 1
+    d.holds(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(5, .Some(1), [DEADMINES, RAID_LIST], b"\xff\xfe"))
+    d.holds(wire.SMSG_LFG_UPDATE_PARTY, group_now(5, 1, [DEADMINES]))
+    d.holds(wire.SMSG_LFG_QUEUE_STATUS, a_queue([1u8, 1u8, 3u8]))
+    d.holds(wire.SMSG_LFG_ROLE_CHECK_UPDATE, a_check(2, 1, [(MATE, 1u8, 10u32), (ME, 0u8, 0u32)]))
+    d.holds(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 0u8, 0u8], [0u8, 0u8, 0u8]]))
+    d.holds(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 0, 1))
+    d.mangle(wire.SMSG_LFG_JOIN_RESULT, words_of([6, 0]))
+    for op in [wire.SMSG_LFG_OFFER_CONTINUE, wire.SMSG_LFG_TELEPORT_DENIED, wire.SMSG_OPEN_LFG_DUNGEON_FINDER] { d.holds(op, words_of([1])) }
+}

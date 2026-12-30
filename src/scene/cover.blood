@@ -1,0 +1,223 @@
+/// What grows on the ground: grass, flowers, pebbles.
+///
+/// Each cell of a chunk belongs to one of its textures, and tables say which small models grow on
+/// that texture and how many. Where each one stands comes from the client's own chance, whose seed
+/// is the chunk's place, so everybody sees the same meadow. A tile keeps its tufts as 16 bytes
+/// each. The chunks round an eye are turned into meshes (cover_draw.blood).
+///
+/// From wrathplus-formats/src/ground_effects.rs and wrathplus-world/src/clutter.rs. Left out: the
+/// tables of 1.12.
+namespace scene
+
+/// The tables: what an effect of a texture plants.
+pub struct CoverKinds {
+    priv kinds: Map<u32, CoverKind>
+    /// The models they name.
+    pub files: Vec<str>
+}
+/// Rows in `files` and one more, or 0 for a slot that plants nothing, and how many for each cell.
+@derive(Copy, Eq, Show)
+priv struct CoverKind { plants: [u32; 4], count: u32 }
+
+pub fn CoverKinds.read(read: (str, mut Vec<u8>) -> bool) -> CoverKinds {
+    let out = CoverKinds { kinds: Map.new(), files: [] }
+    let b: Vec<u8> = []
+    if !read("DBFilesClient\\GroundEffectDoodad.dbc", mut b) { return move out }
+    let rows: Map<u32, u32> = Map.new()
+    let named: Result<(), gamedata.TableError> = try name_plants(b, mut rows, mut out.files)
+    if named is .Err(_) { return move out }
+    if !read("DBFilesClient\\GroundEffectTexture.dbc", mut b) { return move out }
+    let planted: Result<(), gamedata.TableError> = try plant_kinds(b, rows, mut out.kinds)
+    if planted is .Err(_) { out.kinds = Map.new() }
+    move out
+}
+
+priv fn name_plants(b: [u8], mut rows: Map<u32, u32>, mut files: Vec<str>) fails { gamedata.TableError } {
+    let t = gamedata.Table.of(b, gamedata.Index.of(b, 3)?, 0)
+    for i in 0u64..t.len() {
+        let .Some(r) = t.at(i) else { continue }
+        // The table has the name that the artist's program gave it.
+        let name = low(r.text(1))
+        let (from, to) = (0u64, name.len())
+        for k in 0u64..name.len() {
+            if name.byte(k) == '\\' { from = k + 1; to = name.len() }
+            if name.byte(k) == '.' { to = k }
+        }
+        let stem = name[from..to]
+        files.push("world\\nodxt\\detail\\$stem.m2")
+        rows.insert(r.id(), files.len().to_u32())
+    }
+}
+
+priv fn plant_kinds(b: [u8], rows: Map<u32, u32>, mut kinds: Map<u32, CoverKind>) fails { gamedata.TableError } {
+    let t = gamedata.Table.of(b, gamedata.Index.of(b, 11)?, 0)
+    for i in 0u64..t.len() {
+        let .Some(r) = t.at(i) else { continue }
+        let k = CoverKind { plants: [0; 4], count: r.u32(9) }
+        for s in 0u64..4 { k.plants[s] = rows.lookup(r.u32(1 + s)) ?? 0 }
+        // Columns 5 to 8 weigh the plants. The client's own code for that is unknown here, and
+        // WrathPlus takes them in turn. Most rows only say how steps sound.
+        if k.plants != [0u32; 4] { kinds.insert(r.id(), k) }
+    }
+}
+
+/// One plant.
+@derive(Copy, Eq, Show)
+pub struct Tuft {
+    /// A row of `CoverKinds.files`, and on top one bit: it stands in the ground's shadow.
+    priv kind: u16
+    /// South and east of the chunk's corner, in parts of a chunk's side.
+    priv south: u16
+    priv east: u16
+    /// A whole turn is 65,536.
+    priv turn: u16
+    pub z: f32
+    /// 0 to 255 is 0.9 to 1.1 times its size.
+    priv size: u8
+    /// The normal of the ground there.
+    priv normal: [i8; 3]
+}
+priv const IN_SHADE: u16 = 0x8000
+
+@inline
+pub fn Tuft.file(t: Tuft) -> u64 { (t.kind & ~IN_SHADE).to_u64() }
+
+/// The plants of one tile, chunk by chunk.
+pub struct Cover {
+    /// From and to in `tufts`, for each of 256 chunks.
+    priv rows: Vec<(u32, u32)>
+    /// How low and how high the ground of each lies.
+    priv heights: Vec<(f32, f32)>
+    pub tufts: Vec<Tuft>
+    /// The rows of `CoverKinds.files` that it has, each once.
+    pub kinds: Vec<u16>
+}
+pub fn Cover.is_empty(c: Cover) -> bool { c.tufts.is_empty() }
+priv fn no_cover() -> Cover { Cover { rows: [], heights: [], tufts: [], kinds: [] } }
+
+/// How many cells of a chunk are planted by the client's settings: 16, 32 or 48. Cells are drawn
+/// with repeats, which makes a meadow patchy.
+pub const COVER_LOW: u32 = 16
+pub const COVER_MIDDLE: u32 = 32
+pub const COVER_HIGH: u32 = 48
+/// A damaged table can't fill the memory.
+priv const MOST_IN_CELL: u32 = 64
+
+/// Plants a tile, `cells` in each chunk. `tx` and `ty` are its place in the map.
+pub fn Cover.of(k: CoverKinds, a: ground.Adt, tx: u32, ty: u32, cells: u32) -> Cover {
+    if k.kinds.is_empty() || cells == 0 { return no_cover() }
+    let out = Cover { rows: Vec.filled((256u64), (0u32, 0u32)), heights: Vec.filled((256u64), (0.0f32, 0.0f32)), tufts: [], kinds: [] }
+    for i in 0u64..a.chunk_count() {
+        let .Some(c) = a.chunk(i) else { continue }
+        if c.x > 15 || c.y > 15 || !c.has_ground() { continue }
+        let from = out.tufts.len().to_u32()
+        plant_chunk(k, c, tx * 16 + c.x, ty * 16 + c.y, std.num.min(cells, 256), mut out.tufts)
+        if out.tufts.len().to_u32() == from { continue }
+        let at = (c.y * 16 + c.x).to_u64()
+        out.rows[at] = (from, out.tufts.len().to_u32())
+        let (lo, hi) = (std.f32.MAX, std.f32.MIN)
+        for h in 0u64..ground.HEIGHTS { let z = c.height(h); lo = lo.min(z); hi = hi.max(z) }
+        out.heights[at] = (lo, hi)
+    }
+    let there: Vec<bool> = Vec.filled(k.files.len(), false)
+    for t in out.tufts { there[t.file()] = true }
+    for i in 0u64..there.len() { if there[i] { out.kinds.push(i.to_u16()) } }
+    move out
+}
+
+/// The client's CMapChunk::CreateDetailDoodads: one run of chance for each chunk, which first picks
+/// the cells and then plants them.
+priv fn plant_chunk(k: CoverKinds, c: ground.Chunk, gx: u32, gy: u32, cells: u32, mut out: Vec<Tuft>) {
+    let dice = ClientDice.of(gy << 16 | gx & 0xFFFF)
+    let picked: Vec<(u32, u32)> = []
+    for _ in 0u32..cells {
+        let col = dice.next() & 7
+        picked.push((dice.next() & 7, col))
+    }
+    for i in 0u64..picked.len() {
+        let (row, col) = picked[i]
+        let (r, q) = (row.to_u64(), col.to_u64())
+        if c.is_bare(r, q) || c.is_hole(r, q) { continue }
+        let .Some(l) = c.layer(c.top_layer(r, q).to_u64()) else { continue }
+        let .Some(kind) = k.kinds.lookup(l.effect) else { continue }
+        let count = if kind.count == 0 { 8 } else { std.num.min(kind.count, MOST_IN_CELL) }
+        let cell = [c.height(r * 17 + q), c.height(r * 17 + q + 1), c.height((r + 1) * 17 + q), c.height((r + 1) * 17 + q + 1), c.height(r * 17 + 9 + q)]
+        for n in 0u64..count.to_u64() {
+            // The two places are thrown even for a slot that plants nothing.
+            let (x, y) = (dice.even(), dice.even())
+            let plant = kind.plants[(n + i) & 3]
+            if plant == 0 { continue }
+            let size = dice.even()
+            let turn = dice.even()
+            let (east, south) = ((x + 1.0) * 0.5, (y + 1.0) * 0.5)
+            let z = fan_height(east, south, cell)
+            if !(z.abs() < 1.0e6) { continue }
+            let (se, ss) = ((q.to_f32() + east) / 8.0, (r.to_f32() + south) / 8.0)
+            let up = c.normal((ss * 8.0).round().to_u64() * 17 + (se * 8.0).round().to_u64()) ?? [0.0, 0.0, 1.0]
+            let dark: bool = c.is_shadowed(std.num.min((se * 64.0).to_u64(), 63), std.num.min((ss * 64.0).to_u64(), 63))
+            out.push(Tuft {
+                kind: ((plant - 1) & 0x7FFF).to_u16() | (if dark { IN_SHADE } else { 0 }), south: (ss * 65535.0).round().to_u16(), east: (se * 65535.0).round().to_u16(),
+                turn: (((turn + 1.0) * 32768.0).to_u32() & 0xFFFF).to_u16(), z, size: ((size + 1.0) * 127.5).round().clamp(0.0, 255.0).to_u8(),
+                normal: [(up[0] * 127.0).round().to_i8(), (up[1] * 127.0).round().to_i8(), (up[2] * 127.0).round().to_i8()],
+            })
+        }
+    }
+}
+
+/// The height at a place in a cell, from 0 to 1 east and south, on the four triangles that are
+/// drawn: their tips meet at the middle. `cell` is north-west, north-east, south-west, south-east, middle.
+priv fn fan_height(fx: f32, fy: f32, cell: [f32; 5]) -> f32 {
+    let (nw, ne, sw, se, mid) = (cell[0], cell[1], cell[2], cell[3], cell[4])
+    if fx + fy <= 1.0 {
+        if fy <= fx { 2.0 * fy * mid + (1.0 - fx - fy) * nw + (fx - fy) * ne } else { 2.0 * fx * mid + (fy - fx) * sw + (1.0 - fx - fy) * nw }
+    } else if fy >= fx { 2.0 * (1.0 - fy) * mid + (fx + fy - 1.0) * se + (fy - fx) * sw } else { 2.0 * (1.0 - fx) * mid + (fx - fy) * ne + (fx + fy - 1.0) * se }
+}
+
+/// The client's chance for plants (0x4531e0), one number after the other from a seed.
+@derive(Copy)
+struct ClientDice { source: u32, seed: u32 }
+
+fn ClientDice.of(source: u32) -> ClientDice { ClientDice { source, seed: (source % 0x2F) << 26 | (source % 0x35) << 18 | (source % 0x3B) << 10 | 4 * (source % 0x3D) } }
+
+@overflow(wrap)
+fn ClientDice.next(mut d: ClientDice) -> u32 {
+    let a = dice_lane(d.seed & 255, 0x1C, 0xF4)
+    let b = dice_lane((d.seed >> 8) & 255, 0x18, 0xEC)
+    let c = dice_lane((d.seed >> 16) & 255, 0x0C, 0xD4)
+    let e = dice_lane(d.seed >> 24, 0x04, 0xBC)
+    d.seed = a | b << 8 | c << 16 | e << 24
+    d.source += dice_word(a) ^ dice_word(e).rotate_left(1) ^ dice_word(c).rotate_left(2) ^ dice_word(b).rotate_left(3)
+    d.source
+}
+/// A lane below its step starts over at a number of its own, not at 256.
+priv fn dice_lane(v: u32, step: u32, again: u32) -> u32 { if v >= step { v - step } else { v + again - step } }
+/// Four bytes of the table. Lanes end at 251, so there always are four.
+priv fn dice_word(i: u32) -> u32 {
+    let k: u64 = std.num.min(i, 252).to_u64()
+    DICE_BYTES[k].to_u32() | DICE_BYTES[k + 1].to_u32() << 8 | DICE_BYTES[k + 2].to_u32() << 16 | DICE_BYTES[k + 3].to_u32() << 24
+}
+/// Above 0 to 1, or from -1 to below 0, by its highest bit.
+fn ClientDice.even(mut d: ClientDice) -> f32 {
+    let u = d.next()
+    let f = std.f32.from_bits(u & 0x007F_FFFF | 0x3F80_0000)
+    if u >> 31 == 1 { 2.0 - f } else { f - 2.0 }
+}
+
+priv const DICE_BYTES: [u8; 256] = [
+    0x8e, 0x14, 0x27, 0x99, 0xfd, 0xaa, 0xc7, 0x08, 0xd5, 0xe6, 0x3e, 0x1f, 0xf6, 0xbb, 0x55, 0xda,
+    0x75, 0xa0, 0x4a, 0x6a, 0xe8, 0xbd, 0x97, 0xff, 0xde, 0x9b, 0xbc, 0x9f, 0x81, 0x8a, 0xa1, 0x46,
+    0x6e, 0x0b, 0xe3, 0x63, 0x76, 0x7a, 0x6c, 0x5d, 0x88, 0xd3, 0x69, 0xca, 0xc3, 0x47, 0xb9, 0x25,
+    0x83, 0xab, 0xa2, 0x3f, 0xa6, 0x41, 0x7c, 0xba, 0xe5, 0xac, 0x95, 0x01, 0x7e, 0xcf, 0x09, 0xc1,
+    0xd9, 0x62, 0x70, 0x71, 0x8d, 0xdb, 0x05, 0x02, 0x24, 0x87, 0xef, 0x54, 0xc6, 0xd4, 0x37, 0x30,
+    0xd0, 0x1b, 0xcb, 0x7b, 0xb8, 0xe4, 0xd8, 0xec, 0x49, 0xce, 0xad, 0xdc, 0x13, 0xa9, 0x94, 0xc4,
+    0x8f, 0x39, 0xae, 0x0d, 0x18, 0x52, 0xdd, 0x0e, 0x78, 0xfa, 0xf5, 0x85, 0x58, 0xd2, 0xaf, 0x6d,
+    0xa4, 0xb2, 0x53, 0x3b, 0x51, 0xa5, 0x50, 0xbe, 0xfc, 0x2d, 0xf4, 0x11, 0x48, 0x98, 0x16, 0xf1,
+    0x86, 0xdf, 0x3d, 0x66, 0x5e, 0x44, 0x2e, 0x2f, 0x36, 0x07, 0x6b, 0x17, 0x8b, 0x29, 0x4c, 0xb6,
+    0xe2, 0x89, 0x5f, 0xe7, 0xcd, 0xa7, 0x21, 0xe1, 0x4d, 0xc9, 0x65, 0xed, 0xfe, 0xee, 0x9c, 0x23,
+    0x33, 0x7d, 0xb7, 0x04, 0x9e, 0x9a, 0x2a, 0x40, 0xb3, 0x10, 0x5b, 0xf3, 0x82, 0x77, 0x1c, 0x92,
+    0x20, 0x4e, 0x1e, 0x57, 0x22, 0x72, 0x06, 0x8c, 0x67, 0x2c, 0x73, 0xfb, 0x59, 0xc2, 0x0a, 0xbf,
+    0x79, 0x5c, 0xf9, 0x0c, 0x28, 0x1a, 0x12, 0x68, 0x74, 0x34, 0x19, 0x42, 0xb1, 0xc0, 0x84, 0xf8,
+    0x38, 0xf0, 0x15, 0x9d, 0x60, 0xf2, 0x3a, 0x6f, 0xb4, 0x90, 0xeb, 0x91, 0x1d, 0x7f, 0x35, 0x61,
+    0x5a, 0x32, 0x03, 0x56, 0xa3, 0xc5, 0x2b, 0x93, 0x80, 0x0f, 0x4b, 0x43, 0xf7, 0xa8, 0xe0, 0x3c,
+    0x96, 0xd1, 0x64, 0x26, 0xd7, 0x45, 0xcc, 0x4f, 0xc8, 0xb0, 0xe9, 0xb5, 0x00, 0xd6, 0x31, 0xea,
+]

@@ -1,0 +1,585 @@
+/// Creatures, characters and objects: a list of what a session sees goes in, draws come out.
+///
+/// ```blood
+/// let costumes = scene.Costumes.open(chain)   // one for the program
+/// let cast = scene.Cast.new()                 // one for each session that is drawn
+/// p.begin(eye, seconds)
+/// cast.add(mut costumes, mut p, chain, units)?
+/// ```
+///
+/// A `Unit` is plain data, the same whether it comes from a session, a recording or a test. The
+/// cast remembers what each of them did before, by `guid`: how far its steps are, what fades. All
+/// times are milliseconds on the clock of `Painter.begin`, whose seconds must not go back.
+///
+/// Files are read while `add` runs, some for each picture, and a unit shows once it has all of its
+/// own. `Cast.is_waiting` tells whether something is still missing.
+///
+/// From wrathplus-app-world/src/entities/{mod,display,mount/mod,attach}.rs, creature_anim/go_anim.rs
+/// and wrathplus-world/src/{model_fade,straddle}.rs. Marks over heads, rings and the sparkle of
+/// corpses are in signs.blood. Left out: names over heads, ribbons of models, their lamps, and
+/// coarser models far away.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub enum UnitKind { Creature, Player, Object }
+
+/// One thing as a session has it now.
+@derive(Copy)
+pub struct Unit {
+    pub guid: u64
+    pub kind: UnitKind = .Creature
+    /// A row of CreatureDisplayInfo, or of GameObjectDisplayInfo for an object.
+    pub display: u32
+    /// Where its feet are, x north, y west, z up.
+    pub at: [f32; 3]
+    /// 0 is north, and it grows to the left.
+    pub facing: f32 = 0.0
+    /// Up is positive. It counts while the unit swims or flies.
+    pub pitch: f32 = 0.0
+    /// The size that the server gives it.
+    pub size: f32 = 1.0
+    pub doing: Doing = .{}
+    /// What happened to it lately. They may be given again and again: each counts once.
+    pub deeds: [Deed; 4] = [Deed {}; 4]
+    /// The lasting emote of a creature, a row of Emotes.
+    pub emote: u32 = 0
+    /// How a player made its character, and the items in its 19 visible slots, by their entries.
+    pub own: Features = .{}
+    pub visible: [u32; 19] = [0; 19]
+    pub hides_helmet: bool = false
+    pub hides_cloak: bool = false
+    pub crest: Crest = .{}
+    /// The entries of its main, off and ranged weapon, and the enchantments that glow on them.
+    pub weapons: [u32; 3] = [0; 3]
+    pub enchants: [u32; 3] = [0; 3]
+    /// The display of what it rides, or 0.
+    pub mount: u32 = 0
+    /// The normal of the ground under it, for bodies that lean with it.
+    pub ground: Option<[f32; 3]> = .None
+    /// The height of the water where it stands.
+    pub water: Option<f32> = .None
+    /// For an object: how it is turned (x, y, z, w), in place of `facing`, and its state: 0 opened,
+    /// 1 shut, 2 destroyed.
+    pub turned: Option<[f32; 4]> = .None
+    pub state: u8 = 1
+    /// How the world around falls on it.
+    pub alpha: f32 = 1.0
+    /// 0xFFRRGGBB, or 0 for its own colours.
+    pub tint: u32 = 0
+    /// How far it stands in the shade of the ground.
+    pub shade: f32 = 0.0
+    /// In a room: what `Painter.probe` gave for this picture.
+    pub room: Option<u32> = .None
+    pub room_fog: bool = false
+    pub is_marked: bool = false
+    /// What stands over its head, as SMSG_QUESTGIVER_STATUS numbers it: 1 grey "!", 3 and 6 blue "?",
+    /// 5 grey "?", 7 blue "!", 8 "!", 9 and 10 "?". 11 is the green "!" of a flight master.
+    pub sign: u8 = 0
+    /// Its name shows over its head, and the sign above that.
+    pub is_named: bool = false
+    /// It is a target: the colour of the ring under it, 0xFFRRGGBB. It is also brightened. 0 for none.
+    pub ring: u32 = 0
+    /// The ring goes to and fro between red and orange: it is being attacked.
+    pub flashes: bool = false
+    /// A corpse that sparkles, since it holds something for us.
+    pub glitters: bool = false
+}
+
+/// What is remembered of a unit.
+struct Member {
+    unit: Unit
+    actor: Actor
+    /// Of what it rides.
+    steed: Actor
+    gate: Gate
+    costume: u32
+    mount: u32
+    /// What it holds, and for which weapons that was found out.
+    held_for: ([u32; 3], [u32; 3], u8)
+    held: Vec<Held>
+    arms: [Option<Arm>; 3]
+    /// Its way up, while it leans.
+    up: Option<models.Vec3>
+    /// Sizes grow and shrink in two seconds.
+    size_from: f32
+    size_to: f32
+    size_since: f64
+    print: Print
+    /// When it first showed, or below 0. It fades in from then on.
+    since: f64
+    /// When it went, or below 0.
+    gone: f64
+    turn: u64
+}
+priv struct Held { hook: Hook, glow: Vec<Hook> }
+
+pub struct Cast {
+    priv members: Vec<Member>
+    priv where: Map<u64, u32>
+    priv turn: u64
+    priv poser: Poser
+    priv rider: Poser
+    priv layers: Vec<Strand>
+    priv bones: Vec<f32>
+    priv order: Vec<(u32, u32)>
+    priv waits: u64
+    priv smoke: Smoke
+    /// The picture of the shadow under a unit, who casts one now, and the ground that was looked at.
+    priv blob: Option<Blob>
+    priv is_open: bool
+    priv prints: Vec<(u32, Print)>
+    priv near: ground.Nearby
+    priv signs: SignKit
+    /// Whose models are being drawn, and how many there were so far.
+    priv who: u64
+    priv nth: u64
+    /// Things that come and go fade. False for a still picture of the moment.
+    pub fades: bool
+    pub stats: CastStats
+}
+@derive(Copy, Show)
+pub struct CastStats { pub units: u64 = 0, pub shown: u64 = 0, pub posed: u64 = 0, pub bones: u64 = 0, pub waiting: u64 = 0 }
+
+/// How long things take to appear, to go and to change their size.
+priv const FADE_MS: f64 = 2000.0
+
+pub fn Cast.new() -> Cast {
+    Cast {
+        members: [], where: Map.new(), turn: 0, poser: Poser.new(), rider: Poser.new(), layers: [], bones: [], order: [], waits: 0, smoke: no_smoke(), blob: .None, is_open: false, prints: [], near: ground.Nearby.new(), signs: no_signs(), who: 0, nth: 0, fades: true, stats: .{},
+    }
+}
+
+/// Whether some unit still waits for files.
+pub fn Cast.is_waiting(t: Cast) -> bool { t.waits > 0 }
+
+/// Gives back what it has on the card.
+pub fn Cast.close(mut t: Cast, d: gfx.Device) needs { gfx.Gpu } {
+    t.smoke.clear(d)
+    if t.blob.take() is .Some(b) { b.release(d) }
+    t.signs.release(d)
+    t.is_open = false
+    t.clear()
+}
+
+/// Forgets everyone, as after a journey to another map.
+pub fn Cast.clear(mut t: Cast) { t.members.clear(); t.where = Map.new() }
+
+fn Unit.key(u: Unit, w: Wardrobe) -> CostumeKey {
+    if u.kind is .Object { return CostumeKey { display: u.display, is_object: true } }
+    if !(u.kind is .Player) { return CostumeKey { display: u.display } }
+    let clothes = w.clothes(u.visible)
+    if u.hides_helmet { clothes[HEAD] = 0 }
+    if u.hides_cloak { clothes[CLOAK] = 0 }
+    CostumeKey { display: u.display, is_person: true, own: u.own, clothes, crest: u.crest }
+}
+
+/// The parts of a unit's description that its costume depends on are the same.
+priv fn dresses_alike(a: Unit, b: Unit) -> bool {
+    a.display == b.display && a.kind == b.kind && a.own == b.own && a.visible == b.visible && a.hides_helmet == b.hides_helmet && a.hides_cloak == b.hides_cloak && a.crest == b.crest
+}
+
+/// Adds the units to the picture that `p` has begun. The list has all that the session sees now:
+/// who isn't in it any more fades away.
+pub fn Cast.add(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, units: [Unit]) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let now = p.seconds * 1000.0
+    t.turn += 1
+    c.picture += 1
+    t.stats = CastStats { units: units.len() }
+    for u in units { t.meet(mut c, u, now) }
+    c.load(p, chain)?
+    for (blend, lit) in c.smokes {
+        let s = smoke_style(blend, lit)
+        if !p.styles.contains(s.name) { p.learn([move s])? }
+    }
+    if !t.is_open { t.is_open = true; t.blob = open_shadow(mut p, chain)? }
+    t.signs.start(mut p, chain, units, t.turn)?
+    t.part(now)
+    t.prints.clear()
+    t.smoke.start()
+
+    // The nearest first, so that what they hide costs little.
+    t.order.clear()
+    for i in 0u64..t.members.len() {
+        let far: f32 = p.sight.depth(t.members[i].unit.at).max(0.0)
+        t.order.push((far.to_bits(), i.to_u32()))
+    }
+    t.order.sort_by({ (a: (u32, u32), b: (u32, u32)) -> std.Ordering => a.0.cmp(b.0) })
+    t.waits = 0
+    for k in 0u64..t.order.len() { t.show(mut c, mut p, chain, t.order[k].1.to_u64(), now)? }
+    t.smoke.end()
+    t.stats.waiting = t.waits
+}
+
+/// Takes a unit's news, and asks for what it wears now.
+priv fn Cast.meet(mut t: Cast, mut c: Costumes, u: Unit, now: f64) {
+    if t.where.lookup(u.guid) is .Some(at) {
+        let i: u64 = at.to_u64()
+        // Twice in one list: the first counts.
+        if t.members[i].turn == t.turn { return }
+        let old = t.members[i].unit
+        if !dresses_alike(old, u) {
+            t.members[i].costume = c.want(u.key(c.wardrobe))
+        }
+        if old.weapons != u.weapons { t.members[i].arms = arms_of(c.wardrobe, u.weapons) }
+        if u.mount != old.mount { t.members[i].mount = if u.mount == 0 { 0 } else { c.want(CostumeKey { display: u.mount }) } }
+        if u.size != old.size {
+            t.members[i].size_from = t.members[i].size(now)
+            t.members[i].size_to = u.size
+            t.members[i].size_since = now
+        }
+        // Back before it was wholly gone.
+        if t.members[i].gone >= 0.0 { t.members[i].gone = -1.0; t.members[i].since = -1.0 }
+        t.members[i].unit = u
+        t.members[i].turn = t.turn
+        return
+    }
+    let key = u.key(c.wardrobe)
+    t.where.insert(u.guid, t.members.len().to_u32())
+    // Each a little different, and the same in every picture of the same thing.
+    let seed = (u.guid ^ (u.guid >> 32)).to_u32() ^ 0x5bd1_e995
+    t.members.push(Member {
+        unit: u, actor: Actor.new(seed), steed: Actor.new(seed ^ 0xffff), gate: Gate.new(), costume: c.want(key),
+        mount: if u.mount == 0 { 0 } else { c.want(CostumeKey { display: u.mount }) }, held_for: ([0; 3], [0; 3], 255), held: [],
+        arms: arms_of(c.wardrobe, u.weapons), up: .None, print: no_print(), size_from: u.size, size_to: u.size, size_since: now - FADE_MS, since: -1.0, gone: -1.0, turn: t.turn,
+    })
+}
+
+priv fn arms_of(w: Wardrobe, entries: [u32; 3]) -> [Option<Arm>; 3] {
+    let a: [Option<Arm>; 3] = [.None; 3]
+    for i in 0u64..3 { if w.item(entries[i]) is .Some(x) { a[i] = .Some(Arm { class: x.class, subclass: x.subclass }) } }
+    a
+}
+
+/// Lets go of those who have gone.
+priv fn Cast.part(mut t: Cast, now: f64) {
+    let i = 0u64
+    while i < t.members.len() {
+        if t.members[i].turn == t.turn { i += 1; continue }
+        if t.members[i].gone < 0.0 { t.members[i].gone = now }
+        // Who never showed has nothing to fade.
+        if t.fades && t.members[i].since >= 0.0 && now - t.members[i].gone < FADE_MS { i += 1; continue }
+        let _ = t.where.remove(t.members[i].unit.guid)
+        // The last one takes its place.
+        let last = t.members.len() - 1
+        if i < last { t.where.insert(t.members[last].unit.guid, i.to_u32()); t.members.swap(i, last) }
+        t.members.truncate(last)
+    }
+}
+
+fn Member.size(m: Member, now: f64) -> f32 {
+    let x: f32 = ((now - m.size_since) / FADE_MS).clamp(0.0, 1.0).to_f32()
+    m.size_from + (m.size_to - m.size_from) * (0.5 - 0.5 * (x * 3.1415927).cos())
+}
+
+/// How solid it is while it comes or goes.
+fn Member.fade(m: Member, now: f64) -> f32 {
+    let x: f32 = ((now - m.since) / FADE_MS).clamp(0.0, 1.0).to_f32()
+    let a: f32 = if m.since < 0.0 { 0.0 } else { x * x * x }
+    if m.gone < 0.0 { a } else { a * ease(1.0 - ((now - m.gone) / FADE_MS).to_f32()) }
+}
+
+/// What all draws of a unit have in common.
+@derive(Copy)
+priv struct Around {
+    shade: f32, probe: Option<u32>, room_fog: bool, bright: bool, rig: u32 = 0
+    /// Yards ahead of the eye, and how solid it is.
+    far: f32, alpha: f32
+    /// When its mixed parts are drawn: by one rung, or before and after the water that it stands in.
+    rung: Rung = .World, both: bool = false
+}
+fn Around.bits(a: Around, alpha: f32) -> u32 { Tag { alpha, shade: a.shade, probe: a.probe, rig: a.rig, room_fog: a.room_fog, bright: a.bright }.bits() }
+
+/// Takes one member to this moment and draws it if it is in sight.
+priv fn Cast.show(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, i: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let u = t.members[i].unit
+    t.who = u.guid
+    t.nth = 0
+    let id = t.members[i].costume
+    if !c.is_whole(id) { t.waits += 1; return }
+    let .Some(model) = c.made[id.to_u64()].model else { t.building(mut c, mut p, chain, u, id)?; return }
+    if t.members[i].since < 0.0 { t.members[i].since = if t.fades { now } else { now - FADE_MS } }
+    let g = c.made[id.to_u64()].guise
+    let (base_scale, own_alpha, leans) = (g.scale, g.alpha, g.leans)
+    let scale: f32 = base_scale * t.members[i].size(now)
+    // Until the mount is there the rider stands.
+    let steed: Option<u32> = .None
+    if u.mount != 0 { if c.is_whole(t.members[i].mount) { steed = c.made[t.members[i].mount.to_u64()].model } else { t.waits += 1 } }
+
+    let d = u.doing
+    d.is_mounted = steed.is_some()
+    d.weapons = t.members[i].arms
+    if u.emote != 0 { d.emote = c.wardrobe.emote(u.emote).0 }
+    let deeds = u.deeds
+    for k in 0u64..4 { if deeds[k].act is .Emote(e) { deeds[k].act = .Play(c.wardrobe.emote(e).0) } }
+
+    let seconds: f32 = 0.0
+    if !(u.kind is .Object) {
+        seconds = if t.members[i].actor.now < 0.0 { 0.0 } else { ((now - t.members[i].actor.now) / 1000.0).to_f32() }
+        t.members[i].actor.step(c.shelf[model.to_u64()].m, c.moves, d, deeds, scale, now)
+        if steed is .Some(s) {
+            // The legs are the mount's. The blows are the rider's.
+            let ridden = Doing { is_mounted: false, is_fighting: false, is_shooting: false, cast: 0, emote: 0, stand: 0, is_looting: false, ..d }
+            t.members[i].steed.step(c.shelf[s.to_u64()].m, c.moves, ridden, [], scale * c.made[t.members[i].mount.to_u64()].guise.mount_scale, now)
+        }
+        t.hold(mut c, i)
+    }
+
+    // Where it stands, measured from its feet.
+    let yaw = u.facing + t.members[i].actor.spin
+    let afloat = d.flags & (SWIMMING | FLYING) != 0 && d.flags & (FORWARD | BACKWARD) != 0
+    let mounted = c.made[t.members[i].mount.to_u64()].guise
+    let (mount_scale, mount_leans) = (mounted.mount_scale, mounted.leans)
+    let lying = if steed.is_some() { mount_leans } else { leans }
+    let body_scale: f32 = if steed.is_some() { scale * mount_scale } else { scale }
+    let stands = upright(yaw, if afloat { u.pitch } else { 0.0 }, body_scale, models.ZERO)
+    if u.turned is .Some(q) && u.kind is .Object {
+        stands = models.Mat.of(models.Vec3 { x: scale, y: scale, z: scale }, unit_turn(q), models.ZERO)
+    } else if !afloat && lying & 1 != 0 && !(u.kind is .Object) {
+        let up = lean_to(t.members[i].up, u.ground, seconds)
+        t.members[i].up = .Some(up)
+        stands = leaned(yaw, body_scale, lying, up)
+    }
+
+    // Out of sight is out of work: only the clocks went on.
+    let reach: f32 = c.shelf[model.to_u64()].reach * scale + (if steed is .Some(s) { c.shelf[s.to_u64()].reach * body_scale } else { 0.0 })
+    if !p.sight.sees(u.at, reach) { return }
+    let alpha: f32 = u.alpha.clamp(0.0, 1.0) * own_alpha * t.members[i].fade(now)
+    if alpha < 0.005 { return }
+    t.stats.shown += 1
+
+    let ends = c.shelf[model.to_u64()].m.bounds
+    let height: f32 = (ends.low.z + ends.high.z) * scale
+    let air = Around {
+        shade: u.shade, probe: u.room, room_fog: u.room_fog, bright: u.is_marked || u.ring != 0, far: p.sight.depth([u.at[0], u.at[1], u.at[2] + height * 0.5]), alpha,
+    }
+    let side: f32 = 0.0
+    if u.water is .Some(w) {
+        // What mixes is drawn before the water if the water lies between it and the eye. The client
+        // goes by the ball around the model, and draws what touches the surface on both sides.
+        let dry = p.eye.at[2] >= w
+        let round: f32 = c.shelf[model.to_u64()].m.bounds.radius * scale
+        let above: f32 = u.at[2] + height * 0.5 - w
+        if above.abs() <= round { air.both = true; side = if dry { 1.0 } else { -1.0 } }
+        else if (above > 0.0) != dry { air.rung = .BeyondWater }
+    }
+    let rig = RigDesc { at: to_card(u.at), tint: u.tint, water: u.water ?? 0.0, side }
+
+    if u.kind is .Object {
+        let m = c.shelf[model.to_u64()].m
+        t.layers.clear()
+        if t.members[i].gate.step(m, u.state, now) is .Some(l) { t.layers.push(l) }
+        let _ = t.body(mut c, mut p, chain, id, model, stands, (0.0, 0.0), rig, air, false)?
+        return
+    }
+    // The mount's box counts for both.
+    if print_of(c.shelf[(steed ?? model).to_u64()].m, stands) is .Some((low, high, half)) {
+        t.prints.push((i.to_u32(), Print { at: u.at, low, high, half, alpha, edition: 0, words: [] }))
+    }
+    if steed is .Some(s) {
+        let on = t.members[i].mount
+        t.members[i].steed.layers(c.shelf[s.to_u64()].m, [false, false], mut t.layers)
+        if !t.body(mut c, mut p, chain, on, s, stands, (0.0, 0.0), rig, air, true)? { return }
+        // The rider sits on the seat's bone and goes with it, at its own size.
+        if t.poser.point(c.shelf[s.to_u64()].m, SEAT) is .Some(seat) {
+            let k: f32 = 1.0 / mount_scale
+            stands = stands.after(models.Mat { x: seat.x.times(k), y: seat.y.times(k), z: seat.z.times(k), at: seat.at })
+        } else { stands = upright(yaw, 0.0, scale, models.ZERO) }
+    }
+    let grips = [false, false]
+    for h in t.members[i].held { if h.hook.point == HAND_RIGHT { grips[0] = true } else if h.hook.point == HAND_LEFT { grips[1] = true } }
+    t.members[i].actor.layers(c.shelf[model.to_u64()].m, grips, mut t.layers)
+    let twist = twist_of(-t.members[i].actor.spin, steed.is_some())
+    if !t.body(mut c, mut p, chain, id, model, stands, twist, rig, air, true)? { return }
+
+    // What hangs on it, in the frames of its bones.
+    let worn: Vec<Hook> = [h for h in c.made[id.to_u64()].worn]
+    std.mem.swap(mut t.poser, mut t.rider)
+    for h in worn { let _ = t.hang(mut c, mut p, chain, model, h, stands, rig, air)? }
+    for k in 0u64..t.members[i].held.len() {
+        let h = t.members[i].held[k].hook
+        let .Some(at) = t.hang(mut c, mut p, chain, model, h, stands, rig, air)? else { continue }
+        if t.members[i].held[k].glow.is_empty() { continue }
+        let .Some(item) = c.made[h.costume.to_u64()].model else { continue }
+        for x in t.members[i].held[k].glow {
+            // An item stands still, so its points are where the file has them.
+            let .Some(a) = c.shelf[item.to_u64()].m.attachment(x.point) else { continue }
+            let there = models.Mat { at: at.point(a.at), ..at }
+            let _ = t.thing(mut c, mut p, chain, x.costume, there, rig, air)?
+        }
+    }
+    if u.sign != 0 || u.ring != 0 || u.glitters {
+        let ring: f32 = c.shelf[(steed ?? model).to_u64()].m.bounds.ring * body_scale.max(0.01)
+        t.adorn(mut c, mut p, chain, i, model, stands, steed.is_some(), ring, rig, air, now)?
+    }
+    std.mem.swap(mut t.poser, mut t.rider)
+}
+
+/// An object that is a building.
+priv fn Cast.building(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, u: Unit, id: u32) needs { gfx.Gpu } fails { gfx.Failed } {
+    let file = c.made[id.to_u64()].guise.model.clone()
+    let .Some(h) = c.houses.get_view(file) else { return }
+    let stands = if u.turned is .Some(q) { models.Mat.of(models.ONE.times(u.size), unit_turn(q), models.ZERO) } else { upright(u.facing, 0.0, u.size, models.ZERO) }
+    let props = draw_house(h, mut p, u.at, stands, u.room_fog)?
+    t.stats.shown += 1
+    let rig = RigDesc { at: to_card(u.at) }
+    let air = Around { shade: u.shade, probe: u.room, room_fog: u.room_fog, bright: false, far: 0.0, alpha: 1.0 }
+    for (prop, there) in props {
+        let at = there.at.add(vec3(u.at))
+        // Those out of sight, and small ones far off, are left out.
+        let far: f32 = p.sight.depth([at.x, at.y, at.z])
+        if far > 200.0 || !p.sight.sees([at.x, at.y, at.z], 8.0) { continue }
+        t.thing(mut c, mut p, chain, prop, there, rig, Around { far, ..air })?
+    }
+}
+
+/// A turn as the server sends it, with length 1.
+priv fn unit_turn(q: [f32; 4]) -> models.Quat {
+    let n: f32 = 1.0 / (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    if !n.is_finite() { return models.STILL }
+    models.Quat { x: q[0] * n, y: q[1] * n, z: q[2] * n, w: q[3] * n }
+}
+
+/// Finds out what is in its hands and sheaths, if that changed.
+priv fn Cast.hold(mut t: Cast, mut c: Costumes, i: u64) {
+    let u = t.members[i].unit
+    let now = (u.weapons, u.enchants, t.members[i].actor.drawn)
+    let old = t.members[i].held_for
+    if old.0 == now.0 && old.1 == now.1 && old.2 == now.2 { return }
+    t.members[i].held_for = now
+    let out: Vec<Held> = []
+    for h in c.wardrobe.held(now.0, now.1, now.2) {
+        let glow: Vec<Hook> = []
+        for g in c.wardrobe.glow(h.glow) { glow.push(Hook { point: g.point, costume: c.prop(g) }) }
+        out.push(Held { hook: Hook { point: h.point, costume: c.prop(h) }, glow: move glow })
+    }
+    t.members[i].held = move out
+}
+
+/// Draws what hangs on a point of the unit whose pose `t.rider` has, and gives its place.
+priv fn Cast.hang(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, on: u32, h: Hook, stands: models.Mat, rig: RigDesc, air: Around) -> Option<models.Mat> needs { gfx.Gpu } fails { gfx.Failed } {
+    let .Some(at) = t.rider.point(c.shelf[on.to_u64()].m, h.point) else { return .None }
+    let there: models.Mat = stands.after(at)
+    t.thing(mut c, mut p, chain, h.costume, there, rig, air)?
+    .Some(there)
+}
+
+/// Draws a model by itself, doing what it does when nothing happens.
+fn Cast.thing(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, costume: u32, stands: models.Mat, rig: RigDesc, air: Around) needs { gfx.Gpu } fails { gfx.Failed } {
+    if !c.is_whole(costume) { t.waits += 1; return }
+    let .Some(model) = c.made[costume.to_u64()].model else { return }
+    t.layers.clear()
+    if c.shelf[model.to_u64()].m.sequences.len() > 0 {
+        let long: f64 = c.shelf[model.to_u64()].m.sequences[0].ms.to_f64()
+        t.layers.push(Strand { row: 0, ms: if long > 0.0 { (p.seconds * 1000.0).rem_euclid(long).to_f32() } else { 0.0 }, share: 1.0 })
+    }
+    let _ = t.body(mut c, mut p, chain, costume, model, stands, (0.0, 0.0), rig, air, false)?
+}
+
+/// Poses a costume by `t.layers` and adds its draws. False if there was no room for its bones.
+/// `points`: something hangs on it, so it needs a pose even if it never moves.
+fn Cast.body(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, costume: u32, model: u32, stands: models.Mat, twist: (f32, f32), rig: RigDesc, air: Around, points: bool) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    let scene_ms = p.seconds * 1000.0
+    c.learn(chain, model, t.layers)
+    let s = c.shelf[model.to_u64()]
+    let mesh: ModelMesh = if s.joints.is_rigid && !points { .Still } else { .Rigged }
+    let slot: Option<u32> = .None
+    if mesh is .Rigged {
+        t.poser.pose(s.m, s.joints, s.keys, t.layers, stands, p.sight, scene_ms, twist)
+        t.poser.give(stands, mut t.bones)
+        t.stats.posed += 1
+        t.stats.bones += t.bones.len() / 12
+        slot = p.rig(t.bones, rig)
+    } else if rig.tint != 0 || rig.side != 0.0 { slot = p.rig([], rig) } else { slot = .Some(0) }
+    let .Some(n) = slot else { return false }
+    // The instance's own matrix places a still model, and tells where lamps are looked for.
+    let here = from_card(rig.at)
+    let rows = placed(models.Mat { at: stands.at.add(vec3(here)), ..stands })
+    let last: Option<Strand> = .None
+    for l in t.layers { if l.only == 0 { last = .Some(l) } }
+    let moment = models.Moment { sequence: 0, ms: 0.0, scene_ms }
+    if last is .Some(l) { if l.row.to_u64() < s.m.sequences.len() { moment.sequence = s.m.sequences[l.row.to_u64()].source; moment.ms = l.ms } }
+    draw_costume(mut c, mut p, costume, model, mesh, rows, Around { rig: n, ..air }, moment)?
+    t.nth += 1
+    let s = c.shelf[model.to_u64()]
+    if s.m.particles.is_empty() { return true }
+    let there = models.Mat { at: stands.at.add(vec3(here)), ..stands }
+    let places: Vec<models.Mat> = []
+    for q in s.m.particles { places.push(if mesh is .Rigged { there.after(t.poser.bone(q.bone.to_u64())) } else { there }) }
+    let row = (air.probe ?? 0xFFFF_FFFF).to_u64() * 28
+    let light: Option<[f32; 3]> = if row + 28 <= p.probes.len() { .Some(from_above(p.probes[row..row + 28])) } else { .None }
+    let key = SmokeKey { a: t.who, b: 1u64 << 63 | t.nth << 32 | model.to_u64() }
+    let art = Smoking { key, model: costume, now: moment, alpha: air.alpha, far: air.far, rung: air.rung, light }
+    let textures = c.made[costume.to_u64()].smoke
+    // The numbers are those of the sources here, not of the model's textures.
+    let none = models.Keys.none()
+    let from = moment.sequence.to_u64()
+    if from < s.keys.len() && s.keys[from] is .Some(k) { t.smoke.add(mut p, s.m, k, art, places, textures)? } else { t.smoke.add(mut p, s.m, none, art, places, textures)? }
+    true
+}
+
+/// The draws of a costume.
+priv fn draw_costume(mut c: Costumes, mut p: Painter, costume: u32, model: u32, mesh: ModelMesh, rows: [f32; 12], air: Around, now: models.Moment) needs { gfx.Gpu } fails { gfx.Failed } {
+    let s = c.shelf[model.to_u64()]
+    let none = models.Keys.none()
+    let light: Lighting = if air.probe.is_some() { .Room } else { .Unit }
+    let picture = c.picture
+    // The row for the unit's own alpha, which most batches share.
+    let shared: Option<u32> = .None
+    let fades = air.alpha < 0.992
+    for turn in 0u64..2 {
+        // While it fades: first its depth, so that only its near side shows.
+        if turn == 0 && !fades { continue }
+        for b in mut c.made[costume.to_u64()].batches {
+            let d = s.skin.draws[b.draw.to_u64()]
+            let look = if s.keys.len() > now.sequence.to_u64() && s.keys[now.sequence.to_u64()] is .Some(k) { s.m.look(k, d, now) } else { s.m.look(none, d, now) }
+            let alpha: f32 = air.alpha * look.alpha
+            if alpha < 0.005 { continue }
+            let key = model_key(s.m, d, mesh, alpha < 0.992)
+            if turn == 0 {
+                if !(d.blend is .Solid | .Holes) || key.no_depth_write { continue }
+                key.blend = .Prime
+            }
+            let row = if look.alpha >= 0.992 && shared is .Some(r) { r } else {
+                let r = p.place(rows, air.bits(alpha))
+                if look.alpha >= 0.992 { shared = .Some(r) }
+                r
+            }
+            // Numbers that this picture has already serve again.
+            let slides = (d.stages > 0 && s.m.slides(d.one)) || (d.stages > 1 && s.m.slides(d.two))
+            let at = 0u32
+            let old = b.said
+            if !slides && old.picture == picture && old.blend == key.blend && old.light == light && old.tint == look.tint { at = old.at } else {
+                let n = ModelNumbers.of(s.m, d, key, light, look.tint)
+                if slides {
+                    let of = if s.keys.len() > now.sequence.to_u64() && s.keys[now.sequence.to_u64()] is .Some(_) { now.sequence.to_u64() } else { s.keys.len() }
+                    if d.stages > 0 { n.slide(mut p, 0, slide_of(s, of, d.one, now)) }
+                    if d.stages > 1 { n.slide(mut p, 1, slide_of(s, of, d.two, now)) }
+                }
+                let .Some(x) = p.numbers(n.words()) else { continue }
+                at = x
+                b.said = Said { picture, blend: key.blend, light, tint: look.tint, at }
+            }
+            let solid = key.blend is .Solid
+            let group = b.group
+            if !solid && d.blend is .Solid | .Holes {
+                if b.fading is .None { b.fading = .Some(p.model_group(b.art, key, d.blend is .Holes)?) }
+                if b.fading is .Some(g) { group = g }
+            }
+            let x = Draw {
+                look: p.model_look(key)?, material: .Some(group), at, vertices: s.points, indices: s.indices, what: gfx.Indexed { first: d.first, count: d.count, instance: row },
+            }
+            if solid { if d.blend is .Holes { p.holes(x) } else { p.solid(x) }; continue }
+            if !air.both { p.mixed(air.rung, air.far, x); continue }
+            // Half in the water: once on each side of it, and each shows its half.
+            p.mixed(.World, air.far, x)
+            let n = ModelNumbers.of(s.m, d, key, light, look.tint)
+            n.f[2] += 2048.0
+            if p.numbers(n.words()) is .Some(beyond) { p.mixed(.BeyondWater, air.far, Draw { at: beyond, ..x }) }
+        }
+    }
+}
+
+priv fn slide_of(s: UnitModel, keys: u64, stage: models.Stage, now: models.Moment) -> models.Slide {
+    if keys < s.keys.len() { if s.keys[keys] is .Some(k) { return s.m.slide(k, stage, now) } }
+    s.m.slide(models.Keys.none(), stage, now)
+}

@@ -1,0 +1,259 @@
+/// What the tests of dealings with others share: a pen for packets, and a desk with one session.
+namespace play
+
+/// Writes packets field by field, so that no test reads what the code under test wrote.
+pub struct Ink { b: std.bytes.Bytes }
+pub fn Ink.new() -> Ink { Ink { b: std.bytes.Bytes.with_capacity(256) } }
+pub fn Ink.byte(mut p: Ink, x: u8) { p.b.push_byte(x) }
+pub fn Ink.half(mut p: Ink, x: u16) { p.b.push_u16_le(x) }
+pub fn Ink.words(mut p: Ink, xs: [u32]) { for x in xs { p.b.push_u32_le(x) } }
+pub fn Ink.guid(mut p: Ink, x: u64) { p.b.push_u64_le(x) }
+pub fn Ink.float(mut p: Ink, x: f32) { p.b.push_u32_le(x.to_bits()) }
+pub fn Ink.packed(mut p: Ink, x: u64) { wire.put_packed(mut p.b, x) }
+pub fn Ink.text(mut p: Ink, x: [u8]) {
+    p.b.push_bytes(x)
+    p.b.push_byte(0u8)
+}
+
+/// One session with its world. We are `ME`.
+pub struct Desk { world: world.World, scratch: world.Scratch, tables: Tables, shared: Shared, play: Play, notes: Notes, tx: std.bytes.Bytes, now: u64 }
+
+/// We stand at 1, 2, 3, level 10 and alive.
+pub fn Desk.new() -> Desk {
+    let .Some(data) = gamedata.Data.new("enUS") else { assert false }
+    let d = Desk {
+        world: world.World.new(), scratch: world.Scratch.new(), tables: Tables.new(move data), shared: Shared.new(), play: Play.new(),
+        notes: Notes.new(), tx: std.bytes.Bytes.new(), now: 1_000_000,
+    }
+    d.put(ME, 4, 1.0, [(fields.UNIT_HEALTH, 100u32), (fields.UNIT_MAX_HEALTH, 100u32), (fields.UNIT_LEVEL, 10u32)])
+    d
+}
+
+/// An object comes into view at `x`, 2, 3. Kinds as in the packet: 3 a unit, 4 a player, 5 an object.
+pub fn Desk.put(mut d: Desk, guid: u64, kind: u8, x: f32, pairs: [(u16, u32)]) {
+    let b = Ink.new()
+    b.words([1])
+    b.byte(2)
+    b.packed(guid)
+    b.byte(kind)
+    if kind == 3u8 || kind == 4u8 {
+        b.half(if guid == ME { 0x21u16 } else { 0x20u16 })
+        b.words([1])
+        b.half(0)
+        b.words([0])
+        for v in [x, 2.0f32, 3.0f32, 4.0f32] { b.float(v) }
+        b.words([0])
+        for i in 1u32..10u32 { b.float(i.to_f32()) }
+    } else if kind == 5u8 {
+        b.half(0x40)
+        for v in [x, 2.0f32, 3.0f32, 4.0f32] { b.float(v) }
+    } else { b.half(0) }
+    put_words(mut b, pairs)
+    assert d.got(wire.SMSG_UPDATE_OBJECT, b.b) || true
+}
+
+/// Fields of an object in view change.
+pub fn Desk.set(mut d: Desk, guid: u64, pairs: [(u16, u32)]) {
+    let b = Ink.new()
+    b.words([1])
+    b.byte(0)
+    b.packed(guid)
+    put_words(mut b, pairs)
+    assert d.got(wire.SMSG_UPDATE_OBJECT, b.b) || true
+}
+
+pub fn put_words(mut b: Ink, pairs: [(u16, u32)]) {
+    let blocks: u16 = 0
+    for p in pairs { blocks = std.num.max(blocks, p.0 / 32u16 + 1u16) }
+    b.byte(blocks.to_u8())
+    for i in 0u16..blocks {
+        let mask: u32 = 0
+        for p in pairs { if p.0 / 32u16 == i { mask = mask | (1u32 << (p.0 % 32u16).to_u32()) } }
+        b.words([mask])
+    }
+    for p in pairs { b.words([p.1]) }
+}
+
+pub fn Desk.gone(mut d: Desk, guid: u64) {
+    let b = Ink.new()
+    b.guid(guid)
+    b.byte(1)
+    assert d.got(wire.SMSG_DESTROY_OBJECT, b.b) || true
+}
+
+/// A packet arrives, as a shard hands it on. Its notes are in `d.notes`.
+pub fn Desk.got(mut d: Desk, op: u16, body: [u8]) -> bool {
+    let _ = d.world.packet(op, body, d.now.to_u32(), mut d.scratch)
+    d.notes.clear()
+    d.play.packet(op, body, d.now, mut d.notes, See { who: 1, objects: d.world.objects, tables: d.tables }, mut d.shared)
+}
+
+/// The opcodes of the packets in `tx`.
+pub fn ops_in(tx: [u8]) -> Vec<u32> {
+    let all: Vec<u32> = []
+    each_sent(tx, { op, _ => all.push(op) })
+    all
+}
+
+/// Whether `tx` is just this packet.
+pub fn is_just(tx: [u8], op: u32, body: [u8]) -> bool {
+    let n: u64 = 0
+    let same = false
+    each_sent(tx, { o, b =>
+        n = n + 1
+        same = o == op && b == body
+    })
+    n == 1 && same
+}
+
+/// A player's name, as the server answers. Race 1, gender 0, class 4.
+pub fn Desk.name(mut d: Desk, who: u64, name: [u8]) {
+    let b = Ink.new()
+    b.packed(who)
+    b.byte(0)
+    b.text(name)
+    b.text(b"")
+    b.byte(1)
+    b.byte(0)
+    b.byte(4)
+    b.byte(0)
+    assert d.got(wire.SMSG_NAME_QUERY_RESPONSE, b.b)
+    assert d.notes.bad == 0u32
+}
+
+/// Holds a packet to the contract: it is read, no part of it is, and junk never traps.
+pub fn Desk.holds(mut d: Desk, op: u16, good: [u8]) {
+    d.mangle(op, good)
+    for n in 0u64..good.len() {
+        assert d.got(op, good[0..n])
+        if d.notes.bad != 1u32 { dbg((op, n, good.len())) }
+        assert d.notes.bad == 1u32
+    }
+    assert d.got(op, good) && d.notes.bad == 0u32
+}
+
+/// Junk: random packets, and `good` with wrong bytes in it.
+pub fn Desk.mangle(mut d: Desk, op: u16, good: [u8]) {
+    let seed: u64 = 0x9e37_79b9 ^ good.len()
+    for round in 0u64..300u64 {
+        let x = good.to_vec()
+        if round % 4 == 0 || x.is_empty() {
+            x.clear()
+            for _ in 0u64..dice(mut seed) % 120 { x.push(dice(mut seed).to_u8()) }
+        } else {
+            for _ in 0u64..round % 4 {
+                let at = dice(mut seed) % x.len()
+                x[at] = match dice(mut seed) % 4 { 0 => 0u8, 1 => 0xffu8, 2 => 1u8, _ => dice(mut seed).to_u8() }
+            }
+        }
+        let _ = d.got(op, x)
+    }
+}
+
+@overflow(wrap)
+pub fn dice(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+/// An item's template arrives.
+pub fn Desk.item(mut d: Desk, entry: u32, name: [u8], class: u32, subclass: u32, quality: u32, level: u32, page: u32) {
+    let b = Ink.new()
+    b.words([entry, class, subclass, 0])
+    b.text(name)
+    for _ in 0u32..3u32 { b.byte(0) }
+    b.words([1, quality, 0, 0, 0, 0, 0, 0, 0, level])
+    // The level it needs, up to how many stats it has.
+    for _ in 0u32..12u32 { b.words([0]) }
+    // Scaling, two damages, armor, six resistances, delay, ammo and range, then five spells.
+    for _ in 0u32..18u32 + 30u32 { b.words([0]) }
+    b.words([0])
+    b.byte(0)
+    b.words([page])
+    for _ in 0u32..15u32 + 6u32 + 7u32 { b.words([0]) }
+    assert d.got(wire.SMSG_ITEM_QUERY_SINGLE_RESPONSE, b.b)
+    assert d.notes.bad == 0u32
+}
+
+/// An object's template arrives.
+pub fn Desk.thing(mut d: Desk, entry: u32, kind: u32, name: [u8], first: u32) {
+    let b = Ink.new()
+    b.words([entry, kind, 1])
+    b.text(name)
+    for _ in 0u32..6u32 { b.byte(0) }
+    b.words([first])
+    for _ in 0u32..23u32 + 1u32 + 6u32 { b.words([0]) }
+    assert d.got(wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, b.b)
+    assert d.notes.bad == 0u32
+}
+
+/// Two words of a GUID, as the fields at `at` have them.
+pub fn guid_words(at: u16, guid: u64) -> [(u16, u32); 2] { [(at, (guid & 0xffff_ffffu64).to_u32()), (at + 1, (guid >> 32).to_u32())] }
+
+/// Makes us a human warrior whom creatures of template 12 like: that is 5% off.
+pub fn Desk.liked(mut d: Desk) {
+    let .Some(t) = tables_with([]) else { assert false }
+    d.tables = move t
+    d.set(ME, [(fields.UNIT_FLAGS, 8u32), (fields.UNIT_FACTION_TEMPLATE, 1u32), (fields.UNIT_BYTES0, 0x0101u32)])
+}
+
+pub fn Desk.see(d: Desk) -> See { See { who: 1, objects: d.world.objects, tables: d.tables } }
+
+/// What the tests say about a quest's template. The rest is 0.
+pub struct Deed {
+    pub quest: u32, pub title: str, pub level: i32 = 5, pub zone: i32 = 12, pub flags: u32 = 8, pub at_least: (u32, i32) = no_rank(),
+    pub at_most: (u32, i32) = no_rank(), pub money: i32 = 0, pub given: u32 = 0, pub players: u32 = 0, pub area: str = "",
+    /// Target, count and words.
+    pub goals: Vec<(u32, u32, str)> = [],
+    pub items: Vec<(u32, u32)> = [],
+}
+
+pub fn no_rank() -> (u32, i32) { (0, 0) }
+
+pub fn deed_body(q: Deed) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([q.quest, 2, q.level.to_u32(), 1, q.zone.to_u32(), 0, 0])
+    b.words([q.at_least.0, q.at_least.1.to_u32(), q.at_most.0, q.at_most.1.to_u32(), 0, 0, q.money.to_u32(), 0])
+    b.words([0, 0, 0, 0, q.given, q.flags, 0, q.players, 0, 0, 0])
+    // Rewards, choices, reputation, and where it is.
+    for _ in 0u32..8u32 + 12 + 15 + 4 { b.words([0]) }
+    b.text(q.title)
+    b.text(b"Do it.")
+    b.text(b"A story.")
+    b.text(q.area)
+    b.text(b"")
+    for i in 0u64..4u64 {
+        if i < q.goals.len() { b.words([q.goals[i].0, q.goals[i].1, 0, 0]) } else { b.words([0, 0, 0, 0]) }
+    }
+    for i in 0u64..6u64 { if i < q.items.len() { b.words([q.items[i].0, q.items[i].1]) } else { b.words([0, 0]) } }
+    for i in 0u64..4u64 { b.text(if i < q.goals.len() { q.goals[i].2 } else { "" }) }
+    b.b
+}
+
+/// A quest's template arrives.
+pub fn Desk.deed(mut d: Desk, q: Deed) {
+    assert d.got(wire.SMSG_QUEST_QUERY_RESPONSE, deed_body(q))
+    if d.notes.bad != 0 || d.shared.quest(q.quest) is .None { dbg(q.quest) }
+    assert d.shared.quest(q.quest) is .Some(t) && t.flags == q.flags && t.players_slain == q.players
+}
+
+/// The end of a round, a second later. Its notes and packets are in `d.notes`.
+pub fn Desk.tend(mut d: Desk) -> Option<u64> {
+    d.now += 1000
+    d.notes.clear()
+    d.play.tend(d.now, See { who: 1, objects: d.world.objects, tables: d.tables }, mut d.shared, mut d.notes)
+}
+
+/// Quest `quest` in place `slot` of the log.
+pub fn Desk.log(mut d: Desk, slot: u16, quest: u32, state: u32, counters: [u32; 2]) {
+    let at = fields.PLAYER_QUEST_LOG + slot * 5
+    d.set(ME, [(at, quest), (at + 1, state), (at + 2, counters[0]), (at + 3, counters[1])])
+}
+
+/// `tend`, in a round that brought this note.
+pub fn Desk.tend_after(mut d: Desk, n: Note) -> Option<u64> {
+    d.now += 1000
+    d.notes.clear()
+    d.notes.add(n)
+    d.play.tend(d.now, See { who: 1, objects: d.world.objects, tables: d.tables }, mut d.shared, mut d.notes)
+}

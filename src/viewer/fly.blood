@@ -1,0 +1,405 @@
+/// `viewer fly`: a window with a camera that goes where one likes.
+///
+/// W A S D move, Space and X rise and sink, Shift goes five times as fast. The mouse turns while a
+/// button is held, and its wheel sets the speed. The number keys jump to places. T and G turn the
+/// clock on and back, R changes the weather, P writes a PNG, Escape closes.
+namespace viewer
+
+@derive(cli.Command)
+struct FlyArgs {
+    @cli.Command(value_name: "NAME", help: "Where to begin: see viewer places.")
+    place: str = "northshire",
+    @cli.Command(value_name: "ID", help: "The map, for --at.")
+    map: Option<u32> = .None,
+    @cli.Command(value_name: "X,Y,Z", help: "Where the eye is, in the game's yards.")
+    at: Option<str> = .None,
+    @cli.Command(value_name: "DEGREES", help: "Which way it looks. 0 is north, 90 west.")
+    yaw: Option<str> = .None,
+    @cli.Command(value_name: "HH:MM", help: "The time of day.")
+    time: str = "12:00",
+    @cli.Command(value_name: "PATH", help: "A file with units to draw, one a line.")
+    units: Option<str> = .None,
+    @cli.Command(value_name: "YARDS", help: "How far one sees.")
+    far: str = "777",
+    @cli.Command(value_name: "WxH", help: "The size of the window, in pixels.")
+    size: str = "1920x1080",
+    @cli.Command(value_name: "N", help: "1 or 4 samples a pixel. 4 smooths edges.")
+    samples: u32 = 1,
+    @cli.Command(value_name: "PATH", help: "The game's Data folder. Left out, WOW_DATA names it.")
+    data: Option<str> = .None,
+    @cli.Command(value_name: "PATH", help: "Where the P key puts its pictures.")
+    pictures: str = ".",
+    @cli.Command(value_name: "PATH", help: "Fly by a script instead of by hand, and say how it went: lines of SECONDS KEYS.")
+    script: Option<str> = .None,
+    @cli.Command(help: "Keep the window off the screen, for measuring.")
+    hidden: bool = false,
+}
+
+/// What is held down, and what the mouse did since the last picture.
+@derive(Copy)
+struct Hands {
+    ahead: bool = false, back: bool = false, left: bool = false, right: bool = false, up: bool = false, down: bool = false
+    fast: bool = false, later: bool = false, sooner: bool = false, turning: bool = false
+    dx: f32 = 0.0, dy: f32 = 0.0
+}
+
+/// Yards a second.
+const RUN: f32 = 28.0
+const SLOWEST: f32 = 2.0
+const FASTEST: f32 = 500.0
+/// Radians for each pixel that the mouse goes.
+const TURN: f32 = 0.0025
+/// Minutes of the day in a second, while T or G is held.
+const CLOCK_RATE: f32 = 120.0
+
+/// Moves an eye for some seconds as the hands say. Straight ahead means where it looks, also up.
+fn moved(e: scene.Eye, h: Hands, speed: f32, seconds: f32) -> scene.Eye {
+    let out = e
+    out.yaw = turned(e.yaw - h.dx * TURN)
+    out.pitch = (e.pitch - h.dy * TURN).clamp(-1.55, 1.55)
+    let s = out.sight()
+    let (f, r, u) = (one_way(h.ahead, h.back), one_way(h.right, h.left), one_way(h.up, h.down))
+    let way = [s.ahead[0] * f + s.right[0] * r, s.ahead[1] * f + s.right[1] * r, s.ahead[2] * f + s.right[2] * r + u]
+    let length = (way[0] * way[0] + way[1] * way[1] + way[2] * way[2]).sqrt()
+    if length > 0.001 {
+        let far = speed * (if h.fast { 5.0 } else { 1.0 }) * seconds / length
+        for i in 0u64..3 { out.at[i] = (e.at[i] + way[i] * far).clamp(-17000.0, 17000.0) }
+    }
+    out
+}
+priv fn one_way(on: bool, off: bool) -> f32 { (if on { 1.0f32 } else { 0.0 }) - (if off { 1.0f32 } else { 0.0 }) }
+/// Back into one round.
+priv fn turned(a: f32) -> f32 { let r = a % 6.2831855; if r < 0.0 { r + 6.2831855 } else { r } }
+
+/// Notes a key by its place on the keyboard. False for one that is not held but pressed.
+fn hold_key(mut h: Hands, key: u32, down: bool) -> bool {
+    match key {
+        0x1a | 0x52 => { h.ahead = down },
+        0x16 | 0x51 => { h.back = down },
+        0x04 | 0x50 => { h.left = down },
+        0x07 | 0x4f => { h.right = down },
+        0x2c | 0x08 => { h.up = down },
+        0x1b | 0x14 => { h.down = down },
+        0xe1 | 0xe5 => { h.fast = down },
+        0x17 => { h.later = down },
+        0x0a => { h.sooner = down },
+        _ => return false,
+    }
+    true
+}
+
+/// The places of the number keys, 1 to 9.
+const NEAR_HAND: [str; 9] = ["northshire", "stormwind", "stranglethorn", "thunderbluff", "dalaran", "ironforge", "orgrimmar", "shattrath", "icecrown"]
+
+/// How a flight went, for whoever measures.
+struct Log { frames: Vec<f32>, work: Vec<f32>, parcels: u64, most_draws: u64 }
+
+fn fly(a: FlyArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu } fails { Refused, gfx.Failed } {
+    let start = std.perf.now_ns()
+    let place = place_named(a.place)?
+    if a.map is .Some(m) { place.map = m }
+    if a.at is .Some(t) { place.at = three(t)? }
+    if a.yaw is .Some(t) { place.yaw = number(t)? }
+    let (w, h) = size_of(a.size)?
+    let minute = minute_of(a.time)?
+    let far = number(a.far)?.clamp(50.0, 3000.0)
+    if a.samples != 1 && a.samples != 4 { fail Refused { why: "a pixel has 1 or 4 samples" } }
+    let units: Vec<scene.Unit> = if a.units is .Some(path) { read_crowd(path)? } else { [] }
+    let script: Vec<Act> = if a.script is .Some(path) { read_script(path)? } else { [] }
+    let data = data_folder(a.data)?
+    let chain = own_chain(data)?
+    defer archive.Chain.close(move chain)
+
+    // The window comes first, so that one sees at once that something happens.
+    let window = gfx.Window.open(.{ title: "wrathblood", w, h, place: if a.hidden { .Hidden } else { .Front } })?
+    defer window.close()
+    let (stage, kit) = Stage.open(chain, w, h, a.samples)?
+    let camera = Camera.new(scene.Eye { at: place.at, yaw: place.yaw * RADIANS, pitch: place.pitch * RADIANS, far, w, h }, place.map, minute)
+    camera.units = move units
+    let land = ground.Land.new()
+    defer ground.Land.close(move land)
+    let kits = std.sync.Channel.new<Kit>(0)
+    defer std.sync.Channel.release(move kits)
+    let asks = std.sync.Channel.new<Ask>(0)
+    defer std.sync.Channel.release(move asks)
+    let news = std.sync.Channel.new<News>(0)
+    defer std.sync.Channel.release(move news)
+    let plots = std.sync.Channel.new<Plot>(0)
+    defer std.sync.Channel.release(move plots)
+    let loans = std.sync.Channel.new<Loan>(0)
+    defer end_loans(move loans)
+    let back: Option<Kit> = .None
+    let done: Result<Log, gfx.Failed> = .Ok(Log { frames: [], work: [], parcels: 0, most_draws: 0 })
+    scope {
+        let world = fork { bring_world(data, kits, asks, news) }
+        let solid = fork { bring_ground(data, plots, loans) }
+        let _ = kits.try_send(move kit)
+        done = try travel(mut stage, mut camera, mut land, chain, window, asks, news, plots, loans, script, a.pictures, start)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(plots)
+        if move std.tasks.Task.join(move world) is .Ok(k) { back = move k }
+        let _ = std.tasks.Task.join(move solid)
+    }
+    match move done {
+        .Ok(log) => { if a.script is .Some(_) { report(log, stage) } },
+        .Err(e) => fail e,
+    }
+    camera.cast.close(stage.dev)
+    stage.close(move back)
+    0
+}
+
+/// A flight's state besides the camera.
+struct Flight {
+    folder: str
+    /// The number of the last jump, and where it leads until its parcel is here.
+    turn: u32
+    goal: Option<Goal>
+    /// Where the loader was last told the camera is.
+    told: [f32; 3]
+    thirsty: bool
+    /// Tiles of the solid world that were asked for and aren't here yet.
+    asked: Vec<ground.TileName>
+    moment: u64
+    post: Post
+}
+struct Goal { map: u32, folder: str, eye: scene.Eye, here: bool }
+
+priv fn Flight.jump(mut f: Flight, c: Camera, map: u32, folder: str, eye: scene.Eye) {
+    f.turn += 1
+    f.post.asks.push(.Jump { want: scene.Want { map, folder: folder.clone(), at: eye.at, far: eye.far }, turn: f.turn })
+    f.told = eye.at
+    let (x, y) = ground.tile_of(eye.at[0], eye.at[1])
+    f.ask(map, folder, [ground.TileName { map, x, y }])
+    f.goal = .Some(Goal { map, folder: folder.clone(), eye, here: false })
+}
+
+priv fn Flight.ask(mut f: Flight, map: u32, folder: str, tiles: [ground.TileName]) {
+    let new: Vec<ground.TileName> = []
+    for t in tiles { if !f.asked.contains(t) { new.push(t); f.asked.push(t) } }
+    if !new.is_empty() { f.post.plots.push(Plot { map, folder: folder.clone(), tiles: move new }) }
+}
+
+/// Flies until the window closes or the script ends.
+fn travel(mut s: Stage, mut c: Camera, mut l: ground.Land, chain: archive.Chain, window: gfx.Window,
+    asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, plots: std.sync.Channel<Plot>, loans: std.sync.Channel<Loan>, script: [Act], pictures: str, start: u64) -> Log
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let folder: Result<str, Refused> = try folder_of(chain, c.hour.map)
+    let first = match move folder { .Ok(n) => move n, .Err(e) => fail gfx.Failed { call: "map", label: "", why: move e.why } }
+    let size = window.size()
+    let look = gfx.SurfaceDesc { w: size.w, h: size.h }
+    let surface = s.dev.surface(window, look)?
+    defer surface.release()
+    if (size.w, size.h) != (s.painter.w, s.painter.h) { s.painter.resize(size.w, size.h)? }
+    let log = Log { frames: [], work: [], parcels: 0, most_draws: 0 }
+    let f = Flight { folder: first.clone(), turn: 0, goal: .None, told: c.eye.at, thirsty: false, asked: [], moment: 0, post: Post { asks: [], plots: [] } }
+    f.jump(c, c.hour.map, first, c.eye)
+    let hands = Hands {}
+    let speed = RUN
+    let (last, titled, shown, shots) = (std.perf.now_ns(), 0u64, 0u64, 0u32)
+    let falls = 0u32
+    let flying = 0.0f64
+    let act = 0u64
+    let running = true
+    let ready = false
+    while running {
+        let now = std.perf.now_ns()
+        let passed: f32 = ((now - last).to_f64() / 1000000000.0).to_f32()
+        last = now
+        f.moment += 1
+        if ready { log.frames.push(passed * 1000.0) }
+        hands.dx = 0.0
+        hands.dy = 0.0
+        let again = false
+        while window.next() is .Some(e) {
+            match e {
+                .Close => { running = false },
+                .Resized { .. } => { again = true },
+                .Focus(ours) => { if !ours { hands = Hands {}; window.pointer(.Shown) } },
+                .KeyDown { key, repeat, .. } => {
+                    if hold_key(mut hands, key, true) || repeat { continue }
+                    if key == 0x29 { running = false }
+                    if key >= 0x1e && key <= 0x26 { f.leap(c, chain, NEAR_HAND[(key - 0x1e).to_u64()]) }
+                    if key == 0x15 {
+                        falls = (falls + 1) % 4
+                        c.weather.tell(match falls { 1 => .Rain, 2 => .Snow, 3 => .Sand, _ => .Nothing }, 1.0, false, ms_since(start) / 1000.0)
+                    }
+                    if key == 0x13 { shots += 1; keep_picture(mut s, c, "$pictures/viewer-$shots.png")? }
+                },
+                .KeyUp { key, .. } => { let _ = hold_key(mut hands, key, false) },
+                .ButtonDown { .. } => { hands.turning = true; window.pointer(.Held) },
+                .ButtonUp { .. } => { hands.turning = false; window.pointer(.Shown) },
+                .Moved { dx, dy, .. } => { if hands.turning { hands.dx += dx; hands.dy += dy } },
+                .Wheel { dy, .. } => { speed = (speed * (1.0 + 0.15 * dy.clamp(-4.0, 4.0))).clamp(SLOWEST, FASTEST) },
+                .Text(_) => {},
+            }
+        }
+        // A script plays the hands, once the first place is there.
+        if !script.is_empty() && f.goal is .None {
+            flying += passed.to_f64()
+            while act < script.len() && flying >= script[act].seconds {
+                flying -= script[act].seconds
+                act += 1
+                if act < script.len() && script[act].place != "" { f.leap(c, chain, script[act].place); break }
+            }
+            if act >= script.len() { running = false } else {
+                hands = script[act].hands
+                hands.dx = script[act].hands.dx * passed
+                hands.dy = script[act].hands.dy * passed
+            }
+        }
+        f.arrive(mut s, mut c, mut l, news, loans, mut log)?
+        if f.goal is .None {
+            c.eye = moved(c.eye, hands, speed, passed.min(0.1))
+            let turned: f32 = one_way(hands.later, hands.sooner) * CLOCK_RATE * passed
+            c.hour.minute = (c.hour.minute + turned + 1440.0) % 1440.0
+            c.hour.day += turned.to_f64() / 1440.0
+            f.tell(c, mut l)
+        }
+        f.post.send(asks, plots)
+
+        if again {
+            let size = window.size()
+            surface.set(gfx.SurfaceDesc { w: size.w, h: size.h })?
+            s.painter.resize(size.w, size.h)?
+        }
+        // Until the first place is there, there is nothing to draw.
+        let here = f.turn > 1 || f.goal is .None
+        let picture: gfx.Next = if here { surface.next()? } else { .Nothing }
+        match picture {
+            .Picture(t) => {
+                let t0 = std.perf.now_ns()
+                s.view(mut c, l, chain, ms_since(start) / 1000.0)?
+                s.painter.finish_in(t)?
+                surface.show(t)?
+                if ready { log.work.push(ms_since(t0).to_f32()) }
+                log.most_draws = std.num.max(log.most_draws, s.painter.stats.draws)
+                shown += 1
+                if !ready { ready = true; say("first picture after ${ms_since(start).round()} ms") }
+            },
+            .Again => { let size = window.size(); surface.set(gfx.SurfaceDesc { w: size.w, h: size.h })? },
+            .Nothing => { window.wait(0.004) },
+        }
+        if now - titled > 500_000_000 {
+            let rate = shown.to_f64() * 1000000000.0 / (now - titled).to_f64()
+            window.title("wrathblood: ${f.folder} ${c.eye.at[0].round()} ${c.eye.at[1].round()} ${c.eye.at[2].round()}, ${clock_text(c.hour.minute)}, ${rate.round()} pictures a second, ${s.painter.stats.draws} draws, ${speed.round()} yards a second")
+            titled = now
+            shown = 0
+        }
+    }
+    s.dev.poll(true)
+    move log
+}
+
+priv fn clock_text(minute: f32) -> str {
+    let m = minute.to_u32()
+    "${m / 60}:${if m % 60 < 10 { "0" } else { "" }}${m % 60}"
+}
+
+/// Goes to a place by name. The camera stays where it is until all of the new place is here.
+priv fn Flight.leap(mut f: Flight, c: Camera, chain: archive.Chain, name: str) {
+    let to: Option<(Place, str)> = try { let p = place_named(name)?; let folder = folder_of(chain, p.map)?; .Some((move p, move folder)) } catch { Refused { why: _ } => .None }
+    if move to is .Some((p, folder)) { f.jump(c, p.map, folder, scene.Eye { at: p.at, yaw: p.yaw * RADIANS, pitch: p.pitch * RADIANS, ..c.eye }) }
+}
+
+/// Takes in what the other threads sent: at most one parcel for each picture, for that takes time.
+priv fn Flight.arrive(mut f: Flight, mut s: Stage, mut c: Camera, mut l: ground.Land, news: std.sync.Channel<News>, loans: std.sync.Channel<Loan>, mut log: Log) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    while true {
+        match loans.try_recv() {
+            .Ok(q) => { let name = q.name; f.asked.retain({ t => t != name }); take_loan(mut l, move q, f.moment) },
+            .Err(_) => break,
+        }
+    }
+    if f.goal is .Some(g) && g.here && l.has(g.map, g.eye.at[0], g.eye.at[1]) {
+        c.eye = scene.Eye { w: c.eye.w, h: c.eye.h, ..g.eye }
+        if c.hour.map != g.map { c.cast.clear() }
+        c.hour.map = g.map
+        f.folder = g.folder.clone()
+        f.goal = .None
+    }
+    match news.try_recv() {
+        .Ok(n) => {
+            // The world is that of the goal from this parcel on.
+            let folder = f.folder.clone()
+            if n is .World { turn, .. } {
+                log.parcels += 1
+                if turn == f.turn { if f.goal is .Some(g) { folder = g.folder.clone(); f.goal = .Some(Goal { map: g.map, folder: g.folder.clone(), eye: g.eye, here: true }) } }
+            }
+            s.hold(move n, folder, mut f.post, mut f.thirsty)?
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Tells the other threads where the camera is by now.
+priv fn Flight.tell(mut f: Flight, c: Camera, mut l: ground.Land) {
+    let (dx, dy) = (c.eye.at[0] - f.told[0], c.eye.at[1] - f.told[1])
+    if dx * dx + dy * dy > 100.0 {
+        f.told = c.eye.at
+        f.post.asks.push(.Move(scene.Want { map: c.hour.map, folder: f.folder.clone(), at: c.eye.at, far: c.eye.far }))
+    }
+    if f.moment % 8 == 0 {
+        let missing: Vec<ground.TileName> = []
+        l.want(c.hour.map, c.eye.at, SOLID_REACH, f.moment, mut missing)
+        let folder = f.folder.clone()
+        f.ask(c.hour.map, folder, missing)
+        if f.moment > 600 { l.forget(f.moment - 600) }
+    }
+}
+
+priv fn keep_picture(mut s: Stage, c: Camera, path: str) needs { std.sys.Fs, std.sys.Stdio, gfx.Gpu } fails { gfx.Failed } {
+    s.painter.finish()?
+    let shot = gfx.png(s.painter.w, s.painter.h, .Bgra8Srgb, s.painter.read()?, false, 6)
+    if move shot is .Ok(b) {
+        let wrote: Option<()> = try std.sys.Fs.write(path, b)
+        say(if wrote is .Some(_) { "wrote $path at ${c.eye.at[0]},${c.eye.at[1]},${c.eye.at[2]}" } else { "can't write $path" })
+    }
+}
+
+// ---- scripts ----
+
+/// So many seconds with these keys held, or a jump first.
+struct Act { seconds: f64, hands: Hands, place: str }
+
+/// Lines of a script: seconds, then words. Keys are named W A S D up down fast later sooner.
+/// turn=DEGREES turns by so many in a second, and to=PLACE jumps there first.
+fn read_script(path: str) -> Vec<Act> needs { std.sys.Fs } fails { Refused } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(all) = move text else { fail Refused { why: "can't read $path" } }
+    let out: Vec<Act> = []
+    for l in std.text.lines(all) {
+        let words = std.text.split_whitespace(l)
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        let act = Act { seconds: number(words[0])?.to_f64(), hands: Hands {}, place: "" }
+        for w in words[1..words.len()] {
+            if w.starts_with("to=") { act.place = place_named(w[3..w.len()])?.name; continue }
+            if w.starts_with("turn=") { act.hands.dx = number(w[5..w.len()])? * RADIANS / -TURN; continue }
+            match w {
+                "W" => { act.hands.ahead = true }, "S" => { act.hands.back = true }, "A" => { act.hands.left = true }, "D" => { act.hands.right = true },
+                "up" => { act.hands.up = true }, "down" => { act.hands.down = true }, "fast" => { act.hands.fast = true },
+                "later" => { act.hands.later = true }, "sooner" => { act.hands.sooner = true },
+                _ => fail Refused { why: "$path: nobody knows $w" },
+            }
+        }
+        out.push(move act)
+    }
+    // The first counts from the moment the first place is there.
+    if out.is_empty() { fail Refused { why: "$path has nothing to do" } }
+    move out
+}
+
+fn report(l: Log, s: Stage) needs { std.sys.Stdio } {
+    let slow = 0u64
+    for t in l.frames { if t > 25.0 { slow += 1 } }
+    say("${l.frames.len()} pictures, $slow later than 25 ms, ${l.parcels} parcels, at most ${l.most_draws} draws")
+    say("between pictures, ms: median ${part_of(l.frames, 0.5)}, 99% ${part_of(l.frames, 0.99)}, most ${part_of(l.frames, 1.0)}")
+    say("work for a picture, ms: median ${part_of(l.work, 0.5)}, 99% ${part_of(l.work, 0.99)}, most ${part_of(l.work, 1.0)}")
+    for b in s.bad { say("missing or broken: $b") }
+}
+
+fn part_of(list: [f32], q: f64) -> f32 {
+    if list.is_empty() { return 0.0 }
+    let v = [t for t in list]
+    v.sort_by({ (a: f32, b: f32) -> std.Ordering => a.to_bits().cmp(b.to_bits()) })
+    v[((v.len() - 1).to_f64() * q).to_u64()]
+}

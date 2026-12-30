@@ -1,0 +1,520 @@
+/// The models, textures and costumes of units, on the card: once for all sessions of a program.
+///
+/// A costume is a model with its textures chosen and its parts picked. It is asked for by what the
+/// game says of a unit (`CostumeKey`), and is ready some pictures later: files are read by several
+/// tasks at once, a few for each picture.
+///
+/// From wrathplus-app-world/src/entities/{creatures,display,attach/char_skin}.rs, whose asset
+/// server and materials have no counterpart here.
+namespace scene
+
+/// All that decides how a unit looks, apart from what it holds.
+@derive(Copy, Eq, Hash)
+pub struct CostumeKey {
+    pub display: u32
+    /// `display` is a row of GameObjectDisplayInfo.
+    pub is_object: bool = false
+    /// A player's own features, and whether there are any.
+    pub is_person: bool = false
+    pub own: Features = .{}
+    pub clothes: [u32; 11] = NAKED
+    pub crest: Crest = .{}
+}
+
+/// A model on the card, with what is needed to pose it.
+priv struct UnitModel {
+    m: models.Model
+    skin: models.Skin
+    joints: Joints
+    file: str
+    /// How far any of it is from its feet, with room for what it does.
+    reach: f32
+    points: gfx.Buffer
+    indices: gfx.Buffer
+    /// The keys of `.anim` files by sequence, and which were asked for.
+    keys: Vec<Option<models.Keys>>
+    asked: Vec<bool>
+    /// In memory and on the card.
+    bytes: u64
+}
+
+priv struct UnitBatch {
+    /// A row of the skin's draws.
+    draw: u32
+    art: ModelArt
+    group: gfx.Group
+    /// While the unit is not opaque.
+    fading: Option<gfx.Group>
+    /// Where this picture has its numbers, for units that agree on them.
+    said: Said
+}
+/// Numbers that were stored already: in which picture, for which tint, and where.
+@derive(Copy)
+priv struct Said { picture: u64, blend: ModelBlend, light: Lighting, tint: models.Vec3, at: u32 }
+priv const UNSAID: Said = Said { picture: 0, blend: .Solid, light: .Unit, tint: models.ONE, at: 0 }
+
+/// Something that hangs on a point of a costume.
+@derive(Copy)
+priv struct Hook { point: u16, costume: u32 }
+
+priv struct Costume {
+    guise: Guise
+    /// Its row on the shelf. A building has none: it is among `Costumes.houses`, by its file.
+    model: Option<u32>
+    batches: Vec<UnitBatch>
+    worn: Vec<Hook>
+    /// The textures of its particles, for each source. Empty for a model without any.
+    smoke: Vec<Option<gfx.Texture>>
+    /// It has all it needs, or never will: then `model` is .None.
+    is_ready: bool
+    /// The last picture that wanted it.
+    used: u64
+    /// It gave its pictures back, and has to wait for them when it is wanted again.
+    sleeps: bool
+}
+
+@derive(Copy)
+priv struct Paper { t: Option<gfx.Texture>, bytes: u64 = 0 }
+
+pub struct Costumes {
+    pub wardrobe: Wardrobe
+    priv moves: Moves
+    priv names: Map<str, u32>
+    priv shelf: Vec<UnitModel>
+    /// Files that could not be used have .None.
+    priv textures: Map<str, Paper>
+    priv houses: Map<str, UnitHouse>
+    /// Models that could not be used.
+    priv broken: Set<str>
+    /// How particles of its models mix, and whether they are lit.
+    priv smokes: Vec<(u8, bool)>
+    priv keys: Map<CostumeKey, u32>
+    priv props: Map<str, u32>
+    priv made: Vec<Costume>
+    priv waiting: Vec<u32>
+    priv picture: u64
+    /// How many files are read for one picture at most. The rest wait for the next.
+    pub files_at_once: u64
+    /// Beyond so many bytes of models and textures, those go that nobody has worn for a while. They
+    /// are read again when somebody does.
+    pub most_bytes: u64
+    pub stats: CostumeStats
+}
+
+@derive(Copy, Show)
+pub struct CostumeStats { pub models: u64 = 0, pub textures: u64 = 0, pub texture_bytes: u64 = 0, pub model_bytes: u64 = 0, pub painted: u64 = 0, pub costumes: u64 = 0, pub anims: u64 = 0 }
+
+/// With tables read through `chain`.
+pub fn Costumes.open(chain: archive.Chain) -> Costumes {
+    let u = archive.Unpacker.new()
+    Costumes.of(Wardrobe.read({ (name: str, mut out: Vec<u8>) -> bool => fetch_file(chain, mut u, name, mut out) }))
+}
+pub fn Costumes.of(move wardrobe: Wardrobe) -> Costumes {
+    let moves = wardrobe.moves()
+    Costumes {
+        wardrobe: move wardrobe, moves: move moves, names: Map.new(), shelf: [], textures: Map.new(), houses: Map.new(), broken: Set.new(), smokes: [], keys: Map.new(), props: Map.new(),
+        made: [], waiting: [], picture: 0, files_at_once: 24, most_bytes: 1 << 30, stats: .{},
+    }
+}
+
+priv fn fetch_file(chain: archive.Chain, mut u: archive.Unpacker, name: str, mut out: Vec<u8>) -> bool {
+    out.clear()
+    let r: Result<(), archive.Error> = try chain.read(name, mut u, mut out)
+    r.is_ok()
+}
+
+/// Gives all buffers and textures back. Pictures that use them must be over.
+pub fn Costumes.close(move c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
+    for x in c.made {
+        for b in x.batches { dev.release_group(b.group); if b.fading is .Some(g) { dev.release_group(g) } }
+    }
+    for m in c.shelf { dev.release_buffer(m.points); dev.release_buffer(m.indices) }
+    c.houses.for_each({ _, h => h.release(dev) })
+    c.textures.for_each({ _, x => if x.t is .Some(t) { dev.release_texture(t) } })
+}
+
+/// The number of a costume, which may not be ready yet.
+fn Costumes.want(mut c: Costumes, k: CostumeKey) -> u32 {
+    if c.keys.lookup(k) is .Some(id) { return id }
+    let g = if k.is_object { c.wardrobe.object(k.display) } else { c.wardrobe.guise(k.display, if k.is_person { .Some(k.own) } else { .None }, k.clothes, k.crest) }
+    let id = c.order(move g)
+    c.keys.insert(k, id)
+    id
+}
+
+/// The same for a model that hangs on another.
+fn Costumes.prop(mut c: Costumes, h: Hung) -> u32 {
+    let k = "${h.model}|${h.skin}"
+    if c.props.lookup(k) is .Some(id) { return id }
+    let id = c.order(.Some(Guise { model: h.model.clone(), scale: 1.0, skins: if h.skin.is_empty() { [] } else { [(2, h.skin.clone())] }, body: .None, parts: .All, worn: [] }))
+    c.props.insert(k, id)
+    id
+}
+
+fn Costumes.order(mut c: Costumes, move g: Option<Guise>) -> u32 {
+    let id = c.made.len().to_u32()
+    let .Some(guise) = move g else {
+        c.made.push(Costume { guise: Guise { model: "", scale: 1.0, skins: [], body: .None, parts: .All, worn: [] }, model: .None, batches: [], worn: [], smoke: [], is_ready: true, used: 0, sleeps: false })
+        return id
+    }
+    let hung = std.mem.take(mut guise.worn)
+    c.made.push(Costume { guise: move guise, model: .None, batches: [], worn: [], smoke: [], is_ready: false, used: c.picture, sleeps: false })
+    c.waiting.push(id)
+    let hooks: Vec<Hook> = []
+    for h in hung { hooks.push(Hook { point: h.point, costume: c.prop(h) }) }
+    c.made[id.to_u64()].worn = move hooks
+    id
+}
+
+// ---- reading files ----
+
+priv enum Job { Model(str), House(str), Picture(str), Painting { key: str, body: Body } }
+priv enum Made {
+    Nothing
+    Model { m: models.Model, skin: models.Skin, joints: Joints, pictures: Vec<(str, models.Image)> }
+    House { b: models.Building, rooms: Vec<RoomArt>, pictures: Vec<(str, models.Image)> }
+    Picture(models.Image)
+    Painting(Canvas)
+}
+
+priv fn Job.name(j: Job) -> str { match j { .Model(f) => f.clone(), .House(f) => f.clone(), .Picture(f) => f.clone(), .Painting { key, .. } => key.clone() } }
+
+/// A texture's name as the maps have it.
+priv fn texture_key(name: str) -> str { std.text.ascii_lower_str(name) }
+
+priv fn do_job(dev: gfx.Device, chain: archive.Chain, have: Map<str, Paper>, j: Job) -> Made needs { gfx.Gpu } {
+    let u = archive.Unpacker.new()
+    match j {
+        .Model(file) => read_model(chain, mut u, have, file) ?? Made.Nothing,
+        .House(file) => read_unit_house(dev, chain, mut u, have, file) ?? Made.Nothing,
+        .Picture(file) => match read_image(chain, mut u, file) { .Some(m) => .Picture(m), .None => .Nothing },
+        .Painting { body, .. } => {
+            let s = body.paint({ f => match read_image(chain, mut u, f) { .Some(m) => Canvas.of(m), .None => Option<Canvas>.None } })
+            match move s { .Some(x) => .Painting(x), .None => .Nothing }
+        },
+    }
+}
+
+priv fn read_image(chain: archive.Chain, mut u: archive.Unpacker, file: str) -> Option<models.Image> {
+    let b: Vec<u8> = []
+    if !fetch_file(chain, mut u, file, mut b) { return .None }
+    let r: Result<models.Image, models.Fault> = try models.Image.read(move b)
+    r.ok()
+}
+
+priv fn read_model(chain: archive.Chain, mut u: archive.Unpacker, have: Map<str, Paper>, file: str) -> Option<Made> {
+    let b: Vec<u8> = []
+    if !fetch_file(chain, mut u, file, mut b) { return .None }
+    let r: Result<models.Model, models.Fault> = try models.Model.read(b)
+    let .Ok(m) = move r else { return .None }
+    if !fetch_file(chain, mut u, m.skin_file(file, 0), mut b) { return .None }
+    let r: Result<models.Skin, models.Fault> = try m.skin(b)
+    let .Ok(skin) = move r else { return .None }
+    let pictures: Vec<(str, models.Image)> = []
+    for t in m.textures {
+        let k = texture_key(t.name)
+        if t.kind != 0 || k.is_empty() || have.contains(k) { continue }
+        if read_image(chain, mut u, t.name) is .Some(i) { pictures.push((k, i)) }
+    }
+    let joints = Joints.of(m)
+    .Some(.Model { m: move m, skin: move skin, joints: move joints, pictures: move pictures })
+}
+
+/// Whether a costume and what hangs on it can be drawn. Asking keeps it, or wakes it up.
+fn Costumes.is_whole(mut c: Costumes, id: u32) -> bool {
+    let whole = c.wake(id)
+    for k in 0u64..c.made[id.to_u64()].worn.len() { if !c.wake(c.made[id.to_u64()].worn[k].costume) { whole = false } }
+    whole
+}
+fn Costumes.wake(mut c: Costumes, id: u32) -> bool {
+    let i: u64 = id.to_u64()
+    c.made[i].used = c.picture
+    if c.made[i].sleeps { c.made[i].sleeps = false; c.waiting.push(id) }
+    c.made[i].is_ready
+}
+
+/// Pictures that must go by before a costume that nobody wears gives its textures back.
+priv const FORGET: u64 = 600
+
+/// Forgets the costumes not worn for the longest while there is too much, and all that only they had.
+fn Costumes.trim(mut c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
+    if c.stats.texture_bytes + c.stats.model_bytes <= c.most_bytes || c.picture % 64 != 0 { return }
+    let old: Vec<(u64, u32)> = []
+    for i in 0u64..c.made.len() {
+        let x = c.made[i]
+        if x.is_ready && x.model.is_some() && x.used + FORGET < c.picture { old.push((x.used, i.to_u32())) }
+    }
+    if old.is_empty() { return }
+    old.sort_by({ (a: (u64, u32), b: (u64, u32)) -> std.Ordering => a.0.cmp(b.0) })
+    // The older half, so that this isn't done again at once.
+    for k in 0u64..(old.len() + 1) / 2 {
+        let i: u64 = old[k].1.to_u64()
+        for b in c.made[i].batches { dev.release_group(b.group); if b.fading is .Some(g) { dev.release_group(g) } }
+        c.made[i].batches = []
+        c.made[i].model = .None
+        c.made[i].is_ready = false
+        c.made[i].sleeps = true
+        c.stats.costumes -= 1
+    }
+    c.clear_shelf(dev)
+
+    // Several may share a texture. What one that stays names, stays.
+    let named = Set.new<str>()
+    for x in c.made {
+        if x.sleeps { continue }
+        for (_, file) in x.guise.skins { let _ = named.insert(texture_key(file)) }
+        if x.guise.body is .Some(b) { let _ = named.insert(b.key()) }
+    }
+    for u in c.shelf { for t in u.m.textures { if t.kind == 0 { let _ = named.insert(texture_key(t.name)) } } }
+    c.houses.for_each({ _, h => for t in h.textures { let _ = named.insert(t.clone()) } })
+    let gone: Vec<str> = []
+    c.textures.for_each({ (k: str, x: Paper) -> () => if x.t.is_some() && !named.contains(k) { gone.push(k.clone()) } })
+    for k in gone {
+        if c.textures.remove(k) is .Some(x) {
+            if x.t is .Some(t) { dev.release_texture(t) }
+            c.stats.textures -= 1
+            c.stats.texture_bytes -= x.bytes
+        }
+    }
+}
+
+/// Takes the models down that no costume uses.
+fn Costumes.clear_shelf(mut c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
+    let used = Vec.filled<bool>(c.shelf.len(), false)
+    for x in c.made { if x.model is .Some(m) { used[m.to_u64()] = true } }
+    let i = 0u64
+    while i < c.shelf.len() {
+        if used[i] { i += 1; continue }
+        dev.release_buffer(c.shelf[i].points)
+        dev.release_buffer(c.shelf[i].indices)
+        let _ = c.names.remove(c.shelf[i].file)
+        c.stats.models -= 1
+        c.stats.model_bytes -= c.shelf[i].bytes
+        // The last one takes its place.
+        let last = c.shelf.len() - 1
+        if i < last {
+            for x in mut c.made { if x.model == .Some(last.to_u32()) { x.model = .Some(i.to_u32()) } }
+            c.names.insert(c.shelf[last].file.clone(), i.to_u32())
+            c.shelf.swap(i, last)
+            used[i] = used[last]
+        }
+        c.shelf.truncate(last)
+    }
+}
+
+/// Reads what costumes wait for, and finishes those that have all they need.
+fn Costumes.load(mut c: Costumes, p: Painter, chain: archive.Chain) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    c.trim(p.dev)
+    if c.waiting.is_empty() { return }
+    let jobs: Vec<Job> = []
+    let asked = Set.new<str>()
+    for id in c.waiting {
+        if jobs.len() >= c.files_at_once { break }
+        let g = c.made[id.to_u64()].guise
+        if !c.names.contains(g.model) && !c.houses.contains(g.model) && !c.broken.contains(g.model) && asked.insert(g.model.clone()) {
+            jobs.push(if g.model.ends_with(".wmo") { Job.House(g.model.clone()) } else { Job.Model(g.model.clone()) })
+        }
+        for (kind, file) in g.skins {
+            let k = texture_key(file)
+            if !c.textures.contains(k) && asked.insert(k.clone()) { jobs.push(.Picture(k)) }
+        }
+        // Painted only where no baked picture was found.
+        if g.body is .Some(b) {
+            let k = b.key()
+            if c.lacks_skin(g) && !c.textures.contains(k) && asked.insert(k.clone()) { jobs.push(.Painting { key: k, body: b.clone() }) }
+        }
+    }
+    let have = c.textures
+    let dev = p.dev
+    let done: Vec<Made> = std.tasks.par_map(jobs, { j => do_job(dev, chain, have, j) })
+    let i = 0u64
+    for x in move done {
+        let name = jobs[i].name()
+        i += 1
+        match move x {
+            .Nothing => { if jobs[i - 1] is .Model(_) | .House(_) { let _ = c.broken.insert(name) } else { c.textures.insert(name, Paper { t: .None }) } },
+            // A model read beside it may have had the same one.
+            .Picture(m) => { if !c.textures.contains(name) { let t = c.upload(p.dev, m); c.textures.insert(name, t) } },
+            .Painting(s) => { let t = c.upload_sheet(p.dev, s); c.textures.insert(name, t); c.stats.painted += 1 },
+            .Model { m, skin, joints, pictures } => {
+                c.take(p.dev, pictures)
+                c.keep(p.dev, name, move m, move skin, move joints)?
+            },
+            .House { b, rooms, pictures } => {
+                c.take(p.dev, pictures)
+                c.build(p, name, b, rooms)?
+            },
+        }
+    }
+    let left: Vec<u32> = []
+    let all = std.mem.take(mut c.waiting)
+    for id in all { if !c.finish(p, id)? { left.push(id) } }
+    // Costumes that were ordered meanwhile are behind those.
+    for id in c.waiting { left.push(id) }
+    c.waiting = move left
+}
+
+/// Puts the textures on the card that a model has by itself. Another may have brought them already.
+fn Costumes.take(mut c: Costumes, dev: gfx.Device, pictures: Vec<(str, models.Image)>) needs { gfx.Gpu } {
+    for (k, image) in pictures { if !c.textures.contains(k) { let t = c.upload(dev, image); c.textures.insert(k.clone(), t) } }
+}
+
+/// No picture for the body is known to exist, so it has to be painted.
+fn Costumes.lacks_skin(c: Costumes, g: Guise) -> bool {
+    for (kind, file) in g.skins {
+        if kind == 1 { return if c.textures.lookup(texture_key(file)) is .Some(x) { x.t.is_none() } else { false } }
+    }
+    true
+}
+
+/// Puts a model on the card.
+fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Model, move skin: models.Skin, move joints: Joints) needs { gfx.Gpu } fails { gfx.Failed } {
+    let bare = m.points.is_empty() || skin.indices.is_empty()
+    // A model may be nothing but particles.
+    if bare && m.particles.is_empty() { let _ = c.broken.insert(name.clone()); return }
+    if bare { skin.draws = [] }
+    let points = if m.points.is_empty() { dev.buffer("unit points", 48, gfx.VERTICES)? } else { dev.buffer_of("unit points", m.points, gfx.VERTICES)? }
+    let bytes = Vec.with_capacity<u8>(skin.indices.len() * 2 + 2)
+    for i in skin.indices { bytes.push((i & 255).to_u8()); bytes.push((i >> 8).to_u8()) }
+    // The card takes four bytes at a time.
+    while bytes.is_empty() || bytes.len() % 4 != 0 { bytes.push(0) }
+    let indices = dev.buffer_of("unit indices", bytes, gfx.INDICES)?
+    let on_card = m.points.len() + bytes.len()
+    m.points = []
+    skin.indices = []
+    let size = on_card + m.bytes()
+    let n = m.sequences.len()
+    let far: f32 = m.bounds.low.length().max(m.bounds.high.length()).max(m.bounds.radius)
+    let keys: Vec<Option<models.Keys>> = []
+    for _ in 0u64..n { keys.push(.None) }
+    for q in m.particles { for lit in [false, q.is_lit()] { if !c.smokes.contains((q.blend, lit)) { c.smokes.push((q.blend, lit)) } } }
+    c.names.insert(name.clone(), c.shelf.len().to_u32())
+    c.shelf.push(UnitModel { m: move m, skin: move skin, joints: move joints, file: name.clone(), reach: if far.is_finite() { far * 1.5 + 1.0 } else { 50.0 }, points, indices, keys: move keys, asked: Vec.filled(n, false), bytes: size })
+    c.stats.models += 1
+    c.stats.model_bytes += size
+}
+
+/// A texture of the game on the card, as it is in the file if the card can read that.
+fn Costumes.upload(mut c: Costumes, dev: gfx.Device, m: models.Image) -> Paper needs { gfx.Gpu } {
+    let packed: Option<gfx.Format> = match m.texels { .Rgba8 => .Some(.Rgba8), .Bc1 => .Some(.Bc1), .Bc2 => .Some(.Bc2), .Bc3 => .Some(.Bc3) }
+    let fits = m.texels is .Rgba8 || (dev.info().bc && m.width % 4 == 0 && m.height % 4 == 0)
+    if !fits || m.levels.is_empty() {
+        let .Some(s) = Canvas.of(m) else { return Paper { t: .None } }
+        return c.upload_sheet(dev, s)
+    }
+    let r: Result<gfx.Texture, gfx.Failed> = try send_image(dev, m, packed ?? .Rgba8)
+    let .Ok(t) = r else { return Paper { t: .None } }
+    let bytes = 0u64
+    for l in m.levels { bytes += l.len }
+    c.stats.textures += 1
+    c.stats.texture_bytes += bytes
+    Paper { t: .Some(t), bytes }
+}
+
+priv fn texture_for(dev: gfx.Device, w: u32, h: u32, format: gfx.Format, mips: u64) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    dev.texture(gfx.TextureDesc { label: "unit", w, h, format, usage: gfx.SAMPLED | gfx.COPY_IN, mips: mips.to_u32() })?
+}
+priv fn send_image(dev: gfx.Device, m: models.Image, format: gfx.Format) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    let t = texture_for(dev, m.width, m.height, format, m.levels.len())?
+    errdefer dev.release_texture(t)
+    for i in 0u64..m.levels.len() { dev.upload(t, .{ mip: i.to_u32() }, m.bytes.view_of()[m.levels[i].at..m.levels[i].at + m.levels[i].len])? }
+    t
+}
+priv fn send_sheet(dev: gfx.Device, s: Canvas) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    let t = texture_for(dev, s.w, s.h, .Rgba8, s.levels.len())?
+    errdefer dev.release_texture(t)
+    for i in 0u64..s.levels.len() { dev.upload(t, .{ mip: i.to_u32() }, s.levels[i])? }
+    t
+}
+
+fn Costumes.upload_sheet(mut c: Costumes, dev: gfx.Device, s: Canvas) -> Paper needs { gfx.Gpu } {
+    let r: Result<gfx.Texture, gfx.Failed> = try send_sheet(dev, s)
+    let .Ok(t) = r else { return Paper { t: .None } }
+    let bytes = 0u64
+    for l in s.levels { bytes += l.len() }
+    c.stats.textures += 1
+    c.stats.texture_bytes += bytes
+    Paper { t: .Some(t), bytes }
+}
+
+/// Finishes a costume if all its files are there. Those that can't be read count as there.
+fn Costumes.finish(mut c: Costumes, p: Painter, id: u32) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    let g = c.made[id.to_u64()].guise
+    if c.houses.contains(g.model) || c.broken.contains(g.model) { c.made[id.to_u64()].is_ready = true; return true }
+    let .Some(shelf) = c.names.lookup(g.model) else { return false }
+    let textures: Vec<(u32, Option<gfx.Texture>)> = []
+    for (kind, file) in g.skins {
+        let .Some(x) = c.textures.lookup(texture_key(file)) else { return false }
+        if kind != 1 || x.t.is_some() { textures.push((kind, x.t)) }
+    }
+    if g.body is .Some(b) {
+        if c.lacks_skin(g) {
+            let .Some(x) = c.textures.lookup(b.key()) else { return false }
+            textures.push((1, x.t))
+        }
+    }
+    let u = c.shelf[shelf.to_u64()]
+    let batches: Vec<UnitBatch> = []
+    for i in 0u64..u.skin.draws.len() {
+        let d = u.skin.draws[i]
+        if !g.parts.shows(d.part) || d.count == 0 { continue }
+        let art = ModelArt {}
+        if d.stages > 0 {
+            let (t, wraps) = c.texture_of(u.m, d.one, textures)
+            art.one = t
+            art.one_repeats = wraps
+        }
+        if d.stages > 1 {
+            let (t, wraps) = c.texture_of(u.m, d.two, textures)
+            art.two = t
+            art.two_repeats = wraps
+        }
+        let key = model_key(u.m, d, .Rigged, false)
+        batches.push(UnitBatch { draw: i.to_u32(), art, group: p.model_group(art, key, d.blend is .Holes)?, fading: .None, said: UNSAID })
+    }
+    c.made[id.to_u64()].batches = move batches
+    c.made[id.to_u64()].smoke = [c.picture_of(u.m, q.texture, textures).0 for q in u.m.particles]
+    c.made[id.to_u64()].model = .Some(shelf)
+    c.made[id.to_u64()].is_ready = true
+    c.stats.costumes += 1
+    true
+}
+
+/// A stage's texture and whether it repeats: the model's own, or the one that the costume has.
+fn Costumes.texture_of(c: Costumes, m: models.Model, s: models.Stage, own: [(u32, Option<gfx.Texture>)]) -> (Option<gfx.Texture>, [bool; 2]) {
+    c.picture_of(m, s.texture, own)
+}
+/// The same by its number.
+fn Costumes.picture_of(c: Costumes, m: models.Model, n: u16, own: [(u32, Option<gfx.Texture>)]) -> (Option<gfx.Texture>, [bool; 2]) {
+    if n.to_u64() >= m.textures.len() { return (.None, [true, true]) }
+    let t = m.textures[n.to_u64()]
+    let wraps = [t.wrap_x, t.wrap_y]
+    if t.kind == 0 { return (if c.textures.lookup(texture_key(t.name)) is .Some(x) { x.t } else { .None }, wraps) }
+    for (kind, x) in own { if kind == t.kind { return (x, wraps) } }
+    (.None, wraps)
+}
+
+/// Makes sure that the keys of these layers' sequences are there, reading `.anim` files.
+fn Costumes.learn(mut c: Costumes, chain: archive.Chain, model: u32, layers: [Strand]) {
+    let u = c.shelf[model.to_u64()]
+    let wanted: Vec<u64> = []
+    for l in layers {
+        if l.row.to_u64() >= u.m.sequences.len() { continue }
+        let s: u64 = u.m.sequences[l.row.to_u64()].source.to_u64()
+        if !u.m.sequences[s].is_inside() && !u.asked[s] && !wanted.contains(s) { wanted.push(s) }
+    }
+    for s in wanted {
+        c.shelf[model.to_u64()].asked[s] = true
+        let k = read_keys(chain, c.shelf[model.to_u64()], s)
+        if k is .Some(x) { c.stats.anims += 1; c.stats.model_bytes += x.bytes(); c.shelf[model.to_u64()].bytes += x.bytes() }
+        c.shelf[model.to_u64()].keys[s] = move k
+    }
+}
+priv fn read_keys(chain: archive.Chain, u: UnitModel, s: u64) -> Option<models.Keys> {
+    let .Some(file) = u.m.anim_file(u.file, s) else { return .None }
+    let un = archive.Unpacker.new()
+    let b: Vec<u8> = []
+    if !fetch_file(chain, mut un, file, mut b) { return .None }
+    let r: Result<models.Keys, models.Fault> = try u.m.anim(s, b)
+    r.ok()
+}

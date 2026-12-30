@@ -1,0 +1,362 @@
+// A window with a Metal layer, and what the user does in it, as events to be fetched. AppKit wants
+// the process's first thread for all of this.
+#import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <pthread.h>
+#include <stdio.h>
+#include "gx.h"
+
+// The kinds are window.blood's.
+enum { CLOSE = 1, RESIZED, FOCUS, KEY_DOWN, KEY_UP, TEXT, MOVED, BUTTON_DOWN, BUTTON_UP, WHEEL };
+enum { SHIFT = 1, CONTROL = 2, ALT = 4, COMMAND = 8, REPEAT = 16 };
+typedef struct { uint32_t kind, key, mods, number; float x, y, dx, dy; } GxEvent;
+
+#define QUEUE 512
+#define WINDOWS 8
+
+typedef struct {
+    uint64_t id;
+    __strong NSWindow *window;
+    __strong NSView *view;
+    __strong CAMetalLayer *apart;  // drawn into instead of the view, by a window that stays hidden
+    GxEvent queue[QUEUE];
+    uint32_t head, count;
+    uint32_t w, h;                 // the size last told
+    uint32_t flags;                // the modifier keys last seen
+    bool held, hidden;
+} Window;
+
+static Window windows[WINDOWS];
+static uint64_t opened;
+
+static Window *find(uint64_t id) {
+    if (!id || !pthread_main_np()) return NULL;
+    Window *w = &windows[id % WINDOWS];
+    return w->id == id ? w : NULL;
+}
+
+static void push(Window *w, GxEvent e) {
+    if (!w || !w->id) return;
+    if (w->count && e.kind == MOVED) {
+        GxEvent *last = &w->queue[(w->head + w->count - 1) % QUEUE];
+        if (last->kind == MOVED) { last->x = e.x; last->y = e.y; last->dx += e.dx; last->dy += e.dy; last->mods = e.mods; return; }
+    }
+    // Nobody fetches. Keep the newest: a key that went up must not stay down.
+    if (w->count == QUEUE) { w->head = (w->head + 1) % QUEUE; w->count--; }
+    w->queue[(w->head + w->count++) % QUEUE] = e;
+}
+
+static uint32_t mods_of(NSEventModifierFlags f) {
+    return (f & NSEventModifierFlagShift ? SHIFT : 0) | (f & NSEventModifierFlagControl ? CONTROL : 0)
+        | (f & NSEventModifierFlagOption ? ALT : 0) | (f & NSEventModifierFlagCommand ? COMMAND : 0);
+}
+
+// From the Mac's key numbers to the ones USB keyboards send, which window.blood names. 0: none.
+static const uint8_t usb[128] = {
+    [0x00] = 0x04, [0x0b] = 0x05, [0x08] = 0x06, [0x02] = 0x07, [0x0e] = 0x08, [0x03] = 0x09, [0x05] = 0x0a, [0x04] = 0x0b,
+    [0x22] = 0x0c, [0x26] = 0x0d, [0x28] = 0x0e, [0x25] = 0x0f, [0x2e] = 0x10, [0x2d] = 0x11, [0x1f] = 0x12, [0x23] = 0x13,
+    [0x0c] = 0x14, [0x0f] = 0x15, [0x01] = 0x16, [0x11] = 0x17, [0x20] = 0x18, [0x09] = 0x19, [0x0d] = 0x1a, [0x07] = 0x1b,
+    [0x10] = 0x1c, [0x06] = 0x1d,
+    [0x12] = 0x1e, [0x13] = 0x1f, [0x14] = 0x20, [0x15] = 0x21, [0x17] = 0x22, [0x16] = 0x23, [0x1a] = 0x24, [0x1c] = 0x25,
+    [0x19] = 0x26, [0x1d] = 0x27,
+    [0x24] = 0x28, [0x35] = 0x29, [0x33] = 0x2a, [0x30] = 0x2b, [0x31] = 0x2c, [0x1b] = 0x2d, [0x18] = 0x2e, [0x21] = 0x2f,
+    [0x1e] = 0x30, [0x2a] = 0x31, [0x29] = 0x33, [0x27] = 0x34, [0x32] = 0x35, [0x2b] = 0x36, [0x2f] = 0x37, [0x2c] = 0x38,
+    [0x39] = 0x39, [0x0a] = 0x64,
+    [0x7a] = 0x3a, [0x78] = 0x3b, [0x63] = 0x3c, [0x76] = 0x3d, [0x60] = 0x3e, [0x61] = 0x3f, [0x62] = 0x40, [0x64] = 0x41,
+    [0x65] = 0x42, [0x6d] = 0x43, [0x67] = 0x44, [0x6f] = 0x45, [0x69] = 0x68, [0x6b] = 0x69, [0x71] = 0x6a,
+    [0x72] = 0x49, [0x73] = 0x4a, [0x74] = 0x4b, [0x75] = 0x4c, [0x77] = 0x4d, [0x79] = 0x4e,
+    [0x7c] = 0x4f, [0x7b] = 0x50, [0x7d] = 0x51, [0x7e] = 0x52,
+    [0x47] = 0x53, [0x4b] = 0x54, [0x43] = 0x55, [0x4e] = 0x56, [0x45] = 0x57, [0x4c] = 0x58, [0x53] = 0x59, [0x54] = 0x5a,
+    [0x55] = 0x5b, [0x56] = 0x5c, [0x57] = 0x5d, [0x58] = 0x5e, [0x59] = 0x5f, [0x5b] = 0x60, [0x5c] = 0x61, [0x52] = 0x62,
+    [0x41] = 0x63, [0x51] = 0x67,
+    [0x3b] = 0xe0, [0x38] = 0xe1, [0x3a] = 0xe2, [0x37] = 0xe3, [0x3e] = 0xe4, [0x3c] = 0xe5, [0x3d] = 0xe6, [0x36] = 0xe7,
+};
+
+// ---- the view: everything the user does lands here ----
+
+@interface GxView : NSView <NSWindowDelegate, CALayerDelegate>
+@property (nonatomic) Window *owner;
+@end
+
+@implementation GxView
+- (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
+- (BOOL)isOpaque { return YES; }
+
+- (GxEvent)event:(uint32_t)kind from:(NSEvent *)e {
+    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    p = [self convertPointToBacking:p];
+    // Pixels from the top left, as everything drawn is measured.
+    return (GxEvent){ .kind = kind, .mods = mods_of(e.modifierFlags), .x = (float)p.x, .y = (float)([self convertSizeToBacking:self.bounds.size].height - p.y) };
+}
+
+- (void)tell {
+    NSSize s = [self convertSizeToBacking:self.bounds.size];
+    uint32_t w = (uint32_t)s.width, h = (uint32_t)s.height;
+    self.layer.contentsScale = self.window.backingScaleFactor;
+    if (!_owner || (w == _owner->w && h == _owner->h)) return;
+    _owner->w = w; _owner->h = h;
+    push(_owner, (GxEvent){ .kind = RESIZED, .key = w, .number = h });
+}
+- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self tell]; }
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self tell]; }
+
+- (void)keyDown:(NSEvent *)e {
+    GxEvent k = { .kind = KEY_DOWN, .key = e.keyCode < 128 ? usb[e.keyCode] : 0, .mods = mods_of(e.modifierFlags) | (e.isARepeat ? REPEAT : 0) };
+    NSString *plain = [e charactersByApplyingModifiers:0];
+    if (plain.length == 1 && [plain characterAtIndex:0] >= 32 && [plain characterAtIndex:0] < 0xf700) k.number = [plain characterAtIndex:0];
+    if (k.key) push(_owner, k);
+    if (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return;
+    NSData *t = [e.characters dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+    const uint32_t *c = t.bytes;
+    for (NSUInteger i = 0; i < t.length / 4; i++) {
+        // Not the control characters, nor Apple's private ones for arrows and the like.
+        if (c[i] >= 32 && c[i] != 127 && !(c[i] >= 0xf700 && c[i] < 0xf900)) push(_owner, (GxEvent){ .kind = TEXT, .number = c[i] });
+    }
+}
+- (void)keyUp:(NSEvent *)e {
+    uint32_t key = e.keyCode < 128 ? usb[e.keyCode] : 0;
+    if (key) push(_owner, (GxEvent){ .kind = KEY_UP, .key = key, .mods = mods_of(e.modifierFlags) });
+}
+- (void)flagsChanged:(NSEvent *)e {
+    uint32_t key = e.keyCode < 128 ? usb[e.keyCode] : 0, now = (uint32_t)e.modifierFlags & 0xffff;
+    if (!_owner) return;
+    // The low bits tell left from right; more bits than before means the key went down.
+    bool down = now & ~_owner->flags;
+    _owner->flags = now;
+    if (key) push(_owner, (GxEvent){ .kind = down ? KEY_DOWN : KEY_UP, .key = key, .mods = mods_of(e.modifierFlags) });
+}
+
+- (void)move:(NSEvent *)e {
+    GxEvent m = [self event:MOVED from:e];
+    CGFloat scale = self.window.backingScaleFactor;
+    m.dx = (float)(e.deltaX * scale); m.dy = (float)(e.deltaY * scale);
+    push(_owner, m);
+}
+// 1 left, 2 right, 3 middle, then the others: WoW's own numbers.
+- (void)button:(uint32_t)kind number:(uint32_t)number from:(NSEvent *)e {
+    GxEvent b = [self event:kind from:e];
+    b.number = number;
+    push(_owner, b);
+}
+- (void)mouseMoved:(NSEvent *)e { [self move:e]; }
+- (void)mouseDragged:(NSEvent *)e { [self move:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self move:e]; }
+- (void)otherMouseDragged:(NSEvent *)e { [self move:e]; }
+- (void)mouseDown:(NSEvent *)e { [self button:BUTTON_DOWN number:1 from:e]; }
+- (void)rightMouseDown:(NSEvent *)e { [self button:BUTTON_DOWN number:2 from:e]; }
+- (void)otherMouseDown:(NSEvent *)e { [self button:BUTTON_DOWN number:(uint32_t)e.buttonNumber + 1 from:e]; }
+- (void)mouseUp:(NSEvent *)e { [self button:BUTTON_UP number:1 from:e]; }
+- (void)rightMouseUp:(NSEvent *)e { [self button:BUTTON_UP number:2 from:e]; }
+- (void)otherMouseUp:(NSEvent *)e { [self button:BUTTON_UP number:(uint32_t)e.buttonNumber + 1 from:e]; }
+- (void)scrollWheel:(NSEvent *)e {
+    GxEvent s = [self event:WHEEL from:e];
+    // A wheel counts notches, a trackpad points: 10 points feel like one notch.
+    float unit = e.hasPreciseScrollingDeltas ? 0.1f : 1.0f;
+    s.dx = (float)e.scrollingDeltaX * unit; s.dy = (float)e.scrollingDeltaY * unit;
+    if (s.dx || s.dy) push(_owner, s);
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)w { (void)w; push(_owner, (GxEvent){ .kind = CLOSE }); return NO; }
+- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; push(_owner, (GxEvent){ .kind = FOCUS, .number = 1 }); }
+- (void)windowDidResignKey:(NSNotification *)n { (void)n; if (_owner) _owner->flags = 0; push(_owner, (GxEvent){ .kind = FOCUS }); }
+@end
+
+// Quitting from the menu or the Dock asks each window to close; the program decides.
+@interface GxApp : NSObject <NSApplicationDelegate>
+@end
+@implementation GxApp
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    (void)app;
+    for (int i = 0; i < WINDOWS; i++) push(&windows[i], (GxEvent){ .kind = CLOSE });
+    return NSTerminateCancel;
+}
+@end
+static GxApp *app_delegate;
+
+static void start(bool quiet) {
+    [NSApplication sharedApplication];
+    if (!app_delegate) {
+        app_delegate = [GxApp new];
+        NSApp.delegate = app_delegate;
+        NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
+        NSMenuItem *item = [NSMenuItem new];
+        [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+        item.submenu = menu;
+        [bar addItem:item];
+        NSApp.mainMenu = bar;
+        [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        [NSApp finishLaunching];
+    } else if (!quiet) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
+}
+
+// ---- the calls ----
+
+// `how` 1, quiet: behind the other windows, and without taking the keyboard from whoever is typing.
+// 2, hidden: never on the screen. wgpu gives no pictures for a window nobody can see, so this one
+// draws into a layer that belongs to no window.
+uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, int32_t how, uint8_t *why, size_t cap, uint64_t *len) {
+    const char *bad = NULL;
+    uint64_t id = 0;
+    *len = 0;
+    if (!pthread_main_np()) bad = "windows can only be used from the program's first thread";
+    else @autoreleasepool {
+        start(how != 0);
+        for (int i = 0; i < WINDOWS && !id; i++) {
+            uint64_t next = ++opened;
+            if (!windows[next % WINDOWS].id) id = next;
+        }
+        if (!id) bad = "too many windows are open";
+        if (!NSScreen.mainScreen) { bad = "there is no screen"; id = 0; }
+        if (id) {
+            Window *x = &windows[id % WINDOWS];
+            *x = (Window){ .id = id };
+            // The size is asked for in pixels; a window is made in points.
+            CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
+            NSRect r = NSMakeRect(0, 0, w / scale, h / scale);
+            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+            NSWindow *window = [[NSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
+            window.releasedWhenClosed = NO;
+            window.title = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @"";
+            window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+            window.acceptsMouseMovedEvents = YES;
+            GxView *view = [[GxView alloc] initWithFrame:r];
+            view.wantsLayer = YES;
+            view.owner = x;
+            x->window = window;
+            x->view = view;
+            window.contentView = view;
+            window.delegate = view;
+            [window makeFirstResponder:view];
+            [window center];
+            if (how == 2) x->apart = [CAMetalLayer layer];
+            else if (how == 1) [window orderBack:nil];
+            else { [window makeKeyAndOrderFront:nil]; [NSApp activate]; }
+            [view tell];
+        }
+    }
+    if (bad) {
+        size_t k = strlen(bad);
+        *len = k < cap ? k : cap;
+        memcpy(why, bad, *len);
+    }
+    return id;
+}
+
+void *gx_window_layer(uint64_t window) {
+    Window *w = find(window);
+    return w ? (__bridge void *)(w->apart ?: w->view.layer) : NULL;
+}
+
+static void pump(NSDate *until) {
+    for (;;) @autoreleasepool {
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (!e) return;
+        until = NSDate.distantPast;
+        bool key = e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp || e.type == NSEventTypeFlagsChanged;
+        // AppKit swallows the release of a key while Command is held, and gives keys only to the
+        // front window; both go to their window directly.
+        if (key && e.window && (!e.window.isKeyWindow || (e.type == NSEventTypeKeyUp && e.modifierFlags & NSEventModifierFlagCommand))) [e.window sendEvent:e];
+        else [NSApp sendEvent:e];
+    }
+}
+
+int32_t gx_window_next(uint64_t window, GxEvent *e) {
+    Window *w = find(window);
+    if (!w) return 0;
+    if (!w->count) pump(NSDate.distantPast);
+    if (!w->count) return 0;
+    *e = w->queue[w->head];
+    w->head = (w->head + 1) % QUEUE;
+    w->count--;
+    return 1;
+}
+
+// Sleeps until something happens, at most this long.
+void gx_window_wait(uint64_t window, double seconds) {
+    Window *w = find(window);
+    if (w && !w->count) pump([NSDate dateWithTimeIntervalSinceNow:seconds]);
+}
+
+// In pixels. Answers whether any of the window can be seen.
+int32_t gx_window_size(uint64_t window, uint32_t *w, uint32_t *h, float *scale) {
+    Window *x = find(window);
+    *w = x ? x->w : 0;
+    *h = x ? x->h : 0;
+    *scale = x ? (float)x->window.backingScaleFactor : 1.0f;
+    return x && (x->apart || (x->window.occlusionState & NSWindowOcclusionStateVisible) != 0);
+}
+
+void gx_window_resize(uint64_t window, uint32_t w, uint32_t h) {
+    Window *x = find(window);
+    if (!x) return;
+    CGFloat scale = x->window.backingScaleFactor;
+    @autoreleasepool { [x->window setContentSize:NSMakeSize(w / scale, h / scale)]; }
+}
+
+void gx_window_title(uint64_t window, const uint8_t *title, size_t n) {
+    Window *x = find(window);
+    if (!x) return;
+    @autoreleasepool { x->window.title = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @""; }
+}
+
+// `held`: the pointer stays where it is and only MOVED's dx and dy tell of the mouse, for turning the camera.
+void gx_window_cursor(uint64_t window, int32_t shown, int32_t held) {
+    Window *x = find(window);
+    if (!x) return;
+    bool hide = !shown || held;
+    // AppKit counts hide against unhide.
+    if (hide && !x->hidden) [NSCursor hide];
+    if (!hide && x->hidden) [NSCursor unhide];
+    if ((held != 0) != x->held) CGAssociateMouseAndMouseCursorPosition(!held);
+    x->hidden = hide;
+    x->held = held != 0;
+}
+
+void gx_window_close(uint64_t window) {
+    Window *x = find(window);
+    if (!x) return;
+    @autoreleasepool {
+        gx_window_cursor(window, 1, 0);
+        ((GxView *)x->view).owner = NULL;
+        x->window.delegate = nil;
+        [x->window close];
+        *x = (Window){ 0 };
+        pump(NSDate.distantPast);        // so that it leaves the screen now
+    }
+}
+
+// Posts an event through AppKit as if the user had done it, for tests.
+void gx_window_pretend(uint64_t window, const GxEvent *e) {
+    Window *x = find(window);
+    if (!x) return;
+    @autoreleasepool {
+        NSInteger number = x->window.windowNumber;
+        CGFloat scale = x->window.backingScaleFactor;
+        NSPoint p = NSMakePoint(e->x / scale, (x->h - e->y) / scale);
+        NSEventModifierFlags f = (e->mods & SHIFT ? NSEventModifierFlagShift : 0) | (e->mods & COMMAND ? NSEventModifierFlagCommand : 0);
+        NSEvent *made = nil;
+        if (e->kind == KEY_DOWN || e->kind == KEY_UP) {
+            uint16_t code = 0;
+            while (code < 127 && usb[code] != e->key) code++;
+            uint32_t c = e->number;
+            NSString *s = c ? [[NSString alloc] initWithBytes:&c length:4 encoding:NSUTF32LittleEndianStringEncoding] : @"";
+            made = [NSEvent keyEventWithType:e->kind == KEY_DOWN ? NSEventTypeKeyDown : NSEventTypeKeyUp location:p modifierFlags:f timestamp:0
+                                windowNumber:number context:nil characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:code];
+        } else if (e->kind == MOVED || e->kind == BUTTON_DOWN || e->kind == BUTTON_UP) {
+            NSEventType t = e->kind == MOVED ? NSEventTypeMouseMoved
+                : e->number == 2 ? (e->kind == BUTTON_DOWN ? NSEventTypeRightMouseDown : NSEventTypeRightMouseUp)
+                : (e->kind == BUTTON_DOWN ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp);
+            made = [NSEvent mouseEventWithType:t location:p modifierFlags:f timestamp:0 windowNumber:number context:nil eventNumber:0 clickCount:1 pressure:1];
+        } else if (e->kind == CLOSE) {
+            [x->window performClose:nil];
+        }
+        // AppKit has no buttons for a window that isn't on the screen.
+        if (x->apart && e->kind == BUTTON_DOWN) { if (e->number == 2) [x->view rightMouseDown:made]; else [x->view mouseDown:made]; }
+        else if (x->apart && e->kind == BUTTON_UP) { if (e->number == 2) [x->view rightMouseUp:made]; else [x->view mouseUp:made]; }
+        else if (made) [NSApp postEvent:made atStart:NO];
+    }
+}

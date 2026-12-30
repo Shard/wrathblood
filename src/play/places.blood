@@ -1,0 +1,187 @@
+/// Home, the innkeeper's question, places that a guard points out, and texts to read.
+///
+/// From WrathPlus's ui_binder.rs, ui_item_text.rs and the POI part of ui_gossip. Differences: a page
+/// is asked for when it is wanted, not on every frame; texts come as the server wrote them, with
+/// their $N and $B still in. Left out: the page's material, which is a picture.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum PlaceNote {
+    /// CONFIRM_BINDER: this innkeeper asks whether we want to live here.
+    HomeAsked { innkeeper: u64 },
+    /// ERR_DEATHBIND_SUCCESS_S with the name of this area, and the game's sound 1141.
+    HomeIs { area: u32 },
+    /// The hearthstone's place moved.
+    HomeMoved,
+    /// A guard pointed something out: look at `Places.pointed`.
+    PointedOut,
+    /// ITEM_TEXT_BEGIN, ITEM_TEXT_READY and ITEM_TEXT_CLOSED.
+    ReadBegins, ReadReady, ReadClosed,
+}
+
+pub struct Pointed { pub flags: u32, pub x: f32, pub y: f32, pub icon: u32, pub name: str }
+
+/// What we read.
+pub struct Reading {
+    /// The item or object.
+    pub what: u64,
+    /// The pages turned so far, by their ids. Empty for a letter, and until the first is known.
+    pub pages: Vec<u32>,
+    /// What someone wrote on an item.
+    pub letter: Option<str>,
+    pub is_letter: bool,
+    /// The page is there.
+    pub ready: bool,
+    priv begun: bool,
+}
+
+pub struct Places {
+    /// Where the hearthstone takes us.
+    pub home: Option<proto.npc.Home>,
+    /// The innkeeper whose question waits for an answer, or 0.
+    pub innkeeper: u64,
+    pub pointed: Option<Pointed>,
+    /// None or one.
+    pub reading: Vec<Reading>,
+}
+
+pub fn Places.new() -> Places { Places { home: .None, innkeeper: 0, pointed: .None, reading: [] } }
+
+pub fn Places.packet(mut p: Places, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_BINDPOINTUPDATE => {
+            let .Some(h) = proto.npc.home(body) else { return notes.spoiled() }
+            p.home = .Some(h)
+            notes.add(.Places(.HomeMoved))
+        },
+        wire.SMSG_BINDER_CONFIRM => {
+            let .Some(who) = proto.npc.bind_asked(body) else { return notes.spoiled() }
+            p.innkeeper = who
+            notes.add(.Places(.HomeAsked { innkeeper: who }))
+        },
+        wire.SMSG_PLAYERBOUND => {
+            let .Some(b) = proto.npc.bound(body) else { return notes.spoiled() }
+            // The game would let a second yes go out. An answered question is none.
+            p.innkeeper = 0
+            notes.add(.Places(.HomeIs { area: b.area }))
+        },
+        wire.SMSG_GOSSIP_POI => {
+            let .Some(d) = proto.npc.directions(body) else { return notes.spoiled() }
+            p.pointed = .Some(Pointed { flags: d.flags, x: d.x, y: d.y, icon: d.icon, name: std.text.from_utf8_lossy(d.name) })
+            notes.add(.Places(.PointedOut))
+        },
+        wire.SMSG_GAMEOBJECT_PAGETEXT => {
+            let .Some(what) = proto.loot.read_object(body) else { return notes.spoiled() }
+            p.open_text(what, false, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_ITEM_TEXT_QUERY_RESPONSE => {
+            let .Some(l) = proto.items.read_letter(body) else { return notes.spoiled() }
+            for i in 0u64..p.reading.len() {
+                if !p.reading[i].is_letter || p.reading[i].ready { continue }
+                // Item 0 is the answer that there is no text.
+                if l.item != 0 && l.item != p.reading[i].what { continue }
+                p.reading[i].letter = .Some(std.text.from_utf8_lossy(l.text))
+                p.reading[i].ready = true
+                notes.add(.Places(.ReadReady))
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Says yes to the innkeeper. No sends nothing: `turn_down`.
+pub fn Places.make_home(p: Places, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if p.innkeeper == 0 { return .Some(.NotOpen) }
+    send_guid(mut tx, wire.CMSG_BINDER_ACTIVATE, p.innkeeper)
+    .None
+}
+
+pub fn Places.turn_down(mut p: Places) { p.innkeeper = 0 }
+
+// --- Reading ------------------------------------------------------------------------------------
+
+/// Opens what an item or an object says. The same again closes it. `letter` is for items that
+/// someone wrote on, whose template has no page.
+pub fn Places.open_text(mut p: Places, what: u64, letter: bool, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let again = p.reading.any({ r => r.what == what })
+    p.close_text(mut notes)
+    if again || what == 0 { return }
+    p.reading = Vec.with_capacity(1)
+    p.reading.push(Reading { what, pages: [], letter: .None, is_letter: letter, ready: false, begun: false })
+    if letter { send_guid(mut notes.tx, wire.CMSG_ITEM_TEXT_QUERY, what) }
+    p.go_on(now_ms, see, mut shared, mut notes)
+}
+
+/// Goes on with an open text once an answer came. Call it after a note `Answered` about a page, an
+/// item or an object, and after opening.
+pub fn Places.go_on(mut p: Places, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    if p.reading.is_empty() || p.reading[0].ready { return }
+    let what = p.reading[0].what
+    if !p.reading[0].begun {
+        // The title is the name in the template, so nothing shows before that is known.
+        let .Some(head) = first_page(what, now_ms, see, mut shared, mut notes) else { return }
+        if head == 0u32 && !p.reading[0].is_letter {
+            // Nothing to read. The game shows nothing at all.
+            p.reading = []
+            return
+        }
+        if !p.reading[0].is_letter { p.reading[0].pages.push(head) }
+        p.reading[0].begun = true
+        notes.add(.Places(.ReadBegins))
+    }
+    if p.reading[0].is_letter { return }
+    let page = p.reading[0].pages[p.reading[0].pages.len() - 1]
+    if shared.ask(.Page, page.to_u64(), what, see.who, now_ms, mut notes.tx) {
+        p.reading[0].ready = true
+        notes.add(.Places(.ReadReady))
+    }
+}
+
+/// The first page of an item or object, 0 for none. `.None` while its template is on its way.
+priv fn first_page(what: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> Option<u32> {
+    if wire.kind_of(what) is .Some(k) && (k == .GameObject || k == .Transport) {
+        let .Some(entry) = wire.entry_of(what) else { return .Some(0) }
+        if !shared.ask(.Object, entry.to_u64(), what, see.who, now_ms, mut notes.tx) { return .None }
+        // Kind 9 is a text, and its first number the page.
+        return .Some(if shared.object(entry) is .Some(o) && o.kind == 9u32 { o.data[0].to_u32() } else { 0u32 })
+    }
+    let entry = see.entry(what)
+    if entry == 0u32 { return .None }
+    if !shared.ask(.Item, entry.to_u64(), what, see.who, now_ms, mut notes.tx) { return .None }
+    .Some(if shared.item(entry) is .Some(i) { i.page } else { 0u32 })
+}
+
+/// Turns to the next page, or back. Refused at both ends and while a page is on its way.
+pub fn Places.turn(mut p: Places, on: bool, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> Option<Refusal> {
+    if p.reading.is_empty() { return .Some(.NotOpen) }
+    let n = p.reading[0].pages.len()
+    if n == 0 { return .Some(.NoSuch) }
+    if on {
+        let .Some(now) = shared.page(p.reading[0].pages[n - 1]) else { return .Some(.Waiting) }
+        if now.next == 0u32 { return .Some(.NoSuch) }
+        p.reading[0].pages.push(now.next)
+    } else {
+        if n < 2 { return .Some(.NoSuch) }
+        let _ = p.reading[0].pages.try_pop()
+    }
+    p.reading[0].ready = false
+    p.go_on(now_ms, see, mut shared, mut notes)
+    .None
+}
+
+pub fn Places.close_text(mut p: Places, mut notes: Notes) {
+    if p.reading.is_empty() { return }
+    p.reading = []
+    notes.add(.Places(.ReadClosed))
+}
+
+/// Bytes on the heap.
+pub fn Places.heap(p: Places) -> u64 {
+    let n = p.reading.cap() * std.mem.size_of<Reading>()
+    for r in p.reading {
+        n += r.pages.cap() * 4
+        if r.letter is .Some(t) { n += t.len() }
+    }
+    n
+}

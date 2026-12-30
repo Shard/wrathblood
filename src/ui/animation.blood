@@ -1,0 +1,684 @@
+/// Animations: groups that move, fade, turn and stretch a frame or a region, and the handlers that go
+/// with it.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/animation.rs and animation/*.rs. There they are
+/// tables; here groups, animations and control points are widgets of kinds without a place on the
+/// screen. Only groups that play cost anything in a tick. A Path keeps its points and moves nothing, as
+/// in WrathPlus.
+namespace ui
+
+/// A group. Its place in `Ui.groups` is `Thing.state`.
+pub struct Group {
+    moves: Vec<Id>,
+    /// Seconds since Play.
+    ran: f64,
+    pub playing: bool,
+    pub paused: bool,
+    /// Play has just begun: what happens at 0 seconds is still to come.
+    fresh: bool,
+    looping: u64,
+    /// What it had before: its alpha and its anchors.
+    alpha: Option<f64>,
+    points: Option<Vec<Anchor>>,
+    /// It turns or stretches its owner.
+    bends: bool,
+}
+
+/// An animation of any kind, or a control point, which has only `x`, `y` and `order`.
+@derive(Copy)
+pub struct Moving {
+    duration: f64 = 0.0,
+    before: f64 = 0.0,
+    after: f64 = 0.0,
+    order: f64 = 1.0,
+    /// Alpha: by how much. Rotation: radians.
+    change: f64 = 0.0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    origin: Point = .Center,
+    origin_x: f64 = 0.0,
+    origin_y: f64 = 0.0,
+    progress: f64 = 0.0,
+    smooth: f64 = 0.0,
+    smoothing: Word = NO_WORD,
+    /// Path: `SMOOTH`.
+    curved: bool = false,
+}
+
+const LOOPS: [str; 3] = ["NONE", "REPEAT", "BOUNCE"]
+
+pub fn Ui.group(u: Ui, it: Id) -> [Group] from { u } { u.parts.groups.look(u.store.thing(it).state) }
+priv fn Ui.edit_group(mut u: Ui, it: Id) -> [Group] { let n = u.store.thing(it).state; u.parts.groups.edit(n) }
+priv fn Ui.moving(u: Ui, it: Id) -> Moving { u.parts.movings.at(u.store.thing(it).state) }
+priv fn Ui.edit_moving(mut u: Ui, it: Id) -> [Moving] { let n = u.store.thing(it).state; u.parts.movings.edit(n) }
+
+/// CreateAnimationGroup([name]) of a frame or a region. For the loader too.
+pub fn Ui.make_group(mut u: Ui, vm: luavm.Vm, owner: Id, name: Word) -> Id needs { luavm.Lua } {
+    let g = u.make(vm, .AnimationGroup, owner, name)
+    if g == NONE { return NONE }
+    let n = u.parts.groups.take(move Group { moves: [], ran: 0.0, playing: false, paused: false, fresh: false, looping: 0, alpha: .None, points: .None, bends: false })
+    let t = u.store.edit(g)
+    t[0].state = n
+    u.parts.grouped.push(g)
+    g
+}
+
+/// CreateAnimation([kind [, name]]).
+pub fn Ui.make_animation(mut u: Ui, vm: luavm.Vm, group: Id, kind: Kind, name: Word) -> Id needs { luavm.Lua } {
+    let a = u.make(vm, kind, group, name)
+    if a == NONE { return NONE }
+    let n = u.parts.movings.take(move Moving { x: if kind == .Scale { 1.0 } else { 0.0 }, y: if kind == .Scale { 1.0 } else { 0.0 } })
+    let t = u.store.edit(a)
+    t[0].state = n
+    if kind == .Path { u.parts.paths.push((a, move [])) }
+    let e = u.edit_group(group)
+    e[0].moves.push(a)
+    a
+}
+
+fn create_animation_group(mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let name = if texty(vm, 2) { u.name_at(vm, 2, u.nearest_frame(it)) } else { NO_WORD }
+    let g = u.make_group(vm, it, name)
+    if g == NONE { return vm.fail("not enough memory") }
+    u.push(vm, g)
+    1
+}
+
+fn Ui.nearest_frame(u: Ui, it: Id) -> Id { let at = it; while at != NONE && !u.store.is_frame(at) { at = u.store.thing(at).parent }; at }
+
+fn get_animation_groups(mut u: Ui, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let own = u.groups_of(it)
+    for g in own { u.push(vm, g) }
+    own.len().to_i32()
+}
+
+priv fn Ui.groups_of(mut u: Ui, it: Id) -> Vec<Id> {
+    u.work += u.parts.grouped.len() / 4
+    let own: Vec<Id> = []
+    for g in u.parts.grouped { if u.store.thing(g).parent == it && own.len() < 200 { own.push(g) } }
+    own
+}
+
+/// StopAnimating.
+fn Ui.stop_animating(mut u: Ui, it: Id) {
+    for g in u.groups_of(it) { if { let s = u.group(g); s[0].playing || s[0].paused } { u.stop_group(g); u.fire(g, .OnStop) } }
+}
+
+// ---- what all of them have ----
+
+@derive(Copy, Show, bind.Pack)
+pub enum MoveFn { GetParent, GetName, GetObjectType, IsObjectType }
+
+fn MoveFn.call(f: MoveFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    match f {
+        .GetParent => { u.push(vm, u.store.thing(it).parent); 1 }
+        .GetName => { let w = u.store.thing(it).name; if w == NO_WORD { vm.push_nil() } else { vm.push_bytes(u.words.bytes(w)) }; 1 }
+        .GetObjectType => { vm.push_text(u.store.kind(it).name()); 1 }
+        .IsObjectType => {
+            let k = u.store.kind(it)
+            let want = bytes_at(vm, 2)
+            vm.push_bool(k.is_a(want) || (k != .ControlPoint && same_letters("Animation", want)))
+            1
+        }
+    }
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum PlayFn { SetScript, GetScript, HasScript, Play, Pause, Stop, IsPlaying, IsPaused }
+
+fn PlayFn.call(f: PlayFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let own = u.store.kind(it) == .AnimationGroup
+    let g = if own { it } else { u.store.thing(it).parent }
+    match f {
+        .SetScript | .GetScript | .HasScript => {
+            let name = bytes_at(vm, 2)
+            let s = Script.of(u.store.kind(it), name)
+            if f is .HasScript { return flag(vm, s is .Some(_)) }
+            let .Some(script) = s else { return vm.fail("${u.who(it)} doesn't have a \"${std.text.from_utf8_lossy(name)}\" script") }
+            if f is .GetScript { u.push_script(vm, it, script); return 1 }
+            if !(vm.kind(3) is .Nil | .None | .Function) { return u.usage(vm, it, "SetScript(\"type\", function)") }
+            vm.push_copy(3)
+            u.set_script(vm, it, script)
+            0
+        }
+        .Play => { u.play_group(g); if own { u.fire(it, .OnPlay) }; 0 }
+        .Pause => { let e = u.edit_group(g); e[0].playing = false; e[0].paused = true; u.fire(it, .OnPause); 0 }
+        .Stop => { u.stop_group(g); u.fire(it, .OnStop); 0 }
+        .IsPlaying => { let s = u.group(g); vm.push_bool(s[0].playing); 1 }
+        .IsPaused => { let s = u.group(g); vm.push_bool(s[0].paused); 1 }
+    }
+}
+
+// ---- groups ----
+
+@derive(Copy, Show, bind.Pack)
+pub enum GroupFn { CreateAnimation, GetAnimations, SetLooping, GetLooping, GetDuration, IsDone, Finish }
+
+fn GroupFn.call(f: GroupFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    match f {
+        .CreateAnimation => {
+            let want = if vm.kind(2) == .Text { bytes_at(vm, 2) } else { std.bytes.Bytes.new() }
+            let kind = [Kind.Animation, .Translation, .Rotation, .Scale, .Path, .Alpha][place_of(["Animation", "Translation", "Rotation", "Scale", "Path", "Alpha"], want) ?? 0]
+            if { let s = u.group(it); s[0].moves.len() >= 1000 } { return vm.fail("not enough memory") }
+            let name = if texty(vm, 3) { u.name_at(vm, 3, u.nearest_frame(it)) } else { NO_WORD }
+            let a = u.make_animation(vm, it, kind, name)
+            if a == NONE { return vm.fail("not enough memory") }
+            u.push(vm, a)
+            1
+        }
+        .GetAnimations => {
+            let all = { let s = u.group(it); s[0].moves.clone() }
+            let n = std.num.min(all.len(), 200)
+            for a in all[0..n] { u.push(vm, a) }
+            n.to_i32()
+        }
+        .SetLooping => {
+            if !texty(vm, 2) { return u.usage(vm, it, "SetLooping(\"loopType\")") }
+            let .Some(k) = place_of(LOOPS, bytes_at(vm, 2)) else { return vm.fail("${u.who(it)}:SetLooping(): Unknown loop type specified") }
+            let e = u.edit_group(it)
+            e[0].looping = k
+            0
+        }
+        .GetLooping => { let s = u.group(it); vm.push_text(LOOPS[s[0].looping]); 1 }
+        .GetDuration => { let p = u.plan(it); answer(vm, p.length) }
+        .IsDone => { let s = u.group(it); vm.push_bool(!s[0].playing && !s[0].paused); 1 }
+        .Finish => { u.stop_group(it); u.fire(it, .OnFinished); 0 }
+    }
+}
+
+pub fn Ui.play_group(mut u: Ui, g: Id) {
+    let e = u.edit_group(g)
+    if !e[0].paused { e[0].ran = 0.0; e[0].fresh = true }
+    e[0].paused = false
+    let was = e[0].playing
+    e[0].playing = true
+    if !was && !u.parts.playing.any({ p => p == g }) { u.parts.playing.push(g) }
+}
+
+/// It stops, and its owner looks as before.
+priv fn Ui.stop_group(mut u: Ui, g: Id) {
+    let owner = u.store.thing(g).parent
+    let e = u.edit_group(g)
+    e[0].playing = false
+    e[0].paused = false
+    let alpha = e[0].alpha
+    let points = std.mem.replace(mut e[0].points, .None)
+    let bent = e[0].bends
+    e[0].alpha = .None
+    e[0].bends = false
+    if alpha is .Some(a) { u.fade_to(owner, a) }
+    if points is .Some(all) {
+        u.clear_points(owner)
+        for a in all { u.set_point(owner, a) }
+    }
+    if bent { u.parts.bent = if u.parts.bent > 0 { u.parts.bent - 1 } else { 0 }; u.touch(owner, .Tree) }
+}
+
+priv fn Ui.alpha_of(u: Ui, it: Id) -> f64 { if u.store.is_frame(it) { u.store.body(it).alpha.to_f64() / 255.0 } else { u.store.thing(it).alpha.to_f64() } }
+
+/// SetAlpha of a frame or a region.
+priv fn Ui.fade_to(mut u: Ui, it: Id, a: f64) {
+    if u.store.is_frame(it) { u.set_alpha(it, a); return }
+    if u.store.thing(it).alpha == a.to_f32() { return }
+    let t = u.store.edit(it)
+    t[0].alpha = a.to_f32()
+    u.touch(it, .Look)
+}
+
+// ---- animations ----
+
+@derive(Copy, Show, bind.Pack)
+pub enum AnimationFn {
+    SetDuration, GetDuration, SetStartDelay, GetStartDelay, SetEndDelay, GetEndDelay, SetOrder, GetOrder, GetProgress, GetSmoothProgress,
+    SetSmoothing, GetSmoothing, GetRegionParent,
+}
+
+priv const NOT_FINITE: str = "animation value must be finite"
+
+fn AnimationFn.call(f: AnimationFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let m = u.moving(it)
+    match f {
+        .SetDuration | .SetStartDelay | .SetEndDelay | .SetOrder => {
+            let .Some(n) = vm.num(2) else { return u.usage(vm, it, "${method_name(f)}(number)") }
+            if !std.f64.is_finite(n) { return vm.fail(NOT_FINITE) }
+            let e = u.edit_moving(it)
+            match f { .SetDuration => e[0].duration = n, .SetStartDelay => e[0].before = n, .SetEndDelay => e[0].after = n, _ => e[0].order = n }
+            0
+        }
+        .GetDuration => answer(vm, m.duration),
+        .GetStartDelay => answer(vm, m.before),
+        .GetEndDelay => answer(vm, m.after),
+        .GetOrder => answer(vm, m.order),
+        .GetProgress => answer(vm, m.progress),
+        .GetSmoothProgress => answer(vm, m.smooth),
+        .SetSmoothing => {
+            if !texty(vm, 2) { return u.usage(vm, it, "SetSmoothing(\"smoothType\")") }
+            let w = u.keep_word(vm, 2)
+            let e = u.edit_moving(it)
+            e[0].smoothing = w
+            0
+        }
+        .GetSmoothing => { if m.smoothing == NO_WORD { vm.push_text("NONE") } else { vm.push_bytes(u.words.bytes(m.smoothing)) }; 1 }
+        .GetRegionParent => { u.push(vm, u.store.thing(u.store.thing(it).parent).parent); 1 }
+    }
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum FadeFn { SetChange, GetChange }
+fn FadeFn.call(f: FadeFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    if f is .GetChange { return answer(vm, u.moving(it).change) }
+    let .Some(n) = vm.num(2) else { return u.usage(vm, it, "SetChange(change)") }
+    if !std.f64.is_finite(n) { return vm.fail(NOT_FINITE) }
+    let e = u.edit_moving(it)
+    e[0].change = n
+    0
+}
+
+/// Translation.
+@derive(Copy, Show, bind.Pack)
+pub enum SlideFn { SetOffset, GetOffset }
+fn SlideFn.call(f: SlideFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let m = u.moving(it)
+    if f is .GetOffset { vm.push(m.x); vm.push(m.y); return 2 }
+    match (vm.num(2), vm.num(3)) {
+        (.Some(x), .Some(y)) => { let e = u.edit_moving(it); e[0].x = x; e[0].y = y; 0 }
+        _ => u.usage(vm, it, "SetOffset(x, y)"),
+    }
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum TurnFn { SetOrigin, GetOrigin, SetRadians, GetRadians, SetDegrees, GetDegrees }
+@derive(Copy, Show, bind.Pack)
+pub enum StretchFn { SetOrigin, GetOrigin, SetScale, GetScale }
+
+const DEGREE: f64 = 0.017453292519943295
+
+fn TurnFn.call(f: TurnFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    match f {
+        .SetOrigin => u.set_origin(vm, it),
+        .GetOrigin => u.get_origin(vm, it),
+        .GetRadians => answer(vm, u.moving(it).change),
+        .GetDegrees => answer(vm, u.moving(it).change / DEGREE),
+        .SetRadians | .SetDegrees => {
+            let .Some(n) = vm.num(2) else { return u.usage(vm, it, "${method_name(f)}(angle)") }
+            if !std.f64.is_finite(n) { return vm.fail(if f is .SetDegrees { "invalid animation angle" } else { NOT_FINITE }) }
+            let e = u.edit_moving(it)
+            e[0].change = if f is .SetDegrees { n * DEGREE } else { n }
+            0
+        }
+    }
+}
+
+fn StretchFn.call(f: StretchFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    match f {
+        .SetOrigin => u.set_origin(vm, it),
+        .GetOrigin => u.get_origin(vm, it),
+        .SetScale => {
+            match (vm.num(2), vm.num(3)) {
+                (.Some(x), .Some(y)) => {
+                    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return vm.fail("invalid animation scale") }
+                    let e = u.edit_moving(it)
+                    e[0].x = x
+                    e[0].y = y
+                    0
+                }
+                _ => u.usage(vm, it, "SetScale(x, y)"),
+            }
+        }
+        .GetScale => { let m = u.moving(it); vm.push(m.x); vm.push(m.y); 2 }
+    }
+}
+
+priv fn Ui.set_origin(mut u: Ui, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let bad = "invalid animation origin"
+    let .Some(p) = point_at(vm, 2) else { return vm.fail(bad) }
+    match (vm.num(3), vm.num(4)) {
+        (.Some(x), .Some(y)) => {
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return vm.fail(bad) }
+            let e = u.edit_moving(it)
+            e[0].origin = p
+            e[0].origin_x = x
+            e[0].origin_y = y
+            0
+        }
+        _ => vm.fail(bad),
+    }
+}
+
+priv fn Ui.get_origin(mut u: Ui, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let m = u.moving(it)
+    vm.push_text(m.origin.name())
+    vm.push(m.origin_x)
+    vm.push(m.origin_y)
+    3
+}
+
+// ---- paths and their points ----
+
+@derive(Copy, Show, bind.Pack)
+pub enum PathFn { SetCurve, GetCurve, CreateControlPoint, GetControlPoints, GetMaxOrder }
+
+/// The points of a path, by their order.
+priv fn Ui.path_points(u: Ui, it: Id) -> [Id] from { u } {
+    for k in 0u64..u.parts.paths.len() { if u.parts.paths[k].0 == it { return u.parts.paths[k].1.view_of() } }
+    u.parts.playing.view_of()[0..0]
+}
+
+/// The highest order among them, -1 for none. Orders are kept from 0.
+priv fn Ui.last_order(u: Ui, it: Id) -> i64 {
+    let p = u.path_points(it)
+    if p.len() == 0 { -1 } else { whole(u.moving(p[p.len() - 1]).order, 0, 99) }
+}
+
+fn PathFn.call(f: PathFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    match f {
+        .SetCurve => {
+            if !texty(vm, 2) { return u.usage(vm, it, "SetCurve(\"curveType\")") }
+            let .Some(k) = place_of(["NONE", "SMOOTH"], bytes_at(vm, 2)) else { return vm.fail("${u.who(it)}:SetCurve(): Unknown curve type specified") }
+            let e = u.edit_moving(it)
+            e[0].curved = k == 1
+            0
+        }
+        .GetCurve => { vm.push_text(if u.moving(it).curved { "SMOOTH" } else { "NONE" }); 1 }
+        .GetMaxOrder => answer(vm, (u.last_order(it) + 1).to_f64()),
+        .GetControlPoints => {
+            let all = u.path_points(it).to_vec()
+            let n = std.num.min(all.len(), 200)
+            for p in all[0..n] { u.push(vm, p) }
+            n.to_i32()
+        }
+        .CreateControlPoint => {
+            if u.path_points(it).len() >= 1000 { return vm.fail("not enough memory") }
+            let name = if texty(vm, 2) { u.name_at(vm, 2, u.nearest_frame(it)) } else { NO_WORD }
+            // An order that's told is kept within bounds. Without one it's the last one's, as the game has it.
+            let order = if vm.num(4) is .Some(n) { std.num.clamp(whole(n, -0x8000_0000, 0x7fff_ffff) - 1, 0, 99) } else { std.num.max(u.last_order(it), 0) }
+            let p = u.make(vm, .ControlPoint, it, name)
+            if p == NONE { return vm.fail("not enough memory") }
+            let n = u.parts.movings.take(move Moving { order: order.to_f64() })
+            let t = u.store.edit(p)
+            t[0].state = n
+            u.put_point(it, p)
+            u.push(vm, p)
+            1
+        }
+    }
+}
+
+/// Puts a point among those of a path: before the first of its order that a search by halves meets.
+priv fn Ui.put_point(mut u: Ui, path: Id, p: Id) {
+    let want = u.moving(p).order
+    let all = u.path_points(path).to_vec()
+    let (lo, hi) = (0u64, all.len())
+    let at: u64 = 0
+    let found = false
+    while lo < hi {
+        let mid = (lo + hi - 1) / 2
+        let o = u.moving(all[mid]).order
+        if o == want { at = mid; found = true; break }
+        if o < want { lo = mid + 1 } else { hi = mid }
+    }
+    if !found { at = lo }
+    let _ = try { all.insert(at, p)? }
+    for k in 0u64..u.parts.paths.len() { if u.parts.paths[k].0 == path { u.parts.paths[k].1 = all.clone() } }
+    let t = u.store.edit(p)
+    t[0].parent = path
+}
+
+priv fn Ui.take_point(mut u: Ui, path: Id, p: Id) {
+    let all: Vec<Id> = []
+    for x in u.path_points(path) { if x != p { all.push(x) } }
+    for k in 0u64..u.parts.paths.len() { if u.parts.paths[k].0 == path { u.parts.paths[k].1 = all.clone() } }
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum KnotFn { SetOffset, GetOffset, SetOrder, GetOrder, SetParent }
+
+fn KnotFn.call(f: KnotFn, mut u: Ui, _stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let m = u.moving(it)
+    let path = u.store.thing(it).parent
+    match f {
+        .SetOffset | .GetOffset => {
+            if f is .GetOffset { vm.push(m.x); vm.push(m.y); return 2 }
+            match (vm.num(2), vm.num(3)) {
+                (.Some(x), .Some(y)) => { let e = u.edit_moving(it); e[0].x = x; e[0].y = y; 0 }
+                _ => u.usage(vm, it, "SetOffset(x, y)"),
+            }
+        }
+        .GetOrder => answer(vm, m.order + 1.0),
+        .SetOrder => {
+            let .Some(n) = vm.num(2) else { return u.usage(vm, it, "SetOrder(order)") }
+            u.move_point(it, path, .Some(n))
+            0
+        }
+        .SetParent => {
+            let who = u.who(it)
+            let to = NONE
+            match vm.kind(2) {
+                .Nil | .None => return vm.fail("$who:SetParent(): Cannot set a 'nil' parent for control points"),
+                .Table => {
+                    to = u.widget(vm, 2)
+                    if to == NONE { return vm.fail("$who:SetParent(): Couldn't find 'this' in parent object") }
+                    if u.store.kind(to) != .Path { return vm.fail("$who:SetParent(): Wrong parent object type, expected Path") }
+                }
+                _ => {
+                    let name = bytes_at(vm, 2)
+                    to = u.named(vm, name)
+                    if to == NONE || u.store.kind(to) != .Path { return vm.fail("$who:SetParent(): Couldn't find Path named '${std.text.from_utf8_lossy(name)}'") }
+                }
+            }
+            u.move_point(it, to, vm.num(3))
+            0
+        }
+    }
+}
+
+/// To another path or another order, counted from 1 there.
+priv fn Ui.move_point(mut u: Ui, it: Id, to: Id, order: Option<f64>) {
+    let from = u.store.thing(it).parent
+    let old = u.moving(it).order
+    let now = if order is .Some(n) { std.num.clamp(whole(n, -0x8000_0000, 0x7fff_ffff) - 1, 0, 99).to_f64() } else { old }
+    let e = u.edit_moving(it)
+    e[0].order = now
+    if from == to && now == old { return }
+    u.take_point(from, it)
+    u.put_point(to, it)
+}
+
+// ---- in a tick ----
+
+/// When each animation of a group begins, and how long all take: those of one order run together, and
+/// the next order begins when the longest is through.
+priv struct Plan { order: Vec<Id>, starts: Vec<f64>, length: f64 }
+
+priv fn Ui.plan(u: Ui, g: Id) -> Plan {
+    let s = u.group(g)
+    let order = s[0].moves.clone()
+    let n = order.len()
+    // By their order, and those of the same as they were made.
+    for i in 1u64..std.num.max(n, 1) {
+        let k = i
+        while k > 0 && u.moving(order[k]).order < u.moving(order[k - 1]).order { order.swap(k, k - 1); k -= 1 }
+    }
+    let starts: Vec<f64> = []
+    let (length, longest) = (0.0f64, 0.0f64)
+    let slot: i64 = 0
+    for k in 0u64..n {
+        let m = u.moving(order[k])
+        let own = whole(m.order, 0, 0xffff_ffff)
+        let takes = m.duration + m.before + m.after
+        if k == 0 { slot = own; longest = takes }
+        else if own != slot { length += longest; slot = own; longest = takes }
+        else if takes > longest { longest = takes }
+        starts.push(length + m.before)
+    }
+    if n > 0 { length += longest }
+    Plan { order: move order, starts: move starts, length }
+}
+
+/// What a group does between two handlers.
+@derive(Copy)
+enum Turn {
+    /// Time goes on for it.
+    Run
+    /// One of its animations has begun or ended, or it starts over; unless a handler has stopped it.
+    Say(Id, Script)
+    Loop
+    Update
+    /// The owner is moved.
+    Show
+}
+
+/// Before the handlers of a tick.
+fn Ui.tick_groups(mut u: Ui) {
+    if u.parts.playing.is_empty() { return }
+    // By the order they were made in.
+    u.parts.playing.sort_unstable_by { (a: Id, b: Id) -> std.Ordering => a.index().cmp(b.index()) }
+    for g in u.parts.playing { u.then(.Methods(.Animate { g, turn: .Run })) }
+}
+
+fn Ui.animate(mut u: Ui, stock: Stock, g: Id, turn: Turn) {
+    let (playing, before, looping, fresh) = { let s = u.group(g); (s[0].playing, s[0].ran, s[0].looping, s[0].fresh) }
+    if !playing { u.parts.playing.retain { p: Id => p != g }; return }
+    match turn {
+        .Say(a, script) => u.fire(a, script),
+        .Loop => u.fire(g, .OnLoop),
+        .Update => { let s = u.ticking.elapsed; u.fire(g, .OnUpdate, move [.Num(s)]) }
+        .Run => {
+            let now = before + std.f64.max(u.ticking.elapsed, 0.0)
+            let e = u.edit_group(g)
+            e[0].ran = now
+            e[0].fresh = false
+            u.tell_moves(g, before, now, looping, fresh)
+            u.then(.Methods(.Animate { g, turn: .Update }))
+            u.then(.Methods(.Animate { g, turn: .Show }))
+        }
+        .Show => u.show_moves(stock, g),
+    }
+}
+
+/// OnPlay and OnFinished of the animations whose start or end lies between two times, and OnLoop.
+priv fn Ui.tell_moves(mut u: Ui, g: Id, before: f64, now: f64, looping: u64, fresh: bool) {
+    let p = u.plan(g)
+    u.work += p.order.len() * 2
+    let first = if p.length > 0.0 { std.f64.floor(before / p.length) } else { 0.0 }
+    let last = if p.length > 0.0 && looping != 0 { std.f64.floor(now / p.length) } else { 0.0 }
+    // A group of a millisecond may have gone round a thousand times since the last tick.
+    if last - first > 100.0 { first = last - 100.0 }
+    let leg = first
+    while leg <= last {
+        let origin = leg * p.length
+        let back = looping == 2 && leg - 2.0 * std.f64.floor(leg / 2.0) == 1.0
+        let marks: Vec<(f64, u64, bool)> = []
+        for k in 0u64..p.order.len() {
+            let start = p.starts[k]
+            let end = start + std.f64.max(u.moving(p.order[k]).duration, 0.0)
+            let (a, b) = if back { (p.length - end, p.length - start) } else { (start, end) }
+            marks.push((origin + a, k, false))
+            marks.push((origin + b, k, true))
+        }
+        marks.sort_unstable_by { (a: (f64, u64, bool), b: (f64, u64, bool)) -> std.Ordering =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 != b.1 { a.1.cmp(b.1) } else if a.2 == b.2 { .Equal } else if a.2 { .Greater } else { .Less }
+        }
+        for (at, k, ends) in marks {
+            if at > now || !(at > before || (fresh && at == before) || (leg > first && at == origin)) { continue }
+            u.then(.Methods(.Animate { g, turn: .Say(p.order[k], if ends { .OnFinished } else { .OnPlay }) }))
+        }
+        let edge = origin + p.length
+        if looping != 0 && p.length > 0.0 && edge > before && edge <= now { u.then(.Methods(.Animate { g, turn: .Loop })) }
+        leg += 1.0
+    }
+}
+
+/// How far each animation is, and what that makes of the owner. At the end it's as before, and
+/// OnFinished runs.
+priv fn Ui.show_moves(mut u: Ui, _stock: Stock, g: Id) {
+    let owner = u.store.thing(g).parent
+    let p = u.plan(g)
+    let (ran, looping, had_alpha) = { let s = u.group(g); (s[0].ran, s[0].looping, s[0].alpha) }
+    let at = std.f64.min(ran, p.length)
+    if p.length > 0.0 && looping != 0 {
+        let legs = std.f64.floor(ran / p.length)
+        at = ran - legs * p.length
+        if looping == 2 && legs - 2.0 * std.f64.floor(legs / 2.0) == 1.0 { at = p.length - at }
+    }
+    let base = had_alpha ?? u.alpha_of(owner)
+    let alpha = base
+    let by = [0.0f64, 0.0]
+    let (fades, slides, bends) = (false, false, false)
+    for k in 0u64..p.order.len() {
+        let it = p.order[k]
+        let m = u.moving(it)
+        let done = if at < p.starts[k] { 0.0 } else if m.duration <= 0.0 { 1.0 } else { std.f64.clamp((at - p.starts[k]) / m.duration, 0.0, 1.0) }
+        let e = u.edit_moving(it)
+        e[0].progress = done
+        let how = u.words.bytes(m.smoothing)
+        let s = if same_letters("IN", how) { done * done } else if same_letters("OUT", how) { 1.0 - (1.0 - done) * (1.0 - done) }
+            else if same_letters("IN_OUT", how) { done * done * (3.0 - 2.0 * done) } else { done }
+        let e2 = u.edit_moving(it)
+        e2[0].smooth = s
+        match u.store.kind(it) {
+            .Alpha => { alpha += m.change * s; fades = true }
+            .Translation => { by[0] = by[0] + m.x * s; by[1] = by[1] + m.y * s; slides = true }
+            .Rotation | .Scale => bends = true,
+            _ => {}
+        }
+    }
+    u.work += p.order.len()
+    if fades {
+        if had_alpha is .None { let e = u.edit_group(g); e[0].alpha = .Some(base) }
+        u.fade_to(owner, std.f64.clamp(if std.f64.is_finite(alpha) { alpha } else { 1.0 }, 0.0, 1.0))
+    }
+    if slides {
+        if { let s = u.group(g); s[0].points is .None } {
+            let own: Vec<Anchor> = []
+            u.store.each_anchor(owner) { a => own.push(a); true }
+            let e = u.edit_group(g)
+            e[0].points = .Some(move own)
+        }
+        let points = { let s = u.group(g); if s[0].points is .Some(all) { all.clone() } else { move [] } }
+        for a in points { u.set_point(owner, Anchor { x: (a.x.to_f64() + by[0]).to_f32(), y: (a.y.to_f64() + by[1]).to_f32(), ..a }) }
+    }
+    if bends {
+        let e = u.edit_group(g)
+        if !e[0].bends { e[0].bends = true; u.parts.bent += 1 }
+        u.touch(owner, .Tree)
+    }
+    if ran >= p.length && looping == 0 {
+        u.stop_group(g)
+        u.fire(g, .OnFinished)
+    }
+}
+
+// ---- turning and stretching ----
+
+/// How the animations that run now turn and stretch a frame or a region and all it's in: a point
+/// (x, y) of the screen goes to (a x + c y + e, b x + d y + f). `.None` while nothing does. For the
+/// list of what is drawn, and only worth asking while `u.parts.bent` isn't 0.
+pub fn Ui.bend_of(mut u: Ui, stock: Stock, it: Id) -> Option<[f32; 6]> {
+    let m: Option<[f32; 6]> = .None
+    let at = it
+    while at != NONE {
+        for g in u.parts.playing {
+            if u.store.thing(g).parent != at || { let s = u.group(g); !s[0].bends } { continue }
+            let .Some(r) = u.rect(stock, at) else { continue }
+            for a in u.plan(g).order {
+                let k = u.store.kind(a)
+                if k != .Rotation && k != .Scale { continue }
+                let v = u.moving(a)
+                let s = v.smooth
+                let p = v.origin.number()
+                let x = [r.left, (r.left + r.right) * 0.5, r.right][(p % 3).to_u64()] + v.origin_x.to_f32()
+                let y = [r.top, (r.top + r.bottom) * 0.5, r.bottom][(p / 3).to_u64()] + v.origin_y.to_f32()
+                let turn = if k == .Rotation { v.change * s } else { 0.0 }
+                let (sin, cos) = (std.f64.sin(turn).to_f32(), std.f64.cos(turn).to_f32())
+                let (sx, sy): (f32, f32) = if k == .Scale { ((1.0 + (v.x - 1.0) * s).to_f32(), (1.0 + (v.y - 1.0) * s).to_f32()) } else { (1.0, 1.0) }
+                let (a1, b1, c1, d1) = (cos * sx, sin * sx, 0.0 - sin * sy, cos * sy)
+                let (tx, ty) = (x - a1 * x - c1 * y, y - b1 * x - d1 * y)
+                let o = m ?? [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                m = .Some([a1 * o[0] + c1 * o[1], b1 * o[0] + d1 * o[1], a1 * o[2] + c1 * o[3], b1 * o[2] + d1 * o[3], a1 * o[4] + c1 * o[5] + tx, b1 * o[4] + d1 * o[5] + ty])
+            }
+        }
+        at = u.store.thing(at).parent
+    }
+    m
+}

@@ -1,0 +1,780 @@
+/// What a unit's body does: which of its model's sequences play, how far each is, and how they mix.
+///
+/// An `Actor` is the memory of one unit in one session's eyes. `step` takes it to a moment, given
+/// what the unit does now, and `layers` says what `pose.blood` mixes. Nothing here draws.
+///
+/// From wrathplus-app-world/src/creature_anim/{select,driver,driver/mode,driver/play,driver/wound}.rs,
+/// wrathplus-assets/src/{anim_rng.rs,model/anims.rs} and app_core/movement.rs. The flags are those
+/// of 3.3.5a. New here: a model that lacks an animation plays what AnimationData names in its place.
+/// A layer over the upper body covers what lies under it wholly, as in the client, where WrathPlus
+/// mixes eight to one. Left out: moving a blow to the upper body in the middle of it when the legs
+/// begin to run, the drawing of weapons as a motion, and what depends on talking to someone.
+namespace scene
+
+// Movement flags of 3.3.5a.
+priv const FORWARD: u32 = 0x1
+priv const BACKWARD: u32 = 0x2
+priv const STRAFE_LEFT: u32 = 0x4
+priv const STRAFE_RIGHT: u32 = 0x8
+priv const TURN_LEFT: u32 = 0x10
+priv const TURN_RIGHT: u32 = 0x20
+priv const WALKING: u32 = 0x100
+priv const ROOTED: u32 = 0x800
+priv const FALLING: u32 = 0x1000
+priv const FALLING_FAR: u32 = 0x2000
+priv const SWIMMING: u32 = 0x20_0000
+priv const FLYING: u32 = 0x200_0000
+priv const ANY_MOVE: u32 = 0xF
+/// While one of these is set, the legs are busy.
+priv const LEGS_BUSY: u32 = 0x20_003F
+
+// Rows of AnimationData.
+priv const STAND: u16 = 0
+priv const DEATH: u16 = 1
+priv const HANDS_CLOSED: u16 = 15
+priv const LOOT: u16 = 50
+priv const MOUNT: u16 = 91
+
+/// What a unit does at a moment, as the server or its own session has it.
+@derive(Copy)
+pub struct Doing {
+    /// Movement flags of 3.3.5a.
+    pub flags: u32 = 0
+    /// Yards a second, along the ground and upwards.
+    pub speed: f32 = 0.0
+    pub rise: f32 = 0.0
+    /// How fast it walks, which tells walking from running.
+    pub walk: f32 = 2.5
+    /// It flies along a path of the server's.
+    pub on_wing: bool = false
+    /// How it stands, from its fields: 1 sits, 3 sleeps, 4 to 6 on a chair, 7 dead, 8 kneels.
+    pub stand: u8 = 0
+    pub is_dead: bool = false
+    pub is_sneaking: bool = false
+    pub is_looting: bool = false
+    pub is_mounted: bool = false
+    /// It fights: melee weapons are up.
+    pub is_fighting: bool = false
+    /// It shoots by itself, and keeps the weapon loaded.
+    pub is_shooting: bool = false
+    /// Weapons: 0 put away, 1 melee drawn, 2 ranged drawn.
+    pub drawn: u8 = 0
+    /// The animation of a lasting emote, or 0.
+    pub emote: u16 = 0
+    /// The animation it holds while it casts or channels, or 0.
+    pub cast: u16 = 0
+    /// Class and subclass of the main, off and ranged weapon.
+    pub weapons: [Option<Arm>; 3] = [.None; 3]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Arm { pub class: u32, pub subclass: u32 }
+
+/// Something that happens once.
+@derive(Copy, Eq, Show)
+pub enum Act {
+    None
+    /// A blow, with the main hand or the other.
+    Swing { off: bool }
+    /// A blow meets it: the state that the server gives the victim (2 dodge, 3 parry, 5 block).
+    Defend(u32)
+    /// It is hurt.
+    Hurt { crit: bool }
+    /// An animation, of a spell.
+    Play(u16)
+    /// A row of Emotes. `Cast.add` makes it its animation.
+    Emote(u32)
+}
+
+/// An act and when it happened, on the clock that `Actor.step` is given.
+@derive(Copy)
+pub struct Deed { pub act: Act = .None, pub ms: f64 = 0.0 }
+/// Deeds older than this when first seen are over.
+priv const STALE_MS: f64 = 1000.0
+
+/// What to play where a model lacks an animation, and what each wants of the weapons.
+pub struct Moves { priv instead: Vec<u16>, priv weapons: Vec<u16> }
+
+/// No knowledge: only what a model has itself.
+pub fn Moves.none() -> Moves { Moves { instead: [], weapons: [] } }
+
+fn Moves.weapon(v: Moves, id: u16) -> u32 { if id.to_u64() < v.weapons.len() { v.weapons[id.to_u64()].to_u32() } else { 0 } }
+
+/// The first sequence of an animation.
+priv fn head_of(m: models.Model, id: u16) -> Option<u64> {
+    if id.to_u64() < m.sequence_of.len() {
+        let row: u64 = m.sequence_of[id.to_u64()].to_u64()
+        if row < m.sequences.len() && m.sequences[row].id == id { return .Some(row) }
+    }
+    // Some models' tables miss a few of their own.
+    for i in 0u64..m.sequences.len() { if m.sequences[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The same, or that of what stands in for it.
+fn Moves.find(v: Moves, m: models.Model, id: u16) -> Option<u64> {
+    let x = id
+    // The table goes round in circles for doors.
+    for _ in 0u64..8 {
+        if head_of(m, x) is .Some(row) { return .Some(row) }
+        if x.to_u64() >= v.instead.len() || v.instead[x.to_u64()] == x { break }
+        x = v.instead[x.to_u64()]
+    }
+    .None
+}
+
+/// The first of several that the model has itself, and else what stands in for the first.
+fn Moves.first(v: Moves, m: models.Model, ids: [u16]) -> Option<u64> {
+    for id in ids { if head_of(m, id) is .Some(row) { return .Some(row) } }
+    if ids.is_empty() { .None } else { v.find(m, ids[0]) }
+}
+
+// ---- chance ----
+
+/// The C library's own rand, whose rolls the client uses.
+@derive(Copy)
+struct Rolls { seed: u32 }
+@overflow(wrap)
+fn Rolls.roll(mut d: Rolls) -> u32 {
+    d.seed = d.seed * 214_013 + 2_531_011
+    (d.seed >> 16) & 0x7fff
+}
+/// How often a sequence plays before the next choice.
+fn Rolls.turns(mut d: Rolls, s: models.Sequence) -> u32 {
+    let more = if s.replay_high > s.replay_low { s.replay_high - s.replay_low } else { 0 }
+    let n = s.replay_low.to_u64() + ((d.roll().to_u64() * more.to_u64()) >> 15)
+    std.num.clamp(n, 1, 1000).to_u32()
+}
+/// One of an animation's variations, by their weights.
+fn Rolls.variation(mut d: Rolls, m: models.Model, head: u64) -> u64 { variation_of(m, head, d.roll()) }
+priv fn variation_of(m: models.Model, head: u64, roll: u32) -> u64 {
+    let left = roll.to_i32()
+    for i in head..m.sequences.len() {
+        if m.sequences[i].id != m.sequences[head].id { continue }
+        if left < m.sequences[i].chance.to_i32() { return i }
+        left -= m.sequences[i].chance.to_i32()
+    }
+    head
+}
+
+// ---- the choice of what to play ----
+
+/// Postures that a unit goes into and out of.
+@derive(Copy, Eq, Show)
+enum Special { Jump, Fall, Sit, Sleep, Kneel }
+
+/// How it is entered, how it goes on, and how it is left.
+fn Special.ids(s: Special) -> [u16; 3] {
+    match s { .Jump => [37, 38, 0], .Fall => [40, 40, 0], .Sit => [96, 97, 98], .Sleep => [99, 100, 101], .Kneel => [114, 115, 116] }
+}
+fn Special.is_air(s: Special) -> bool { s is .Jump | .Fall }
+
+priv fn special_of(d: Doing, leapt: bool) -> Option<Special> {
+    if d.flags & FALLING != 0 {
+        return if d.flags & FALLING_FAR != 0 { .Some(.Fall) } else if leapt { .Some(.Jump) } else { .None }
+    }
+    if d.flags & ANY_MOVE != 0 { return .None }
+    match d.stand { 1 => .Some(.Sit), 3 => .Some(.Sleep), 8 => .Some(.Kneel), _ => .None }
+}
+
+/// How it meets the ground after a jump.
+priv fn landing_of(flags: u32) -> Option<u16> {
+    if flags & (SWIMMING | ROOTED) != 0 { return .None }
+    if flags & ANY_MOVE == 0 { return .Some(39) }
+    if flags & (BACKWARD | WALKING) == 0 { .Some(187) } else { .None }
+}
+
+/// What moving calls for, or a stance of the weapons, from best to least. Empty: nothing in
+/// particular.
+priv fn claimed(d: Doing, ready: u16, load: u16) -> Vec<u16> {
+    let f = d.flags
+    let swims = f & SWIMMING != 0
+    if swims && f & ANY_MOVE != 0 {
+        if f & (TURN_LEFT | TURN_RIGHT) != 0 { return [41, 0] }
+        if f & STRAFE_LEFT != 0 { return [43, 42, 41, 0] }
+        if f & STRAFE_RIGHT != 0 { return [44, 42, 41, 0] }
+        return if f & BACKWARD != 0 { [45, 41, 0] } else { [42, 41, 0] }
+    }
+    if d.on_wing || f & FLYING != 0 { return [135, 0] }
+    if f & BACKWARD != 0 { return [13, 4, 0] }
+    if f & ANY_MOVE != 0 {
+        if d.is_sneaking { return [119, 4, 0] }
+        return if d.speed >= 11.0 { [143, 5, 4, 0] } else if d.speed > 2.0 * d.walk { [5, 4, 0] } else { [4, 0] }
+    }
+    if !swims && f & TURN_LEFT != 0 { return [11, 0] }
+    if !swims && f & TURN_RIGHT != 0 { return [12, 0] }
+    if ready != 0 { return if swims { [41, 0] } else if ready == 25 { [25, 0] } else { [ready, 25, 0] } }
+    match load {
+        0 => {},
+        109 => return [109, 105, 25, 0],
+        110 => return [110, 106, 25, 0],
+        25 => return [25, 0],
+        _ => return [load, 25, 0],
+    }
+    match d.stand { 4 => [102, 0], 5 => [103, 0], 6 => [104, 0], _ => [] }
+}
+
+/// What it does when nothing calls for anything.
+priv fn idle_ways(d: Doing) -> Vec<u16> { if d.flags & SWIMMING != 0 { [41, 0] } else if d.is_sneaking { [120, 0] } else { [0] } }
+
+/// How weapons are swung and held. Subclasses: 0 axe, 1 great axe, 2 bow, 3 gun, 4 mace, 5 great
+/// mace, 6 polearm, 7 sword, 8 great sword, 10 staff, 13 fist, 15 dagger, 16 thrown, 18 crossbow,
+/// 19 wand, 20 fishing pole.
+priv const WEAPON: u32 = 2
+priv fn swing_of(main: Option<Arm>) -> u16 {
+    let .Some(a) = main else { return 16 }
+    if a.class != WEAPON { return 16 }
+    match a.subclass { 0 | 4 | 7 | 11 | 14 => 17, 1 | 5 | 8 | 12 => 18, 6 | 10 | 17 | 20 => 19, 15 => 85, _ => 16 }
+}
+priv fn off_swing_of(off: Option<Arm>) -> u16 {
+    let .Some(a) = off else { return 117 }
+    if a.class != WEAPON { 117 } else if a.subclass == 15 { 88 } else { 87 }
+}
+priv fn ready_of(main: Option<Arm>) -> u16 {
+    let .Some(a) = main else { return 25 }
+    if a.class != WEAPON { return 25 }
+    match a.subclass { 0 | 4 | 7 | 11 | 13 | 14 | 15 => 26, 1 | 5 | 8 | 12 => 27, 6 | 10 | 17 => 28, _ => 25 }
+}
+priv fn load_of(ranged: Option<Arm>) -> u16 {
+    let .Some(a) = ranged else { return 25 }
+    if a.class != WEAPON { return 25 }
+    match a.subclass { 2 => 105, 3 | 18 => 106, 16 => 112, 19 => 111, _ => 25 }
+}
+priv fn hold_of(load: u16) -> u16 { match load { 105 => 109, 106 => 110, 112 => 111, _ => load } }
+
+/// How a blow is met, or 0 for not at all.
+priv fn defence_of(state: u32, main: Option<Arm>) -> u16 {
+    if state == 2 || state == 8 { return 30 }
+    if state == 5 { return 24 }
+    if state != 3 { return 0 }
+    let .Some(a) = main else { return 0 }
+    if a.class != WEAPON { return 0 }
+    match a.subclass { 0 | 4 | 7 | 11 | 14 | 15 => 21, 1 | 5 | 8 | 12 => 22, 6 | 10 | 17 => 23, 13 => 20, _ => 0 }
+}
+
+priv fn is_combat(id: u16) -> bool {
+    match id { 10 | 30 | 36 | 95 | 117 | 118 => true, _ => (id >= 16 && id <= 24) || (id >= 57 && id <= 59) || (id >= 85 && id <= 88) }
+}
+/// Those that the upper body can do by itself.
+priv fn is_upper(id: u16) -> bool {
+    for (from, to) in [
+        (2u16, 2u16), (8, 10), (14, 36), (46, 49), (51, 74), (76, 78), (80, 90), (105, 113), (117, 118), (122, 125), (128, 130), (133, 134),
+        (136, 138), (185, 186), (195, 195),
+    ] { if id >= from && id <= to { return true } }
+    false
+}
+
+/// Whether something done once leaves the legs alone.
+priv fn is_masked(id: u16, d: Doing) -> bool {
+    // Eating.
+    if id == 61 { return true }
+    if !is_upper(id) { return false }
+    if id == 57 || id == 58 || id == 118 { return false }
+    d.flags & LEGS_BUSY != 0 || d.stand != 0 || (is_combat(id) && d.flags & FALLING != 0)
+}
+
+/// Whether the speed of the unit sets how fast it plays, so that feet don't slide.
+priv fn is_paced(id: u16) -> bool {
+    match id { 4 | 5 | 11 | 12 | 13 | 37 | 38 | 39 | 42 | 43 | 44 | 45 | 135 | 143 | 187 => true, _ => false }
+}
+priv fn step_pace(s: models.Sequence, speed: f32, scale: f32) -> Option<f32> {
+    let by: f32 = s.speed * scale.abs()
+    if by > 0.0 && is_paced(s.id) { .Some(speed / by) } else { .None }
+}
+
+/// Where the weapons go when an animation begins that wants them somewhere: `wants` is column 2 of
+/// AnimationData. .None leaves them.
+priv fn sheathe(now: u8, id: u16, wants: u32, d: Doing) -> Option<u8> {
+    if wants & 4 != 0 || d.is_mounted { return .Some(0) }
+    if now == 2 {
+        let shoots = match id { 46 | 49 | 105 | 106 | 107 | 109 | 110 | 111 | 112 => true, _ => false }
+        if wants & 0x10 != 0 && !shoots { return .Some(0) }
+    } else {
+        if wants & 0x10 != 0 { return .Some(0) }
+        if d.is_fighting || wants & 0x20 != 0 { return .Some(1) }
+    }
+    if now != d.drawn { .Some(d.drawn) } else { .None }
+}
+
+/// How far the body turns away from where the unit looks when it goes sideways: a quarter turn, or
+/// half that with forward or back.
+priv fn strafe_of(flags: u32) -> f32 {
+    let (left, right, back) = (flags & STRAFE_LEFT != 0, flags & STRAFE_RIGHT != 0, flags & BACKWARD != 0)
+    if left == right { return 0.0 }
+    let a: f32 = if flags & (FORWARD | BACKWARD) != 0 { 0.7853982 } else { 1.5707964 }
+    if left != back { a } else { -a }
+}
+
+/// Waist and head turn back to where the unit looks, half and half, 45 degrees each at most.
+priv fn twist_of(gap: f32, mounted: bool) -> (f32, f32) {
+    let most: f32 = 0.7853982
+    let waist: f32 = (gap * 0.5).clamp(-most, most)
+    (if mounted { 0.0 } else { waist }, (gap - waist).clamp(-most, most))
+}
+
+// ---- the actor ----
+
+/// A sequence that is playing.
+@derive(Copy)
+priv struct Track {
+    row: u32
+    id: u16
+    /// One pass, in milliseconds.
+    length: f32
+    at: f32 = 0.0
+    rate: f32 = 1.0
+    /// Passes until it is over, or until the next choice of a variation.
+    turns: u32 = 1
+    /// It goes on after them.
+    loops: bool = false
+}
+fn Track.end(t: Track) -> f32 { t.length * t.turns.to_f32() }
+/// Its last pass is done.
+fn Track.is_over(t: Track) -> bool { t.at >= t.end() }
+fn Track.ms(t: Track) -> f32 { if !t.loops && t.is_over() { t.length } else if t.length > 0.0 { t.at.rem_euclid(t.length) } else { 0.0 } }
+
+/// A track that comes in over those before it.
+@derive(Copy)
+priv struct Voice { track: Track, age: f32 = 0.0, over: f32 = 0.0, leaves: f32 = -1.0 }
+/// After the last pass of something done by the upper body, its end fades out.
+priv const LEAVE_MS: f32 = 150.0
+
+priv fn ease(t: f32) -> f32 { let x: f32 = t.clamp(0.0, 1.0); (3.0 - 2.0 * x) * x * x }
+/// How much of what lies below it covers.
+fn Voice.share(v: Voice) -> f32 {
+    let s: f32 = if v.over > 0.0 { 1.0 - ease(1.0 - v.age / v.over) } else { 1.0 }
+    if v.leaves >= 0.0 { s * ease(1.0 - v.leaves / LEAVE_MS) } else { s }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Mode {
+    Gait
+    Entering(Special)
+    Looping(Special)
+    Leaving(Special)
+    Landing { flags: u32 }
+    /// Something done once by the whole body, in the middle of a posture or not.
+    Once { id: u16, under: Option<Special> }
+}
+
+pub struct Actor {
+    /// Oldest first. The last one is what it does, those before it fade.
+    priv base: Vec<Voice>
+    priv upper: Vec<Voice>
+    /// The flinch of a wound, and whether only the upper body does it.
+    priv wound: Option<(Track, bool)>
+    priv mode: Mode
+    /// The animation of `Mode.Gait`, or -1 for not chosen yet.
+    priv gait: i32
+    priv gait_flags: u32
+    priv leapt: bool
+    priv was_falling: bool
+    priv last_rise: f32
+    priv was_mounted: bool
+    /// A blow that waits for the end of the one before it.
+    priv next: Option<u16>
+    /// The upper body's cast, so that it can end.
+    priv casting: u16
+    priv dice: Rolls
+    /// The time of the last step, or below 0 before the first.
+    priv now: f64
+    priv heard: f64
+    /// How far the body stands turned from where the unit looks. Left is positive.
+    pub spin: f32
+    /// Where its weapons are: 0 put away, 1 melee drawn, 2 ranged.
+    pub drawn: u8
+    priv said: u8
+}
+
+/// `seed` makes units differ in what they do when idle.
+pub fn Actor.new(seed: u32) -> Actor {
+    Actor {
+        base: [], upper: [], wound: .None, mode: .Gait, gait: -1, gait_flags: 0, leapt: false, was_falling: false, last_rise: 0.0, was_mounted: false,
+        next: .None, casting: 0, dice: Rolls { seed }, now: -1.0, heard: 0.0, spin: 0.0, drawn: 0, said: 255,
+    }
+}
+
+/// One thing to mix into a pose, over what came before it.
+@derive(Copy, Show)
+pub struct Strand {
+    /// A row of `models.Model.sequences`.
+    pub row: u32
+    pub ms: f32
+    /// How much of what lies below it covers, from 0 to 1.
+    pub share: f32
+    /// Parts of the body as `models.Pose.add` has them, 0 for all.
+    pub only: u8 = 0
+}
+
+/// Goes on to `now`, in milliseconds of any clock that never goes back. `scale` is the unit's
+/// size, which makes its steps longer. `deeds` may hold ones that were seen before.
+pub fn Actor.step(mut a: Actor, m: models.Model, v: Moves, d: Doing, deeds: [Deed], scale: f32, now: f64) {
+    let first = a.now < 0.0
+    let dt: f32 = if first { 0.0 } else { (now - a.now).clamp(0.0, 1000.0).to_f32() }
+    if first { a.heard = now - STALE_MS }
+    a.now = now
+    a.advance(dt)
+
+    let falling = d.flags & FALLING != 0
+    let launched = d.rise > 0.5 && a.last_rise <= 0.5
+    if falling && (!a.was_falling || launched) { a.leapt = d.rise > 0.5 }
+    a.was_falling = falling
+    a.last_rise = d.rise
+    if a.said != d.drawn { a.said = d.drawn; a.drawn = d.drawn }
+
+    let aim = if d.is_dead { 0.0 } else { strafe_of(d.flags) }
+    a.spin = if first { aim } else { a.spin + (aim - a.spin) * (1.0 - (-17.26 * dt / 1000.0).exp()) }
+
+    let news: Vec<Act> = []
+    let latest = a.heard
+    for x in deeds {
+        if x.act is .None || x.ms <= a.heard || x.ms > now { continue }
+        latest = latest.max(x.ms)
+        if now - x.ms < STALE_MS { news.push(x.act) }
+    }
+    a.heard = latest
+
+    if d.is_dead { a.die(m, v, first); return }
+
+    if d.is_mounted != a.was_mounted {
+        a.was_mounted = d.is_mounted
+        a.mode = .Gait
+        a.gait = -1
+        a.next = .None
+        if d.is_mounted { a.wound = .None }
+    }
+    let special: Option<Special> = if d.is_mounted { .None } else { special_of(d, a.leapt) }
+    let relaxed = !d.is_fighting && d.cast == 0
+
+    let hurt: Option<bool> = .None
+    for x in news {
+        let id = match x {
+            .Swing { off } => if off { off_swing_of(d.weapons[1]) } else { swing_of(d.weapons[0]) },
+            .Defend(state) => defence_of(state, d.weapons[0]),
+            .Hurt { crit } => { hurt = .Some(crit); 0 },
+            .Play(id) => id,
+            .None | .Emote(_) => 0,
+        }
+        // Special blows without a weapon in either hand.
+        if (id == 57 || id == 58) && !is_armed(d.weapons[0]) && !is_armed(d.weapons[1]) { id = 118 }
+        if id != 0 { a.once(m, v, d, special, id) }
+    }
+    if a.next is .Some(id) && !a.is_busy() { a.next = .None; a.once(m, v, d, special, id) }
+
+    a.choose(m, v, d, special, relaxed, scale)
+    a.keep_pace(m, d, scale)
+    a.upper_part(m, v, d)
+    if hurt is .Some(crit) { a.flinch(m, v, d, crit) }
+}
+
+priv fn is_armed(a: Option<Arm>) -> bool { if a is .Some(x) { x.class == WEAPON } else { false } }
+
+fn Actor.advance(mut a: Actor, dt: f32) {
+    for x in mut a.base { x.age += dt; x.track.at += dt * x.track.rate }
+    for x in mut a.upper {
+        x.age += dt
+        x.track.at += dt * x.track.rate
+        if x.leaves >= 0.0 { x.leaves += dt } else if !x.track.loops && x.track.is_over() { x.leaves = 0.0 }
+    }
+    a.upper.retain({ x => x.leaves < LEAVE_MS })
+    // What is covered wholly is gone.
+    let from = 0u64
+    for i in 1u64..std.num.max(a.base.len(), 1) { if a.base[i].share() >= 1.0 { from = i } }
+    if from > 0 { a.base = [x for x in a.base.view_of()[from..a.base.len()]] }
+    let from = 0u64
+    for i in 1u64..std.num.max(a.upper.len(), 1) { if a.upper[i].share() >= 1.0 && a.upper[i].leaves < 0.0 { from = i } }
+    if from > 0 { a.upper = [x for x in a.upper.view_of()[from..a.upper.len()]] }
+    if a.wound is .Some(w) {
+        let t: Track = w.0
+        t.at += dt * t.rate
+        a.wound = if t.is_over() { .None } else { .Some((t, w.1)) }
+    }
+}
+
+/// Begins a sequence with the whole body.
+fn Actor.play(mut a: Actor, m: models.Model, row: u64, turns: u32, loops: bool, rate: f32) {
+    let s = m.sequences[row]
+    let t = Track { row: row.to_u32(), id: s.id, length: s.ms.to_f32(), rate, turns, loops }
+    let n = a.base.len()
+    if n > 0 && loops && a.base[n - 1].track.loops && a.base[n - 1].track.row == t.row {
+        // The same again: it goes on from where it is, so nothing jumps.
+        let old = a.base[n - 1].track
+        a.base[n - 1].track = Track { at: old.at.rem_euclid(old.length.max(1.0)), ..t }
+        return
+    }
+    if n >= 4 { a.base = [x for x in a.base.view_of()[n - 3..n]] }
+    a.base.push(Voice { track: t, over: if n == 0 { 0.0 } else { s.blend_ms.to_f32() } })
+}
+
+/// Begins an animation that goes on until something else does.
+fn Actor.go(mut a: Actor, m: models.Model, head: u64, relaxed: bool, rate: f32) {
+    let row = if relaxed { a.dice.variation(m, head) } else { head }
+    let turns = a.dice.turns(m.sequences[row])
+    a.play(m, row, turns, true, rate)
+}
+fn Actor.go_once(mut a: Actor, m: models.Model, head: u64) {
+    let row = a.dice.variation(m, head)
+    let turns = a.dice.turns(m.sequences[row])
+    a.play(m, row, turns, false, 1.0)
+}
+/// The last thing the whole body began is over.
+fn Actor.is_done(a: Actor) -> bool { a.base.is_empty() || a.base[a.base.len() - 1].track.is_over() }
+
+fn Actor.die(mut a: Actor, m: models.Model, v: Moves, first: bool) {
+    if a.gait == DEATH.to_i32() { return }
+    if v.first(m, [DEATH, STAND]) is .Some(row) {
+        if first { a.play(m, row, 1, false, 1.0) } else { a.go_once(m, row) }
+        // Who comes across a corpse sees it lie already.
+        if first { a.base[0].track.at = a.base[0].track.end() }
+    }
+    a.mode = .Gait
+    a.gait = DEATH.to_i32()
+    a.next = .None
+    a.wound = .None
+    a.upper.clear()
+}
+
+/// What is done once and not over yet, by the whole body or its upper part.
+fn Actor.blow(a: Actor) -> Option<u16> {
+    if a.upper.len() > 0 && !a.upper[a.upper.len() - 1].track.loops && a.upper[a.upper.len() - 1].leaves < 0.0 { return .Some(a.upper[a.upper.len() - 1].track.id) }
+    if a.mode is .Once { id, .. } && !a.is_done() { .Some(id) } else { .None }
+}
+fn Actor.is_busy(a: Actor) -> bool { a.blow().is_some() }
+
+/// Does something once.
+fn Actor.once(mut a: Actor, m: models.Model, v: Moves, d: Doing, special: Option<Special>, id: u16) {
+    if a.blow() is .Some(old) {
+        if old == id { return }
+        if is_combat(old) && is_combat(id) {
+            // Blows don't cut each other off. The first hurries up, and the other waits for it.
+            let n = a.upper.len()
+            if n > 0 { a.upper[n - 1].track.rate = 2.0 } else if a.base.len() > 0 { let k = a.base.len() - 1; a.base[k].track.rate = 2.0 }
+            a.next = .Some(id)
+            return
+        }
+    }
+    a.next = .None
+    let found = v.find(m, id)
+    let .Some(head) = found else { return }
+    let masked = d.is_mounted || is_masked(id, d)
+    if d.is_mounted && !is_upper(id) { return }
+    if masked && m.groups.any({ g => g & models.UPPER != 0 }) {
+        let row = a.dice.variation(m, head)
+        let turns = a.dice.turns(m.sequences[row])
+        a.over(m, row, turns, false)
+    } else if !d.is_mounted {
+        a.go_once(m, head)
+        a.mode = .Once { id, under: special }
+        a.gait = -1
+    }
+    a.weapons_for(v, d, id)
+}
+
+/// Begins a sequence with the upper body alone.
+fn Actor.over(mut a: Actor, m: models.Model, row: u64, turns: u32, loops: bool) {
+    let s = m.sequences[row]
+    if a.upper.len() >= 3 { let n = a.upper.len(); a.upper = [x for x in a.upper.view_of()[n - 2..n]] }
+    a.upper.push(Voice { track: Track { row: row.to_u32(), id: s.id, length: s.ms.to_f32(), turns, loops }, over: s.blend_ms.to_f32() })
+    if a.wound is .Some(w) { if w.1 { a.wound = .None } }
+}
+
+fn Actor.weapons_for(mut a: Actor, v: Moves, d: Doing, id: u16) {
+    if sheathe(a.drawn, id, v.weapon(id), d) is .Some(x) { a.drawn = x }
+}
+
+fn Actor.enter(mut a: Actor, m: models.Model, v: Moves, s: Special, relaxed: bool) {
+    if s is .Fall {
+        if v.find(m, s.ids()[1]) is .Some(row) { a.go(m, row, relaxed, 1.0) }
+        a.mode = .Looping(s)
+    } else {
+        if v.find(m, s.ids()[0]) is .Some(row) { a.go_once(m, row) }
+        a.mode = .Entering(s)
+    }
+}
+
+/// Ends a posture: into another, or the ground, or its own way out.
+fn Actor.leave(mut a: Actor, m: models.Model, v: Moves, d: Doing, s: Special, to: Option<Special>, relaxed: bool) {
+    // The arc of a jump stays as it is while the landing comes in over it.
+    if s.is_air() && a.base.len() > 0 { let n = a.base.len() - 1; a.base[n].track.rate = 0.0 }
+    a.gait = -1
+    if to is .Some(x) { a.enter(m, v, x, relaxed); return }
+    if s.is_air() {
+        a.mode = .Gait
+        if landing_of(d.flags) is .Some(id) {
+            if v.find(m, id) is .Some(row) { a.go_once(m, row); a.mode = .Landing { flags: d.flags } }
+        }
+    } else if d.flags & ANY_MOVE != 0 {
+        a.mode = .Gait
+    } else {
+        a.mode = .Gait
+        if v.find(m, s.ids()[2]) is .Some(row) { a.go_once(m, row); a.mode = .Leaving(s) }
+    }
+}
+
+/// Decides what the whole body does now.
+fn Actor.choose(mut a: Actor, m: models.Model, v: Moves, d: Doing, special: Option<Special>, relaxed: bool, scale: f32) {
+    let moving = d.flags & ANY_MOVE != 0
+    // Enough of one variation: time for another.
+    if a.base.len() > 0 && a.is_done() && a.base[a.base.len() - 1].track.loops {
+        if a.mode is .Gait { a.gait = -1 } else {
+            let t = a.base[a.base.len() - 1].track
+            if head_of(m, t.id) is .Some(row) { a.go(m, row, relaxed, t.rate) }
+        }
+    }
+    match a.mode {
+        .Entering(s) => {
+            // Into the water with a jump: the jump ends first.
+            let holds = s is .Jump && special.is_none() && d.flags & SWIMMING != 0 && !a.is_done()
+            if holds { return }
+            if special != .Some(s) {
+                a.leave(m, v, d, s, special, relaxed)
+            } else if a.is_done() {
+                if v.find(m, s.ids()[1]) is .Some(row) { a.go(m, row, relaxed, 1.0) }
+                a.mode = .Looping(s)
+            }
+        },
+        .Looping(s) => { if special != .Some(s) { a.leave(m, v, d, s, special, relaxed) } },
+        .Landing { flags } => {
+            if special is .Some(s) { a.enter(m, v, s, relaxed) } else if d.flags != flags || a.is_done() { a.mode = .Gait; a.gait = -1 }
+        },
+        .Leaving(_) => {
+            if special is .Some(s) { a.enter(m, v, s, relaxed) } else if moving || a.is_done() { a.mode = .Gait; a.gait = -1 }
+        },
+        .Once { under, .. } => {
+            if special != under {
+                if under is .Some(s) { a.leave(m, v, d, s, special, relaxed) } else if special is .Some(s) { a.enter(m, v, s, relaxed) }
+            } else if under is .Some(s) {
+                if !s.is_air() && a.is_done() {
+                    if v.find(m, s.ids()[1]) is .Some(row) { a.go(m, row, relaxed, 1.0) }
+                    a.mode = .Looping(s)
+                }
+            } else if a.is_done() || d.flags != a.gait_flags {
+                if d.flags != a.gait_flags { a.next = .None }
+                a.mode = .Gait
+                a.gait = -1
+            }
+        },
+        .Gait => { if special is .Some(s) { a.enter(m, v, s, relaxed); a.gait = -1 } },
+    }
+    if !(a.mode is .Gait) { return }
+
+    // In the air for a moment, as off a kerb: the legs keep doing what they did.
+    if d.flags & FALLING != 0 && (d.flags & FALLING_FAR != 0 || d.rise != 0.0) && a.gait >= 0 && a.gait != DEATH.to_i32() { return }
+    let load = 0u16
+    if d.is_shooting && a.drawn == 2 && !moving {
+        load = load_of(d.weapons[2])
+        let hold = hold_of(load)
+        if a.gait == hold.to_i32() || (a.gait == load.to_i32() && a.is_done()) { load = hold }
+    }
+    let ids = claimed(d, if d.is_fighting && !moving { ready_of(d.weapons[0]) } else { 0 }, load)
+    if ids.is_empty() { ids = if d.emote != 0 { [d.emote, STAND] } else { idle_ways(d) } }
+    if d.cast != 0 && d.flags & (ANY_MOVE | SWIMMING) == 0 { ids = [d.cast, STAND] }
+    if d.is_looting && !moving { ids = [LOOT, STAND] }
+    if d.is_mounted { ids = [MOUNT, STAND] }
+    let want: i32 = ids[0].to_i32()
+    a.gait_flags = d.flags
+    if a.gait == want { return }
+    // Feet that shuffle finish their step.
+    if want == 0 && (a.gait == 11 || a.gait == 12) && !a.is_done() { return }
+    a.gait = want
+    let .Some(head) = v.first(m, ids) else { return }
+    let s = m.sequences[head]
+    if ids[0] == LOOT || ids[0] == 105 || ids[0] == 106 || ids[0] == 112 { a.play(m, head, 1, false, 1.0) } else { a.go(m, head, relaxed, step_pace(s, d.speed, scale) ?? 1.0) }
+    a.weapons_for(v, d, ids[0])
+}
+
+/// Steps keep up with the ground.
+fn Actor.keep_pace(mut a: Actor, m: models.Model, d: Doing, scale: f32) {
+    if a.base.is_empty() { return }
+    let n = a.base.len() - 1
+    if step_pace(m.sequences[a.base[n].track.row.to_u64()], d.speed, scale) is .Some(r) { a.base[n].track.rate = r }
+}
+
+/// A cast goes on with the upper body when the legs move.
+fn Actor.upper_part(mut a: Actor, m: models.Model, v: Moves, d: Doing) {
+    let n = a.upper.len()
+    let wanted = d.cast != 0 && d.flags & (ANY_MOVE | SWIMMING) != 0
+    let runs = n > 0 && a.upper[n - 1].track.loops && a.upper[n - 1].leaves < 0.0
+    if runs && (!wanted || a.casting != d.cast) { a.upper[n - 1].leaves = 0.0; runs = false }
+    if wanted && !runs && !a.is_busy() {
+        if v.find(m, d.cast) is .Some(row) && m.groups.any({ g => g & models.UPPER != 0 }) { a.over(m, row, 1, true); a.casting = d.cast }
+    }
+}
+
+/// Gives way to a blow for a moment, over whatever it does.
+fn Actor.flinch(mut a: Actor, m: models.Model, v: Moves, d: Doing, crit: bool) {
+    if d.stand == 7 { return }
+    let id: u16 = if crit { 10 } else if d.is_fighting { 9 } else { 8 }
+    let .Some(head) = v.find(m, id) else { return }
+    let row = a.dice.variation(m, head)
+    let s = m.sequences[row]
+    if s.ms == 0 { return }
+    let base = if a.base.is_empty() { 0 } else { a.base[a.base.len() - 1].track.id }
+    if base == s.id { return }
+    let whole = (base >= 25 && base <= 29) || (id == 8 && !d.is_mounted && d.flags & (ANY_MOVE | FALLING | SWIMMING) == 0)
+    a.wound = .Some((Track { row: row.to_u32(), id: s.id, length: s.ms.to_f32() }, !whole))
+}
+
+/// What to mix now, in this order. `grips`: the right and the left hand hold something.
+pub fn Actor.layers(a: Actor, m: models.Model, grips: [bool; 2], mut out: Vec<Strand>) {
+    out.clear()
+    for i in 0u64..a.base.len() {
+        let x = a.base[i]
+        out.push(Strand { row: x.track.row, ms: x.track.ms(), share: if i == 0 { 1.0 } else { x.share() } })
+    }
+    if a.wound is .Some(w) { if !w.1 { out.push(flinch_layer(w.0, 0)) } }
+    for x in a.upper { out.push(Strand { row: x.track.row, ms: x.track.ms(), share: x.share(), only: models.UPPER }) }
+    if a.wound is .Some(w) { if w.1 { out.push(flinch_layer(w.0, models.UPPER)) } }
+    if grips[0] || grips[1] {
+        if head_of(m, HANDS_CLOSED) is .Some(row) {
+            if grips[0] { out.push(Strand { row: row.to_u32(), ms: 0.0, share: 1.0, only: models.RIGHT_FINGERS }) }
+            if grips[1] { out.push(Strand { row: row.to_u32(), ms: 0.0, share: 1.0, only: models.LEFT_FINGERS }) }
+        }
+    }
+}
+priv fn flinch_layer(t: Track, only: u8) -> Strand { Strand { row: t.row, ms: t.ms(), share: ease(1.0 - t.at / t.length.max(1.0)) * 0.75, only } }
+
+/// The animation that the whole body does now: what sounds and sparks go by.
+pub fn Actor.doing(a: Actor) -> u16 { if a.base.is_empty() { 0 } else { a.base[a.base.len() - 1].track.id } }
+
+// ---- things that open and shut ----
+
+/// The memory of a door, a chest or another object: it moves from one state to the next.
+@derive(Copy)
+pub struct Gate { priv state: u8, priv began: f64, priv motion: u16 }
+pub fn Gate.new() -> Gate { Gate { state: 255, began: 0.0, motion: 0 } }
+
+/// Its sequence at a moment. `state`: 0 opened, 1 shut, 2 destroyed. Seen for the first time it is
+/// there already; afterwards it moves.
+pub fn Gate.step(mut g: Gate, m: models.Model, state: u8, now: f64) -> Option<Strand> {
+    if m.sequences.is_empty() { return .None }
+    if g.state != state {
+        g.motion = match (g.state, state) { (1, 0) => 148, (0, 1) => 146, (2, 1) => 152, (1, 2) => 150, _ => 0 }
+        g.state = state
+        g.began = now
+    }
+    let ms: f32 = (now - g.began).clamp(0.0, 1.0e9).to_f32()
+    if g.motion != 0 {
+        if head_of(m, g.motion) is .Some(row) {
+            let long: f32 = m.sequences[row].ms.to_f32()
+            if ms < long { return .Some(Strand { row: row.to_u32(), ms, share: 1.0 }) }
+        }
+        g.motion = 0
+    }
+    // Those that lack the state itself stand at one end of the way to it.
+    let (row, end) = rest_of(m, state)
+    let long: f32 = m.sequences[row].ms.to_f32()
+    .Some(Strand { row: row.to_u32(), ms: match end { .Start => 0.0, .End => long, .Runs => if long > 0.0 { now.rem_euclid(long.to_f64()).to_f32() } else { 0.0 } }, share: 1.0 })
+}
+
+@derive(Copy)
+priv enum Rest { Start, End, Runs }
+priv fn rest_of(m: models.Model, state: u8) -> (u64, Rest) {
+    let ways: [(u16, Rest); 4] = match state {
+        0 => [(149, .Runs), (148, .End), (146, .Start), (0, .Runs)],
+        2 => [(151, .Runs), (150, .End), (149, .Runs), (0, .Runs)],
+        _ => [(147, .Runs), (146, .End), (148, .Start), (0, .Runs)],
+    }
+    for (id, how) in ways { if head_of(m, id) is .Some(row) { return (row, how) } }
+    (0, .Runs)
+}

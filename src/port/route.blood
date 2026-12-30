@@ -1,0 +1,454 @@
+/// What each address does. See hub.blood for where this comes from.
+namespace port
+
+const NO_TOKEN: str = "missing or wrong bearer token"
+const ROUTES: str = "{\"error\":\"unknown route\",\"routes\":[\"GET /status\",\"POST /lua\",\"GET /screenshot\",\"GET /stream\",\"GET /point\",\"GET /events\",\"GET /view\",\"GET|PUT|DELETE /files/<module>\",\"GET /lua/search\",\"GET /lua/doc\",\"GET /nearby\",\"GET /quests\"]}"
+const FLEET_ROUTES: str = "{\"error\":\"unknown route\",\"routes\":[\"GET /sessions\",\"POST /sessions\",\"DELETE /sessions/<name>\",\"/s/<name>/<a session's route>\"]}"
+const NO_PICTURES: str = "this client draws nothing, so it has no picture to give: read /status, /nearby and /events instead"
+
+const JSON_TEXT: str = "application/json"
+
+/// Whether an `Authorization` value is `Bearer <token>`. It takes as long for a near miss as for a
+/// far one.
+fn bearer(auth: [u8], token: str) -> bool { auth.starts_with(b"Bearer ") && std.crypto.ct_eq(auth[7..], token) }
+
+/// `GET /view?token=..`: a browser can't send a header from its address bar, so this page alone takes
+/// the token there.
+priv fn viewed(r: Head, path: [u8], query: [u8], token: str) -> bool {
+    if r.method != .Get || path != b"/view" { return false }
+    let at: u64 = 0
+    while at <= query.len() {
+        let end = std.bytes.find_byte(query, at, query.len(), '&')
+        let kv = query[at..end]
+        if kv.starts_with(b"token=") && std.crypto.ct_eq(kv[6..], token) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Answers a request, or starts on what it needs first. `d` is its head.
+fn Hub.request(mut h: Hub, x: Index, c: u64, r: Head, d: [u8], now_ms: u64, mut out: Out) {
+    let path = r.path.of(d)
+    let query = r.query.of(d)
+    let auth = r.auth.of(d)
+    let door = h.conns[c].door
+    h.conns[c].session = door
+    let operator = false
+    if door == FLEET {
+        operator = !h.operator.is_empty() && bearer(auth, h.operator)
+        if !path.starts_with(b"/s/") {
+            if !operator {
+                h.fail(c, 401, NO_TOKEN, now_ms, mut out)
+            } else {
+                h.conns[c].known = true
+                h.fleet(c, r, path, now_ms, mut out)
+            }
+            return
+        }
+        // `/s/<name>/status` is the session's `/status`.
+        let end = std.bytes.find_byte(path, 3, path.len(), '/')
+        let name = std.text.from_utf8_lossy(path[3..end])
+        let found = h.by_name.lookup(name)
+        path = path[end..]
+        let .Some(session) = found else {
+            // Only the operator learns which sessions there are.
+            if operator { h.fail(c, 404, "no session $name", now_ms, mut out) } else { h.fail(c, 401, NO_TOKEN, now_ms, mut out) }
+            return
+        }
+        h.conns[c].session = session
+    }
+    let .Some(room) = h.room(h.conns[c].session) else {
+        h.fail(c, 503, "game loop stopped", now_ms, mut out)
+        return
+    }
+    if !operator && !bearer(auth, h.rooms[room].member.token) && !viewed(r, path, query, h.rooms[room].member.token) {
+        h.fail(c, 401, NO_TOKEN, now_ms, mut out)
+        return
+    }
+    h.conns[c].known = true
+    let status = r.method == .Get && path == b"/status"
+    if r.contract is .Some(wanted) && !status {
+        if refusal(wanted.of(d), h.rooms[room].member.contract) is .Some(why) {
+            h.fail(c, 409, why, now_ms, mut out)
+            return
+        }
+    }
+    h.route(x, c, room, r, path, query, now_ms, mut out)
+}
+
+/// The routes of one session.
+priv fn Hub.route(mut h: Hub, x: Index, c: u64, room: u64, r: Head, path: [u8], query: [u8], now_ms: u64, mut out: Out) {
+    if path == b"/files" || path.starts_with(b"/files/") {
+        let at: u64 = 6
+        while at < path.len() && path[at] == '/' { at = at + 1 }
+        h.files(c, r, path[at..], now_ms, mut out)
+        return
+    }
+    if r.method == .Post && path == b"/lua" {
+        let budget: Option<u64> = if param(query, "budget") is .Some(v) { whole(v) } else { .None }
+        if budget is .Some(n) { budget = .Some(std.num.min(n, DEFAULT_BUDGET)) }
+        h.expect(c, r, .Lua { budget }, now_ms, mut out)
+        return
+    }
+    if r.method != .Get {
+        out.body.push_str(ROUTES)
+        h.reply(c, 404, now_ms, mut out)
+        return
+    }
+    if path == b"/status" {
+        h.ask(c, .Status, .Status, now_ms, mut out)
+    } else if path == b"/events" {
+        h.events(c, room, query, now_ms, mut out)
+    } else if path == b"/nearby" {
+        let yards = yards(param(query, "yards"))
+        h.ask(c, .Nearby { yards }, .Nearby { yards }, now_ms, mut out)
+    } else if path == b"/quests" {
+        h.ask(c, .Quests, .Quests, now_ms, mut out)
+    } else if path == b"/lua/search" {
+        h.search(x, c, query, now_ms, mut out)
+    } else if path == b"/lua/doc" {
+        let name = if param(query, "name") is .Some(v) { decode(v) } else { "" }
+        if name.trim().is_empty() {
+            h.fail(c, 400, "name= the function or module to read", now_ms, mut out)
+        } else if x.doc_exact(name, mut out.body) {
+            h.reply(c, 200, now_ms, mut out)
+        } else if valid_module(name) {
+            h.ask(c, .ReadModule { name: name.clone() }, .Doc { name, step: .Own }, now_ms, mut out)
+        } else {
+            h.doc_short(x, c, name, now_ms, mut out)
+        }
+    } else if path == b"/view" {
+        put_view(mut out.body, h.rooms[room].member.token)
+        h.reply_as(c, 200, "text/html; charset=utf-8", true, now_ms, mut out)
+    } else if path == b"/screenshot" || path == b"/stream" {
+        h.fail(c, 501, NO_PICTURES, now_ms, mut out)
+    } else if path == b"/point" {
+        let u: Option<f64> = if param(query, "u") is .Some(v) { real(v) } else { .None }
+        let v: Option<f64> = if param(query, "v") is .Some(v) { real(v) } else { .None }
+        if u is .None || v is .None {
+            h.fail(c, 400, "u= and v= the pixel, from the image's top-left corner", now_ms, mut out)
+        } else {
+            h.fail(c, 501, NO_PICTURES, now_ms, mut out)
+        }
+    } else {
+        out.body.push_str(ROUTES)
+        h.reply(c, 404, now_ms, mut out)
+    }
+}
+
+/// Puts a question to the program.
+priv fn Hub.ask(mut h: Hub, c: u64, move what: What, move job: Job, now_ms: u64, mut out: Out) {
+    out.asks.push_back(Ask { ticket: Ticket { conn: h.id(c), turn: h.conns[c].turn }, session: h.conns[c].session, what })
+    h.conns[c].phase = .Asked { job: Box.new(job) }
+    h.arm(c, now_ms, ANSWER)
+}
+
+priv fn Hub.events(mut h: Hub, c: u64, room: u64, query: [u8], now_ms: u64, mut out: Out) {
+    // Without a cursor a read starts from now. `since=0` is everything kept.
+    let since = h.rooms[room].log.next
+    if param(query, "since") is .Some(v) && whole(v) is .Some(n) { since = n }
+    let limit = EVENTS
+    if param(query, "limit") is .Some(v) && whole(v) is .Some(n) { limit = std.num.clamp(n, 1, RETAINED) }
+    let wait = 0u64
+    if param(query, "wait_ms") is .Some(v) && whole(v) is .Some(n) { wait = std.num.min(n, WAIT_MAX) }
+    let names = if param(query, "names") is .Some(v) { decode(v) } else { "" }
+    let exclude = if param(query, "exclude") is .Some(v) { decode(v) } else { "" }
+    let filter = Filter.parse(names, exclude)
+    if filter.names.len() > PATTERNS_MAX || filter.exclude.len() > PATTERNS_MAX {
+        h.fail(c, 400, "names= and exclude= take $PATTERNS_MAX patterns each", now_ms, mut out)
+        return
+    }
+    let poll = Poll { since, limit, filter }
+    let now = wait == 0 || h.rooms[room].log.any(h.names, h.rooms[room].log.from(since), since, poll.filter)
+    h.conns[c].phase = .Parked { poll: Box.new(poll) }
+    h.rooms[room].polls.push(c.to_u32())
+    if now { h.end_poll(c, now_ms, mut out) } else { h.arm(c, now_ms, wait) }
+}
+
+priv fn Hub.files(mut h: Hub, c: u64, r: Head, name: [u8], now_ms: u64, mut out: Out) {
+    if name.is_empty() {
+        if r.method == .Get { h.ask(c, .ListModules, .List, now_ms, mut out) } else { h.fail(c, 405, "GET /files lists modules", now_ms, mut out) }
+        return
+    }
+    if !valid_module(name) {
+        h.fail(c, 400, "module names are dotted words: grind.loop", now_ms, mut out)
+        return
+    }
+    let name = std.text.from_utf8_lossy(name)
+    match r.method {
+        .Get => h.ask(c, .ReadModule { name: name.clone() }, .Read { name }, now_ms, mut out),
+        .Put => h.expect(c, r, .Save { name }, now_ms, mut out),
+        .Delete => h.ask(c, .DropModule { name: name.clone() }, .Drop { name }, now_ms, mut out),
+        .Post | .Head | .Other => h.fail(c, 405, "GET, PUT or DELETE", now_ms, mut out),
+    }
+}
+
+priv fn Hub.search(mut h: Hub, x: Index, c: u64, query: [u8], now_ms: u64, mut out: Out) {
+    let kinds: Vec<u8> = [BUILTIN, OWN, API, FRAMEXML]
+    if param(query, "kind") is .Some(v) {
+        kinds = []
+        for asked in decode(v).split(",") {
+            let k = asked.trim()
+            if k.is_empty() { continue() }
+            let at = KINDS.len()
+            for i in 0u64..KINDS.len() { if KINDS[i] == k { at = i } }
+            if at == KINDS.len() {
+                h.fail(c, 400, "unknown kind ${std.text.fmt_quoted(k)}: builtin, own, api or framexml", now_ms, mut out)
+                return
+            }
+            kinds.push(at.to_u8())
+        }
+    }
+    let limit = FOUND
+    if param(query, "limit") is .Some(v) && whole(v) is .Some(n) { limit = std.num.clamp(n, 1, 200) }
+    let q = if param(query, "q") is .Some(v) { decode(v) } else { "" }
+    if has(kinds, API) {
+        h.ask(c, .Globals, .Search { q, kinds, limit, globals: "" }, now_ms, mut out)
+    } else {
+        h.search_own(x, c, q, move kinds, limit, "", now_ms, mut out)
+    }
+}
+
+/// The search after the names of the VM's globals are here, or weren't needed.
+priv fn Hub.search_own(mut h: Hub, x: Index, c: u64, q: str, move kinds: Vec<u8>, limit: u64, globals: str, now_ms: u64, mut out: Out) {
+    if has(kinds, OWN) {
+        h.ask(c, .ReadModules, .Search { q: q.clone(), kinds, limit, globals: globals.clone() }, now_ms, mut out)
+    } else {
+        x.search(q, kinds, limit, globals, [], mut out.body)
+        h.reply(c, 200, now_ms, mut out)
+    }
+}
+
+/// The look for a name that is no module of the agent's.
+priv fn Hub.doc_short(mut h: Hub, x: Index, c: u64, name: str, now_ms: u64, mut out: Out) {
+    if x.doc_short(name, mut out.body) is .Some(status) {
+        h.reply(c, status, now_ms, mut out)
+    } else {
+        h.ask(c, .Globals, .Doc { name: name.clone(), step: .Globals }, now_ms, mut out)
+    }
+}
+
+/// Does what a request's body was for.
+fn Hub.act(mut h: Hub, x: Index, c: u64, plan: Plan, move held: Vec<u8>, now_ms: u64, mut out: Out) {
+    match plan {
+        .Lua { budget } => {
+            let .Ok(code) = try std.text.from_utf8(held) else {
+                h.fail(c, 400, "body: stream did not contain valid UTF-8", now_ms, mut out)
+                return
+            }
+            let shown = clip(code, 2_000)
+            h.ask(c, .Lua { code, budget }, .Lua { shown }, now_ms, mut out)
+        },
+        .Save { name } => {
+            let bytes = held.len()
+            h.ask(c, .SaveModule { name: name.clone(), text: held }, .Save { name: name.clone(), bytes }, now_ms, mut out)
+        },
+        .Start => match read_new(held) {
+            .Err(why) => h.fail(c, 400, why, now_ms, mut out),
+            .Ok(login) => {
+                if h.by_name.contains(login.name) {
+                    h.fail(c, 409, "a session named ${login.name} is there already", now_ms, mut out)
+                } else {
+                    h.ask(c, .Start { login }, .Start, now_ms, mut out)
+                }
+            },
+        },
+    }
+}
+
+/// The fleet port's own routes. The operator asks.
+priv fn Hub.fleet(mut h: Hub, c: u64, r: Head, path: [u8], now_ms: u64, mut out: Out) {
+    if path == b"/sessions" {
+        match r.method {
+            .Get => {
+                h.put_sessions(mut out.body)
+                h.reply(c, 200, now_ms, mut out)
+            },
+            .Post => h.expect(c, r, .Start, now_ms, mut out),
+            _ => h.fail(c, 405, "GET lists sessions, POST starts one", now_ms, mut out),
+        }
+    } else if path.starts_with(b"/sessions/") {
+        let name = std.text.from_utf8_lossy(path[10..])
+        if r.method != .Delete {
+            h.fail(c, 405, "DELETE ends a session", now_ms, mut out)
+        } else if h.by_name.lookup(name) is .Some(session) {
+            h.conns[c].session = session
+            h.ask(c, .Stop, .Stop { name }, now_ms, mut out)
+        } else {
+            h.fail(c, 404, "no session $name", now_ms, mut out)
+        }
+    } else {
+        out.body.push_str(FLEET_ROUTES)
+        h.reply(c, 404, now_ms, mut out)
+    }
+}
+
+/// All sessions, by name.
+priv fn Hub.put_sessions(h: Hub, mut to: std.bytes.Bytes) {
+    let all = [i for i in 0u64..h.rooms.len() if h.rooms[i].live]
+    all.sort_by { (a: u64, b: u64) -> Ordering => h.rooms[a].member.name.cmp(h.rooms[b].member.name) }
+    to.push_str("{\"sessions\":[")
+    for i in 0u64..all.len() {
+        if i > 0 { to.push_byte(',') }
+        h.put_session(all[i], mut to)
+        to.push_byte('}')
+    }
+    to.push_str("],\"total\":")
+    to.push_u64(all.len())
+    to.push_byte('}')
+}
+
+/// One session, without the closing brace.
+priv fn Hub.put_session(h: Hub, room: u64, mut to: std.bytes.Bytes) {
+    let m = h.rooms[room].member
+    put_listed(mut to, m.name, m.contract, m.port, h.rooms[room].screen)
+}
+
+/// A session as `/sessions` shows it, without the closing brace: whoever writes more adds it, in the
+/// order of the alphabet.
+pub fn put_listed(mut to: std.bytes.Bytes, name: str, contract: Option<Contract>, port: u16, screen: Option<Screen>) {
+    to.push_str("{\"contract\":")
+    if contract is .Some(k) { put_text(mut to, k.name()) } else { to.push_str("null") }
+    key_text(mut to, "name", name)
+    key_text(mut to, "path", "/s/$name")
+    put_key(mut to, "port")
+    if port == 0 { to.push_str("null") } else { to.push_u64(port.to_u64()) }
+    put_key(mut to, "state")
+    if screen is .Some(s) { put_text(mut to, s.name()) } else { to.push_str("null") }
+}
+
+/// Makes the program's reply the answer, or asks the next question.
+fn Hub.finish(mut h: Hub, x: Index, c: u64, move job: Job, move reply: Reply, now_ms: u64, mut out: Out) {
+    if reply is .Gone && !(job is .Stop { .. }) {
+        h.fail(c, 503, "game loop stopped", now_ms, mut out)
+        return
+    }
+    if reply is .Failed { why } {
+        if job is .Quests {
+            out.body.push_str("{\"error\":")
+            put_text(mut out.body, why)
+            out.body.push_str(",\"ok\":false}")
+            h.reply(c, 200, now_ms, mut out)
+        } else {
+            h.fail(c, 500, why, now_ms, mut out)
+        }
+        return
+    }
+    let session = h.conns[c].session
+    // The status of an answer that is now in `out.body`. 0 when there is none.
+    let status: u16 = 0
+    match move job {
+        .Status => if reply is .Status { status: s } && h.room(session) is .Some(r) {
+            put_status(mut out.body, s, h.rooms[r].member.contract, std.u64.saturating_sub(now_ms, h.rooms[r].opened_ms))
+            status = 200
+        },
+        .Lua { shown } => if reply is .Lua { reply: said } {
+            let b = Batch.new()
+            b.event("AGENT_LUA", now_ms)
+            b.text(shown)
+            b.bool(said.error is .None)
+            if said.error is .Some(why) { b.text(why) } else { b.nil() }
+            h.push(session, b.bytes(), now_ms, mut out)
+            out.body.push_bytes(said.body)
+            status = 200
+        },
+        .Nearby { yards } => if reply is .Nearby { nearby } {
+            put_nearby(mut out.body, nearby, yards)
+            status = 200
+        },
+        .Quests => if reply is .Quests { log } {
+            put_quests(mut out.body, log)
+            status = 200
+        },
+        .List => if move reply is .Names { names } && h.room(session) is .Some(r) {
+            names.sort()
+            out.body.push_str("{\"folder\":")
+            put_text(mut out.body, h.rooms[r].member.folder)
+            put_key(mut out.body, "modules")
+            put_texts(mut out.body, names)
+            out.body.push_byte('}')
+            status = 200
+        },
+        .Read { name } => if reply is .Module { text } {
+            out.body.push_bytes(text)
+            h.reply_as(c, 200, "text/plain; charset=utf-8", false, now_ms, mut out)
+            return
+        } else if reply is .Missing {
+            put_error(mut out.body, "no module $name")
+            status = 404
+        },
+        .Save { name, bytes } => if reply is .Done {
+            out.body.push_str("{\"bytes\":")
+            out.body.push_u64(bytes)
+            key_text(mut out.body, "saved", name)
+            out.body.push_byte('}')
+            status = 200
+        },
+        .Drop { name } => if reply is .Done {
+            out.body.push_str("{\"deleted\":")
+            put_text(mut out.body, name)
+            out.body.push_byte('}')
+            status = 200
+        } else if reply is .Missing {
+            put_error(mut out.body, "no module $name")
+            status = 404
+        },
+        .Search { q, kinds, limit, globals } => match move reply {
+            .Globals { names } => {
+                h.search_own(x, c, q, kinds, limit, names, now_ms, mut out)
+                return
+            },
+            .Modules { modules } => {
+                x.search(q, kinds, limit, globals, modules, mut out.body)
+                status = 200
+            },
+            _ => if has(kinds, API) && globals.is_empty() {
+                put_error(mut out.body, "invalid globals answer from game loop")
+                status = 502
+            },
+        },
+        .Doc { name, step } => match move reply {
+            .Module { text } => if step == .Own {
+                put_own(mut out.body, name, text)
+                status = 200
+            },
+            .Missing => if step == .Own {
+                h.doc_short(x, c, name, now_ms, mut out)
+                return
+            },
+            .Globals { names } => if step == .Globals {
+                if x.doc_global(name, names, mut out.body) {
+                    status = 200
+                } else {
+                    h.ask(c, .ReadModules, .Doc { name, step: .Near }, now_ms, mut out)
+                    return
+                }
+            },
+            .Modules { modules } => if step == .Near {
+                x.doc_missing(name, modules, mut out.body)
+                status = 404
+            },
+            _ => if step == .Globals {
+                put_error(mut out.body, "invalid globals answer from game loop")
+                status = 502
+            },
+        },
+        .Start => if reply is .Started { session: made } && h.room(made) is .Some(r) {
+            h.put_session(r, mut out.body)
+            key_text(mut out.body, "token", h.rooms[r].member.token)
+            out.body.push_byte('}')
+            status = 201
+        },
+        .Stop { name } => if reply is .Done | .Missing | .Gone {
+            out.body.push_str("{\"dropped\":")
+            put_text(mut out.body, name)
+            out.body.push_byte('}')
+            status = 200
+        },
+    }
+    if status == 0 {
+        h.fail(c, 502, "invalid answer from game loop", now_ms, mut out)
+    } else {
+        h.reply(c, status, now_ms, mut out)
+    }
+}

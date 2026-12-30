@@ -1,0 +1,231 @@
+/// Gives a fake realm its two sockets, on loopback only.
+///
+/// New code. It is on the server's side what `shard` is on the client's, and as deliberately apart
+/// from it as the realm is from the session, so that a mistake in one shows in the other.
+namespace wrathblood
+
+/// Bytes a client may leave unread before we drop it.
+const HOST_UNSENT: u64 = 1 << 20
+
+/// How often the realm's time goes on.
+const BEAT_MS: u64 = 50
+
+priv linear struct Peer {
+    fd: Option<std.os.Fd>,
+    /// The realm's name for this connection.
+    conn: u64,
+    unsent: std.bytes.Bytes,
+    /// The realm is done with it: hang up once everything is sent.
+    ending: bool,
+}
+
+pub linear struct Host {
+    pub realm: realm.Realm,
+    /// Where the realm list sends clients.
+    pub address: str,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    /// The listening sockets of the logon and the world server.
+    logon: std.os.Fd,
+    world: std.os.Fd,
+    peers: Vec<Peer>,
+    free: Vec<u64>,
+    by_conn: Map<u64, u64>,
+    buf: std.bytes.Bytes,
+    to: std.bytes.Bytes,
+    /// What a tick sends, and which part is for whom.
+    batch: std.bytes.Bytes,
+    parts: Vec<Part>,
+    next_beat: u64,
+    /// Clients dropped because they didn't read.
+    pub dropped: u32,
+}
+
+@derive(Copy)
+priv struct Part { conn: u64, from: u64, to: u64, after: realm.After }
+
+const LOGON_DOOR: u64 = 0xffff_ffff
+const WORLD_DOOR: u64 = 0xffff_fffe
+
+/// Opens both servers. A port of 0 takes a free one, and the realm list names whatever it was.
+pub fn Host.open(move script: realm.Script, logon_port: u16, world_port: u16) -> Host
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let logon = listen(logon_port)?
+    errdefer std.sys.Net.close_quiet(move logon)
+    let world = listen(world_port)?
+    errdefer std.sys.Net.close_quiet(move world)
+    let address = "127.0.0.1:${std.sys.Net.local_port(world)?}"
+    script.address = address.clone()
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, logon.borrow(), .{ raw: LOGON_DOOR }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poller, world.borrow(), .{ raw: WORLD_DOOR }, std.sys.Interest.of(.Readable))?
+    Host {
+        realm: realm.Realm.new(move script), address: move address, poller: move poller,
+        events: Vec.with_capacity(std.sys.Poll.batch_capacity()), logon: move logon, world: move world, peers: Vec.new_linear(), free: [], by_conn: Map.new(),
+        buf: std.bytes.Bytes.with_capacity(65536), to: std.bytes.Bytes.new(), batch: std.bytes.Bytes.new(), parts: [],
+        next_beat: 0, dropped: 0,
+    }
+}
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{ backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Hangs up on everyone, and hands back the realm for its verdict.
+pub fn Host.close(move h: Host) -> realm.Realm needs { std.sys.Net, std.sys.Poll } {
+    let Host { realm, poller, logon, world, peers, .. } = move h
+    std.sys.Net.close_quiet(move logon)
+    std.sys.Net.close_quiet(move world)
+    Vec.drain_with(move peers) { move p =>
+        let Peer { fd, .. } = move p
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    move realm
+}
+
+/// The port of the logon server.
+pub fn Host.port(h: Host) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(h.logon)? }
+
+/// Waits for up to `longest_ns`, then serves whoever sent something and, when it is time, everyone.
+pub fn Host.step(mut h: Host, longest_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let left = std.u64.saturating_sub(h.next_beat * 1_000_000, std.sys.Clock.now())
+    let _ = std.sys.Poll.wait(mut h.poller, mut h.events, .Some(std.num.min(left, longest_ns)))?
+    let now = std.sys.Clock.now() / 1_000_000
+    for k in 0u64..h.events.len() {
+        let e = h.events[k]
+        let i = e.token.raw
+        if i == LOGON_DOOR { h.welcome(.Auth, now) } else if i == WORLD_DOOR { h.welcome(.World, now) } else {
+            h.serve(i, e, now)
+        }
+    }
+    if now >= h.next_beat {
+        h.next_beat = now + BEAT_MS
+        h.beat(now)
+    }
+}
+
+priv fn Host.welcome(mut h: Host, kind: realm.Kind, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let next = if kind is .Auth { try std.sys.Net.accept_nonblocking(h.logon) } else { try std.sys.Net.accept_nonblocking(h.world) }
+        let fd = match move next { .Ok(fd) => move fd, .Err(_) => return }
+        let i = if h.free.is_empty() {
+            h.peers.push_linear(Peer { fd: .None, conn: 0, unsent: std.bytes.Bytes.new(), ending: false })
+            h.peers.len_linear() - 1
+        } else {
+            let last = h.free.len() - 1
+            let at = h.free[last]
+            h.free.truncate(last)
+            at
+        }
+        let watched = try std.sys.Poll.register_fd(mut h.poller, fd.borrow(), .{ raw: i }, std.sys.Interest.of(.Readable))
+        if std.mem.replace(mut h.peers[i].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        let conn = h.realm.open(kind)
+        h.peers[i].conn = conn
+        h.peers[i].ending = false
+        h.by_conn.insert(conn, i)
+        if watched is .Err(_) {
+            h.part(i)
+            continue
+        }
+        // The world server speaks first.
+        h.to.clear()
+        let after = h.realm.bytes(conn, [], now, mut h.to)
+        h.answer(i, after)
+    }
+}
+
+/// Something happened to a client's socket, or to one that had this place earlier in the same turn.
+/// That is harmless, because no call here waits.
+priv fn Host.serve(mut h: Host, i: u64, e: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if e.writable && !h.peers[i].unsent.is_empty() && !h.drain(i) { return h.part(i) }
+    if !(e.readable || e.hangup || e.error) || h.peers[i].ending { return }
+    h.buf.clear()
+    let got = if h.peers[i].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut h.buf, 65536) } else { return }
+    match got {
+        .Ok(0) => h.part(i),
+        .Ok(_) => {
+            h.to.clear()
+            let after = h.realm.bytes(h.peers[i].conn, h.buf.view_of(), now, mut h.to)
+            h.answer(i, after)
+        },
+        .Err(err) => if !(err.kind is .WouldBlock) { h.part(i) },
+    }
+}
+
+/// Sends what is in `Host.to`.
+priv fn Host.answer(mut h: Host, i: u64, after: realm.After) needs { std.sys.Net, std.sys.Poll } {
+    let data = std.mem.take(mut h.to)
+    h.send(i, data.view_of(), after)
+    h.to = move data
+}
+
+priv fn Host.beat(mut h: Host, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let batch = std.mem.take(mut h.batch)
+    let parts = std.mem.take(mut h.parts)
+    h.realm.tick(now) { conn, data, after =>
+        parts.push(Part { conn, from: batch.len(), to: batch.len() + data.len(), after })
+        batch.push_bytes(data)
+    }
+    for p in parts {
+        if h.by_conn.lookup(p.conn) is .Some(i) { h.send(i, batch.view_of()[p.from..p.to], p.after) }
+    }
+    batch.clear()
+    parts.clear()
+    h.batch = move batch
+    h.parts = move parts
+}
+
+fn Host.send(mut h: Host, i: u64, data: [u8], after: realm.After) needs { std.sys.Net, std.sys.Poll } {
+    if after == .Close { h.peers[i].ending = true }
+    let taken: u64 = 0
+    let waiting = !h.peers[i].unsent.is_empty()
+    if !waiting && !data.is_empty() {
+        let got = if h.peers[i].fd is .Some(fd) { try std.sys.Net.send_vectored2(fd, data, []) } else { return }
+        match got {
+            .Ok(n) => taken = n,
+            .Err(e) => if !(e.kind is .WouldBlock) { return h.part(i) },
+        }
+    }
+    if taken < data.len() {
+        if h.peers[i].unsent.len() + data.len() - taken > HOST_UNSENT {
+            h.dropped = h.dropped + 1
+            return h.part(i)
+        }
+        h.peers[i].unsent.push_bytes(data[taken..])
+        if !waiting && !h.watch(i, .Writable) { h.part(i) }
+    } else if after == .Close && !waiting { h.part(i) }
+}
+
+/// Sends what waited. False when there is nothing left to do for this client.
+priv fn Host.drain(mut h: Host, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let got = if h.peers[i].fd is .Some(fd) { try std.sys.Net.send_from(fd, h.peers[i].unsent, 0) } else { return false }
+    match got {
+        .Ok(n) => h.peers[i].unsent.consume(n),
+        .Err(e) => if !(e.kind is .WouldBlock) { return false },
+    }
+    if !h.peers[i].unsent.is_empty() { return true }
+    h.peers[i].unsent = std.bytes.Bytes.new()
+    !h.peers[i].ending && h.watch(i, .Readable)
+}
+
+priv fn Host.watch(mut h: Host, i: u64, what: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let .Some(fd) = h.peers[i].fd else { return false }
+    (try std.sys.Poll.modify_fd(mut h.poller, fd.borrow(), .{ raw: i }, std.sys.Interest.of(.Readable).with(what))).is_ok()
+}
+
+/// Closes a connection and frees its place.
+priv fn Host.part(mut h: Host, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = std.mem.take(mut h.peers[i].fd) else { return }
+    let _ = try std.sys.Poll.deregister_fd(mut h.poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    let conn = h.peers[i].conn
+    h.realm.closed(conn)
+    let _ = h.by_conn.remove(conn)
+    h.peers[i].unsent = std.bytes.Bytes.new()
+    h.free.push(i)
+}

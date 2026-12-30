@@ -1,0 +1,371 @@
+/// Lua 5.1 for agents, with limits: many small states in one process.
+///
+/// Ported from WrathPlus's crates/wrathplus-agent/src/{lua,env}.rs and the parts of
+/// crates/wrathplus-ui/src/script that an agent's code can see: stdlib*, clock, event, tick,
+/// script_kinds, agent and raise. The Lua is WrathPlus's patched 5.1.5 (native/PATCHES.md). Left
+/// out: everything that draws, templates, debuglocals (it answers nothing), and reading files:
+/// the host hands over the source of the agent's modules.
+///
+/// An `Image` is made once per process: the names of the natives, the built-in modules' code and
+/// every string they mention, in memory nobody can write. Any number of threads may use it at once.
+/// Each agent has a `Vm`: its own heap with a cap and its own instruction budget. A `Vm` belongs to
+/// one thread at a time, and that thread needs 1 MB of stack.
+///
+/// ```blood
+/// provide { luavm.Lua } {
+///     let .Ok(image) = luavm.Image.new(["UnitHealth", "UnitName"], library) else { .. }
+///     let .Some(vm) = luavm.Vm.new(image, 8_000_000, seed) else { .. }
+///     let _ = vm.run(.Modules, "", 50_000_000, { v: luavm.Vm, id: u32 => session.answer(v, id) })
+///     let how = vm.run(.Eval, code, 200_000_000, { v: luavm.Vm, id: u32 => session.answer(v, id) })
+///     send(vm.reply())
+///     vm.close()
+/// }
+/// ```
+///
+/// **Natives.** A native finds its arguments at 1, 2, .. on the state's stack, pushes its results,
+/// and returns how many. `return vm.fail("..")` raises instead. Nothing it can call here raises or
+/// traps, whatever the agent passed. It can't start a run: that answers `.Busy`. To tell the agent
+/// of an event it calls `vm.raise`.
+///
+/// **Time.** `GetTime()`, `time()` and `date()` know only what `clock` and `tick` said. The one look
+/// at the machine's clock is `debugprofilestop`.
+///
+/// **Traps.** Lua's errors never cross Blood. The other way round needs care: when a native traps
+/// in an ordinary program, the whole process ends. To lose one session instead, build the sessions
+/// and this package, C and all, into a static library, and let natives come back in through an
+/// export:
+///
+/// 1. `blood build core --emit staticlib --rt-prefix wbcore -o libcore.a`, where `core` depends on
+///    luavm. The host program links libcore.a and calls only `core`'s exports, never luavm.
+/// 2. `core` exports one native, `fn(vm: u64, id: u32, session: u64) -> i32`. It takes the session
+///    out of its box with `std.hot.try_with_box_mut(session, ..)`, answers through `Vm.of(vm)`, and
+///    returns `vm.fail("..")` when the box is not to be had.
+/// 3. `core` gets the addresses of that export and of `wbcore_last_trap_code` from an `extern
+///    service` with `@c_symbol("..") fn native() -> std.ffi.CFn<fn(u64, u32, u64) -> i32>`, and
+///    calls `run_held` with both and the box's handle.
+/// 4. While Lua runs nobody may hold the box: copy the `Vm` out of it first, then `run_held`.
+///
+/// A native that traps then ends the run with `.Lost`, past every pcall. Its box stays taken for
+/// good, so the host forgets the session and closes the `Vm`, of which it needs its own copy for
+/// that. Other sessions don't notice. A trap in `core` outside of a native makes that export return
+/// 0 and leaves its code in `wbcore_last_trap_code`, which the host asks for after each call.
+namespace luavm
+
+/// The calls into C. A host provides it: `provide { luavm.Lua } { .. }`.
+pub extern service Lua {
+    fn image_begin() -> u64 = "lv_image_begin"
+    fn image_names(b: u64, names: [u8]) -> i32 = "lv_image_names"
+    fn image_chunk(b: u64, name: [u8], preload: [u8], source: [u8], share: u32) -> i32 = "lv_image_chunk"
+    fn image_error(b: u64, mut to: [u8]) -> u64 = "lv_image_error"
+    fn image_drop(b: u64) = "lv_image_drop"
+    fn image_seal(b: u64) -> u64 = "lv_image_seal"
+    fn image_free(g: u64) = "lv_image_free"
+    fn image_bytes(g: u64) -> u64 = "lv_image_bytes"
+
+    fn open(image: u64, cap: u64, seed: u64) -> u64 = "lv_open"
+    fn close(vm: u64) = "lv_close"
+    fn run(vm: u64, job: u32, text: [u8], budget: u64, cb: |u64, u32, std.ffi.Ctx| -> i32, ctx: std.ffi.Ctx) -> i32 = "lv_run"
+    fn run_held(vm: u64, job: u32, text: [u8], budget: u64, native: std.ffi.CFn<fn(u64, u32, u64) -> i32>, trapped: std.ffi.CFn<fn() -> i32>, session: u64) -> i32 = "lv_run_held"
+    fn collect(vm: u64) = "lv_collect"
+    fn used(vm: u64) -> u64 = "lv_used"
+    fn peak(vm: u64) -> u64 = "lv_peak"
+    fn spent(vm: u64) -> u64 = "lv_spent_by"
+    fn set_cap(vm: u64, cap: u64) = "lv_set_cap"
+    fn set_gc(vm: u64, pause: i32, speed: i32) = "lv_set_gc"
+    fn set_clock(vm: u64, now: f64, unix: i64) = "lv_set_clock"
+    fn now(vm: u64) -> f64 = "lv_now"
+    fn reply_len(vm: u64) -> u64 = "lv_reply_len"
+    fn reply_take(vm: u64, mut to: [u8]) -> u64 = "lv_reply_take"
+    fn errors(vm: u64) -> u32 = "lv_errors"
+    fn errors_next(vm: u64) -> u32 = "lv_errors_next"
+    fn global_names(vm: u64) = "lv_global_names"
+
+    fn count(vm: u64) -> i32 = "lv_count"
+    fn kind(vm: u64, at: i32) -> u32 = "lv_kind"
+    fn is_num(vm: u64, at: i32) -> u32 = "lv_is_num"
+    fn num(vm: u64, at: i32) -> f64 = "lv_num"
+    fn truth(vm: u64, at: i32) -> u32 = "lv_truth"
+    fn text_len(vm: u64, at: i32) -> i64 = "lv_text_len"
+    fn text_copy(vm: u64, at: i32, mut to: [u8]) -> u64 = "lv_text_copy"
+    fn text_is(vm: u64, at: i32, s: [u8]) -> u32 = "lv_text_is"
+    fn push_nil(vm: u64) = "lv_push_nil"
+    fn push_num(vm: u64, n: f64) = "lv_push_num"
+    fn push_bool(vm: u64, b: u32) = "lv_push_bool"
+    fn push_text(vm: u64, s: [u8]) = "lv_push_text"
+    fn push_copy(vm: u64, at: i32) = "lv_push_copy"
+    fn push_table(vm: u64, items: u32, fields: u32) = "lv_push_table"
+    fn pop(vm: u64, n: u32) = "lv_pop"
+    fn put(vm: u64, at: i32, key: [u8]) -> u32 = "lv_put"
+    fn put_at(vm: u64, at: i32, n: u32) -> u32 = "lv_put_at"
+    fn get(vm: u64, at: i32, key: [u8]) = "lv_get"
+    fn get_at(vm: u64, at: i32, n: u32) = "lv_get_at"
+    fn len(vm: u64, at: i32) -> u64 = "lv_len"
+    fn each(vm: u64, at: i32, cursor: u64) -> u64 = "lv_each"
+    fn raise(vm: u64, event: [u8], args: u32) = "lv_raise"
+
+    // For the interface: widgets.blood has what each does.
+    fn ui_open(vm: u64) -> u32 = "lv_ui_open"
+    fn ui_has_class(vm: u64, kind: u32) -> u32 = "lv_ui_has_class"
+    fn ui_class(vm: u64, kind: u32, chain: [u8], own: u32) = "lv_ui_class"
+    fn ui_self(vm: u64, at: i32) -> u32 = "lv_ui_self"
+    fn ui_push(vm: u64, handle: u32, kind: u32) = "lv_ui_push"
+    fn ui_forget(vm: u64, handle: u32) = "lv_ui_forget"
+    fn ui_keep(vm: u64, at: i32) -> u32 = "lv_ui_keep"
+    fn ui_kept(vm: u64, place: u32) = "lv_ui_kept"
+    fn ui_drop(vm: u64, place: u32) = "lv_ui_drop"
+    fn ui_remove(vm: u64, at: i32) = "lv_ui_remove"
+    fn ui_now(vm: u64) -> f64 = "lv_ui_now"
+    fn ui_code(vm: u64, chunk: u32, inner: u32) -> u32 = "lv_ui_code"
+    fn ui_compile(vm: u64, name: [u8], text: [u8], inner: u32) -> u32 = "lv_ui_compile"
+    fn ui_taken(vm: u64, name: [u8]) -> u32 = "lv_ui_taken"
+    fn ui_name(vm: u64, name: [u8]) = "lv_ui_name"
+    fn ui_global(vm: u64, name: [u8]) = "lv_ui_global_raw"
+    fn ui_both(vm: u64) = "lv_ui_both"
+    fn ui_due(vm: u64, base: u32) = "lv_ui_due"
+    fn ui_base(vm: u64) -> u32 = "lv_ui_base"
+    fn ui_call(vm: u64, place: u32, handle: u32, kind: u32, how: u32) = "lv_ui_call"
+    fn ui_how(vm: u64, how: u32) = "lv_ui_how"
+    fn ui_charge(vm: u64, units: u64) = "lv_ui_charge"
+    // And for its loader: build.blood.
+    fn calls_begin(vm: u64) -> u64 = "lv_calls_begin"
+    fn calls_end(vm: u64, was: u64) = "lv_calls_end"
+    fn calls_table(vm: u64, at: i32) -> u64 = "lv_calls_table"
+    fn calls_global(vm: u64, name: [u8]) = "lv_calls_global"
+    fn ui_format(vm: u64, from: i32) -> i32 = "lv_ui_format"
+}
+
+/// Asks for the source of the module named by argument 1. Push it as text, or push nil and the
+/// reason, and return 1 or 2.
+pub const MODULE_SOURCE: u32 = 0xffff_ffff
+/// Asks for the agent's own modules. Push a table of names.
+pub const MODULE_LIST: u32 = 0xffff_fffe
+
+/// One module of the library every agent has.
+pub struct Module {
+    /// `wp.goals`: what `require` calls it.
+    pub name: str
+    /// The global it is loaded into by `.Modules`, or "" for none.
+    pub preload: str = ""
+    pub source: str
+}
+
+/// What all states share.
+@derive(Copy)
+pub struct Image { priv raw: u64 }
+
+/// Make the image. `natives` are the names of the host's functions; the place of each is the number
+/// the host is called with. An empty name keeps its number unused, and "GameTooltip:SetBagItem" is
+/// a method of that frame type. With `share`, all states use one copy of the modules' code;
+/// without, each compiles its own. Fails with Lua's message when a module doesn't compile.
+pub fn Image.new(natives: [str], modules: [Module], share: bool = true) -> Result<Image, str> needs { Lua } {
+    let b = Lua.image_begin()
+    if b == 0 { return .Err("no memory") }
+    let names = std.bytes.Bytes.new()
+    for n in natives {
+        names.push_str(n)
+        names.push_str("\n")
+    }
+    let bad = Lua.image_names(b, names) != 0
+    for m in modules {
+        if bad { break }
+        bad = Lua.image_chunk(b, m.name, m.preload, m.source, if share { 1 } else { 0 }) != 0
+    }
+    if bad {
+        let why = Vec.filled<u8>(512, 0u8)
+        let n = Lua.image_error(b, mut why)
+        Lua.image_drop(b)
+        return .Err(std.text.from_utf8_lossy(why[..n]))
+    }
+    match Lua.image_seal(b) { 0 => .Err("no memory"), raw => .Ok(Image { raw }) }
+}
+
+/// Every `Vm` made from it must be closed first.
+pub fn Image.free(g: Image) needs { Lua } { Lua.image_free(g.raw) }
+pub fn Image.bytes(g: Image) -> u64 needs { Lua } { Lua.image_bytes(g.raw) }
+
+/// One agent's Lua. It is a handle: copies are the same state, and whoever made it closes it once,
+/// after which no copy may be used.
+@derive(Copy, Eq)
+pub struct Vm { priv raw: u64 }
+
+/// What to run.
+@derive(Copy, Eq, Show)
+pub enum Job {
+    /// The code an agent sent, `print` captured. Leaves a reply.
+    Eval
+    /// The host's own question. `print` and `Agent.port_call` don't notice. Leaves a reply.
+    Read
+    /// Turn on `require` and its friends and load the image's modules. Once per state.
+    Modules
+    /// An event, `text` its name and the values pushed before it its arguments. Each handler has the
+    /// whole budget to itself, and all of them together have eight; those who would come after that
+    /// don't hear the event.
+    Event
+    /// OnUpdate, with the elapsed seconds pushed before it. `Vm.tick` does both. Budget as above, but
+    /// the next tick starts with the frames this one had nothing left for.
+    Tick
+}
+
+/// The C side's numbers for them.
+priv fn number(job: Job) -> u32 { match job { .Eval => 0, .Read => 1, .Modules => 2, .Event => 3, .Tick => 4 } }
+
+/// How a run ended.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Ok
+    /// An error ended it. For `.Eval` and `.Read` the reply says which.
+    Error
+    /// Another run of this state is going on. Nothing was run.
+    Busy
+    /// It used up its budget. For an event or a tick: at least one handler did, and the others ran
+    /// unless all budgets were gone. An agent whose ticks keep ending so costs eight budgets each time:
+    /// give it a smaller one, or tick it less often.
+    Budget
+    /// A native trapped, so its session is gone. Close the state.
+    Lost
+}
+
+priv fn outcome(n: i32) -> Outcome {
+    match n { 0 => .Ok, 1 => .Error, 2 => .Busy, 3 => .Budget, _ => .Lost }
+}
+
+/// A state that may hold `cap` bytes. Below about 40,000 there is no room for one: `.None`.
+/// `seed` is for `math.random`.
+pub fn Vm.new(image: Image, cap: u64, seed: u64) -> Option<Vm> needs { Lua } {
+    match Lua.open(image.raw, cap, seed) { 0 => .None, raw => .Some(Vm { raw }) }
+}
+
+/// Free it. From inside one of its natives this does nothing.
+pub fn Vm.close(vm: Vm) needs { Lua } { Lua.close(vm.raw) }
+
+/// The handle as a number and back, for an exported native.
+pub fn Vm.raw(vm: Vm) -> u64 { vm.raw }
+pub fn Vm.of(raw: u64) -> Vm { Vm { raw } }
+
+/// Run `text` with `natives` answering the calls. About `budget` VM instructions are allowed. Work
+/// inside the library, the compiler and the collector counts too, so that one unit is a few
+/// nanoseconds whatever the agent does. Where the count is off, time ends the run: 25 ns of the
+/// thread's own time for each unit of the budget and 10 ms on top, natives included. An agent can't
+/// catch the end of its budget.
+pub fn Vm.run(vm: Vm, job: Job, text: [u8], budget: u64, natives: |Vm, u32| -> i32) -> Outcome needs { Lua } {
+    outcome(Lua.run(vm.raw, number(job), text, budget, |raw: u64, id: u32, _c: std.ffi.Ctx| -> i32 { natives(Vm { raw }, id) }, std.ffi.Ctx.null()))
+}
+
+/// `run` for a host that contains traps: natives go to an exported function, with `session` as its
+/// last argument, and `trapped` is the library's `<prefix>_last_trap_code`. See the package's text.
+pub fn Vm.run_held(vm: Vm, job: Job, text: [u8], budget: u64, native: std.ffi.CFn<fn(u64, u32, u64) -> i32>, trapped: std.ffi.CFn<fn() -> i32>, session: u64) -> Outcome needs { Lua } {
+    outcome(Lua.run_held(vm.raw, number(job), text, budget, native, trapped, session))
+}
+
+/// Set what `GetTime()` and `time()` answer: seconds of the session's clock, and Unix seconds.
+pub fn Vm.clock(vm: Vm, now: f64, unix: i64) needs { Lua } { Lua.set_clock(vm.raw, now, unix) }
+
+/// Move the clock on by `elapsed` seconds and run every visible frame's OnUpdate.
+pub fn Vm.tick(vm: Vm, elapsed: f64, unix: i64, budget: u64, natives: |Vm, u32| -> i32) -> Outcome needs { Lua } {
+    Lua.set_clock(vm.raw, Lua.now(vm.raw) + elapsed, unix)
+    vm.push(elapsed)
+    vm.run(.Tick, b"", budget, natives)
+}
+
+priv fn take_reply(vm: Vm) -> std.bytes.Bytes needs { Lua } {
+    let out = std.bytes.Bytes.zeroed(Lua.reply_len(vm.raw))
+    let _ = Lua.reply_take(vm.raw, mut out.slice_mut(0, out.len()))
+    out
+}
+
+/// The last `.Eval`'s or `.Read`'s reply, once: `{"ok":true,"output":[..],"values":[..]}` or
+/// `{"error":"..","ok":false,"output":[..]}`, UTF-8, at most 4 MiB. Values that need more than that,
+/// or some 8 million steps to write, make it an error.
+pub fn Vm.reply(vm: Vm) -> std.bytes.Bytes needs { Lua } { take_reply(vm) }
+
+/// The errors of event and update handlers since the last call, up to 32 of them, and how many there
+/// were.
+pub fn Vm.errors(vm: Vm) -> (Vec<str>, u32) needs { Lua } {
+    let all = Lua.errors(vm.raw)
+    let out: Vec<str> = []
+    while Lua.errors_next(vm.raw) != 0 { out.push(std.text.from_utf8_lossy(take_reply(vm))) }
+    (out, all)
+}
+
+/// The names of all global functions, in no order.
+pub fn Vm.functions(vm: Vm) -> Vec<str> needs { Lua } {
+    Lua.global_names(vm.raw)
+    let text = std.text.from_utf8_lossy(take_reply(vm))
+    let out: Vec<str> = []
+    for line in text.split("\n") { if line.len() > 0 { out.push(line.clone()) } }
+    out
+}
+
+/// Bytes it holds now, the most it has held, and what the last run spent.
+pub fn Vm.used(vm: Vm) -> u64 needs { Lua } { Lua.used(vm.raw) }
+pub fn Vm.peak(vm: Vm) -> u64 needs { Lua } { Lua.peak(vm.raw) }
+pub fn Vm.spent(vm: Vm) -> u64 needs { Lua } { Lua.spent(vm.raw) }
+/// Collect all garbage now.
+pub fn Vm.collect(vm: Vm) needs { Lua } { Lua.collect(vm.raw) }
+pub fn Vm.set_cap(vm: Vm, cap: u64) needs { Lua } { Lua.set_cap(vm.raw, cap) }
+/// Lua's `setpause` and `setstepmul`. A smaller pause holds less garbage and works more.
+pub fn Vm.set_gc(vm: Vm, pause: i32, speed: i32) needs { Lua } { Lua.set_gc(vm.raw, pause, speed) }
+
+/// What is at a place of the stack. Places count from 1, or from -1 at the top down.
+@derive(Copy, Eq, Show)
+pub enum Kind { None, Nil, Bool, Num, Text, Table, Function, Userdata, Thread }
+
+pub fn Vm.kind(vm: Vm, at: i32) -> Kind needs { Lua } {
+    match Lua.kind(vm.raw, at) { 1 => .Nil, 2 => .Bool, 3 => .Num, 4 => .Text, 5 => .Table, 6 => .Function, 7 => .Userdata, 8 => .Thread, _ => .None }
+}
+/// How many values there are: in a native, its arguments.
+pub fn Vm.count(vm: Vm) -> i32 needs { Lua } { Lua.count(vm.raw) }
+/// A number, or text that reads as one, as Lua's own functions take it.
+pub fn Vm.num(vm: Vm, at: i32) -> Option<f64> needs { Lua } {
+    if Lua.is_num(vm.raw, at) != 0 { .Some(Lua.num(vm.raw, at)) } else { .None }
+}
+/// Everything but nil, false and nothing is true.
+pub fn Vm.truth(vm: Vm, at: i32) -> bool needs { Lua } { Lua.truth(vm.raw, at) != 0 }
+/// The bytes of a text or a number.
+pub fn Vm.bytes(vm: Vm, at: i32) -> Option<std.bytes.Bytes> needs { Lua } {
+    let n = Lua.text_len(vm.raw, at)
+    if n < 0 { return .None }
+    let out = std.bytes.Bytes.zeroed(n.to_u64())
+    let _ = Lua.text_copy(vm.raw, at, mut out.slice_mut(0, out.len()))
+    .Some(move out)
+}
+/// The same as text, broken UTF-8 replaced.
+pub fn Vm.text(vm: Vm, at: i32) -> Option<str> needs { Lua } {
+    match vm.bytes(at) { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
+}
+/// Is it this text? Copies nothing.
+pub fn Vm.is(vm: Vm, at: i32, s: str) -> bool needs { Lua } { Lua.text_is(vm.raw, at, s) != 0 }
+
+pub fn Vm.push(vm: Vm, n: f64) needs { Lua } { Lua.push_num(vm.raw, n) }
+pub fn Vm.push_nil(vm: Vm) needs { Lua } { Lua.push_nil(vm.raw) }
+pub fn Vm.push_bool(vm: Vm, b: bool) needs { Lua } { Lua.push_bool(vm.raw, if b { 1 } else { 0 }) }
+pub fn Vm.push_text(vm: Vm, s: str) needs { Lua } { Lua.push_text(vm.raw, s) }
+pub fn Vm.push_bytes(vm: Vm, s: [u8]) needs { Lua } { Lua.push_text(vm.raw, s) }
+/// Push the value at a place once more.
+pub fn Vm.push_copy(vm: Vm, at: i32) needs { Lua } { Lua.push_copy(vm.raw, at) }
+/// Push a new table with room for so many items and fields.
+pub fn Vm.push_table(vm: Vm, items: u32 = 0, fields: u32 = 0) needs { Lua } { Lua.push_table(vm.raw, items, fields) }
+pub fn Vm.pop(vm: Vm, n: u32 = 1) needs { Lua } { Lua.pop(vm.raw, n) }
+
+/// `t[key] = v`, where `v` is on top and goes. False when there is no table at `at`, which is counted
+/// with `v` still there.
+pub fn Vm.put(vm: Vm, at: i32, key: str) -> bool needs { Lua } { Lua.put(vm.raw, at, key) != 0 }
+pub fn Vm.put_at(vm: Vm, at: i32, n: u32) -> bool needs { Lua } { Lua.put_at(vm.raw, at, n) != 0 }
+/// Push `t[key]`, nil when there is none or no table.
+pub fn Vm.get(vm: Vm, at: i32, key: str) needs { Lua } { Lua.get(vm.raw, at, key) }
+pub fn Vm.get_at(vm: Vm, at: i32, n: u32) needs { Lua } { Lua.get_at(vm.raw, at, n) }
+/// Items of a table, or bytes of a text.
+pub fn Vm.len(vm: Vm, at: i32) -> u64 needs { Lua } { Lua.len(vm.raw, at) }
+/// Walk a table: start with 0 and pass on what it returns. Each step pushes a key and its value;
+/// 0 is the end, with nothing pushed. Don't add keys on the way.
+pub fn Vm.each(vm: Vm, at: i32, cursor: u64) -> u64 needs { Lua } { Lua.each(vm.raw, at, cursor) }
+
+/// Raise an error from a native: `return vm.fail("..")`. The message gets the caller's position.
+pub fn Vm.fail(vm: Vm, message: str) -> i32 needs { Lua } {
+    vm.push_text(message)
+    -1
+}
+
+/// Fire an event with the top `args` values, which go, as soon as the running native has returned.
+/// Up to 1,024 can wait; more are dropped.
+pub fn Vm.raise(vm: Vm, event: str, args: u32 = 0) needs { Lua } { Lua.raise(vm.raw, event, args) }

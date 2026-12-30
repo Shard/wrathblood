@@ -1,0 +1,452 @@
+/// The one world that all clients of a realm see. Each event is built once, then sent to everybody.
+namespace realm
+
+/// Something in view. A test compares it with what the client believes.
+@derive(Copy)
+pub struct Unit {
+    pub guid: u64,
+    pub kind: fields.Kind,
+    /// Where it is, or where its last walk ends.
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub facing: f32,
+    /// 0 for a game object, as its flags are.
+    pub health: u32,
+    pub flags: u32,
+    /// False while it is out of view.
+    pub there: bool,
+}
+
+/// UNIT_FLAG_IN_COMBAT.
+const IN_COMBAT: u32 = 0x0008_0000
+
+/// Decides how many events are due. The first comes `early` eighths of a beat before its time, and all
+/// others keep that lead. So events of different kinds fall in different ticks and reach a client in
+/// packets of their own, at least while the ticks are shorter than an eighth of a beat.
+@derive(Copy)
+struct Beat { per_s: u32, early: u64, from_ms: u64, done: u64 }
+
+fn Beat.new(per_s: u32, early: u64) -> Beat { Beat { per_s, early, from_ms: 0, done: 0 } }
+
+fn Beat.due(mut b: Beat, now_ms: u64) -> u64 {
+    if b.per_s == 0 { return 0 }
+    let eighths = now_ms.saturating_sub(b.from_ms).saturating_mul(b.per_s.to_u64() * 8) / 1000
+    let all = eighths.saturating_add(b.early) / 8
+    let n = all.saturating_sub(b.done)
+    b.done = all
+    // After a long stall, one second's worth will do.
+    std.num.min(n, b.per_s.to_u64())
+}
+
+fn Beat.restart(mut b: Beat, now_ms: u64) {
+    b.from_ms = now_ms
+    b.done = 0
+}
+
+/// One packet inside `Scene.news`.
+@derive(Copy)
+struct Mark { op: u16, from: u64, to: u64 }
+
+struct Scene {
+    /// Creatures, then players, then game objects.
+    units: Vec<Unit>,
+    creatures: u64,
+    living: u64,
+    rng: Rng,
+
+    moves: Beat,
+    values: Beat,
+    comings: Beat,
+    junk: Beat,
+    cuts: Beat,
+    /// Whose turn it is to walk, to change, and to leave.
+    walker: u64,
+    changer: u64,
+    leaver: u64,
+    walks: u32,
+    changes: u32,
+    turns: u32,
+    spoilt: u32,
+    away: u64,
+
+    /// The bodies of this tick's packets, and where each lies.
+    news: std.bytes.Bytes,
+    marks: Vec<Mark>,
+
+    /// What a newcomer is told: half of the objects plain, the others compressed.
+    plain: std.bytes.Bytes,
+    packed: std.bytes.Bytes,
+    stale: bool,
+
+    /// Explored zones of one's own character, twice: a wrong set and then the right one.
+    early: std.bytes.Bytes,
+    late: std.bytes.Bytes,
+
+    work: std.bytes.Bytes,
+    z: std.compress.deflate.CompressScratch,
+    zipped: Vec<u8>,
+}
+
+fn Scene.new(s: Script) -> Scene {
+    let rng = Rng { state: s.seed }
+    let units: Vec<Unit> = Vec.with_capacity((s.units + s.players + s.things).to_u64())
+    for i in 0u32..s.units { units.push(rng.unit(wire.guid(.Unit, 299 + i % 7, i + 1), .Unit)) }
+    // Far from the GUIDs that accounts get.
+    for i in 0u32..s.players { units.push(rng.unit(wire.guid(.Player, 0, 0x4000_0001 + i), .Player)) }
+    for i in 0u32..s.things { units.push(rng.unit(wire.guid(.GameObject, 1731, i + 1), .GameObject)) }
+    let scene = Scene {
+        units: move units,
+        creatures: s.units.to_u64(),
+        living: (s.units + s.players).to_u64(),
+        rng,
+        moves: Beat.new(s.moves_per_s, 0),
+        values: Beat.new(s.values_per_s, 4),
+        comings: Beat.new(s.comings_per_s, 1),
+        junk: Beat.new(s.junk_per_s, 3),
+        cuts: Beat.new(s.cut_per_s, 5),
+        walker: 0, changer: 0, leaver: 0, walks: 0, changes: 0, turns: 0, spoilt: 0, away: 0,
+        news: std.bytes.Bytes.new(),
+        marks: [],
+        plain: std.bytes.Bytes.new(),
+        packed: std.bytes.Bytes.new(),
+        stale: true,
+        early: std.bytes.Bytes.new(),
+        late: std.bytes.Bytes.new(),
+        work: std.bytes.Bytes.new(),
+        z: std.compress.deflate.CompressScratch.new(),
+        zipped: [],
+    }
+    if s.long {
+        put_explored(mut scene.early, 0x5555_5555)
+        put_explored(mut scene.late, 0)
+    }
+    scene
+}
+
+/// What explored-zone word `i` of every character ends up as, once the long packet has come.
+pub fn explored(i: u16) -> u32 { (i.to_u32() + 1).wrapping_mul(0x0101_0101) }
+
+/// How many explored-zone words there are.
+pub const EXPLORED: u16 = 128
+
+/// The part of a values block after its GUID.
+priv fn put_explored(mut b: std.bytes.Bytes, spoil: u32) {
+    let list: [(u16, u32); 128] = [(0u16, 0u32); 128]
+    for i in 0u16..EXPLORED { list[i.to_u64()] = (fields.PLAYER_EXPLORED_ZONES1 + i, explored(i) ^ spoil) }
+    put_words(mut b, list)
+}
+
+/// Nobody has watched so far: time starts now.
+fn Scene.rest(mut s: Scene, now_ms: u64) {
+    s.moves.restart(now_ms)
+    s.values.restart(now_ms)
+    s.comings.restart(now_ms)
+    s.junk.restart(now_ms)
+    s.cuts.restart(now_ms)
+}
+
+/// Lets time pass, and leaves what happened in `news` and `marks`.
+fn Scene.step(mut s: Scene, now_ms: u64) {
+    s.news.clear()
+    s.marks.clear()
+    for _i in 0u64..s.comings.due(now_ms) { s.come_or_go(now_ms.to_u32()) }
+    for _i in 0u64..s.values.due(now_ms) { s.change() }
+    for _i in 0u64..s.moves.due(now_ms) { s.walk() }
+    for _i in 0u64..s.junk.due(now_ms) { s.babble() }
+    for _i in 0u64..s.cuts.due(now_ms) { s.cut() }
+}
+
+fn Scene.mark(mut s: Scene, op: u16, from: u64) {
+    let to = s.news.len()
+    s.marks.push(Mark { op, from, to })
+}
+
+/// The next of the first `limit` objects that is in view.
+priv fn pick(units: [Unit], mut turn: u64, limit: u64) -> Option<u64> {
+    for _i in 0u64..limit {
+        let at = turn % limit
+        turn = turn + 1
+        if units[at].there { return .Some(at) }
+    }
+    .None
+}
+
+/// Hits or heals somebody, and every third time starts or ends its fight too.
+priv fn Scene.change(mut s: Scene) {
+    let .Some(at) = pick(s.units, mut s.changer, s.living) else { return }
+    s.changes = s.changes.wrapping_add(1)
+    let u = s.units[at]
+    u.health = 1 + s.changes.wrapping_mul(7) % 100
+    if s.changes % 3 == 0 { u.flags = u.flags ^ IN_COMBAT }
+    s.units[at] = u
+    s.stale = true
+    let from = s.news.len()
+    s.news.push_u32_le(1)
+    if s.changes % 3 == 0 {
+        put_values(mut s.news, u.guid, [(fields.UNIT_HEALTH, u.health), (fields.UNIT_FLAGS, u.flags)])
+    } else { put_values(mut s.news, u.guid, [(fields.UNIT_HEALTH, u.health)]) }
+    s.mark(wire.SMSG_UPDATE_OBJECT, from)
+}
+
+priv fn Scene.walk(mut s: Scene) {
+    let .Some(at) = pick(s.units, mut s.walker, s.creatures) else { return }
+    s.walks = s.walks.wrapping_add(1)
+    let u = s.units[at]
+    let to = s.rng.spot()
+    let far = ((to.x - u.x) * (to.x - u.x) + (to.y - u.y) * (to.y - u.y)).sqrt()
+    let from = s.news.len()
+    put_walk(mut s.news, u.guid, s.walks, u.spot(), to, s.walks % 3, (far / SPEEDS[0] * 1000.0).to_u32())
+    u.x = to.x
+    u.y = to.y
+    s.units[at] = u
+    s.stale = true
+    s.mark(wire.SMSG_MONSTER_MOVE, from)
+}
+
+/// Four turns: one leaves by an out-of-range block and comes back plain, then one leaves by a
+/// destroy packet and comes back compressed.
+priv fn Scene.come_or_go(mut s: Scene, clock: u32) {
+    let turn = s.turns % 4
+    if turn == 0 || turn == 2 {
+        let .Some(at) = pick(s.units, mut s.leaver, s.units.len()) else { return }
+        s.away = at
+        s.units[at].there = false
+    } else {
+        // It rested meanwhile, so its flags are 0 again and its create won't name them.
+        s.units[s.away].there = true
+        s.units[s.away].flags = 0
+    }
+    s.turns = s.turns.wrapping_add(1)
+    s.stale = true
+    let u = s.units[s.away]
+    let from = s.news.len()
+    match turn {
+        0 => {
+            s.news.push_u32_le(1)
+            put_gone(mut s.news, [u.guid])
+            s.mark(wire.SMSG_UPDATE_OBJECT, from)
+        },
+        1 => {
+            s.news.push_u32_le(1)
+            u.put(mut s.news, clock)
+            s.mark(wire.SMSG_UPDATE_OBJECT, from)
+        },
+        2 => {
+            s.news.push_u64_le(u.guid)
+            s.news.push_byte(1u8)
+            s.mark(wire.SMSG_DESTROY_OBJECT, from)
+        },
+        _ => {
+            s.work.clear()
+            s.work.push_u32_le(1)
+            u.put(mut s.work, clock)
+            put_compressed(mut s.news, s.work.view_of(), mut s.z, mut s.zipped)
+            s.mark(wire.SMSG_COMPRESSED_UPDATE_OBJECT, from)
+        },
+    }
+}
+
+/// No opcode has this number.
+const NO_OPCODE: u16 = 0x0fff
+
+/// Random bytes under these opcodes must do nothing. None of them means anything to a session
+/// unless its body is right.
+const JUNK: [u16; 8] = [
+    NO_OPCODE, wire.SMSG_UPDATE_OBJECT, wire.SMSG_COMPRESSED_UPDATE_OBJECT, wire.SMSG_DESTROY_OBJECT,
+    wire.SMSG_MONSTER_MOVE, wire.SMSG_TIME_SYNC_REQ, wire.SMSG_PONG, wire.SMSG_AURA_UPDATE,
+]
+
+priv fn Scene.babble(mut s: Scene) {
+    let op = JUNK[(s.spoilt % 8).to_u64()]
+    s.spoilt = s.spoilt.wrapping_add(1)
+    let from = s.news.len()
+    match op {
+        wire.SMSG_UPDATE_OBJECT => {
+            // A likely count, so that decoders get past it, but nothing that makes an object.
+            s.news.push_u32_le(1 + s.rng.below(3))
+            let kind = s.rng.below(256).to_u8()
+            s.news.push_byte(if kind == 2u8 || kind == 3u8 { 0u8 } else { kind })
+        },
+        // Three bytes hold no counter.
+        wire.SMSG_TIME_SYNC_REQ | wire.SMSG_PONG => {
+            s.news.push_bytes([s.rng.below(256).to_u8(), 0u8, 0u8])
+            s.mark(op, from)
+            return
+        },
+        _ => (),
+    }
+    for _i in 0u32..s.rng.below(200) { s.news.push_byte(s.rng.below(256).to_u8()) }
+    s.mark(op, from)
+}
+
+/// Health that no unit has. A client that shows it has read a packet that was cut short.
+pub const CUT_HEALTH: u32 = 0x0bad_f00d
+
+priv fn Scene.cut(mut s: Scene) {
+    let .Some(at) = pick(s.units, mut s.changer, s.living) else { return }
+    s.spoilt = s.spoilt.wrapping_add(1)
+    s.work.clear()
+    s.work.push_u32_le(1)
+    put_values(mut s.work, s.units[at].guid, [(fields.UNIT_HEALTH, CUT_HEALTH)])
+    let from = s.news.len()
+    let op = wire.SMSG_UPDATE_OBJECT
+    if s.spoilt % 2 == 0 { s.news.push_bytes(s.work.view_of()) } else {
+        put_compressed(mut s.news, s.work.view_of(), mut s.z, mut s.zipped)
+        op = wire.SMSG_COMPRESSED_UPDATE_OBJECT
+    }
+    let whole = (s.news.len() - from).to_u32()
+    s.news.truncate(from + s.rng.below(whole).to_u64())
+    s.mark(op, from)
+}
+
+/// Brings `plain` and `packed` up to date.
+fn Scene.refresh(mut s: Scene, clock: u32) {
+    if !s.stale { return }
+    s.stale = false
+    let half = (s.units.len() + 1) / 2
+    s.plain.clear()
+    put_all(mut s.plain, s.units[0..half], clock)
+    s.work.clear()
+    put_all(mut s.work, s.units[half..], clock)
+    s.packed.clear()
+    if !s.work.is_empty() { put_compressed(mut s.packed, s.work.view_of(), mut s.z, mut s.zipped) }
+}
+
+/// Writes an update body with all of these that are in view, or nothing when none is.
+priv fn put_all(mut b: std.bytes.Bytes, units: [Unit], clock: u32) {
+    let count: u32 = 0
+    b.push_u32_le(0)
+    for u in units {
+        if u.there {
+            u.put(mut b, clock)
+            count = count + 1
+        }
+    }
+    if count == 0 { b.clear() } else { b.put_u32_le(0, count) }
+}
+
+/// Writes the long packet into `work`: many values blocks about `guid`, of which only the last holds.
+fn Scene.write_long(mut s: Scene, guid: u64) {
+    // Every block is this long, whatever it says.
+    let rounds = 0x8000u64 / s.late.len() + 1
+    s.work.clear()
+    s.work.push_u32_le(rounds.to_u32())
+    for i in 1u64..=rounds {
+        s.work.push_byte(0u8)
+        wire.put_packed(mut s.work, guid)
+        if i < rounds { s.work.push_bytes(s.early.view_of()) } else { s.work.push_bytes(s.late.view_of()) }
+    }
+}
+
+priv fn Unit.spot(u: Unit) -> Spot { Spot { x: u.x, y: u.y, z: u.z, facing: u.facing } }
+
+/// Writes the block that creates it, with about as many words as a real server sends.
+priv fn Unit.put(u: Unit, mut b: std.bytes.Bytes, clock: u32) {
+    let w = Words.new()
+    w.add(fields.OBJECT_GUID, u.guid.to_u32())
+    w.add(fields.OBJECT_GUID + 1u16, (u.guid >> 32).to_u32())
+    let entry = wire.entry_of(u.guid) ?? 0
+    match u.kind {
+        .GameObject => {
+            w.add(fields.OBJECT_TYPE, 0x21)
+            w.add(fields.OBJECT_ENTRY, entry)
+            w.add(fields.OBJECT_SCALE_X, (1.0f32).to_bits())
+            w.add(fields.GAMEOBJECT_DISPLAY_ID, 310)
+            w.add(fields.GAMEOBJECT_BYTES1, 0x6400_0301)
+        },
+        _ => {
+            w.add(fields.OBJECT_TYPE, if u.kind == .Player { 0x19u32 } else { 0x09u32 })
+            w.add(fields.OBJECT_ENTRY, entry)
+            put_body(mut w, u.health, u.flags, if u.kind == .Player { 1u32 } else { 14u32 })
+            if u.kind == .Player {
+                w.add(fields.PLAYER_BYTES, 0x0403_0201)
+                w.add(fields.PLAYER_BYTES2, 0x0200_0005)
+            }
+        },
+    }
+    put_create(mut b, u.guid, u.kind, false, u.spot(), clock, w)
+}
+
+/// The words that every living thing has.
+priv fn put_body(mut w: Words, health: u32, flags: u32, faction: u32) {
+    let one = (1.0f32).to_bits()
+    w.add(fields.OBJECT_SCALE_X, one)
+    w.add(fields.UNIT_BYTES0, 0x0100_0101)
+    w.add(fields.UNIT_HEALTH, health)
+    w.add(fields.UNIT_POWER, 60)
+    w.add(fields.UNIT_MAX_HEALTH, 100)
+    w.add(fields.UNIT_MAX_POWER, 60)
+    w.add(fields.UNIT_LEVEL, 1)
+    w.add(fields.UNIT_FACTION_TEMPLATE, faction)
+    w.add(fields.UNIT_FLAGS, flags)
+    w.add(fields.UNIT_FLAGS2, 0x0800)
+    w.add(fields.UNIT_BASEATTACKTIME, 2000)
+    w.add(fields.UNIT_BASEATTACKTIME + 1u16, 2000)
+    w.add(fields.UNIT_BOUNDINGRADIUS, (0.306f32).to_bits())
+    w.add(fields.UNIT_COMBATREACH, (1.5f32).to_bits())
+    w.add(fields.UNIT_DISPLAY_ID, 49)
+    w.add(fields.UNIT_NATIVE_DISPLAY_ID, 49)
+    w.add(fields.UNIT_MINDAMAGE, (1.0f32).to_bits())
+    w.add(fields.UNIT_MAXDAMAGE, (2.0f32).to_bits())
+    w.add(fields.UNIT_MOD_CAST_SPEED, one)
+    w.add(fields.UNIT_BASE_HEALTH, 100)
+    w.add(fields.UNIT_BYTES2, 1)
+    w.add(fields.UNIT_HOVERHEIGHT, one)
+}
+
+/// Writes the update body that creates a client's own character.
+priv fn put_self(mut b: std.bytes.Bytes, guid: u64, purse: u32, clock: u32) {
+    let w = Words.new()
+    w.add(fields.OBJECT_GUID, guid.to_u32())
+    w.add(fields.OBJECT_GUID + 1u16, (guid >> 32).to_u32())
+    w.add(fields.OBJECT_TYPE, 0x19)
+    put_body(mut w, 100, 0x0008, 1)
+    w.add(fields.PLAYER_NEXT_LEVEL_XP, 400)
+    w.add(fields.PLAYER_COINAGE, purse)
+    w.add(fields.PLAYER_MAX_LEVEL, 80)
+    b.push_u32_le(1)
+    put_create(mut b, guid, .Player, true, HOME, clock, w)
+}
+
+/// Where every character enters the world.
+const HOME: Spot = Spot { x: -8949.95, y: -132.493, z: 83.5312, facing: 0.0 }
+
+/// A small random source (SplitMix64), so that the same script always plays the same way. Not for
+/// secrets that matter: this realm has none.
+@derive(Copy)
+struct Rng { state: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// From 0 up to but not including `n`, which must not be 0.
+fn Rng.below(mut r: Rng, n: u32) -> u32 { ((r.next() >> 32) % n.to_u64()).to_u32() }
+
+fn Rng.bytes32(mut r: Rng) -> [u8; 32] {
+    let o: [u8; 32] = [0u8; 32]
+    for i in 0u64..4u64 {
+        let x = r.next()
+        for k in 0u64..8u64 { o[i * 8 + k] = (x >> (k * 8)).to_u8() }
+    }
+    o
+}
+
+/// A place within 30 yards of where characters enter.
+fn Rng.spot(mut r: Rng) -> Spot {
+    let step = 0.25f32
+    let x = HOME.x + r.below(241).to_f32() * step - 30.0
+    let y = HOME.y + r.below(241).to_f32() * step - 30.0
+    Spot { x, y, z: HOME.z, facing: r.below(600).to_f32() / 100.0 }
+}
+
+fn Rng.unit(mut r: Rng, guid: u64, kind: fields.Kind) -> Unit {
+    let s = r.spot()
+    Unit { guid, kind, x: s.x, y: s.y, z: s.z, facing: s.facing, health: if kind == .GameObject { 0 } else { 100 }, flags: 0, there: true }
+}

@@ -1,0 +1,270 @@
+/// Makes one shader out of WrathPlus's files: what Bevy's naga_oil does there, as far as they need
+/// it. `#ifdef`, `#ifndef`, `#else` and `#endif` choose lines, `#import` names what to add from
+/// common.wgsl, and `mesh_functions::` and the like fall away. Pure text work.
+///
+/// Lines keep their numbers: a file's line 12 is line 12 of the result, so a compiler message names
+/// the right one. The first file comes first, then the others, then common.wgsl.
+///
+/// The bindings are found on the way. What belongs to the view gets one place in every shader, so
+/// that one group serves a whole pass, and a material's group doesn't depend on who looks at it:
+/// `View` at group 0 binding 0, `Globals` at 11, the ambient occlusion at 17 and `WowLight` at 90.
+namespace gfx
+
+/// What a binding holds.
+@derive(Copy, Eq, Show)
+pub enum Kind { Uniform, Storage, Texture, TextureArray, Depth, DepthArray, Sampler, SamplerCompare }
+
+// native/resources.c's numbers.
+priv fn kind_code(k: Kind, moves: bool) -> u32 {
+    match k {
+        .Uniform => if moves { 8 } else { 0 },
+        .Storage => if moves { 9 } else { 1 },
+        .Texture => 2,
+        .TextureArray => 3,
+        .Depth => 4,
+        .DepthArray => 5,
+        .Sampler => 6,
+        .SamplerCompare => 7,
+    }
+}
+
+/// One binding of a shader.
+@derive(Eq, Show)
+pub struct Slot { pub group: u32, pub binding: u32, pub kind: Kind, pub name: str }
+
+/// A shader's text, ready to compile, and what it reads.
+pub struct Source {
+    pub text: str
+    /// In the order of group and binding.
+    pub slots: Vec<Slot>
+}
+
+/// What every mesh in WrathPlus carries: a normal, two texture coordinates and a colour. A mesh
+/// without one of them leaves out its name.
+pub const MESH: [str; 7] = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B", "VERTEX_COLORS", "VERTEX_OUTPUT_INSTANCE_INDEX"]
+
+// What an import stands for, as parts of common.wgsl. A name with a longer one around it comes after it.
+priv const IMPORTS: [(str, str); 16] = [
+    ("bevy_render::view::View", "VIEW"),
+    ("bevy_render::globals::Globals", "GLOBALS"),
+    ("mesh_view_bindings", "VIEW GLOBALS VIEW_BINDINGS"),
+    ("view_transformations", "VIEW GLOBALS VIEW_BINDINGS CLIP"),
+    ("screen_space_ambient_occlusion_texture", "AO"),
+    ("mesh2d_functions", "VIEW GLOBALS VIEW_BINDINGS MESH MESH2D"),
+    ("mesh_functions", "MESH"),
+    ("mesh_bindings", "MESH"),
+    ("forward_io", "IO"),
+    ("prepass_io", "PREPASS_IO"),
+    ("pbr_bindings", "MATERIAL"),
+    ("pbr_types", "MATERIAL"),
+    ("pbr_fragment", "VIEW GLOBALS VIEW_BINDINGS IO MATERIAL PBR_INPUT"),
+    ("alpha_discard", "MATERIAL ALPHA_DISCARD"),
+    ("fullscreen_vertex_shader", "FULLSCREEN"),
+    ("ui_vertex_output", "VIEW GLOBALS VIEW_BINDINGS UI_NODE"),
+]
+priv const SHADOWS: str = "fetch_directional_shadow"
+
+// The names of modules that WrathPlus writes in front of what it takes from them.
+priv const MODULES: [str; 5] = ["mesh_functions::", "mesh_view_bindings::", "pbr_bindings::", "pbr_functions::", "pbr_types::"]
+
+priv fn bad(name: str, line: u64, why: str) -> Failed { Failed { call: "shader", label: name.clone(), why: "line $line: $why" } }
+
+priv fn has(defines: Vec<str>, name: [u8]) -> bool {
+    for d in defines { if std.bytes.of_str(d).view_of() == name { return true } }
+    false
+}
+
+// The word after a directive.
+priv fn word(line: [u8], from: u64) -> [u8] from { line } {
+    let a = from
+    while a < line.len() && (line[a] == ' ' || line[a] == '\t') { a = a + 1 }
+    let b = a
+    while b < line.len() && line[b] != ' ' && line[b] != '\t' && line[b] != '\r' { b = b + 1 }
+    line[a..b]
+}
+
+priv fn starts(line: [u8], at: u64, what: str) -> bool {
+    let w: [u8] = what
+    line.len() >= at + w.len() && line[at..at + w.len()] == w
+}
+
+// One file: choose the lines and collect the parts of common.wgsl it imports. Every line of the
+// file gives one line, empty where nothing is left.
+priv fn choose(name: str, text: str, defines: Vec<str>, mut parts: Vec<str>, mut out: std.bytes.Bytes) fails { Failed } {
+    let src: [u8] = text
+    // For each open #ifdef: do its lines count, and did those around it.
+    let open: Vec<(bool, bool)> = []
+    let on = true
+    // How many braces of an #import are open: it may have some inside others.
+    let braces: i64 = 0
+    let import = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let number: u64 = 0
+    while at < src.len() {
+        let end = src.find_byte(at, src.len(), '\n')
+        let line = src[at..end]
+        at = end + 1
+        number = number + 1
+        let first: u64 = 0
+        while first < line.len() && (line[first] == ' ' || line[first] == '\t') { first = first + 1 }
+        if braces > 0 {
+            if on { import.push_bytes(line) }
+            braces = braces + opened(line)
+            if braces <= 0 && on { take_import(import.view_of(), mut parts) }
+        } else if starts(line, first, "#ifdef") || starts(line, first, "#ifndef") {
+            let negated = starts(line, first, "#ifndef")
+            let what = word(line, first + (if negated { 7u64 } else { 6u64 }))
+            if what.len() == 0 { fail bad(name, number, "#ifdef names nothing") }
+            open.push((on, has(defines, what) != negated))
+            on = on && has(defines, what) != negated
+        } else if starts(line, first, "#else") {
+            if open.is_empty() { fail bad(name, number, "#else without #ifdef") }
+            if word(line, first + 5).len() != 0 && !starts(word(line, first + 5), 0, "//") { fail bad(name, number, "#else takes no condition here") }
+            let (around, mine) = open[open.len() - 1]
+            open[open.len() - 1] = (around, !mine)
+            on = around && !mine
+        } else if starts(line, first, "#endif") {
+            if open.is_empty() { fail bad(name, number, "#endif without #ifdef") }
+            let (around, _) = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            on = around
+        } else if starts(line, first, "#import") {
+            import.clear()
+            if on { import.push_bytes(line) }
+            braces = opened(line)
+            if braces <= 0 && on { take_import(import.view_of(), mut parts) }
+        } else if line.len() > first && line[first] == '#' {
+            fail bad(name, number, "unknown directive ${std.text.from_utf8_lossy(word(line, first))}")
+        } else if on {
+            put_line(line, mut out)
+        }
+        out.push_byte('\n')
+    }
+    if !open.is_empty() { fail bad(name, number, "an #ifdef is never closed") }
+    if braces > 0 { fail bad(name, number, "an #import is never closed") }
+}
+
+priv fn opened(line: [u8]) -> i64 {
+    let n: i64 = 0
+    for c in line { if c == '{' { n = n + 1 } else if c == '}' { n = n - 1 } }
+    n
+}
+
+priv fn take_import(text: [u8], mut parts: Vec<str>) {
+    let seen_2d = false
+    for (what, gives) in IMPORTS {
+        if std.bytes.find(text, 0, text.len(), std.bytes.of_str(what)) == text.len() { continue }
+        if what == "mesh2d_functions" { seen_2d = true }
+        if what == "mesh_functions" && seen_2d { continue }
+        for p in gives.split(" ") { add(mut parts, "COMMON_$p") }
+    }
+    if std.bytes.find(text, 0, text.len(), std.bytes.of_str(SHADOWS)) < text.len() { add(mut parts, "COMMON_SHADOWS") }
+}
+
+priv fn add(mut to: Vec<str>, name: str) { if !to.contains(name) { to.push(name.clone()) } }
+
+// Without its comment, and with the modules' names gone.
+priv fn put_line(line: [u8], mut out: std.bytes.Bytes) {
+    let end = std.bytes.find(line, 0, line.len(), std.bytes.of_str("//"))
+    let i: u64 = 0
+    while i < end {
+        if line[i] == '#' && starts(line, i, "#{MATERIAL_BIND_GROUP}") {
+            out.push_byte('2')
+            i = i + 22
+            continue
+        }
+        let c = line[i]
+        let begins = i == 0 || !is_word(line[i - 1])
+        let skip = 0u64
+        if begins && (c == 'm' || c == 'p') {
+            for m in MODULES { if starts(line, i, m) { skip = m.len() } }
+        }
+        if skip > 0 { i = i + skip } else { out.push_byte(c); i = i + 1 }
+    }
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Puts a shader together. `files` are texts with their names, and `defines` what is defined in all
+/// of them.
+pub fn prepare(files: [(str, str)], common: str, defines: [str]) -> Source fails { Failed } {
+    let all: Vec<str> = [d.clone() for d in defines]
+    let parts: Vec<str> = []
+    let out = std.bytes.Bytes.with_capacity(65536)
+    for (name, text) in files { choose(name, text, all, mut parts, mut out)? }
+    for p in parts { all.push(p.clone()) }
+    let none: Vec<str> = []
+    choose("common", common, all, mut none, mut out)?
+    let slots: Vec<Slot> = []
+    let text = place(files[0].0, out.view_of(), mut slots)?
+    slots.sort_by({ (a: Slot, b: Slot) -> Ordering => (a.group, a.binding).cmp((b.group, b.binding)) })
+    Source { text, slots }
+}
+
+priv fn number_at(text: [u8], from: u64, end: u64) -> (u32, u64) {
+    let i = from
+    let n: u32 = 0
+    while i < end && text[i] >= '0' && text[i] <= '9' && n < 100000 { n = n * 10 + (text[i] - '0').to_u32(); i = i + 1 }
+    (n, i)
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+// Finds `@group(G) @binding(B) var<..> name: type;`, writes down what each holds and moves what
+// belongs to the view to its place.
+priv fn place(name: str, text: [u8], mut slots: Vec<Slot>) -> str fails { Failed } {
+    let mark = std.bytes.of_str("@group(")
+    let second = std.bytes.of_str("@binding(")
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
+    let at: u64 = 0
+    while at < text.len() {
+        let g = std.bytes.find(text, at, text.len(), mark)
+        out.push_bytes(text[at..g])
+        if g == text.len() { break }
+        let line = 1 + count_lines(text[0..g])
+        let end = text.find_byte(g, text.len(), ';')
+        let (group, _) = number_at(text, g + 7, end)
+        let b = std.bytes.find(text, g, end, second)
+        if b == end { fail bad(name, line, "@group without @binding") }
+        let (binding, after) = number_at(text, b + 9, end)
+        let decl = text[std.num.min(after + 1, end)..end]
+        let colon = decl.find_byte(0, decl.len(), ':')
+        if colon == decl.len() { fail bad(name, line, "a binding without a type") }
+        let left = colon
+        while left > 0 && is_word(decl[left - 1]) { left = left - 1 }
+        let what = std.text.from_utf8_lossy(decl[left..colon])
+        let from = colon + 1
+        while from < decl.len() && blank(decl[from]) { from = from + 1 }
+        let ty = decl[from..decl.len()]
+        let space = decl[0..left]
+        let kind: Kind = if std.bytes.find(space, 0, space.len(), std.bytes.of_str("<uniform>")) < space.len() { .Uniform }
+            else if std.bytes.find(space, 0, space.len(), std.bytes.of_str("<storage, read>")) < space.len() { .Storage }
+            else if starts(ty, 0, "texture_2d<f32>") { .Texture }
+            else if starts(ty, 0, "texture_2d_array<f32>") { .TextureArray }
+            else if starts(ty, 0, "texture_depth_2d_array") { .DepthArray }
+            else if starts(ty, 0, "texture_depth_2d") { .Depth }
+            else if starts(ty, 0, "sampler_comparison") { .SamplerCompare }
+            else if starts(ty, 0, "sampler") { .Sampler }
+            else { fail bad(name, line, "gfx knows no binding like $what") }
+        let (to_group, to_binding) = if ty == b"View" { (0u32, 0u32) }
+            else if ty == b"Globals" { (0u32, 11u32) }
+            else if ty == b"WowLight" { (0u32, 90u32) }
+            else if what == "gx_ambient_occlusion" { (0u32, 17u32) }
+            else { (group, binding) }
+        for s in slots {
+            if s.group == to_group && s.binding == to_binding { fail bad(name, line, "$what and ${s.name} share group $to_group, binding $to_binding") }
+        }
+        slots.push(Slot { group: to_group, binding: to_binding, kind, name: what })
+        out.push_str("@group($to_group) @binding($to_binding)")
+        // The line breaks between the two stay, so the lines keep their numbers.
+        for c in text[g..after] { if c == '\n' { out.push_byte(c) } }
+        at = after + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn count_lines(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if c == '\n' { n = n + 1 } }
+    n
+}

@@ -1,0 +1,113 @@
+/// The socket of a `Taped`'s door, for the host that steps the shard. Programs with cameras connect to
+/// it. It is a file that only its owner may open, and nothing goes over the network.
+///
+/// ```blood
+/// let way = record.Doorway.open("$folder/${pid}.view", mut s)?      // folder: record.views_folder()
+/// // in the host's loop
+/// s.step_for(limit, wait, mut taped)?
+/// for e in s.take_guests() { if !way.take(e, mut s, mut taped.door, now_ms) { .. } }    // false: one of the host's own
+/// taped.tend(now_ms)
+/// way.send(mut s, mut taped.door)
+/// // at the end
+/// way.close()
+/// ```
+namespace record
+
+/// Its sockets have numbers from here on in `Shard.watch_guest`. A host's own should be smaller.
+const DOORWAY: u64 = 1 << 60
+
+priv linear struct Sock {
+    fd: Option<std.os.Fd>
+    /// It didn't take all, so we wait until it does.
+    waits: bool
+}
+
+pub linear struct Doorway { listener: std.os.Fd, path: str, socks: Vec<Sock>, buf: std.bytes.Bytes }
+
+/// Where hosts put their sockets and cameras look for them, unless told otherwise: a folder that belongs to
+/// this user alone. `.None` where the system has no such place.
+pub fn views_folder() -> Option<str> needs { std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? std.sys.Env.var_non_empty("TMPDIR")?
+    .Some(if dir.ends_with("/") { "${dir}wrathblood-views" } else { "$dir/wrathblood-views" })
+}
+
+/// Listens at `path`, whose name should end in `.view`. The folder is made if it isn't there. A socket that
+/// a dead process left goes.
+pub fn Doorway.open(path: str, mut s: shard.Shard) -> Doorway needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    // It is there after the first time.
+    if parts.len() > 2 { let _ = try std.sys.Fs.create_dir_mode(path[0..path.len() - parts[parts.len() - 1].len() - 1], 0o700) }
+    if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        match try std.sys.Unix.connect(path) {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); fail std.sys.io(.Exists, path) },
+            .Err(_) => std.sys.Fs.remove(path)?,
+        }
+    }
+    let fd = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    s.watch_guest(fd, DOORWAY)?
+    Doorway { listener: move fd, path: path.clone(), socks: Vec.new_linear(), buf: std.bytes.Bytes.new() }
+}
+
+pub fn Doorway.close(move w: Doorway) needs { std.sys.Fs, std.sys.Net } {
+    let Doorway { listener, path, socks, .. } = move w
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Fs.remove(path)
+    Vec.drain_with(move socks) { move x =>
+        let Sock { fd, .. } = move x
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+/// Something happened to one of the host's sockets. False when it isn't one of these.
+pub fn Doorway.take(mut w: Doorway, e: std.sys.PollEvent, mut s: shard.Shard, mut d: view.Door, now_ms: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    if e.token.raw < DOORWAY { return false }
+    if e.token.raw == DOORWAY { w.welcome(mut s, mut d); return true }
+    let c = e.token.raw - DOORWAY - 1
+    if c >= w.socks.len_linear() { return true }
+    if e.writable { w.socks[c].waits = false }
+    if !(e.readable || e.hangup || e.error) { return true }
+    w.buf.clear()
+    let got = if w.socks[c].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut w.buf, 65_536) } else { return true }
+    let ok = match got { .Ok(0) => false, .Ok(_) => d.take(c, w.buf, now_ms), .Err(x) => x.kind is .WouldBlock }
+    if !ok { w.hang_up(c, mut s, mut d) }
+    true
+}
+
+/// Sends what the door has to say. Call it after each step. While nobody is connected there is nothing to do.
+pub fn Doorway.send(mut w: Doorway, mut s: shard.Shard, mut d: view.Door) needs { std.sys.Net, std.sys.Poll } {
+    if !d.is_open() { return }
+    for c in 0u64..std.num.min(w.socks.len_linear(), d.len()) {
+        if w.socks[c].waits { if d.is_stuck(c) { w.hang_up(c, mut s, mut d) }; continue }
+        if d.unsent(c).is_empty() { continue }
+        let got = if w.socks[c].fd is .Some(fd) { try std.sys.Net.send_vectored2(fd, d.unsent(c), []) } else { continue }
+        match got {
+            .Ok(n) => d.sent(c, n),
+            .Err(x) => if !(x.kind is .WouldBlock) { w.hang_up(c, mut s, mut d); continue },
+        }
+        let left = !d.unsent(c).is_empty()
+        w.socks[c].waits = left
+        if w.socks[c].fd is .Some(fd) { let _ = try s.guest_sends(fd, DOORWAY + 1 + c, left) }
+    }
+}
+
+priv fn Doorway.welcome(mut w: Doorway, mut s: shard.Shard, mut d: view.Door) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    while true {
+        let fd = match try std.sys.Unix.accept(w.listener) { .Ok(fd) => move fd, .Err(_) => return }
+        let c = d.open()
+        let ready: Option<()> = try { std.sys.Net.set_nonblocking(fd, true)?; s.watch_guest(fd, DOORWAY + 1 + c)?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+        if ready is .None { d.close(c); std.sys.Net.close_quiet(move fd); continue }
+        while w.socks.len_linear() <= c { w.socks.push_linear(Sock { fd: .None, waits: false }) }
+        w.socks[c].waits = false
+        if std.mem.replace(mut w.socks[c].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+}
+
+priv fn Doorway.hang_up(mut w: Doorway, c: u64, mut s: shard.Shard, mut d: view.Door) needs { std.sys.Net, std.sys.Poll } {
+    d.close(c)
+    if std.mem.replace(mut w.socks[c].fd, .None) is .Some(fd) {
+        s.drop_guest(fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}

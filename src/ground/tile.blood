@@ -1,0 +1,239 @@
+/// One tile of a map as a mover knows it: the ground, its water and areas, and which models stand
+/// where. The laws of the ground are WrathPlus's, from crates/wrathplus-formats/src/terrain.rs and
+/// crates/wrathplus-world/src/terrain_stream/collider.rs.
+namespace ground
+
+/// A chunk, 33 yards square. A level one, like the sea's floor, has one height instead of 145.
+@derive(Copy)
+priv struct Plot {
+    /// The north-west corner as the file has it.
+    x: f32
+    y: f32
+    lo: f32
+    hi: f32
+    area: u32
+    first: u32
+    first_water: u32
+    waters: u16
+    holes: u16
+    kind: PlotKind
+    forbidden: bool
+}
+@derive(Copy, Eq)
+priv enum PlotKind { Gap, Level, Hilly }
+
+/// A layer of water over a chunk. A level one has one height.
+@derive(Copy)
+priv struct Sheet { mask: u64, first: u32, kind: Liquid, x: u8, y: u8, wide: u8, deep: u8, level: bool }
+
+/// Where a building stands.
+@derive(Copy)
+priv struct Site { frame: Frame, box: Box, id: u32, building: u32, name_set: u32, set: u32 }
+
+pub struct Tile {
+    pub map: u32
+    pub x: u32
+    pub y: u32
+    /// 256 of them in rows from the north-west, or none for a tile without ground.
+    priv plots: Vec<Plot>
+    priv heights: Vec<f32>
+    priv sheets: Vec<Sheet>
+    priv levels: Vec<f32>
+    priv sites: Vec<Site>
+    priv props: Vec<Prop>
+    priv prop_tree: Tree
+    /// How far its doodads reach beyond its north, west, south and east sides. A building is listed
+    /// by every tile that it reaches into, but not every doodad is.
+    priv spill: [f32; 4]
+}
+
+priv fn bare_tile(map: u32, x: u32, y: u32) -> Tile {
+    Tile {
+        map, x, y, plots: [], heights: [], sheets: [], levels: [], sites: [], props: [],
+        prop_tree: no_tree(), spill: [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// The ground and the water of a tile. A chunk that isn't at its place in the tile is a gap; build
+/// 12340 has none.
+priv fn lay_ground(mut t: Tile, a: Adt, liquids: Liquids) {
+    let gap = Plot { x: 0.0, y: 0.0, lo: 0.0, hi: 0.0, area: 0, first: 0, first_water: 0, waters: 0, holes: 0, kind: .Gap, forbidden: false }
+    t.plots = Vec.filled<Plot>(256, gap)
+    let hilly = 0u64
+    for i in 0u64..a.chunk_count() {
+        let .Some(c) = a.chunk(i) else { continue }
+        if c.x > 15 || c.y > 15 || line_of(c.at[0]) != .Some((t.y * 128 + c.y * 8).to_i64()) || line_of(c.at[1]) != .Some((t.x * 128 + c.x * 8).to_i64()) { continue }
+        let p = Plot { x: c.at[0], y: c.at[1], area: c.area, holes: c.holes, forbidden: c.is_forbidden(), ..gap }
+        if c.has_ground() {
+            p.lo = c.height(0)
+            p.hi = p.lo
+            let sound = true
+            for k in 0u64..HEIGHTS { let z = c.height(k); p.lo = p.lo.min(z); p.hi = p.hi.max(z); if !(z.abs() < 1.0e6) { sound = false } }
+            if sound { p.kind = if p.lo == p.hi { .Level } else { .Hilly } }
+            if p.kind == .Hilly { hilly += 1 }
+        }
+        t.plots[(c.y * 16 + c.x).to_u64()] = p
+    }
+    // In one piece, for a list that grows takes twice the room.
+    t.heights = Vec.with_capacity<f32>(hilly * HEIGHTS)
+    let any_new = false
+    for i in 0u64..256 { if a.water_count((i % 16).to_u32(), (i / 16).to_u32()) > 0 { any_new = true } }
+    for i in 0u64..a.chunk_count() {
+        let .Some(c) = a.chunk(i) else { continue }
+        if c.x > 15 || c.y > 15 { continue }
+        let at = (c.y * 16 + c.x).to_u64()
+        // A chunk that comes twice counts the last time, as above.
+        if t.plots[at].x != c.at[0] || t.plots[at].waters > 0 { continue }
+        if t.plots[at].kind == .Hilly {
+            t.plots[at].first = t.heights.len().to_u32()
+            for k in 0u64..HEIGHTS { t.heights.push(c.height(k)) }
+        }
+        t.plots[at].first_water = t.sheets.len().to_u32()
+        if any_new {
+            for k in 0u64..a.water_count(c.x, c.y) {
+                let .Some(w) = a.water(c.x, c.y, k) else { continue }
+                let .Some(kind) = liquids.of(w.kind) else { continue }
+                lay_water(mut t, w, kind)
+            }
+        } else {
+            for k in 0u64..4 { if c.old_water(k) is .Some(w) { lay_old_water(mut t, w) } }
+        }
+        t.plots[at].waters = (t.sheets.len().to_u32() - t.plots[at].first_water).to_u16()
+    }
+    t.sheets = std.slice.to_vec(t.sheets)
+    t.levels = std.slice.to_vec(t.levels)
+}
+
+priv fn lay_water(mut t: Tile, w: Water, kind: Liquid) {
+    let s = Sheet { mask: 0, first: 0, kind, x: w.x.to_u8(), y: w.y.to_u8(), wide: w.wide.to_u8(), deep: w.deep.to_u8(), level: true }
+    let first: Option<f32> = .None
+    for row in 0u64..w.deep {
+        for col in 0u64..w.wide {
+            if !w.is_wet(col, row) { continue }
+            s.mask |= 1u64 << (row * w.wide + col)
+            for (x, y) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+                let z = w.height(col + x, row + y)
+                if first is .Some(f) { if f != z { s.level = false } } else { first = .Some(z) }
+            }
+        }
+    }
+    let .Some(z) = first else { return }
+    s.first = t.levels.len().to_u32()
+    if s.level { t.levels.push(z) } else { for i in 0u64..(w.wide + 1) * (w.deep + 1) { t.levels.push(real(w.heights, i * 4)) } }
+    t.sheets.push(s)
+}
+
+priv fn lay_old_water(mut t: Tile, w: OldWater) {
+    let s = Sheet { mask: 0, first: t.levels.len().to_u32(), kind: w.kind, x: 0, y: 0, wide: 8, deep: 8, level: true }
+    let first: Option<f32> = .None
+    for i in 0u64..64 {
+        let (col, row) = (i % 8, i / 8)
+        if !w.is_wet(col, row) { continue }
+        s.mask |= 1u64 << i
+        for (x, y) in [(0u64, 0u64), (1, 0), (0, 1), (1, 1)] {
+            let z = w.height(col + x, row + y)
+            if first is .Some(f) { if f != z { s.level = false } } else { first = .Some(z) }
+        }
+    }
+    let .Some(z) = first else { return }
+    if s.level { t.levels.push(z) } else { for i in 0u64..81 { t.levels.push(w.height(i % 9, i / 9)) } }
+    t.sheets.push(s)
+}
+
+/// The doodads that one bumps into. `hulls` has the box of each hull.
+priv fn stand(mut t: Tile, props: [Prop], hulls: [Box]) {
+    let boxes: Vec<Box> = Vec.with_capacity<Box>(props.len())
+    let (north, west) = (line_at((t.y * 128).to_i64()), line_at((t.x * 128).to_i64()))
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for p in props {
+        let b = turned_box(p.frame, hulls[p.hull.to_u64()])
+        boxes.push(b)
+        out = [
+            out[0].max(b.hi.x - north), out[1].max(b.hi.y - west), out[2].max(north - TILE - b.lo.x), out[3].max(west - TILE - b.lo.y),
+        ]
+    }
+    t.spill = out
+    let order: Vec<u32> = []
+    t.prop_tree = tree_of(boxes, mut order)
+    t.props = Vec.with_capacity<Prop>(props.len())
+    for i in order { t.props.push(props[i.to_u64()]) }
+}
+
+/// What the tile itself takes. The models that stand in it are counted apart, for tiles share them.
+pub fn Tile.bytes(t: Tile) -> u64 {
+    t.plots.len() * 40 + t.heights.len() * 4 + t.sheets.len() * 24 + t.levels.len() * 4 + t.sites.len() * 92 + t.props.len() * 60
+        + tree_bytes(t.prop_tree) + 320
+}
+/// Does the tile have ground, or is it a hole in the map?
+pub fn Tile.has_ground(t: Tile) -> bool { !t.plots.is_empty() }
+pub fn Tile.building_count(t: Tile) -> u64 { t.sites.len() }
+pub fn Tile.doodad_count(t: Tile) -> u64 { t.props.len() }
+
+/// A cell of a chunk, 4.17 yards square: four triangles round its middle.
+@derive(Copy)
+priv struct Cell { mid: V, nw: V, ne: V, sw: V, se: V }
+
+/// The cell at a row and column of the tile's 128 by 128, or `.None` for a gap or a hole.
+@inline
+priv fn cell_at(t: Tile, row: u64, col: u64) -> Option<Cell> {
+    let p = t.plots[(row >> 3) * 16 + (col >> 3)]
+    let (r, c) = (row & 7, col & 7)
+    if p.kind == .Gap || is_hole(p.holes, r, c) { return .None }
+    let (north, south) = (line_at((t.y * 128).to_i64() + row.to_i64()), line_at((t.y * 128).to_i64() + row.to_i64() + 1))
+    let (west, east) = (line_at((t.x * 128).to_i64() + col.to_i64()), line_at((t.x * 128).to_i64() + col.to_i64() + 1))
+    let (x, y) = (p.x - (r.to_f32() * UNIT + UNIT / 2.0), p.y - (c.to_f32() * UNIT + UNIT / 2.0))
+    if p.kind == .Level {
+        return .Some(Cell {
+            mid: V { x, y, z: p.lo }, nw: V { x: north, y: west, z: p.lo }, ne: V { x: north, y: east, z: p.lo },
+            sw: V { x: south, y: west, z: p.lo }, se: V { x: south, y: east, z: p.lo },
+        })
+    }
+    let i = p.first.to_u64() + r * 17 + c
+    let h: [f32] = t.heights
+    .Some(Cell {
+        mid: V { x, y, z: h[i + 9] }, nw: V { x: north, y: west, z: h[i] }, ne: V { x: north, y: east, z: h[i + 1] },
+        sw: V { x: south, y: west, z: h[i + 17] }, se: V { x: south, y: east, z: h[i + 18] },
+    })
+}
+
+/// Its triangle `i` of 4: west, south, east, north. All of them face up.
+@inline
+priv fn side_of(c: Cell, i: u64) -> (V, V, V) {
+    if i == 0 { (c.mid, c.nw, c.sw) } else if i == 1 { (c.mid, c.sw, c.se) } else if i == 2 { (c.mid, c.se, c.ne) } else { (c.mid, c.ne, c.nw) }
+}
+
+/// The height of a triangle over a place, or `.None` beside it and for one that stands upright.
+/// `slack` is how far beside it the place may be, as a part of the triangle.
+@inline
+priv fn level_of(a: V, b: V, c: V, x: f32, y: f32, slack: f32) -> Option<f32> {
+    let det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y)
+    if det.abs() < 1.0e-9 { return .None }
+    let i = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / det
+    let j = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / det
+    let k = 1.0 - i - j
+    if !(i >= -slack && j >= -slack && k >= -slack) { .None } else { .Some(i * a.z + j * b.z + k * c.z) }
+}
+
+/// The chunk under a place, and how far into it the place is, from 0 to 1 southward and eastward.
+/// Places on the tile's sides are in it, however their numbers were rounded.
+priv fn plot_at(t: Tile, x: f32, y: f32) -> Option<(u64, f32, f32)> {
+    if t.plots.is_empty() { return .None }
+    let (row, col) = ((line_at((t.y * 128).to_i64()) - x) / CHUNK, (line_at((t.x * 128).to_i64()) - y) / CHUNK)
+    if !(row >= -0.001 && row <= 16.001 && col >= -0.001 && col <= 16.001) { return .None }
+    let (r, c) = (std.num.min(row.max(0.0).to_i64(), 15), std.num.min(col.max(0.0).to_i64(), 15))
+    let south = (line_at((t.y * 128).to_i64() + r * 8) - x) / TILE * 16.0
+    let east = (line_at((t.x * 128).to_i64() + c * 8) - y) / TILE * 16.0
+    .Some(((r * 16 + c).to_u64(), south.max(0.0).min(1.0), east.max(0.0).min(1.0)))
+}
+
+/// The height of the ground itself, whatever stands on it, or `.None` over a hole and off the tile.
+priv fn ground_height(t: Tile, x: f32, y: f32) -> Option<f32> {
+    let .Some((plot, south, east)) = plot_at(t, x, y) else { return .None }
+    let (row, col) = (std.num.min((south * 8.0).to_u64(), 7), std.num.min((east * 8.0).to_u64(), 7))
+    let .Some(c) = cell_at(t, (plot >> 4) * 8 + row, (plot & 15) * 8 + col) else { return .None }
+    // The cell's diagonals say which triangle. A place on one of them is in either.
+    let (north, west) = (x - c.mid.x, y - c.mid.y)
+    let side = if west >= north.abs() { 0u64 } else if -west >= north.abs() { 2 } else if north < 0.0 { 1 } else { 3 }
+    let (a, b, d) = side_of(c, side)
+    level_of(a, b, d, x, y, 0.01)
+}

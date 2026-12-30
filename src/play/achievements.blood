@@ -1,0 +1,288 @@
+/// Achievements: ours, and those of one other whom we compare ourselves with.
+///
+/// From wrathplus-app-ui/src/ui_native/wrath_achievements.rs, wrathplus-ui/src/script/wrath_achievement*.rs
+/// and wrathplus-formats/src/achievements.rs. The server sends the whole list at login, up to 10 KB
+/// for an old character. Here it is let go unless `follow` was called, and `follow` can ask for it at
+/// any time later. Left out: the clocks of timed parts, lists by category, and the game's own texts
+/// about progress.
+///
+/// Columns of Achievement: 1 faction (0 Horde, 1 Alliance, -1 both), 3 the one before it in a series,
+/// 4 name, 21 description, 38 category, 39 points, 40 order, 41 flags, 43 reward, 60 how many parts are
+/// enough, 61 the achievement whose parts count. Of Achievement_Criteria: 1 achievement, 2 kind, 3 what,
+/// 4 how many, 9 description, 26 flags.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum AchievementNote {
+    /// We got one, or somebody near us or of our guild did. Chat says it in words of its own.
+    Earned { player: u64, id: u32 },
+    /// Somebody is the first of the realm. `player` is 0 when it is a guild.
+    First { player: u64, id: u32 },
+    TakenBack { id: u32 },
+    /// Our own list is here: see `Achievements.follow`.
+    Listed,
+    /// The other's list is here: see `Achievements.compare`.
+    Compared { player: u64 },
+}
+
+pub struct Achievements { priv book: Option<Box<FeatBook>> }
+
+pub fn Achievements.new() -> Achievements { Achievements { book: .None } }
+
+/// How far someone is with one part of an achievement.
+@derive(Copy, Eq, Show)
+pub struct Feat { pub id: u32, pub date: u32, pub counter: u64 }
+
+/// What one player has achieved.
+priv struct Feats {
+    /// The newest first.
+    done: Vec<proto.achievements.Done>,
+    /// By id, so that one is found by halving.
+    parts: Vec<Feat>,
+}
+
+priv struct FeatBook {
+    known: bool,
+    ours: Feats,
+    /// Whom we compare with, or 0.
+    other: u64,
+    other_known: bool,
+    theirs: Feats,
+}
+
+/// More parts than there are, so that a broken server can't fill the memory.
+const MOST_FEATS: u64 = 20_000
+
+/// Achievement.41: it only counts something and is never earned. It is hidden.
+pub const COUNTS_ONLY: u32 = 1
+pub const HIDDEN: u32 = 2
+
+priv fn no_feats() -> Feats { Feats { done: [], parts: [] } }
+
+/// Keeps our achievements from now on. The list came at login and is gone by now, so the server is
+/// asked for it as for somebody else's. The note `Listed` says that it is here. Before the login it
+/// asks nothing and keeps the list that will come.
+pub fn Achievements.follow(mut a: Achievements, see: See, mut tx: std.bytes.Bytes) {
+    if a.book is .Some(_) { return }
+    a.book = .Some(Box.new(FeatBook { known: false, ours: no_feats(), other: 0, other_known: false, theirs: no_feats() }))
+    if see.me() != 0 { ask_feats(see.me(), mut tx) }
+}
+
+/// Forgets everything, and its memory with it.
+pub fn Achievements.forget(mut a: Achievements) { a.book = .None }
+
+/// Asks what someone else has achieved, to compare. 0 ends comparing. Whoever isn't online has no
+/// answer.
+pub fn Achievements.compare(mut a: Achievements, player: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if player != 0 && (!(wire.kind_of(player) is .Some(k) && k == .Player) || player == see.me()) { return .Some(.NoSuch) }
+    if player != 0 { a.follow(see, mut tx) }
+    alter(mut a.book, { mut b =>
+        b.other = player
+        b.other_known = false
+        b.theirs = no_feats()
+    })
+    if player != 0 { ask_feats(player, mut tx) }
+    .None
+}
+
+priv fn ask_feats(who: u64, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_QUERY_INSPECT_ACHIEVEMENTS)
+    proto.achievements.put_ask(mut tx, who)
+    end(mut tx, at)
+}
+
+pub fn Achievements.packet(mut a: Achievements, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_ALL_ACHIEVEMENT_DATA => {
+            if a.book is .None { return true }
+            let .Some(l) = proto.achievements.read_all(body) else { return notes.spoiled() }
+            a.keep_ours(l, see, mut notes)
+        },
+        wire.SMSG_RESPOND_INSPECT_ACHIEVEMENTS => {
+            let .Some((who, l)) = proto.achievements.read_of(body) else { return notes.spoiled() }
+            if who == see.me() { a.keep_ours(l, see, mut notes) } else {
+                let ours = false
+                alter(mut a.book, { mut b =>
+                    if b.other == who {
+                        b.theirs = feats_of(l, see)
+                        b.other_known = true
+                        ours = true
+                    }
+                })
+                if ours { notes.add(.Achievements(.Compared { player: who })) }
+            }
+        },
+        wire.SMSG_ACHIEVEMENT_EARNED => {
+            let .Some(e) = proto.achievements.read_earned(body) else { return notes.spoiled() }
+            if e.player == see.me() { alter(mut a.book, { mut b => if b.known { b.ours.earn(e.id, e.date, see) } }) }
+            if e.silent == 0u32 { notes.add(.Achievements(.Earned { player: e.player, id: e.id })) }
+        },
+        wire.SMSG_SERVER_FIRST_ACHIEVEMENT => {
+            let .Some(f) = proto.achievements.read_first(body) else { return notes.spoiled() }
+            if f.player != 0 { let _ = shared.ask(.Player, f.player, 0, see.who, now_ms, mut notes.tx) }
+            notes.add(.Achievements(.First { player: f.player, id: f.id }))
+        },
+        wire.SMSG_ACHIEVEMENT_DELETED => {
+            let .Some(id) = proto.achievements.read_deleted(body) else { return notes.spoiled() }
+            alter(mut a.book, { mut b => b.ours.done.retain({ d => d.id != id }) })
+            notes.add(.Achievements(.TakenBack { id }))
+        },
+        wire.SMSG_CRITERIA_DELETED => {
+            let .Some(id) = proto.achievements.read_deleted(body) else { return notes.spoiled() }
+            alter(mut a.book, { mut b => b.ours.parts.retain({ p => p.id != id }) })
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// `Progress` reads SMSG_CRITERIA_UPDATE, counts a bad one and tells of it. We only write it down.
+fn Achievements.feat(mut a: Achievements, body: [u8]) {
+    if a.book is .None { return }
+    let .Some(c) = proto.progress.read_criterion(body) else { return }
+    alter(mut a.book, { mut b => if b.known { b.ours.count(Feat { id: c.id, date: c.date, counter: c.counter }) } })
+}
+
+priv fn Achievements.keep_ours(mut a: Achievements, l: proto.achievements.List, see: See, mut notes: Notes) {
+    if a.book is .None { return }
+    alter(mut a.book, { mut b =>
+        b.ours = feats_of(l, see)
+        b.known = true
+    })
+    notes.add(.Achievements(.Listed))
+}
+
+/// Where it stands among those of the same minute. 0 without its row.
+priv fn feat_order(id: u32, see: See) -> u32 {
+    if see.tables.table(.Achievements).find(id) is .Some(r) { r.u32(40) } else { 0 }
+}
+
+priv fn feats_of(l: proto.achievements.List, see: See) -> Feats {
+    let f = Feats { done: Vec.with_capacity(l.done.len()), parts: Vec.with_capacity(l.parts.len()) }
+    let done = l.done
+    while done.next() is .Some(d) { f.done.push(d) }
+    // The newest first, and among those of one minute the one with the higher order.
+    f.done.sort_by({ x, y => if x.date != y.date { y.date.cmp(x.date) } else { feat_order(y.id, see).cmp(feat_order(x.id, see)) } })
+    let parts = l.parts
+    while parts.next() is .Some(c) { f.parts.push(Feat { id: c.id, date: c.date, counter: c.counter }) }
+    f.parts.sort_by({ x, y => x.id.cmp(y.id) })
+    f
+}
+
+/// One more. What is there already keeps its place and gets the new date.
+priv fn Feats.earn(mut f: Feats, id: u32, date: u32, see: See) {
+    if f.done.find_index({ d => d.id == id }) is .Some(i) {
+        f.done[i].date = date
+        return
+    }
+    if f.done.len() >= MOST_FEATS { return }
+    let order = feat_order(id, see)
+    let at = f.done.find_index({ d => d.date < date || (d.date == date && order > feat_order(d.id, see)) }) ?? f.done.len()
+    let _ = try f.done.insert(at, proto.achievements.Done { id, date })
+}
+
+/// The first place in `parts` whose id isn't below `id`.
+priv fn Feats.place(f: Feats, id: u32) -> u64 {
+    let low: u64 = 0
+    let high = f.parts.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if f.parts[mid].id < id { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn Feats.count(mut f: Feats, x: Feat) {
+    let at = f.place(x.id)
+    if at < f.parts.len() && f.parts[at].id == x.id { f.parts[at] = x } else if f.parts.len() < MOST_FEATS { let _ = try f.parts.insert(at, x) }
+}
+
+// --- What there is to know ----------------------------------------------------------------------
+
+/// Whose achievements.
+@derive(Copy, Eq, Show)
+pub enum Whose { Ours, Theirs }
+
+/// Whether the list is here. Until then nobody has achieved anything.
+pub fn Achievements.known(a: Achievements, whose: Whose) -> bool {
+    let .Some(b) = a.book else { return false }
+    let f = b.view_of()[0]
+    if whose is .Ours { f.known } else { f.other_known }
+}
+
+/// Whom we compare with, or 0.
+pub fn Achievements.other(a: Achievements) -> u64 {
+    let .Some(b) = a.book else { return 0 }
+    b.view_of()[0].other
+}
+
+/// Each one earned, the newest first.
+pub fn Achievements.each(a: Achievements, whose: Whose, on: |proto.achievements.Done| -> ()) {
+    let .Some(b) = a.book else { return }
+    let f = b.view_of()[0]
+    if whose is .Ours { for d in f.ours.done { on(d) } } else { for d in f.theirs.done { on(d) } }
+}
+
+/// When it was earned: a packed date, or `.None`.
+pub fn Achievements.date(a: Achievements, whose: Whose, id: u32) -> Option<u32> {
+    let date: Option<u32> = .None
+    a.each(whose, { d => if d.id == id { date = .Some(d.date) } })
+    date
+}
+
+/// What a part has come to.
+pub fn Achievements.counter(a: Achievements, whose: Whose, part: u32) -> u64 {
+    let .Some(b) = a.book else { return 0 }
+    let f = b.view_of()[0]
+    if whose is .Ours { f.ours.counter(part) } else { f.theirs.counter(part) }
+}
+
+priv fn Feats.counter(f: Feats, part: u32) -> u64 {
+    let at = f.place(part)
+    if at < f.parts.len() && f.parts[at].id == part { f.parts[at].counter } else { 0 }
+}
+
+/// The points of all that was earned.
+pub fn Achievements.points(a: Achievements, whose: Whose, see: See) -> u32 {
+    let n = 0u32
+    a.each(whose, { d => if see.tables.table(.Achievements).find(d.id) is .Some(r) && (r.u32(41) & COUNTS_ONLY) == 0u32 { n = n.saturating_add(r.u32(39)) } })
+    n
+}
+
+/// One part of an achievement.
+@derive(Copy)
+pub struct FeatPart {
+    /// Its row in Achievement_Criteria.
+    pub row: gamedata.Row,
+    pub counter: u64,
+    pub needed: u64,
+    pub met: bool,
+}
+
+/// Each part of an achievement that the game shows. It looks through the whole table of parts, some
+/// 10,000 rows, so it isn't for every step.
+pub fn Achievements.each_part(a: Achievements, whose: Whose, id: u32, see: See, on: |FeatPart| -> ()) {
+    let .Some(row) = see.tables.table(.Achievements).find(id) else { return }
+    if (row.u32(41) & HIDDEN) != 0u32 { return }
+    let owner = if row.u32(61) == 0u32 { id } else { row.u32(61) }
+    // One that shows a bar has its hidden parts counted too.
+    let bar = (row.u32(41) & 0xb0u32) != 0u32
+    // Once it is earned every part is met, unless some were enough.
+    let earned = row.u32(60) == 0u32 && a.date(whose, id) is .Some(_)
+    let parts = see.tables.table(.AchievementParts)
+    for i in 0u64..parts.len() {
+        let .Some(p) = parts.at(i) else { return }
+        if p.u32(1) != owner || ((p.u32(26) & 2u32) != 0u32 && !bar) { continue }
+        // A number below 0 is never reached, as the game compares it.
+        let needed = p.i32(4).to_u64()
+        let counter = a.counter(whose, p.id())
+        on(FeatPart { row: p, counter, needed, met: earned || counter >= needed })
+    }
+}
+
+pub fn Achievements.heap(a: Achievements) -> u64 {
+    let .Some(b) = a.book else { return 0 }
+    let f = b.view_of()[0]
+    let rows = (f.ours.done.cap() + f.theirs.done.cap()) * std.mem.size_of<proto.achievements.Done>()
+    std.mem.size_of<FeatBook>() + rows + (f.ours.parts.cap() + f.theirs.parts.cap()) * std.mem.size_of<Feat>()
+}

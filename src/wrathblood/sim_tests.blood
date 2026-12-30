@@ -1,0 +1,307 @@
+/// The program's own loops, `shard.Shard.step` and `Host.step`, against each other on a simulated
+/// network with a virtual clock. The realm judges the clients and the clients' own counts judge the
+/// realm, so both sides have to be right.
+namespace wrathblood
+
+const DOOR: u16 = 3724
+const WORLD: u16 = 8085
+
+/// Opens a realm. Its ports are always the same, so sessions find a second one after the first.
+priv fn realm_up(move script: realm.Script) -> Host needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    Host.open(move script, DOOR, WORLD)?
+}
+
+priv fn crowd(mut s: shard.Shard, n: u64, unattended: bool) {
+    for i in 0u64..n {
+        let seed: [u8; 32] = [3u8; 32]
+        std.bytes.store_u32_le_slice(mut seed, 0, i.to_u32())
+        let _ = s.add(session.Login { account: "sim$i", password: "bench", realm: "", character: "Bench", seed, unattended })
+    }
+}
+
+/// Lets both sides run for `ms`, in turns of at most `turn_ms`.
+priv fn run(mut h: Host, mut s: shard.Shard, l: shard.Limiter, ms: u64, turn_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        h.step(0)?
+        s.step(l, turn_ms * 1_000_000)?
+        // Turns take time, also when a socket is ready and then isn't.
+        std.sim.ClockCtrl.advance(10_000)
+    }
+}
+
+/// Whether a session sees what the realm shows it, and its own purse.
+priv fn agrees(h: Host, one: session.Session) -> bool {
+    let there: u64 = 1
+    for u in h.realm.units() {
+        if !u.there { if one.world.objects.kind(u.guid) is .Some(_) { return false }; continue }
+        there = there + 1
+        if one.world.objects.kind(u.guid) != .Some(u.kind) || one.world.objects.field(u.guid, fields.UNIT_HEALTH) != u.health { return false }
+    }
+    one.world.objects.count() == there && one.world.objects.field(one.guid(), fields.PLAYER_COINAGE) == realm.purse(one.guid())
+}
+
+/// Checks that session `i` is well: in the world, no packet misread, and in step with the realm.
+priv fn well(h: Host, s: shard.Shard, i: u64) -> bool {
+    let one = s.session(i)
+    if !(one.stage() is .InWorld) || one.stats().bad != 0 {
+        let _ = dbg("session $i: ${reason(s, i)}, ${one.stats()}")
+        return false
+    }
+    true
+}
+
+test "logins over a network that cuts, delays and refuses to take bytes" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(seed)
+        std.sim.NetCtrl.set_faults(.{ short_io: true, eagain_one_in: 4, base_delay_ns: 1_000_000, max_jitter_ns: 20_000_000 })
+        let l = shard.Limiter.new(4)
+        {
+            let h = realm_up(realm.Script { units: 6, players: 2, queue: 3, decoys: seed % 2 == 1, comings_per_s: 2, seed })?
+            defer { let _ = Host.close(move h) }
+            let s = shard.Shard.open(.{})?
+            defer s.close(l)
+            crowd(mut s, 12, false)
+            run(mut h, mut s, l, 40_000, 20)?
+            // Let what is under way arrive, so that both sides know the same.
+            std.sim.NetCtrl.set_faults(.{})
+            run(mut h, mut s, l, 100, 1)?
+            assert s.in_world() == 12
+            for i in 0u64..12u64 { assert well(h, s, i) && agrees(h, s.session(i)) }
+            assert clean(h) && l.peak() == 4 && l.flying() == 0
+            // Each has one connection, and the realm's host has forgotten the others.
+            assert h.peers.len_linear() - h.free.len() == 12 && h.by_conn.len() == 12
+        }
+        assert l.flying() == 0 && std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+/// Whether the realm has nothing to say against its clients.
+priv fn clean(h: Host) -> bool {
+    for f in h.realm.faults() { let _ = dbg("fault: $f") }
+    h.realm.faults().is_empty() && h.dropped == 0
+}
+
+test "ten quiet minutes: pings and time syncs on time, and hardly a turn too many" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = shard.Limiter.new(4)
+        let h = realm_up(realm.Script { units: 0 })?
+        defer { let _ = Host.close(move h) }
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        crowd(mut s, 3, false)
+        // Nobody has to wait for the realm's next tick to log in.
+        run(mut h, mut s, l, 40, 10)?
+        assert s.in_world() == 3
+        run(mut h, mut s, l, 960, 10)?
+        let (sends, reads) = (s.sends(), s.reads())
+        // Longer than any deadline, so turns end when something happens.
+        run(mut h, mut s, l, 600_000, 50)?
+        for i in 0u64..3u64 { assert well(h, s, i) && agrees(h, s.session(i)) }
+        assert clean(h)
+        // A ping every 30 seconds and a time sync every 10, for each session.
+        let t = h.realm.stats()
+        assert t.pings == 60 && t.syncs >= 180 && t.syncs <= 183
+        assert s.sends() - sends == t.pings + t.syncs - 3
+        // Before each ping it looks once more whether something came.
+        assert s.reads() - reads == s.sends() - sends + t.pings
+
+        // When a time sync is there to answer just as a ping is due, both go out at once.
+        run(mut h, mut s, l, 5_000, 50)?
+        let (before, then) = (s.sends(), h.realm.stats())
+        std.sim.ClockCtrl.advance(8_000_000_000)
+        h.step(0)?
+        std.sim.ClockCtrl.advance(22_000_000_000)
+        s.step(l, 0)?
+        h.step(0)?
+        assert s.sends() - before == 3
+        assert h.realm.stats().pings - then.pings == 3 && h.realm.stats().syncs - then.syncs == 3
+    }
+}
+
+/// How far the first session gets before its connection is reset.
+const STAGES: [session.Stage; 10] = [.LogonDial, .Challenge, .Proof, .Realms, .WorldDial, .Seed, .Admission, .Queued, .Entering, .InWorld]
+
+test "a reset at any stage ends that session's connection and no other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for unattended in [false, true] {
+            for at in STAGES {
+                // Delays keep every stage open long enough to be hit.
+                std.sim.NetCtrl.set_faults(.{ base_delay_ns: 5_000_000 })
+                let l = shard.Limiter.new(8)
+                {
+                    let h = realm_up(realm.Script { units: 4, queue: 2 })?
+                    defer { let _ = Host.close(move h) }
+                    let s = shard.Shard.open(.{})?
+                    defer s.close(l)
+                    crowd(mut s, 5, unattended)
+                    let hit = false
+                    for _n in 0u32..4000u32 {
+                        run(mut h, mut s, l, 1, 1)?
+                        if s.session(0).stage() != at { continue }
+                        let .Some(fd) = s.socket(0) else { continue }
+                        std.sim.NetCtrl.reset_socket(fd)?
+                        hit = true
+                        break
+                    }
+                    if !hit { let _ = dbg("never at $at") }
+                    assert hit
+                    run(mut h, mut s, l, 200, 10)?
+                    assert s.session(0).why() == .Some(.Lost { stage: at })
+                    assert s.trouble(0) == .Io { kind: .Other { code: std.os.ECONNRESET } }
+                    run(mut h, mut s, l, 90_000, 50)?
+                    for i in 1u64..5u64 { assert well(h, s, i) && s.session(i).stats().logons == 1 }
+                    if unattended {
+                        // It is back, on a second logon.
+                        assert well(h, s, 0) && s.session(0).stats().logons == 2 && s.over() == 0 && s.trouble(0) == .None
+                    } else { assert s.session(0).stage() == .Closed && s.over() == 1 && s.in_world() == 4 }
+                    assert clean(h) && l.flying() == 0
+                }
+                assert std.sim.NetCtrl.open_socket_count() == 0
+            }
+        }
+    }
+}
+
+const STEPS: [realm.Step; 8] = [.Hello, .Proof, .Realms, .Greeting, .Auth, .Characters, .Login, .World]
+
+test "a server's trick on two clients doesn't touch the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(5)
+        std.sim.NetCtrl.set_faults(.{ short_io: true, eagain_one_in: 3 })
+        for at in STEPS {
+            for trick in [realm.Trick.Refuse { code: 9 }, .Close, .Half, .Silence, .Warden, .Impostor] {
+                let l = shard.Limiter.new(3)
+                let h = realm_up(realm.Script { units: 3, trouble: realm.Trouble { trick, at, clients: 2 } })?
+                defer { let _ = Host.close(move h) }
+                let s = shard.Shard.open(.{})?
+                defer s.close(l)
+                crowd(mut s, 6, false)
+                // Twice the longest deadline, and enough pings to find out about silence.
+                run(mut h, mut s, l, 150_000, 50)?
+                // Some tricks mean nothing at some steps, and then nobody is hurt.
+                let none = trick is .Impostor && at != .Proof || trick is .Warden && at is .Hello | .Proof | .Realms | .Greeting
+                let hurt: u32 = if none { 0 } else { 2 }
+                if s.over() != hurt { let _ = dbg("$trick at $at: ${s.over()} over") }
+                assert s.over() == hurt && s.in_world() == 6 - hurt
+                assert clean(h) && l.flying() == 0
+                if !(trick is .Close | .Half) { continue }
+                // They noticed at once that the server hung up.
+                for i in 0u64..6u64 { assert s.session(i).why() is .None | .Some(.Lost { .. }) }
+            }
+        }
+    }
+}
+
+test "a realm list that points at another machine leads nowhere" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let l = shard.Limiter.new(2)
+        let h = realm_up(realm.Script {})?
+        defer { let _ = Host.close(move h) }
+        h.realm.shared.script.address = "192.0.2.1:8085"
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        crowd(mut s, 2, false)
+        run(mut h, mut s, l, 1_000, 10)?
+        for i in 0u64..2u64 {
+            assert s.trouble(i) == .NotLoopback && s.session(i).why() == .Some(.Lost { stage: .WorldDial })
+        }
+        assert clean(h) && l.flying() == 0
+    }
+}
+
+/// Starts a packet of `size` bytes for the realm's client number `k`, and keeps back its last byte.
+/// Returns where the host keeps this client.
+priv fn begin(mut h: Host, k: u64, size: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let to = std.bytes.Bytes.new()
+    {
+        let all = h.realm.clients.values_mut()
+        assert all[k].frames.seal(mut to, wire.SMSG_MESSAGECHAT, Vec.filled(size, 0u8))
+    }
+    to.truncate(to.len() - 1)
+    let i = h.by_conn.lookup(h.realm.clients.keys_view()[k].raw() | realm.WORLD_BIT) ?? std.u64.MAX
+    h.send(i, to, .Keep)
+    i
+}
+
+test "unfinished packets share one budget, and the largest pays for it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        // The largest is one of the first sessions, and then one of the last.
+        for big in [0u64, 11u64] {
+            let l = shard.Limiter.new(8)
+            let h = realm_up(realm.Script { units: 0 })?
+            defer { let _ = Host.close(move h) }
+            // Memory comes in powers of two, and 64 KiB in each session are free.
+            let (large, one) = ((1u64 << 19) - 65536, (1u64 << 17) - 65536)
+            let s = shard.Shard.open(.{ max_unfinished: large + 4 * one })?
+            defer s.close(l)
+            crowd(mut s, 12, false)
+            run(mut h, mut s, l, 1_000, 10)?
+            assert s.in_world() == 12 && s.unfinished == 0
+            // Just enough for a large one and four small ones, and any number of common ones.
+            let _ = begin(mut h, big, 500_000)
+            let small: Vec<u64> = []
+            for k in 3u64..7u64 { small.push(begin(mut h, k, 100_000)) }
+            for k in 8u64..11u64 { small.push(begin(mut h, k, 60_000)) }
+            run(mut h, mut s, l, 1_000, 10)?
+            assert s.over() == 0 && s.unfinished == large + 4 * one
+            // One small one more is too much, and it isn't a small one that ends.
+            small.push(begin(mut h, 7, 100_000))
+            run(mut h, mut s, l, 1_000, 10)?
+            assert s.over() == 1 && s.in_world() == 11 && s.unfinished == 5 * one
+            let ended: u64 = 0
+            for i in 0u64..12u64 { if s.session(i).stage() is .Closed { ended = i } }
+            assert s.trouble(ended) == .TooMuch && s.session(ended).why() == .Some(.Lost { stage: .InWorld })
+            // The others get the rest, and go on as if nothing had been.
+            for i in small { h.send(i, [0u8], .Keep) }
+            run(mut h, mut s, l, 60_000, 50)?
+            assert s.unfinished == 0 && s.in_world() == 11
+            for i in 0u64..12u64 { assert i == ended || well(h, s, i) }
+            assert clean(h)
+        }
+    }
+}
+
+/// Sessions with a connection that hasn't brought an answer yet, by what the sessions say.
+priv fn unanswered(s: shard.Shard) -> u32 {
+    let n: u32 = 0
+    for i in 0u64..s.len() {
+        if s.session(i).stage() is .LogonDial | .Challenge | .WorldDial | .Seed && s.socket(i) is .Some(_) { n = n + 1 }
+    }
+    n
+}
+
+test "500 sessions come back after a restart without ever crowding the server" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: 2_000_000 })
+        let l = shard.Limiter.new(16)
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        crowd(mut s, 500, true)
+        let most: u32 = 0
+        for _life in 0u32..2u32 {
+            {
+                let h = realm_up(realm.Script { units: 2 })?
+                defer { let _ = Host.close(move h) }
+                let end = std.sys.Clock.now() + 40_000_000_000
+                while s.in_world() < 500 && std.sys.Clock.now() < end {
+                    run(mut h, mut s, l, 1, 5)?
+                    most = std.num.max(most, unanswered(s))
+                }
+                run(mut h, mut s, l, 1_000, 50)?
+                assert s.in_world() == 500 && s.over() == 0
+                for i in 0u64..500u64 { assert well(h, s, i) }
+                assert clean(h)
+            }
+            // The server is gone for a while, and refuses the first who come back.
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Clock.now() < end { s.step(l, 50_000_000)? }
+            assert s.in_world() == 0 && s.over() == 0 && l.flying() == unanswered(s)
+        }
+        assert l.peak() == 16 && most == 16
+        let dials: u32 = 0
+        for i in 0u64..500u64 { dials = dials + s.session(i).stats().logons }
+        assert dials > 1_100
+    }
+}

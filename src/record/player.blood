@@ -1,0 +1,317 @@
+/// Plays a recording: a session like any other, with the world and the game behind it, whose packets
+/// come from a file.
+///
+///     let p = record.Player.open(who, bytes)?          // `who` is its number in the crew
+///     p.run_to(at_ms, mut crew)                        // everything up to that moment
+///     p.jump(at_ms, mut crew)                          // the same, but also backwards
+///     p.session().world.objects.position(guid)         // where everyone is then
+///
+/// How fast it plays is up to whoever calls `run_to`: nothing here has a clock. The game answers the
+/// packets as it would for a server, and what it sends goes nowhere. Its wishes for routes have no use
+/// here either: throw them away with `Crew.take_wishes`.
+///
+/// Two things come from what the client sent, since no server says them: how our own character went, and
+/// that it had asked for the loot. WrathPlus's recordings lack the first, so there our own character
+/// stands where the server last put it.
+///
+/// With `watch`, a camera sees it as it sees a session that plays now: `see` writes what a
+/// `view.Writer` would, on the clock of `Player.clock`.
+///
+/// A jump begins at the last mark where a state of the world begins, and that is a login or the start of
+/// the recording. From there it plays without anyone looking.
+namespace record
+
+/// The clock of a session that plays begins here, so that nothing in it lies before zero.
+const START_MS: u64 = 1_000_000
+
+pub struct Player {
+    pub who: u64,
+    pub recording: Recording,
+    session: session.Session,
+    frames: wire.ServerFrames,
+    out: session.Out,
+    /// The character is in a world.
+    there: bool = false,
+    /// Nothing has been played yet since the start or the last jump.
+    fresh: bool = true,
+    /// The mark that is being played, its records, and where the next one is.
+    mark: u64 = 0,
+    plain: Vec<u8> = [],
+    at: u64 = 0,
+    scratch: std.compress.zstd.DecompressScratch,
+    /// This moment, from the start of the recording.
+    now_ms: u64 = 0,
+    /// How our character moves, as it said itself, and when that was.
+    own: Option<(proto.movement.Info, u64)> = .None,
+    /// How high it says it is the next time, and when that is.
+    next: Option<(f32, u64)> = .None,
+    back: std.bytes.Bytes,
+    /// Writes what it sees, while somebody looks.
+    eyes: Option<view.Writer> = .None,
+    air: view.Air = view.Air {},
+}
+
+/// Takes the bytes of a file. `.None` when it isn't a recording. Nothing is played yet.
+pub fn Player.open(who: u64, move d: Vec<u8>) -> Option<Player> {
+    let .Some(r) = Recording.open(move d) else { return .None }
+    let p = Player {
+        who, recording: move r, session: session.Session.new(nobody()), frames: wire.ServerFrames.new(), out: session.Out.new(),
+        scratch: std.compress.zstd.DecompressScratch.new(), back: std.bytes.Bytes.new(),
+    }
+    p.load(0)
+    .Some(move p)
+}
+
+pub fn Player.length_ms(p: Player) -> u64 { p.recording.length_ms() }
+/// Where it is, from the start of the recording.
+pub fn Player.at_ms(p: Player) -> u64 { p.now_ms }
+/// The same moment on the clock of its session and its game, for all that takes a `now_ms`.
+pub fn Player.clock(p: Player) -> u64 { START_MS + p.now_ms }
+pub fn Player.is_over(p: Player) -> bool { p.now_ms >= p.length_ms() }
+/// Begins to write what it sees, or stops.
+pub fn Player.watch(mut p: Player, on: bool) { p.eyes = if on { .Some(view.Writer.new()) } else { .None } }
+/// What its character sees at this moment, as a message for `view.View.read`. Nothing while it is in no
+/// world. After a jump the message has everything.
+pub fn Player.see(mut p: Player, crew: game.Crew, mut to: std.bytes.Bytes) -> bool {
+    let g = crew.mates.game(p.who)
+    if g.is_empty() || !p.there || p.session.world.objects.me() == 0 { return false }
+    // The game stands still in a replay, so our own way comes from what the client said.
+    let speeds = g[0].body.speeds
+    let own: Option<view.Own> = if p.own is .Some((i, then)) { .Some(view.Own { info: p.here(i, then, speeds), speeds }) } else { .None }
+    let now = p.clock()
+    let .Some(w) = std.mem.take(mut p.eyes) else { return false }
+    w.write(view.Source { see: play.See { who: p.who.to_u32(), objects: p.session.world.objects, tables: crew.tables }, play: g[0].play, shared: crew.mates.kit.shared, map: g[0].map, own, air: p.air }, now, mut to)
+    p.eyes = .Some(move w)
+    true
+}
+pub fn Player.session(p: Player) -> view session.Session from { p } { p.session }
+
+/// Plays on up to a moment. One that is past does nothing: see `jump`.
+pub fn Player.run_to(mut p: Player, at_ms: u64, mut crew: game.Crew) {
+    let round = false
+    while true {
+        let at = p.at
+        let .Some(x) = next_record(p.plain, mut at) else {
+            if p.mark + 1 >= p.recording.marks.len() { break }
+            p.load(p.mark + 1)
+            continue
+        }
+        let ms = std.num.max(x.us / 1000, p.now_ms)
+        if ms > at_ms { break }
+        // What came at once is one round, as it was for the shard.
+        if ms > p.now_ms && round {
+            p.turn(mut crew)
+            round = false
+        }
+        p.now_ms = ms
+        p.at = at
+        let plain = std.mem.take(mut p.plain)
+        p.take(x, plain[x.from..x.to], mut crew)
+        p.plain = move plain
+        if x.sent && p.own is .Some(_) { p.next = p.ahead() }
+        round = true
+    }
+    p.now_ms = std.num.max(p.now_ms, at_ms)
+    p.turn(mut crew)
+}
+
+/// Goes to any moment. What the game has to tell about the way there is thrown away, so that nobody
+/// hears a chat line twice.
+pub fn Player.jump(mut p: Player, at_ms: u64, mut crew: game.Crew) {
+    if p.eyes is .Some(_) { p.eyes = .Some(view.Writer.new()) }
+    let to = 0u64
+    for i in 0u64..p.recording.marks.len() { if p.recording.marks[i].begins && p.recording.marks[i].from_ms <= at_ms { to = i } }
+    if at_ms < p.now_ms || to > p.mark {
+        p.leave(mut crew)
+        p.now_ms = 0
+        p.fresh = true
+        p.load(to)
+    }
+    p.run_to(at_ms, mut crew)
+    let who = p.who.to_u32()
+    crew.mates.kit.news.retain({ n => n.0 != who })
+    crew.mates.kit.wishes.retain({ w => w.who != who })
+}
+
+priv fn Player.load(mut p: Player, i: u64) {
+    p.mark = i
+    p.at = 0
+    p.recording.unpack(i, mut p.scratch, mut p.plain)
+}
+
+/// Its character goes out of the world, and its game out of the crew. Do it before you let go of a player.
+pub fn Player.leave(mut p: Player, mut crew: game.Crew) {
+    if p.there { crew.left(p.who) }
+    p.there = false
+    if std.mem.take(mut p.eyes) is .Some(w) { w.again(); p.eyes = .Some(move w) }
+    p.own = .None
+    p.session = session.Session.new(nobody())
+}
+
+priv fn Player.take(mut p: Player, x: Record, body: [u8], mut crew: game.Crew) {
+    let first = p.fresh
+    p.fresh = false
+    match x.op {
+        BEGIN => {
+            let .Some(b) = read_begin(body) else { return }
+            p.leave(mut crew)
+            p.board(b.guid)
+            return
+        },
+        LEFT => return p.leave(mut crew),
+        _ => (),
+    }
+    // Recordings of WrathPlus begin without a word.
+    if first { p.board(p.recording.whose()) }
+    if !p.there { return }
+    if x.sent { return p.went(x.op, body, crew) }
+    // Only a window that was asked for opens.
+    if x.op == wire.SMSG_LOOT_RESPONSE {
+        let r = std.bytes.Reader.new(body)
+        let from = r.u64_le() ?? 0u64
+        crew.lend(p.who, mut p.session, p.clock(), mut p.out, { mut c => c.game.play.loot.expect(from) })
+    }
+    p.back.clear()
+    if !p.frames.seal(mut p.back, x.op, body) { return }
+    let now = p.clock()
+    p.session.bytes_for(p.who, p.back, now, mut p.out, mut crew)
+    p.out.clear()
+    p.air.hear(x.op, body, now)
+    if std.mem.take(mut p.eyes) is .Some(w) { w.hear(x.op, body, now); p.eyes = .Some(move w) }
+    // It may have ended there, with a logout.
+    if p.session.stage() is .Closed | .Waiting { return p.leave(mut crew) }
+    if x.op is wire.MSG_MOVE_TELEPORT_ACK | wire.SMSG_NEW_WORLD { p.own = .None }
+    p.lead(crew)
+}
+
+priv fn Player.turn(mut p: Player, mut crew: game.Crew) {
+    if !p.there { return }
+    let now = p.clock()
+    p.session.turn(p.who, now, mut p.out, mut crew)
+    p.out.clear()
+    p.session.world.objects.clock(now)
+    p.lead(crew)
+}
+
+// --- Our own character --------------------------------------------------------------------------
+
+/// Our character said how it moves.
+priv fn Player.went(mut p: Player, op: u16, body: [u8], crew: game.Crew) {
+    if !proto.movement.is_relay(op) && op != wire.CMSG_MOVE_KNOCK_BACK_ACK.to_u16() { return }
+    let r = std.bytes.Reader.new(body)
+    let .Some(guid) = wire.packed(mut r) else { return }
+    if guid == 0 || guid != p.session.world.objects.me() { return }
+    // The answer to an order has its counter first.
+    if !proto.movement.is_relay(op) && r.u32_le() is .None { return }
+    let .Some(i) = proto.movement.read(mut r) else { return }
+    p.own = .Some((i, p.now_ms))
+    p.next = .None
+    p.session.world.objects.clock(p.clock())
+    p.lead(crew)
+}
+
+/// Looks ahead in the block for the next time that our character says where it is. It says so twice a
+/// second on the way, and in between only the height is a guess: the ground isn't level.
+priv fn Player.ahead(p: Player) -> Option<(f32, u64)> {
+    let at = p.at
+    while next_record(p.plain, mut at) is .Some(x) {
+        // From there on it is somewhere else.
+        if x.op is BEGIN | LEFT || !x.sent && x.op is wire.MSG_MOVE_TELEPORT_ACK | wire.SMSG_NEW_WORLD { return .None }
+        if !x.sent || !proto.movement.is_relay(x.op) { continue }
+        let r = std.bytes.Reader.new(p.plain[x.from..x.to])
+        let _ = wire.packed(mut r)?
+        return .Some((proto.movement.read(mut r)?.z, x.us / 1000))
+    }
+    .None
+}
+
+/// Puts our character where it has got to. The game thinks that it stands still, since nobody gives it
+/// orders here.
+priv fn Player.lead(mut p: Player, crew: game.Crew) {
+    let g = crew.mates.game(p.who)
+    if g.is_empty() || p.own is .None { return }
+    // On a path of the server's the world knows better.
+    if g[0].body.is_riding() {
+        p.own = .None
+        return
+    }
+    let me = p.session.world.objects.me()
+    let speeds = g[0].body.speeds
+    if p.session.world.objects.gait(me) is .Some(k) && k.1 != speeds {
+        for kind in [proto.speeds.Kind.Walk, proto.speeds.Kind.Run, proto.speeds.Kind.RunBack, proto.speeds.Kind.Swim, proto.speeds.Kind.SwimBack, proto.speeds.Kind.Fly, proto.speeds.Kind.FlyBack, proto.speeds.Kind.Turn, proto.speeds.Kind.Pitch] {
+            p.session.world.objects.speed(me, kind, speeds[kind.at()])
+        }
+    }
+    let .Some((i, then)) = p.own else { return }
+    let _ = p.session.world.objects.moved(me, p.here(i, then, speeds))
+}
+
+/// Where our character is by now, who said `i` at `then`.
+priv fn Player.here(p: Player, i: proto.movement.Info, then: u64, speeds: [f32; 9]) -> proto.movement.Info {
+    let here = motion.glide(i, speeds, p.now_ms - then)
+    if p.next is .Some((z, when)) && when > then && i.has(proto.movement.MOVING) && !i.has(proto.movement.FALLING) {
+        here.z = i.z + (z - i.z) * ((p.now_ms - then).to_f32() / (when - then).to_f32()).min(1.0)
+    }
+    here
+}
+
+// --- A server for one ---------------------------------------------------------------------------
+
+// A session comes into a world only by logging in, and what is recorded is what came after. So a server
+// of a few lines lets it in, with an account and a password of its own that are no secret.
+const NOBODY: str = "REPLAY"
+const SALT: [u8; 32] = [7u8; 32]
+
+priv fn nobody() -> session.Login { session.Login { account: NOBODY, password: NOBODY, realm: "", character: "", seed: [1u8; 32] } }
+
+/// Brings a new session to where it waits for its character to appear.
+priv fn Player.board(mut p: Player, guid: u64) {
+    let now = p.clock()
+    let m = srp.prime()
+    let name = std.bytes.of_str(NOBODY)
+    let s = srp.Server.new(m, name, srp.verifier(m, name, name, SALT), SALT, [3u8; 32])
+    p.session = session.Session.new(nobody())
+    p.frames = wire.ServerFrames.new()
+    p.own = .None
+    let b = std.bytes.Bytes.new()
+    // The logon server.
+    p.session.timer(now, mut p.out)
+    p.out.clear()
+    p.session.connected(now, mut p.out)
+    wire.put_challenge(mut b, s.public(), SALT, [0u8; 16])
+    let said = p.hands_over(mut b)
+    let r = std.bytes.Reader.new(said)
+    let .Ok(.Some(proof)) = wire.read_proof(mut r) else { return }
+    let .Some(yes) = s.accept(m, proof.a, proof.m1) else { return }
+    wire.put_proof_reply(mut b, yes.m2)
+    let _ = p.hands_over(mut b)
+    let _ = wire.put_realms(mut b, [wire.Realm {
+        icon: 0, locked: false, flags: 0, name: NOBODY, address: "127.0.0.1:1", population: 0.0, characters: 1, timezone: 1, id: 1, build: .None,
+    }])
+    let _ = p.hands_over(mut b)
+    // The world server.
+    p.session.connected(now, mut p.out)
+    let _ = p.frames.seal(mut b, wire.SMSG_AUTH_CHALLENGE, wire.auth_challenge(1, [0u8; 32]))
+    let _ = p.hands_over(mut b)
+    p.frames.encrypt(srp.client_in(yes.key), srp.client_out(yes.key))
+    let _ = p.frames.seal(mut b, wire.SMSG_AUTH_RESPONSE, wire.auth_ok(2))
+    let list = std.bytes.Bytes.new()
+    let _ = wire.put_characters(mut list, [wire.Character {
+        guid, name: NOBODY, race: 1, class: 1, gender: 0, skin: 0, face: 0, hair: 0, hair_color: 0, beard: 0, level: 1,
+        zone: 0, map: 0, x: 0.0, y: 0.0, z: 0.0, guild: 0, flags: 0, customise: 0, first_login: false,
+        pet_display: 0, pet_level: 0, pet_family: 0, gear: [wire.Gear { display: 0, slot: 0, glow: 0 }; 23],
+    }])
+    let _ = p.frames.seal(mut b, wire.SMSG_CHAR_ENUM, list)
+    let _ = p.hands_over(mut b)
+    p.there = p.session.stage() is .Entering
+}
+
+/// Gives the session what is in `b`, and returns what it says to that.
+priv fn Player.hands_over(mut p: Player, mut b: std.bytes.Bytes) -> Vec<u8> {
+    p.out.clear()
+    p.session.bytes(b, p.clock(), mut p.out)
+    b.clear()
+    let said = p.out.tx.view_of().to_vec()
+    p.out.clear()
+    said
+}

@@ -1,0 +1,223 @@
+/// Talking to an NPC: its menu, its greeting, directions, books, and the innkeeper's bed.
+///
+/// From wrathplus-protocol/src/wrath_npc.rs, wrath_bind.rs, wrath_inventory.rs (page texts) and
+/// types/gossip.rs. Quests are in `quest`. Two things differ:
+/// - The menu's id is a field of `Menu`. There one global keeps it for the next choice, which many
+///   sessions in one process can't share.
+/// - The rows of quests keep their native 3.3.5 status. There it becomes a 1.12 one.
+///
+/// SMSG_GOSSIP_COMPLETE has no body. CMSG_GOSSIP_HELLO and CMSG_BINDER_ACTIVATE are the NPC's whole
+/// GUID and nothing more: send `wire.whole_guid(npc)`.
+namespace proto.npc
+
+/// An NPC's menu.
+@derive(Copy)
+pub struct Menu {
+    pub npc: u64,
+    /// Goes back with the player's choice.
+    pub menu: u32,
+    /// The greeting, to be asked for with CMSG_NPC_TEXT_QUERY.
+    pub text: u32,
+    pub choices: Rows<Choice>,
+    pub quests: Rows<proto.quest.Offer>,
+}
+
+/// One line of a menu.
+@derive(Copy)
+pub struct Choice {
+    /// Goes back when this line is chosen. It isn't always the line's place in the menu.
+    pub id: u32,
+    /// 0 is talk, 1 a vendor, 2 a flight master, 3 a trainer.
+    pub icon: u8,
+    /// The player must type something, such as a code.
+    pub coded: bool,
+    /// What it costs in copper, and the question to confirm first. No text means no question.
+    pub price: u32,
+    pub text: [u8],
+    pub question: [u8],
+}
+
+impl Row for Choice {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = from(d, at)?
+        let row = Choice {
+            id: r.u32_le()?, icon: r.u8()?, coded: r.u8()? != 0u8, price: r.u32_le()?,
+            text: text(d, mut r)?, question: text(d, mut r)?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_GOSSIP_MESSAGE.
+pub fn menu(d: [u8]) -> Option<Menu> {
+    let r = std.bytes.Reader.new(d)
+    let npc = r.u64_le()?
+    let id = r.u32_le()?
+    let greeting = r.u32_le()?
+    let count = r.u32_le()?
+    let at = r.pos()
+    let choices = rows<Choice>(d, mut at, count)?
+    let more = from(d, at)?
+    count = more.u32_le()?
+    at = more.pos()
+    let quests = rows<proto.quest.Offer>(d, mut at, count)?
+    if at != d.len() { return .None }
+    .Some(Menu { npc, menu: id, text: greeting, choices, quests })
+}
+
+/// Writes CMSG_GOSSIP_SELECT_OPTION. `code` is what the player typed, for a coded choice only.
+pub fn put_choose(mut b: std.bytes.Bytes, npc: u64, menu: u32, choice: u32, code: Option<[u8]>) {
+    b.push_u64_le(npc)
+    b.push_u32_le(menu)
+    b.push_u32_le(choice)
+    if code is .Some(s) { wire.put_text(mut b, s) }
+}
+
+/// How many greetings every SMSG_NPC_TEXT_UPDATE holds. Most are empty.
+pub const GREETINGS: u32 = 8
+
+/// The greetings an NPC picks from.
+@derive(Copy)
+pub struct Greetings { pub text: u32, pub all: Rows<Greeting> }
+
+@derive(Copy)
+pub struct Greeting {
+    /// The chance of this one, against the others of the same gender.
+    pub weight: f32,
+    /// What an NPC says that is male or has no gender, and what a female one says.
+    pub male: [u8],
+    pub female: [u8],
+    pub language: u32,
+    /// Up to three gestures.
+    pub emotes: [Emote; 3],
+}
+
+/// A gesture, `delay` ms after the one before.
+@derive(Copy, Eq, Show)
+pub struct Emote { pub delay: u32, pub emote: u32 }
+
+impl Row for Emote {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = from(d, at)?
+        let row = Emote { delay: r.u32_le()?, emote: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+impl Row for Greeting {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = from(d, at)?
+        let row = Greeting {
+            weight: float(mut r)?, male: text(d, mut r)?, female: text(d, mut r)?,
+            language: r.u32_le()?, emotes: [Emote { delay: 0, emote: 0 }; 3],
+        }
+        for i in 0u64..3u64 { row.emotes[i] = Emote { delay: r.u32_le()?, emote: r.u32_le()? } }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_NPC_TEXT_UPDATE.
+pub fn greetings(d: [u8]) -> Option<Greetings> {
+    let r = std.bytes.Reader.new(d)
+    let id = r.u32_le()?
+    let at = r.pos()
+    let all = rows<Greeting>(d, mut at, GREETINGS)?
+    if at != d.len() { return .None }
+    .Some(Greetings { text: id, all })
+}
+
+/// The greeting to show, from the same packet. As the 1.12 client picks it: a draw by weight among
+/// those with text for the NPC's gender. `roll` is at least 0 and below 1. `.None` when no greeting
+/// has such text.
+pub fn pick_greeting(d: [u8], female: bool, roll: f32) -> Option<[u8]> {
+    let sum: f64 = 0.0
+    let at: u64 = 4
+    for _i in 0u32..GREETINGS {
+        let g = Greeting.read(d, mut at)?
+        if Greeting.words(g, female).len() > 0 { sum = sum + g.weight.to_f64() }
+    }
+    let want = (1.0 - roll.to_f64()) * sum
+    let past: f64 = 0.0
+    at = 4
+    for _i in 0u32..GREETINGS {
+        let g = Greeting.read(d, mut at)?
+        let said = Greeting.words(g, female)
+        if said.len() > 0 {
+            past = past + g.weight.to_f64()
+            if want <= past { return .Some(said) }
+        }
+    }
+    .None
+}
+
+priv fn Greeting.words(g: Greeting, female: bool) -> [u8] { if female { g.female } else { g.male } }
+
+/// Writes CMSG_NPC_TEXT_QUERY.
+pub fn put_greetings_query(mut b: std.bytes.Bytes, text: u32, npc: u64) {
+    b.push_u32_le(text)
+    b.push_u64_le(npc)
+}
+
+/// A place a guard marks on the map.
+@derive(Copy)
+pub struct Directions { pub flags: u32, pub x: f32, pub y: f32, pub icon: u32, pub data: u32, pub name: [u8] }
+
+/// Reads SMSG_GOSSIP_POI.
+pub fn directions(d: [u8]) -> Option<Directions> {
+    let r = std.bytes.Reader.new(d)
+    let p = Directions {
+        flags: r.u32_le()?, x: float(mut r)?, y: float(mut r)?, icon: r.u32_le()?, data: r.u32_le()?,
+        name: text(d, mut r)?,
+    }
+    if !r.is_empty() { return .None }
+    .Some(p)
+}
+
+/// One page of a book, letter or plaque. `next` is 0 on the last one.
+@derive(Copy)
+pub struct Page { pub page: u32, pub text: [u8], pub next: u32 }
+
+/// Reads SMSG_PAGE_TEXT_QUERY_RESPONSE. One query is answered with every page from it on, each in a
+/// packet of its own.
+pub fn page(d: [u8]) -> Option<Page> {
+    let r = std.bytes.Reader.new(d)
+    let p = Page { page: r.u32_le()?, text: text(d, mut r)?, next: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(p)
+}
+
+/// Writes CMSG_PAGE_TEXT_QUERY. `reading` is the item or object that has the text.
+pub fn put_page_query(mut b: std.bytes.Bytes, page: u32, reading: u64) {
+    b.push_u32_le(page)
+    b.push_u64_le(reading)
+}
+
+/// Where the hearthstone leads. `area` is a row of AreaTable.
+@derive(Copy)
+pub struct Home { pub x: f32, pub y: f32, pub z: f32, pub map: u32, pub area: u32 }
+
+/// Reads SMSG_BINDPOINTUPDATE: sent at login, and when it changes.
+pub fn home(d: [u8]) -> Option<Home> {
+    let r = std.bytes.Reader.new(d)
+    let h = Home { x: float(mut r)?, y: float(mut r)?, z: float(mut r)?, map: r.u32_le()?, area: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(h)
+}
+
+/// Reads SMSG_BINDER_CONFIRM: this innkeeper asks whether to make this inn our home.
+pub fn bind_asked(d: [u8]) -> Option<u64> { only_guid(d) }
+
+/// The answer to a bind we agreed to.
+@derive(Copy, Eq, Show)
+pub struct Bound { pub innkeeper: u64, pub area: u32 }
+
+/// Reads SMSG_PLAYERBOUND.
+pub fn bound(d: [u8]) -> Option<Bound> {
+    let r = std.bytes.Reader.new(d)
+    let b = Bound { innkeeper: r.u64_le()?, area: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(b)
+}

@@ -1,0 +1,283 @@
+/// Triangles that never change, in a model's own axes, with a tree to find them. One of these serves
+/// every place where the model stands, for every session.
+///
+/// The laws of hits are WrathPlus's, from crates/wrathplus-world/src/collision/one_sided.rs: a body
+/// is stopped only by faces turned toward it, sight by both sides.
+namespace ground
+
+/// Corners count within their group, which keeps them to 2 bytes.
+@derive(Copy)
+priv struct Tri { a: u16, b: u16, c: u16, group: u16, flags: u8, material: u8 }
+
+priv struct Solid { points: Vec<V>, tris: Vec<Tri>, first_point: Vec<u32>, tree: Tree, box: Box }
+
+/// Collects triangles for a `Solid`. Corners at one place are kept once for each group.
+priv struct Pile {
+    points: Vec<V>
+    tris: Vec<Tri>
+    first_point: Vec<u32>
+    /// Places by hash: a corner's number in the group plus one.
+    slots: Vec<u32>
+    used: u64
+}
+
+priv fn new_pile() -> Pile { Pile { points: [], tris: [], first_point: [], slots: Vec.filled<u32>(256, 0), used: 0 } }
+
+/// Starts the next group.
+priv fn next_group(mut p: Pile) {
+    p.first_point.push(p.points.len().to_u32())
+    if p.used > 0 { for i in 0u64..p.slots.len() { p.slots[i] = 0 } }
+    p.used = 0
+}
+
+@overflow(wrap)
+priv fn spot(v: V, size: u64) -> u64 {
+    let h = std.f32.to_bits(v.x).to_u64() * 0x9E37_79B9_7F4A_7C15
+    h = (h ^ (h >> 29)) + std.f32.to_bits(v.y).to_u64() * 0xBF58_476D_1CE4_E5B9
+    h = (h ^ (h >> 31)) + std.f32.to_bits(v.z).to_u64() * 0x94D0_49BB_1331_11EB
+    (h ^ (h >> 32)) & (size - 1)
+}
+
+@inline
+priv fn same(a: V, b: V) -> bool {
+    std.f32.to_bits(a.x) == std.f32.to_bits(b.x) && std.f32.to_bits(a.y) == std.f32.to_bits(b.y) && std.f32.to_bits(a.z) == std.f32.to_bits(b.z)
+}
+
+/// The number of a corner in the group, or `.None` when the group is full.
+priv fn corner(mut p: Pile, v: V) -> Option<u16> {
+    let base: u64 = p.first_point[p.first_point.len() - 1].to_u64()
+    if (p.used + 1) * 2 > p.slots.len() {
+        let size: u64 = p.slots.len() * 2
+        p.slots = Vec.filled<u32>(size, 0)
+        for i in base..p.points.len() {
+            let s = spot(p.points[i], size)
+            while p.slots[s] != 0 { s = (s + 1) & (size - 1) }
+            p.slots[s] = (i - base + 1).to_u32()
+        }
+    }
+    let s = spot(v, p.slots.len())
+    while p.slots[s] != 0 {
+        let i = (p.slots[s] - 1).to_u64()
+        if same(p.points[base + i], v) { return .Some(i.to_u16()) }
+        s = (s + 1) & (p.slots.len() - 1)
+    }
+    if p.used > 0xFFFF { return .None }
+    p.points.push(v)
+    p.used += 1
+    p.slots[s] = p.used.to_u32()
+    .Some((p.used - 1).to_u16())
+}
+
+/// Adds a triangle to the last group. One without a surface, or with a corner nowhere, stops nothing
+/// and is left out.
+priv fn put(mut p: Pile, a: V, b: V, c: V, flags: u8, material: u8) {
+    if !finite(a) || !finite(b) || !finite(c) || unit(cross(sub(b, a), sub(c, a))) is .None { return }
+    let .Some(i) = corner(mut p, a) else { return }
+    let .Some(j) = corner(mut p, b) else { return }
+    let .Some(k) = corner(mut p, c) else { return }
+    p.tris.push(Tri { a: i, b: j, c: k, group: (p.first_point.len() - 1).to_u16(), flags, material })
+}
+
+priv fn solid_of(move p: Pile) -> Solid {
+    let Pile { points, tris, first_point, .. } = move p
+    let all = NOWHERE
+    let boxes: Vec<Box> = Vec.with_capacity<Box>(tris.len())
+    for t in tris {
+        let base = first_point[t.group.to_u64()].to_u64()
+        let (a, b, c) = (points[base + t.a.to_u64()], points[base + t.b.to_u64()], points[base + t.c.to_u64()])
+        let box = holding(holding(Box { lo: a, hi: a }, b), c)
+        all = join(all, box)
+        boxes.push(box)
+    }
+    let order: Vec<u32> = []
+    let tree = tree_of(boxes, mut order)
+    let sorted: Vec<Tri> = Vec.with_capacity<Tri>(tris.len())
+    for i in order { sorted.push(tris[i.to_u64()]) }
+    Solid { points: std.slice.to_vec(points), tris: move sorted, first_point: std.slice.to_vec(first_point), tree: move tree, box: all }
+}
+
+priv fn solid_bytes(s: Solid) -> u64 { s.points.len() * 12 + s.tris.len() * 10 + s.first_point.len() * 4 + tree_bytes(s.tree) }
+
+/// Corners of triangle `i`.
+@inline
+priv fn corners(s: Solid, i: u64) -> (V, V, V) {
+    let t = s.tris[i]
+    let base = s.first_point[t.group.to_u64()].to_u64()
+    (s.points[base + t.a.to_u64()], s.points[base + t.b.to_u64()], s.points[base + t.c.to_u64()])
+}
+
+/// Where a model stands: its axes in the world, then its place.
+@derive(Copy)
+priv struct Frame { at: V, x: V, y: V, z: V, scale: f32 }
+
+@inline
+priv fn turned(f: Frame, d: V) -> V {
+    V {
+        x: (f.x.x * d.x + f.y.x * d.y + f.z.x * d.z) * f.scale
+        y: (f.x.y * d.x + f.y.y * d.y + f.z.y * d.z) * f.scale
+        z: (f.x.z * d.x + f.y.z * d.y + f.z.z * d.z) * f.scale
+    }
+}
+/// From the model to the world.
+@inline
+priv fn outward(f: Frame, p: V) -> V { add(f.at, turned(f, p)) }
+/// From the world to the model.
+@inline
+priv fn inward(f: Frame, p: V) -> V { inward_dir(f, sub(p, f.at)) }
+@inline
+priv fn inward_dir(f: Frame, d: V) -> V {
+    let k = 1.0 / f.scale
+    V { x: dot(f.x, d) * k, y: dot(f.y, d) * k, z: dot(f.z, d) * k }
+}
+
+/// The box round a box that a frame has turned.
+priv fn turned_box(f: Frame, b: Box) -> Box {
+    if !(b.lo.x <= b.hi.x) { return b }
+    let mid = outward(f, mul(add(b.lo, b.hi), 0.5))
+    let h = mul(sub(b.hi, b.lo), 0.5 * f.scale)
+    let r = V {
+        x: f.x.x.abs() * h.x + f.y.x.abs() * h.y + f.z.x.abs() * h.z
+        y: f.x.y.abs() * h.x + f.y.y.abs() * h.y + f.z.y.abs() * h.z
+        z: f.x.z.abs() * h.x + f.y.z.abs() * h.y + f.z.z.abs() * h.z
+    }
+    Box { lo: sub(mid, r), hi: add(mid, r) }
+}
+/// The model's box round a box of the world.
+priv fn inward_box(f: Frame, b: Box) -> Box {
+    let mid = inward(f, mul(add(b.lo, b.hi), 0.5))
+    let h = mul(sub(b.hi, b.lo), 0.5 / f.scale)
+    let r = V {
+        x: f.x.x.abs() * h.x + f.x.y.abs() * h.y + f.x.z.abs() * h.z
+        y: f.y.x.abs() * h.x + f.y.y.abs() * h.y + f.y.z.abs() * h.z
+        z: f.z.x.abs() * h.x + f.z.y.abs() * h.y + f.z.z.abs() * h.z
+    }
+    Box { lo: sub(mid, r), hi: add(mid, r) }
+}
+
+/// How the files turn a placement: three angles in degrees, as crates/wrathplus-assets/src/coords.rs
+/// reads them. `at` and the axes are the world's.
+priv fn frame_of(p: Placement) -> Frame {
+    // Quarter and half turns come out exact this way, so that a wall stays upright.
+    let (sa, ca) = turn(p.turn[1] - 180.0)
+    let (sb, cb) = turn(-p.turn[0])
+    let (sc, cc) = turn(p.turn[2] - 90.0)
+    // Rx(90) Ry(a) Rz(b) Rx(c), column by column.
+    Frame {
+        at: vec(p.at), scale: p.scale,
+        x: small(ca * cb, sa * cb, sb),
+        y: small(-ca * sb * cc + sa * sc, -sa * sb * cc - ca * sc, cb * cc),
+        z: small(ca * sb * sc + sa * cc, sa * sb * sc - ca * cc, -cb * sc),
+    }
+}
+
+priv fn small(x: f64, y: f64, z: f64) -> V { V { x: x.to_f32(), y: y.to_f32(), z: z.to_f32() } }
+
+/// Sine and cosine of an angle in degrees.
+priv fn turn(degrees: f32) -> (f64, f64) {
+    let quarter: f64 = degrees.to_f64() / 90.0
+    let whole: f64 = quarter.round()
+    if (quarter - whole).abs() < 1.0e-9 && whole.abs() < 1.0e6 {
+        let q = whole.to_i64() & 3
+        return if q == 0 { (0.0, 1.0) } else if q == 1 { (1.0, 0.0) } else if q == 2 { (0.0, -1.0) } else { (-1.0, 0.0) }
+    }
+    (degrees.to_f64() * (3.14159265358979323846 / 180.0)).sin_cos()
+}
+
+/// A doodad's place in its building.
+priv fn doodad_frame(d: WmoDoodad) -> Frame {
+    let q = [d.turn[0].to_f64(), d.turn[1].to_f64(), d.turn[2].to_f64(), d.turn[3].to_f64()]
+    let n: f64 = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    let (x, y, z, w) = if n > 1.0e-6 && n < 1.0e6 { (q[0] / n, q[1] / n, q[2] / n, q[3] / n) } else { (0.0f64, 0.0f64, 0.0f64, 1.0f64) }
+    Frame {
+        at: vec(d.at), scale: d.scale,
+        x: small(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)),
+        y: small(2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)),
+        z: small(2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)),
+    }
+}
+
+/// `b` as seen from the world when `b` stands in `a`.
+priv fn within(a: Frame, b: Frame) -> Frame {
+    let one = Frame { at: ZERO, x: a.x, y: a.y, z: a.z, scale: 1.0 }
+    Frame { at: outward(a, b.at), x: turned(one, b.x), y: turned(one, b.y), z: turned(one, b.z), scale: a.scale * b.scale }
+}
+
+/// A frame that can't be used: no size, or nowhere.
+priv fn is_sound(f: Frame) -> bool { finite(f.at) && f.scale > 1.0e-6 && f.scale < 1.0e6 && finite(f.x) && finite(f.y) && finite(f.z) }
+
+/// Which triangles a question is about.
+@derive(Copy, Eq)
+priv enum Asker { Body, Sight }
+
+@inline
+priv fn ignores(who: Asker, flags: u8) -> bool { flags & (if who == .Body { DETAIL } else { NO_CAMERA }) != 0 }
+
+/// How far along `d` a ray meets a triangle, at most `far`. A body's ray only sees faces turned
+/// toward it.
+@inline
+priv fn pierce(from: V, d: V, a: V, b: V, c: V, far: f32, who: Asker) -> Option<f32> {
+    let (e, g) = (sub(b, a), sub(c, a))
+    let n = cross(e, g)
+    let slope = dot(n, d)
+    // For a body as in `FACING`.
+    if slope == 0.0 || (who == .Body && (slope > 0.0 || slope * slope < 1.0e-10 * dot(n, n) * dot(d, d))) { return .None }
+    let to = sub(from, a)
+    let t = -dot(n, to) / slope
+    if !(t >= 0.0 && t <= far) { return .None }
+    // The parts of the triangle on either side of the ray, all of one sign inside.
+    let q = cross(d, to)
+    let k = 1.0 / slope
+    let v = dot(g, q) * k
+    let w = -dot(e, q) * k
+    if v >= -1.0e-6 && w >= -1.0e-6 && v + w <= 1.000001 { .Some(t) } else { .None }
+}
+
+/// The nearest triangle on a ray in the model's axes. `far` shrinks to it.
+priv fn first_hit(s: Solid, from: V, d: V, who: Asker, mut far: f32) -> Option<u64> {
+    let beam = beam_of(s.tree, from, d)
+    let best: Option<u64> = .None
+    let at = 0u64
+    while next_on(s.tree, mut at, beam, far) is .Some(l) {
+        for i in l.first..l.end {
+            if ignores(who, s.tris[i].flags) { continue }
+            let (a, b, c) = corners(s, i)
+            if pierce(from, d, a, b, c, far, who) is .Some(t) { far = t; best = .Some(i) }
+        }
+    }
+    best
+}
+
+/// An M2's hull: what a body bumps into. `.None` for a model that one walks through.
+/// From crates/wrathplus-formats/src/models/{collision,wrath}.rs.
+pub struct Hull { priv solid: Solid }
+
+priv const MD20: u32 = 0x3032_444D
+
+pub fn Hull.read(b: [u8]) -> Option<Hull> fails { Damage } {
+    if word(b, 0) != MD20 { fail .WrongFile }
+    if b.len() < 0xE8 { fail .CutShort }
+    let (n, m) = (word(b, 0xD8).to_u64(), word(b, 0xE0).to_u64())
+    let order = whole(b, word(b, 0xDC).to_u64(), n * 2) ?? fail .CutShort
+    let points = whole(b, word(b, 0xE4).to_u64(), m * 12) ?? fail .CutShort
+    if n % 3 != 0 { fail .CutShort }
+    if n == 0 { return .None }
+    let p = new_pile()
+    next_group(mut p)
+    for i in 0u64..n / 3 {
+        let (x, y, z) = (half(order, i * 6).to_u64(), half(order, i * 6 + 2).to_u64(), half(order, i * 6 + 4).to_u64())
+        if x >= m || y >= m || z >= m { fail .CutShort }
+        put(mut p, point(points, x * 12), point(points, y * 12), point(points, z * 12), 0, 0)
+    }
+    if p.tris.is_empty() { return .None }
+    .Some(Hull { solid: solid_of(move p) })
+}
+
+pub fn Hull.bytes(h: Hull) -> u64 { solid_bytes(h.solid) + 120 }
+pub fn Hull.triangles(h: Hull) -> u64 { h.solid.tris.len() }
+
+/// The file of an M2: the names in ADTs and WMOs still have its old endings.
+pub fn model_file(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    let stem = low.strip_suffix(".mdx") ?? low.strip_suffix(".mdl") ?? return low
+    "$stem.m2"
+}

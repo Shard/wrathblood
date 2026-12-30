@@ -1,0 +1,205 @@
+/// Programs and pipelines: a shader with all the state it draws with.
+namespace gfx
+
+@derive(Copy, Eq, Show)
+pub enum Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+priv fn compare_code(c: Compare) -> u32 {
+    match c { .Never => 1, .Less => 2, .Equal => 3, .LessEqual => 4, .Greater => 5, .NotEqual => 6, .GreaterEqual => 7, .Always => 8 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Factor { Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha }
+
+priv fn Factor.code(f: Factor) -> u32 {
+    match f {
+        .Zero => 1, .One => 2, .Src => 3, .OneMinusSrc => 4, .SrcAlpha => 5, .OneMinusSrcAlpha => 6,
+        .Dst => 7, .OneMinusDst => 8, .DstAlpha => 9, .OneMinusDstAlpha => 10,
+    }
+}
+
+/// `new = drawn * src + there * dst`, apart for colour and alpha.
+@derive(Copy, Eq, Show)
+pub struct Blend { pub src: Factor, pub dst: Factor, pub src_alpha: Factor, pub dst_alpha: Factor }
+
+/// The blends of WrathPlus's materials (wrathplus-assets/src/materials.rs) and effects
+/// (wrathplus-world/src/particles/render.rs). Colours are gamma bytes, as in the original.
+pub const ALPHA: Blend = Blend { src: .SrcAlpha, dst: .OneMinusSrcAlpha, src_alpha: .One, dst_alpha: .OneMinusSrcAlpha }
+/// For shaders that multiplied by the alpha already: the interface, the sky, additive effects.
+pub const PREMULTIPLIED: Blend = Blend { src: .One, dst: .OneMinusSrcAlpha, src_alpha: .One, dst_alpha: .OneMinusSrcAlpha }
+/// A model's additive batch.
+pub const ADD: Blend = Blend { src: .One, dst: .One, src_alpha: .Zero, dst_alpha: .One }
+/// A model's Mod batch, and its Mod2x.
+pub const MOD: Blend = Blend { src: .Dst, dst: .Zero, src_alpha: .Zero, dst_alpha: .One }
+pub const MOD2X: Blend = Blend { src: .Dst, dst: .Src, src_alpha: .Zero, dst_alpha: .One }
+/// An effect's modulate, which fades with its alpha: blob shadows.
+pub const MULTIPLY: Blend = Blend { src: .Dst, dst: .OneMinusSrcAlpha, src_alpha: .One, dst_alpha: .OneMinusSrcAlpha }
+
+@derive(Copy, Eq, Show)
+pub enum AttrFormat { F32, F32x2, F32x3, F32x4, F16x2, F16x4, U32, U8x4, U16x4, Unorm8x4, Snorm8x4, Unorm16x2 }
+
+priv fn AttrFormat.code(f: AttrFormat) -> u32 {
+    match f {
+        .F32 => 0x1c, .F32x2 => 0x1d, .F32x3 => 0x1e, .F32x4 => 0x1f, .F16x2 => 0x1a, .F16x4 => 0x1b, .U32 => 0x20,
+        .U8x4 => 0x03, .U16x4 => 0x0f, .Unorm8x4 => 0x09, .Snorm8x4 => 0x0c, .Unorm16x2 => 0x14,
+    }
+}
+
+@derive(Copy)
+pub struct Attr { pub location: u32, pub format: AttrFormat, pub offset: u32 }
+
+/// How one vertex buffer is read.
+pub struct Vertices {
+    pub stride: u32
+    pub attrs: Vec<Attr>
+    /// Steps once per instance instead of once per vertex.
+    pub instanced: bool = false
+}
+
+@derive(Copy)
+pub struct Target {
+    pub format: Format
+    pub blend: Option<Blend> = .None
+    /// False: the colour is worked out but not written, for a depth-only twin.
+    pub writes: bool = true
+}
+
+/// Depth is reversed: 1 at the near plane, 0 at infinity, so nearer is greater.
+@derive(Copy)
+pub struct Depth {
+    pub write: bool = true
+    pub compare: Compare = .GreaterEqual
+    pub bias: i32 = 0
+    pub bias_slope: f32 = 0.0
+    pub bias_clamp: f32 = 0.0
+    pub format: Format = .Depth32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cull { None, Front, Back }
+@derive(Copy, Eq, Show)
+pub enum Shape { Lines, Triangles, Strip }
+
+pub struct PipelineDesc {
+    pub label: str
+    /// The names of the two functions. An empty fragment draws only depth.
+    pub vertex: str = "vertex"
+    pub fragment: str = "fragment"
+    pub vertices: Vec<Vertices> = []
+    pub targets: Vec<Target> = []
+    pub depth: Option<Depth> = .None
+    /// Counter-clockwise faces the viewer.
+    pub cull: Cull = .None
+    pub shape: Shape = .Triangles
+    pub samples: u32 = 1
+    pub alpha_to_coverage: bool = false
+}
+
+/// A compiled shader and what each of its groups holds.
+pub struct Program {
+    pub label: str
+    pub shader: Shader
+    /// By the number of the group.
+    pub layouts: Vec<Layout>
+    pub slots: Vec<Slot>
+}
+
+/// Compiles a text from `prepare`. A buffer named in `moving` gets its offset with each `bind_at`.
+///
+/// Group 0 of every shader that has a camera is the same, whatever it reads of it: the view at 0,
+/// the clock at 11 and the light at 90. So one group serves all of a pass.
+pub fn Device.program(d: Device, label: str, source: Source, moving: [str]) -> Program needs { Gpu } fails { Failed } {
+    let .Some(shader) = Gpu.shader(d, source.text, label) else { fail failed() }
+    let slots: Vec<Slot> = source.slots.clone()
+    if slots.any({ s => s.group == 0 && s.binding == 0 && s.name == "view" }) {
+        for (binding, kind, name) in VIEW_SLOTS {
+            if !slots.any({ s => s.group == 0 && s.binding == binding }) { slots.push(Slot { group: 0, binding, kind, name: name.clone() }) }
+        }
+    }
+    let last: u32 = 0
+    for s in slots { last = std.num.max(last, s.group) }
+    let layouts: Vec<Layout> = []
+    if slots.len() > 0 {
+        for g in 0u32..=last {
+            let raw: Vec<RawSlot> = [RawSlot { binding: s.binding, kind: kind_code(s.kind, moving.any({ m => m == s.name })) } for s in slots if s.group == g]
+            let .Some(l) = Gpu.layout(d, raw, label) else {
+                let why = failed()
+                d.release_shader(shader)
+                for x in layouts { d.release_layout(x) }
+                fail move why
+            }
+            layouts.push(l)
+        }
+    }
+    Program { label: label.clone(), shader, layouts, slots }
+}
+
+priv const VIEW_SLOTS: [(u32, Kind, str); 2] = [(11, .Uniform, "globals"), (90, .Storage, "wow_light")]
+
+/// Pipelines and groups made with it stay.
+pub fn Device.release_program(d: Device, move p: Program) needs { Gpu } {
+    d.release_shader(p.shader)
+    for l in p.layouts { d.release_layout(l) }
+}
+
+/// Compiles for the card. The first time that takes about 90 ms; when the same program runs again a
+/// Mac remembers it, and it takes 1 to 3. So make the ones a scene needs before it starts, on
+/// several threads: all of `variants` took 0.5 s that way.
+pub fn Device.pipeline(d: Device, p: Program, desc: PipelineDesc) -> Pipeline needs { Gpu } fails { Failed } {
+    let depth = desc.depth ?? Depth { write: false, compare: .Always }
+    let raw = RawPipeline {
+        shader: p.shader.raw
+        shape: match desc.shape { .Lines => 2, .Triangles => 4, .Strip => 5 }
+        cull: match desc.cull { .None => 1, .Front => 2, .Back => 3 }
+        depth_format: if desc.depth.is_some() { format_code(depth.format) } else { 0 }
+        depth_write: bit(depth.write)
+        depth_compare: compare_code(depth.compare)
+        samples: desc.samples
+        alpha_to_coverage: bit(desc.alpha_to_coverage)
+        bias: depth.bias
+        bias_slope: depth.bias_slope
+        bias_clamp: depth.bias_clamp
+    }
+    let layouts = [l.raw for l in p.layouts]
+    let strides = [RawStride { stride: v.stride, instanced: bit(v.instanced) } for v in desc.vertices]
+    let attrs: Vec<RawAttr> = []
+    for i in 0..desc.vertices.len() {
+        for a in desc.vertices[i].attrs { attrs.push(RawAttr { format: a.format.code(), offset: a.offset, location: a.location, buffer: i.to_u32() }) }
+    }
+    let targets: Vec<RawTarget> = []
+    for t in desc.targets {
+        let b = t.blend ?? PREMULTIPLIED
+        targets.push(RawTarget {
+            format: format_code(t.format), blends: bit(t.blend.is_some()), src: b.src.code(), dst: b.dst.code(),
+            src_alpha: b.src_alpha.code(), dst_alpha: b.dst_alpha.code(), writes: if t.writes { 15 } else { 0 },
+        })
+    }
+    let .Some(x) = Gpu.pipeline(d, raw, desc.vertex, desc.fragment, layouts, strides, attrs, targets, desc.label) else { fail failed() }
+    x
+}
+
+/// What a group holds at one binding.
+@derive(Copy)
+pub enum Bound {
+    Buffer(Buffer)
+    /// Part of a buffer. Offsets are multiples of 256.
+    Part { buffer: Buffer, offset: u64, size: u64 }
+    Texture(Texture)
+    View(View)
+    Sampler(Sampler)
+}
+
+pub fn Device.group(d: Device, label: str, l: Layout, bound: [(u32, Bound)]) -> Group needs { Gpu } fails { Failed } {
+    let raw: Vec<RawBound> = []
+    for (binding, b) in bound {
+        raw.push(match b {
+            .Buffer(x) => RawBound { what: x.raw, offset: 0, size: 0, binding, pad: 0 },
+            .Part { buffer, offset, size } => RawBound { what: buffer.raw, offset, size, binding, pad: 0 },
+            .Texture(x) => RawBound { what: x.raw, offset: 0, size: 0, binding, pad: 0 },
+            .View(x) => RawBound { what: x.raw, offset: 0, size: 0, binding, pad: 0 },
+            .Sampler(x) => RawBound { what: x.raw, offset: 0, size: 0, binding, pad: 0 },
+        })
+    }
+    let .Some(x) = Gpu.group(d, l, raw, label) else { fail failed() }
+    x
+}

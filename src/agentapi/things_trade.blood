@@ -1,0 +1,211 @@
+/// Trades with players, the bank, the innkeeper's question, and what can be read.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{trade,bank,binder,item_text}.rs, wrathplus-app-ui/src/
+/// {ui_trade,ui_bank,ui_binder,ui_item_text}. Left out: BeginTrade and CancelTrade of 1.12's question,
+/// which this version of the game never asks.
+namespace agentapi
+
+/// A right click on something in a bag while a trade is open.
+fn trade_into_free(mut c: game.Call, mut m: Mind, at: play.At, item: u64) {
+    let .Some(slot) = c.game.play.trading.free_slot() else { return }
+    let _ = c.game.play.trading.put(slot, at.bag, at.slot, item, c.see, mut c.kit.notes)
+    lock_told(mut m, at, c.now)
+}
+
+/// And while the guild's bank is open: into its first tab, as nobody can choose another yet.
+fn bank_deposit(mut c: game.Call, _m: Mind, at: play.At) {
+    let _ = c.game.play.bank.put_item(at, 0, .None, 0, c.game.play.guild, c.see, mut c.kit.tx)
+}
+
+// --- Trades -------------------------------------------------------------------------------------
+
+/// What lies in the slot that argument 1 numbers, on our side or theirs.
+priv fn traded(c: game.Call, vm: luavm.Vm, ours: bool) -> Option<proto.trade.Item> needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    if n < 1 || n > 7 || !c.game.play.trading.open { return .None }
+    if ours { c.game.play.trading.ours.at((n - 1).to_u8()) } else { c.game.play.trading.theirs.at((n - 1).to_u8()) }
+}
+
+/// Ours: name, icon, count, usable, enchantment. Theirs has the quality before `usable`. One nil for an
+/// empty slot. The enchantment that would be cast stays nil, as with WrathPlus.
+fn get_trade_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let .Some(x) = traded(c, vm, ours) else {
+        vm.push_nil()
+        return 1
+    }
+    let known = has_template(mut c, x.item)
+    if known && template_of(c, x.item) is .Some(t) { vm.push_bytes(t.name) } else { vm.push_nil() }
+    if x.display != 0 { push_icon(vm, goods, x.display) } else { push_icon_of(mut c, goods, vm, x.item) }
+    vm.push(std.num.max(x.count, 1u32).to_f64())
+    if !ours { if known && template_of(c, x.item) is .Some(t) { vm.push(t.quality.to_f64()) } else { vm.push_nil() } }
+    push_flag(vm, entry_usable(c, x.item))
+    vm.push_nil()
+    if ours { 5 } else { 6 }
+}
+
+fn get_trade_item_link(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let link: Option<std.bytes.Bytes> = if traded(c, vm, ours) is .Some(x) { link_to(mut c, x.item, x.random_property, x.suffix.to_i32()) } else { .None }
+    push_link(vm, link)
+    1
+}
+
+fn get_trade_money(mut c: game.Call, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    let t = c.game.play.trading
+    vm.push(if !t.open { 0.0 } else if ours { t.ours.gold.to_f64() } else { t.theirs.gold.to_f64() })
+    1
+}
+
+fn initiate_trade(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.text(1) is .None { return vm.fail("Usage: InitiateTrade(\"unit\")") }
+    let who = unit_at(c, m, vm, 1)
+    if who == 0 { return 0 }
+    let no = c.game.play.trading.ask(who, c.now, mut c.kit.notes, c.see, mut c.kit.shared)
+    tell_refusal(mut m, goods, no, c.now)
+    0
+}
+
+fn accept_trade(mut c: game.Call, yes: bool) -> i32 {
+    let _ = c.game.play.trading.accept(yes, mut c.kit.notes)
+    0
+}
+
+fn close_trade(mut c: game.Call) -> i32 {
+    if c.game.play.trading.open || c.game.play.trading.partner != 0 { c.game.play.trading.cancel(mut c.kit.notes) }
+    0
+}
+
+/// More than we have is no offer, and no error either.
+fn set_trade_money(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SetTradeMoney(amount)") }
+    if n >= 0 && n.to_u32() <= c.see.field(c.see.me(), fields.PLAYER_COINAGE) { let _ = c.game.play.trading.offer_gold(n.to_u32(), mut c.kit.notes) }
+    0
+}
+
+/// Puts what the cursor carries into a slot of ours, or takes back what lies there.
+fn click_trade_button(mut c: game.Call, mut m: Mind, vm: luavm.Vm, ours: bool) -> i32 needs { luavm.Lua } {
+    if m.things.held is .Money(n) {
+        let _ = c.game.play.trading.offer_gold(c.game.play.trading.ours.gold.saturating_add(n), mut c.kit.notes)
+        drop_held(mut m, c.now)
+        return 0
+    }
+    if !ours { return 0 }
+    let n = whole_at(vm, 1) ?? 0
+    if n < 1 || n > 7 { return 0 }
+    match m.things.held {
+        .Item { at, item, .. } => {
+            let _ = c.game.play.trading.put((n - 1).to_u8(), at.bag, at.slot, item, c.see, mut c.kit.notes)
+            drop_held(mut m, c.now)
+        },
+        .Nothing => if traded(c, vm, true) is .Some(_) { let _ = c.game.play.trading.take_back((n - 1).to_u8(), mut c.kit.notes) },
+        _ => {},
+    }
+    0
+}
+
+// --- The bank -----------------------------------------------------------------------------------
+
+/// How many places for bags were bought, and 1 when no more can be.
+fn get_num_bank_slots(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = bank_bags(c)
+    vm.push(n.to_f64())
+    push_flag(vm, n >= 7)
+    2
+}
+
+/// The third byte of `PLAYER_BYTES_2`.
+priv fn bank_bags(c: game.Call) -> u32 { (c.see.field(c.see.me(), fields.PLAYER_BYTES2) >> 16) & 0xff }
+
+/// What the next place for a bag costs, whatever the argument says.
+fn get_bank_slot_cost(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if c.see.tables.table(.BankSlotPrices).find(bank_bags(c) + 1) is .Some(row) { row.u32(1).to_f64() } else { 0.0 })
+    1
+}
+
+fn purchase_slot(mut c: game.Call, m: Mind) -> i32 {
+    if !bank_open(c, m) { return 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(m.things.banker)
+    c.send(wire.CMSG_BUY_BANK_SLOT, b)
+    0
+}
+
+fn close_bank_frame(mut c: game.Call, mut m: Mind) -> i32 {
+    if m.things.banker != 0 {
+        m.things.banker = 0
+        m.events.add("BANKFRAME_CLOSED", c.now)
+    }
+    0
+}
+
+/// The second argument counts as a yes when it is a number.
+fn bank_button_id_to_inv_slot_id(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: BankButtonIDToInvSlotID(buttonID)") }
+    vm.push(n.to_f64() + if vm.num(2) is .Some(_) { 63.0 } else { 39.0 })
+    1
+}
+
+// --- The innkeeper ------------------------------------------------------------------------------
+
+fn confirm_binder(mut c: game.Call, mut m: Mind, goods: Goods) -> i32 {
+    let no = c.game.play.places.make_home(mut c.kit.tx)
+    tell_refusal(mut m, goods, no, c.now)
+    c.game.play.places.turn_down()
+    0
+}
+
+fn check_binder_dist(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_bool(c.game.play.places.innkeeper != 0)
+    1
+}
+
+/// The name of the place our hearthstone goes to.
+fn get_bind_location(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if c.game.play.places.home is .Some(h) && c.see.tables.data.area(h.area) is .Some(a) { vm.push_bytes(a.name()) } else { vm.push_text("") }
+    1
+}
+
+// --- Reading ------------------------------------------------------------------------------------
+
+@derive(Copy)
+enum ReadFact { Title, Creator, Text, Page, More, Material }
+
+fn item_text_get(mut c: game.Call, goods: Goods, vm: luavm.Vm, fact: ReadFact) -> i32 needs { luavm.Lua } {
+    if c.game.play.places.reading.is_empty() {
+        match fact { .Title | .Text => vm.push_text(""), .Page => vm.push(1.0), _ => vm.push_nil() }
+        return 1
+    }
+    let what = c.game.play.places.reading[0].what
+    let pages = c.game.play.places.reading[0].pages.len()
+    let page: u32 = if pages == 0 { 0 } else { c.game.play.places.reading[0].pages[pages - 1] }
+    let entry = c.see.entry(what)
+    match fact {
+        .Title => if template_of(c, entry) is .Some(t) { vm.push_bytes(t.name) } else if c.kit.shared.object(wire.entry_of(what) ?? 0) is .Some(o) { vm.push_bytes(o.name) } else { vm.push_text("") },
+        .Creator => {
+            let who = c.see.guid(what, fields.ITEM_CREATOR)
+            if c.game.play.places.reading[0].is_letter && who != 0 && c.ask(.Player, who, 0) && c.kit.shared.player(who) is .Some(p) { vm.push_bytes(p.name) } else { vm.push_nil() }
+        },
+        .Text => {
+            if c.game.play.places.reading[0].letter is .Some(s) { vm.push_text(s) }
+            else if c.kit.shared.page(page) is .Some(p) { vm.push_bytes(npc_words(c, p.text).view_of()) }
+            else { vm.push_text("") }
+        },
+        .Page => vm.push(std.num.max(pages, 1).to_f64()),
+        .More => push_flag(vm, c.kit.shared.page(page) is .Some(p) && p.next != 0),
+        .Material => {
+            let id: i64 = if template_of(c, entry) is .Some(t) { t.page_material.to_i64() } else if c.kit.shared.object(wire.entry_of(what) ?? 0) is .Some(o) && o.kind == 9 { o.data[2].to_i64() } else { 0 }
+            let name = goods.material(id.to_u32())
+            if name.is_empty() { vm.push_nil() } else { vm.push_bytes(name) }
+        },
+    }
+    1
+}
+
+fn item_text_turn(mut c: game.Call, on: bool) -> i32 {
+    let _ = c.game.play.places.turn(on, c.now, c.see, mut c.kit.shared, mut c.kit.notes)
+    0
+}
+
+fn close_item_text(mut c: game.Call) -> i32 {
+    c.game.play.places.close_text(mut c.kit.notes)
+    0
+}

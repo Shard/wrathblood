@@ -1,0 +1,659 @@
+/// Makes the interface from what the library has read: runs its files in order, makes frames of
+/// elements and templates, and gives each its handlers.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/loader/{mod,geometry,scripts}.rs and framexml.rs. Its
+/// loader calls itself for each frame in a frame, and Lua from the middle of that. Here a frame that
+/// is being made has a `Making`, and the work on it is cut into steps: see script.blood.
+///
+/// load_region has textures, font strings and fonts, load_class what single classes have, load_toc and
+/// load_xml read, load_library keeps what was read, load_addon and load_saved are about addons.
+///
+/// Different from WrathPlus, as the game does it by WrathPlus's own notes (`LoadXML` runs over an
+/// object once for each template and then for the element itself, so what comes later wins): of two
+/// `<HitRectInsets>`, `<ResizeBounds>`, `<Backdrop>`, `<TitleRegion>`, `<FogColor>`, `<TextInsets>`,
+/// `<TexCoords>`, `<Gradient>` or `<Color>` that an element has and its template has too, the
+/// element's own counts. WrathPlus takes the template's. And a region whose anchor waits for a frame
+/// that comes later has only that anchor; WrathPlus stretches it over its parent as well.
+namespace ui
+
+/// What a session remembers about what it has loaded.
+pub struct Loading {
+    /// The template with a name, by the name's number, 0 for none.
+    templates: Vec<u32> = [],
+    /// Frames that are being made, each inside the one before it or made by a handler of its.
+    seats: Vec<Making> = [],
+    /// Files that are being loaded, each named by the one before it.
+    open: Vec<u32> = [],
+    /// Anchors to a widget that isn't there yet.
+    late: Vec<Late> = [],
+    /// Which of `Library.binds` this session has, in the order they came.
+    pub binds: Vec<u32> = [],
+    /// What went wrong, the first `MAX_TROUBLES` of it, and how much there was.
+    pub troubles: Vec<str> = [],
+    pub wrong: u64 = 0,
+    addons: Addons = Addons {},
+}
+
+pub fn Loading.new() -> Loading { Loading {} }
+
+const MAX_TROUBLES: u64 = 500
+
+/// A frame that is being made.
+priv struct Making {
+    it: Id,
+    /// Its elements: the templates it's made from, the most distant first, and its own last. A frame
+    /// that Lua makes has only templates.
+    flat: Vec<u32>,
+    /// `Loading.late` is this long without this frame's.
+    late: u64,
+    /// Where the walk over the frames in it is: which of `flat`, which list there, which frame.
+    ply: u64 = 0,
+    group: u32 = 0,
+    kid: u32 = 0,
+    /// The walk is over `<ScrollChild>`.
+    scroll: bool = false,
+}
+
+@derive(Copy)
+priv struct Late { it: Id, name: Word, point: Point, to_point: Point, x: f32, y: f32 }
+
+/// Say that something is wrong and go on. WrathPlus writes most of these into a log as well.
+fn Ui.trouble(mut u: Ui, what: str) {
+    u.loading.wrong += 1
+    if u.loading.troubles.len() < MAX_TROUBLES { u.loading.troubles.push(what.clone()) }
+}
+
+/// What the loader does between two handlers.
+@derive(Copy)
+pub enum LoadStep {
+    /// Load a file, a place in `Library.files`, for an addon or for `UNMADE`.
+    File { file: u32, addon: u32 }
+    /// Go on with a file from item `at` to `to`.
+    Items { at: u32, to: u32, addon: u32 }
+    /// A file is through: `open` was this long before it.
+    Shut(u32)
+    /// Run a chunk of `Library.chunks`.
+    Run { chunk: u32, addon: u32 }
+    /// The frame in a seat gets its handlers.
+    Handlers(u32)
+    /// The next frame in it.
+    Kids(u32)
+    /// The one in its `<ScrollChild>` is done.
+    Child { seat: u32, child: Id }
+    /// Everything in it is there: its late anchors, OnLoad, and OnShow if it's in view then.
+    Done(u32)
+    Shown(Id)
+    Addon(AddonStep)
+}
+
+fn Ui.load_step(mut u: Ui, stock: Stock, vm: luavm.Vm, s: LoadStep) -> i32 needs { luavm.Lua } {
+    match s {
+        .File { file, addon } => { u.load_file(stock, file, addon); 0 }
+        .Items { at, to, addon } => {
+            if at < to {
+                u.load_item(stock, vm, stock.library.items[at.to_u64()], addon)
+                u.then(.Load(.Items { at: at + 1, to, addon }))
+            }
+            0
+        }
+        .Shut(n) => { u.loading.open.truncate(n.to_u64()); 0 }
+        .Run { chunk, addon } => u.run_chunk(stock, vm, chunk, addon),
+        .Handlers(n) => { if u.seat(n) { u.handlers(stock, vm, n.to_u64()) }; 0 }
+        .Kids(n) => { if u.seat(n) { u.next_kid(stock, vm, n) }; 0 }
+        .Child { seat, child } => { u.scroll_child(stock, vm, seat, child); 0 }
+        .Done(n) => { if u.seat(n) { u.finish(vm) }; 0 }
+        .Shown(it) => { if u.store.has(it, VISIBLE) { u.fire(it, .OnShow) }; 0 }
+        .Addon(a) => u.addon_step(stock, vm, a),
+    }
+}
+
+// ---- files ----
+
+/// Write down to load a file of the library: the number `Library.add_text` gave.
+pub fn Ui.load(mut u: Ui, file: u32) { u.then(.Load(.File { file, addon: UNMADE })) }
+
+/// Files that name each other.
+const MAX_FILES_DEEP: u64 = 64
+
+priv fn Ui.load_file(mut u: Ui, stock: Stock, file: u32, addon: u32) {
+    let f = stock.library.files.view_of()[file.to_u64()]
+    match f.state {
+        .Code(chunk) => u.then(.Load(.Run { chunk, addon })),
+        .Items(at, to) => {
+            if u.loading.open.contains(file) { u.trouble("${f.path}: it includes itself"); return }
+            let n = u.loading.open.len()
+            if n >= MAX_FILES_DEEP { u.trouble("${f.path}: more than $MAX_FILES_DEEP files inside each other"); return }
+            u.loading.open.push(file)
+            u.then(.Load(.Items { at, to, addon }))
+            u.then(.Load(.Shut(n.to_u32())))
+        }
+        .Broken(why) => u.trouble("Error loading ${f.path}: ${stock.library.show(why)}"),
+        .Missing | .Wanted | .Read => u.trouble("Couldn't open ${f.path}"),
+    }
+}
+
+priv fn Ui.load_item(mut u: Ui, stock: Stock, vm: luavm.Vm, i: Item, addon: u32) needs { luavm.Lua } {
+    let l = stock.library
+    match i {
+        .File(file) => u.then(.Load(.File { file, addon })),
+        .Chunk(chunk) => u.then(.Load(.Run { chunk, addon })),
+        .Font(e) => u.load_font(stock, vm, e),
+        .Template { elem, name } => {
+            let n = name.to_u64()
+            // One place for each name of the library, so this grows once.
+            if u.loading.templates.len() <= n { let all = Vec.filled<u32>(l.called.len(), 0u32); for k in 0u64..u.loading.templates.len() { all[k] = u.loading.templates[k] }; u.loading.templates = move all }
+            u.loading.templates[n] = elem
+        }
+        .Frame(e) => { let _ = u.build(stock, vm, e, NONE) }
+        .Trouble(w) => u.trouble(l.show(w)),
+    }
+}
+
+/// Pushes a chunk to be called. One of an addon gets the addon's name and its own table.
+priv fn Ui.run_chunk(mut u: Ui, stock: Stock, vm: luavm.Vm, chunk: u32, addon: u32) -> i32 needs { luavm.Lua } {
+    let c = stock.library.chunks.view_of()[chunk.to_u64()]
+    if c.at == UNMADE { u.trouble(if c.wrong == "" { "${c.name}: there is no image with it" } else { c.wrong }); return 0 }
+    let _ = vm.push_code(c.at)
+    vm.call_how(luavm.CALL_PLAIN)
+    if addon == UNMADE { return 1 }
+    vm.push_text(stock.library.addons[addon.to_u64()].folder)
+    let place = u.addon_table(vm, addon)
+    vm.push_kept(place)
+    3
+}
+
+// ---- elements and their templates ----
+
+/// Templates that one element may be made of, however they inherit from each other.
+const MAX_FLAT: u64 = 1000
+
+/// The element of a template, by the number of its name.
+fn Ui.template_of(u: Ui, name: u32) -> u32 { if name.to_u64() < u.loading.templates.len() { u.loading.templates[name.to_u64()] } else { 0 } }
+
+/// An element with what it's made of: the templates it names, each with its own before it, and then
+/// itself. Names that lead back to themselves and names of nothing are left out.
+fn Ui.flatten(mut u: Ui, stock: Stock, e: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if stock.library.own(e, .Inherits) is .Some(a) { for n in stock.library.heirs(a) { u.add_template(stock, n, mut out, []) } }
+    out.push(e)
+    out
+}
+
+fn Ui.add_template(mut u: Ui, stock: Stock, name: u32, mut out: Vec<u32>, on_the_way: [u32]) {
+    let l = stock.library
+    for w in on_the_way { if w == name { u.trouble("${l.show(l.called[name.to_u64()])}: it inherits from itself"); return } }
+    let e = u.template_of(name)
+    if e == 0 {
+        // A font isn't a template, and whoever has a text takes it as its font.
+        let called = l.text(l.called[name.to_u64()])
+        if u.font_called(called) == NONE { u.trouble("Couldn't find inherited node: ${std.text.from_utf8_lossy(called)}") }
+        return
+    }
+    if on_the_way.len() >= 100 || out.len() >= MAX_FLAT { u.trouble("${l.show(l.called[name.to_u64()])}: too many templates inside each other"); return }
+    if l.own(e, .Inherits) is .Some(a) {
+        let way = on_the_way.to_vec()
+        way.push(name)
+        for n in l.heirs(a) { u.add_template(stock, n, mut out, way) }
+    }
+    out.push(e)
+}
+
+/// An attribute of a flat element: the last who has it says what it is. A name is only one's own.
+fn Library.got(l: Library, flat: [u32], key: Key) -> Option<Attr> {
+    let i = flat.len()
+    while i > 0 {
+        i -= 1
+        if l.own(flat[i], key) is .Some(a) { return .Some(a) }
+        if key is .Name | .Virtual { return .None }
+    }
+    .None
+}
+
+/// The number it is, if it is one.
+fn Library.num(l: Library, flat: [u32], key: Key) -> Option<f32> { number_of(l.got(flat, key)) }
+fn number_of(a: Option<Attr>) -> Option<f32> { if a is .Some(x) && !std.f64.is_nan(x.num) { .Some(x.num.to_f32()) } else { .None } }
+/// The whole number it is, `.None` for one with a fraction.
+fn Library.count_of(l: Library, flat: [u32], key: Key) -> Option<i64> {
+    let .Some(a) = l.got(flat, key) else { return .None }
+    let n = whole(a.num, -0x8000_0000, 0x7fff_ffff)
+    if n.to_f64() == a.num { .Some(n) } else { .None }
+}
+/// A switch: `.None` when nobody says anything about it.
+fn Library.switched(l: Library, flat: [u32], key: Key) -> Option<bool> {
+    let .Some(a) = l.got(flat, key) else { return .None }
+    if a.text == NO_WORD { .None } else { .Some(says_yes(l.text(a.text))) }
+}
+fn Library.on(l: Library, flat: [u32], key: Key) -> bool { l.switched(flat, key) ?? false }
+
+/// Gives the elements in a flat one that have this name, a template's first.
+fn Library.each(l: Library, flat: [u32], tag: Tag, on: u32 -> ()) {
+    for e in flat {
+        let k = l.elems[e.to_u64()].first
+        while k != 0 { if l.elems[k.to_u64()].tag == tag { on(k) }; k = l.elems[k.to_u64()].next }
+    }
+}
+
+/// The last of them, 0 for none.
+fn Library.last(l: Library, flat: [u32], tag: Tag) -> u32 {
+    let i = flat.len()
+    while i > 0 {
+        i -= 1
+        let found: u32 = 0
+        l.each([flat[i]], tag) { e => found = e }
+        if found != 0 { return found }
+    }
+    0
+}
+
+// ---- small elements ----
+
+/// `x` and `y` of a `<Size>`, an `<Offset>` ..: its own or those of the `<AbsDimension>` in it.
+fn Library.pair(l: Library, e: u32) -> (Option<f32>, Option<f32>) {
+    let inner = l.inner(e, .AbsDimension)
+    let at = if inner == 0 { e } else { inner }
+    (number_of(l.own(at, .X)), number_of(l.own(at, .Y)))
+}
+
+/// `val` of itself or of the `<AbsValue>` in it.
+fn Library.value(l: Library, e: u32) -> Option<f32> {
+    if e == 0 { return .None }
+    let inner = l.inner(e, .AbsValue)
+    number_of(l.own(if inner == 0 { e } else { inner }, .Val))
+}
+
+/// `left`, `right`, `top`, `bottom` of itself or of the `<AbsInset>` in it.
+fn Library.insets(l: Library, e: u32) -> [f32; 4] {
+    let inner = l.inner(e, .AbsInset)
+    let at = if inner == 0 { e } else { inner }
+    [number_of(l.own(at, .Left)) ?? 0.0, number_of(l.own(at, .Right)) ?? 0.0, number_of(l.own(at, .Top)) ?? 0.0, number_of(l.own(at, .Bottom)) ?? 0.0]
+}
+
+/// Black where it says nothing.
+fn Library.color(l: Library, e: u32) -> [f32; 4] {
+    [number_of(l.own(e, .R)) ?? 0.0, number_of(l.own(e, .G)) ?? 0.0, number_of(l.own(e, .B)) ?? 0.0, number_of(l.own(e, .A)) ?? 1.0]
+}
+
+/// The text an attribute stands for: that of the global with this name, if it's a text, else itself.
+fn Ui.words_of(mut u: Ui, stock: Stock, vm: luavm.Vm, raw: Word, whose: Id) -> std.bytes.Bytes needs { luavm.Lua } {
+    let name = stock.library.text(raw)
+    vm.push_global(name)
+    let had = vm.bytes(vm.count())
+    vm.pop()
+    if had is .Some(b) { return b }
+    // Written like the name of one of the game's texts, and there is none.
+    let key = name.len() >= 2
+    let any = false
+    for c in name { if c >= 0x41u8 && c <= 0x5au8 { any = true } else if !(c == 0x5fu8 || (c >= 0x30u8 && c <= 0x39u8)) { key = false } }
+    if key && any { u.trouble("${u.who(whose)}: there is no text ${std.text.from_utf8_lossy(name)}") }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(name)
+    out
+}
+
+/// `parentKey`: the widget under that name in the table of another.
+fn Ui.keep_in(mut u: Ui, stock: Stock, vm: luavm.Vm, key: Option<Attr>, owner: Id, it: Id) needs { luavm.Lua } {
+    let .Some(a) = key else { return }
+    if a.text == NO_WORD || owner == NONE { return }
+    u.push(vm, owner)
+    u.push(vm, it)
+    let _ = vm.put(-2, stock.library.show(a.text))
+    vm.pop()
+}
+
+/// A name with its `$parent` filled in, as a word of the session. `NO_WORD` for no name.
+fn Ui.name_of(mut u: Ui, stock: Stock, a: Option<Attr>, from: Id) -> Word {
+    let .Some(x) = a else { return NO_WORD }
+    if x.text == NO_WORD { return NO_WORD }
+    let full = u.full_name(stock.library.text(x.text), from)
+    u.words.keep(full)
+}
+
+// ---- anchors ----
+
+/// `<Anchor>`s of a widget. `home` is whom a `$parent` in them names and what they hang on when they
+/// say nothing. One to a widget that isn't there yet waits until the frame that is being made is done.
+fn Ui.anchors(mut u: Ui, stock: Stock, vm: luavm.Vm, flat: [u32], it: Id, home: Id) needs { luavm.Lua } {
+    let l = stock.library
+    if l.on(flat, .SetAllPoints) { u.fill(it, u.store.thing(it).parent) }
+    l.each(flat, .Anchors) { list =>
+        l.each([list], .Anchor) { a =>
+            let p = Option<Point>.None
+            if l.own(a, .Point) is .Some(x) { p = Point.parse(l.text(x.text)) }
+            let q = p
+            if l.own(a, .RelativePoint) is .Some(x) { q = Point.parse(l.text(x.text)) }
+            if p is .Some(point) && q is .Some(to_point) {
+                let (x, y) = l.pair(a)
+                let offset = l.inner(a, .Offset)
+                if offset != 0 { let (ox, oy) = l.pair(offset); if ox is .Some(_) { x = ox }; if oy is .Some(_) { y = oy } }
+                let name = u.name_of(stock, l.own(a, .RelativeTo), home)
+                let d = Late { it, name, point, to_point, x: x ?? 0.0, y: y ?? 0.0 }
+                if name == NO_WORD { u.set_point(it, d.at(u.store.thing(it).parent)) } else if !u.tie(vm, d) { u.loading.late.push(d) }
+            } else { u.trouble("${u.who(it)}: an <Anchor> without a point there is") }
+        }
+    }
+}
+
+priv fn Late.at(d: Late, to: Id) -> Anchor { Anchor { point: d.point, to_point: d.to_point, to, x: d.x, y: d.y } }
+
+/// False when there is no widget of that name.
+priv fn Ui.tie(mut u: Ui, vm: luavm.Vm, d: Late) -> bool needs { luavm.Lua } {
+    let to = u.named(vm, u.words.bytes(d.name))
+    if to == NONE || !(u.store.kind(to).is_frame() || u.store.kind(to).is_region()) { return false }
+    if to == d.it { u.trouble("${u.who(d.it)}: trying to anchor to itself") } else { u.set_point(d.it, d.at(to)) }
+    true
+}
+
+/// `<Size>`s, one after the other.
+fn Ui.sizes(mut u: Ui, stock: Stock, flat: [u32], it: Id) {
+    stock.library.each(flat, .Size) { e => let (w, h) = stock.library.pair(e); u.set_size(it, w, h) }
+}
+
+// ---- a frame ----
+
+/// Makes the frame of an element, and writes down what else there is to do for it. `NONE` when it
+/// makes none.
+fn Ui.build(mut u: Ui, stock: Stock, vm: luavm.Vm, e: u32, parent: Id) -> Id needs { luavm.Lua } {
+    let l = stock.library
+    let it = l.elems[e.to_u64()]
+    let flat = u.flatten(stock, e)
+    let kind = it.kind
+    if !(kind is .Some(k) && k.is_frame()) || (kind == .Some(.WorldFrame) && u.world != NONE) { u.trouble("Unknown frame type: ${l.show(it.called)}"); return NONE }
+    let up = parent
+    if l.got(flat, .Parent) is .Some(a) && a.text != NO_WORD {
+        up = u.named(vm, l.text(a.text))
+        if up == NONE || !u.store.is_frame(up) { u.trouble("Couldn't find frame parent: ${l.show(a.text)}"); up = NONE }
+    }
+    let name = u.name_of(stock, l.got(flat, .Name), up)
+    let made = u.make(vm, kind ?? .Frame, up, name)
+    if made == NONE { u.trouble("${l.show(it.called)}: too many frames, or more than $MAX_DEPTH inside each other"); return NONE }
+    u.keep_in(stock, vm, l.got(flat, .ParentKey), up, made)
+    u.work += 20
+    u.sit(stock, vm, made, move flat)
+    made
+}
+
+/// Everything about a frame that is there already.
+priv fn Ui.sit(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, move flat: Vec<u32>) needs { luavm.Lua } {
+    let late = u.loading.late.len()
+    u.dress(stock, vm, it, flat)
+    let n = u.loading.seats.len().to_u32()
+    u.loading.seats.push(Making { it, flat: move flat, late })
+    // Apart from what was done so far: handlers that it called for find that the frame has none yet.
+    u.then(.Load(.Handlers(n)))
+    u.then(.Load(.Kids(n)))
+    u.then(.Load(.Done(n)))
+}
+
+/// Whether a seat is still taken. What is left behind above it goes: a call that failed left it.
+priv fn Ui.seat(mut u: Ui, n: u32) -> bool {
+    u.loading.seats.truncate(n.to_u64() + 1)
+    n.to_u64() < u.loading.seats.len()
+}
+
+/// All that isn't a handler and isn't a frame in it, in WrathPlus's order.
+priv fn Ui.dress(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, flat: [u32]) needs { luavm.Lua } {
+    let l = stock.library
+    u.attributes(stock, vm, it, flat)
+    u.sizes(stock, flat, it)
+    u.anchors(stock, vm, flat, it, u.store.thing(it).parent)
+    u.layers(stock, vm, it, flat)
+    u.own_lines(stock, vm, it, flat)
+    u.backdrop(stock, it, l.last(flat, .Backdrop))
+    let title = l.last(flat, .TitleRegion)
+    if title != 0 {
+        let t = u.store.extra(it).title
+        if t == NONE { t = u.title_region(vm, it) } else { u.clear_points(t) }
+        if t != NONE { u.sizes(stock, [title], t); u.anchors(stock, vm, [title], t, it) }
+    }
+    u.class_parts(stock, vm, it, flat)
+    u.animations(stock, vm, it, flat, it)
+}
+
+/// What is said in the tag of any frame, and the small elements right in it.
+priv fn Ui.attributes(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, flat: [u32]) needs { luavm.Lua } {
+    let l = stock.library
+    l.each(flat, .Attributes) { list => l.each([list], .Attribute) { a => u.attribute(stock, vm, it, a) } }
+    if l.on(flat, .Hidden) { u.store.set(it, SHOWN | VISIBLE, false); u.touch(it, .View) }
+    if l.got(flat, .FrameStrata) is .Some(a) {
+        if Strata.parse(l.text(a.text)) is .Some(s) { u.store.set_strata(it, s); u.touch(it, .Order) }
+        else { u.trouble("${u.who(it)}: Unknown frame strata: ${l.show(a.text)}") }
+    }
+    if l.count_of(flat, .FrameLevel) is .Some(n) {
+        if n < 0 { u.trouble("${u.who(it)}: a negative frame level: $n") }
+        else { u.store.set_level(it, std.num.min(n, 0xffff).to_u16(), true); u.touch(it, .Order) }
+    }
+    if l.num(flat, .Alpha) is .Some(n) { u.set_alpha(it, n.to_f64()) }
+    if u.store.kind(it).is_model() { u.model_parts(stock, vm, it, flat) }
+    if l.count_of(flat, .Id) is .Some(n) { let b = u.store.edit_body(it); b[0].number = small_whole(n.to_f64()) }
+    if l.on(flat, .Protected) { u.store.protect(it) }
+    for (key, flag) in [
+        (Key.ClampedToScreen, CLAMPED), (.EnableMouse, MOUSE), (.Movable, MOVABLE), (.Resizable, RESIZABLE), (.Toplevel, TOPLEVEL), (.EnableKeyboard, KEYS),
+    ] { if l.on(flat, key) { u.store.set(it, flag, true) } }
+    let hit = l.last(flat, .HitRectInsets)
+    if hit != 0 { let v = l.insets(hit); let x = u.store.edit_extra(it); x[0].hit = v }
+    let bounds = l.last(flat, .ResizeBounds)
+    if bounds != 0 {
+        for (tag, least) in [(Tag.MinResize, true), (.MaxResize, false)] {
+            let e = l.inner(bounds, tag)
+            let (w, h) = if e == 0 { (Option<f32>.None, Option<f32>.None) } else { l.pair(e) }
+            let x = u.store.edit_extra(it)
+            if least { x[0].smallest = [w ?? 0.0, h ?? 0.0] } else { x[0].largest = [w ?? 0.0, h ?? 0.0] }
+        }
+    }
+}
+
+/// `<Attribute name="x" type="number" value="1"/>`
+priv fn Ui.attribute(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, a: u32) needs { luavm.Lua } {
+    let l = stock.library
+    let .Some(name) = l.own(a, .Name) else { return }
+    let value = l.own(a, .Value)
+    let text = if value is .Some(v) { v.text } else { NO_WORD }
+    let kind = if l.own(a, .Type) is .Some(t) { l.show(t.text) } else { "string" }
+    let was = vm.begin_call()
+    vm.push_bytes(l.text(name.text))
+    match kind {
+        "string" => vm.push_bytes(l.text(text)),
+        "number" => if number_of(value) is .Some(_) && value is .Some(v) { vm.push(v.num) } else { vm.push_nil() },
+        "boolean" => vm.push_bool(l.show(text) == "true"),
+        _ => { vm.end_call(was); u.trouble("${u.who(it)}: an <Attribute> of the unknown type $kind"); return }
+    }
+    if vm.kind(3) == .Nil { u.trouble("${u.who(it)}: an <Attribute> that is no number") } else { u.do_verb(stock, vm, it, .SetAttribute) }
+    vm.end_call(was)
+}
+
+priv fn Ui.backdrop(mut u: Ui, stock: Stock, it: Id, e: u32) {
+    let l = stock.library
+    if e == 0 { return }
+    let b = Backdrop {}
+    if l.own(e, .BgFile) is .Some(a) { b.file = u.words.keep(l.text(a.text)) }
+    if l.own(e, .EdgeFile) is .Some(a) { b.edge = u.words.keep(l.text(a.text)) }
+    b.tile = l.yes(l.own(e, .Tile))
+    b.edge_size = l.value(l.inner(e, .EdgeSize)) ?? b.edge_size
+    b.tile_size = l.value(l.inner(e, .TileSize)) ?? b.tile_size
+    let insets = l.inner(e, .BackgroundInsets)
+    if insets != 0 { b.insets = l.insets(insets) }
+    let color = l.inner(e, .Color)
+    if color != 0 { b.color = in_bytes(l.color(color)) }
+    let edge = l.inner(e, .BorderColor)
+    if edge != 0 { b.edge_color = in_bytes(l.color(edge)) }
+    let x = u.store.edit_extra(it)
+    x[0].backdrop = .Some(b)
+    u.touch(it, .Look)
+}
+
+/// A backdrop's colours are bytes, as `SetBackdropColor` keeps them.
+priv fn in_bytes(c: [f32; 4]) -> [f32; 4] {
+    let out = c
+    for i in 0u64..4 { out[i] = (std.f32.max(0.0, std.f32.min(c[i], 1.0)) * 255.0 + 0.5).to_u8().to_f32() / 255.0 }
+    out
+}
+
+// ---- handlers ----
+
+/// `<Scripts>` of a frame, a group of animations or an animation.
+fn Ui.scripts(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, flat: [u32]) needs { luavm.Lua } {
+    let l = stock.library
+    let kind = u.store.kind(it)
+    let what = if kind.is_frame() { "Frame" } else { kind.name() }
+    l.each(flat, .Scripts) { list =>
+        let k = l.elems[list.to_u64()].first
+        while k != 0 {
+            let h = l.elems[k.to_u64()]
+            let at = k
+            k = h.next
+            if !(h.script is .Some(s) && kind.runs(s)) { u.trouble("$what ${u.who(it)}: Unknown script element ${l.show(h.called)}"); continue }
+            let s = h.script ?? .OnLoad
+            if l.own(at, .Function) is .Some(f) && f.text != NO_WORD {
+                vm.push_function(l.text(f.text))
+                if vm.kind(vm.count()) != .Function {
+                    vm.pop()
+                    vm.push_nil()
+                    u.trouble("Frame ${u.who(it)}: Unknown function ${l.show(f.text)} in element ${l.show(h.called)}")
+                }
+                u.set_script(vm, it, s)
+            } else if !h.says { u.set_func(vm, it, s, Func { raw: 0 }) }
+            else {
+                let c = l.chunks.view_of()[h.code.to_u64()]
+                if c.at == UNMADE { u.trouble("${u.who(it)}: compiling <${l.show(h.called)}>: ${c.wrong}"); continue }
+                u.set_func(vm, it, s, Func.code(c.at))
+            }
+            // Whoever listens to the mouse or the keyboard also gets it.
+            match s {
+                .OnEnter | .OnLeave | .OnMouseDown | .OnMouseUp | .OnDragStart => u.store.set(it, MOUSE, true),
+                .OnMouseWheel => u.store.set(it, WHEEL, true),
+                .OnChar | .OnKeyDown | .OnKeyUp => u.store.set(it, KEYS, true),
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Ui.handlers(mut u: Ui, stock: Stock, vm: luavm.Vm, n: u64) needs { luavm.Lua } {
+    let flat = u.loading.seats[n].flat.clone()
+    u.scripts(stock, vm, u.loading.seats[n].it, flat)
+}
+
+// ---- the frames in it ----
+
+/// Makes the next frame in the one at seat `n`, and writes down to come back after it. After those in
+/// `<Frames>` come those in `<ScrollChild>`, the first in each.
+priv fn Ui.next_kid(mut u: Ui, stock: Stock, vm: luavm.Vm, n: u32) needs { luavm.Lua } {
+    let l = stock.library
+    let i = n.to_u64()
+    let e = l.after_kid(mut u.loading.seats[i])
+    if e == 0 { return }
+    let it = u.loading.seats[i].it
+    let scroll = u.loading.seats[i].scroll
+    u.work += 2
+    let made = u.build(stock, vm, e, it)
+    if scroll && made != NONE { u.then(.Load(.Child { seat: n, child: made })) }
+    u.then(.Load(.Kids(n)))
+}
+
+/// Moves a seat's walk on and gives the element there, 0 at the end.
+priv fn Library.after_kid(l: Library, mut s: Making) -> u32 {
+    loop {
+        if s.kid != 0 && !s.scroll { s.kid = l.elems[s.kid.to_u64()].next } else { s.kid = 0 }
+        if s.kid != 0 { return s.kid }
+        // The next list.
+        let tag = if s.scroll { Tag.ScrollChild } else { Tag.Frames }
+        s.group = if s.group == 0 { if s.ply < s.flat.len() { l.elems[s.flat[s.ply].to_u64()].first } else { 0 } } else { l.elems[s.group.to_u64()].next }
+        while s.group != 0 && l.elems[s.group.to_u64()].tag != tag { s.group = l.elems[s.group.to_u64()].next }
+        if s.group != 0 {
+            s.kid = l.elems[s.group.to_u64()].first
+            if s.kid != 0 { return s.kid }
+            continue
+        }
+        s.ply += 1
+        if s.ply < s.flat.len() { continue }
+        if s.scroll { return 0 }
+        s.scroll = true
+        s.ply = 0
+    }
+}
+
+priv fn Ui.scroll_child(mut u: Ui, stock: Stock, vm: luavm.Vm, n: u32, child: Id) needs { luavm.Lua } {
+    if !u.seat(n) { return }
+    let it = u.loading.seats[n.to_u64()].it
+    let was = vm.begin_call()
+    u.push(vm, child)
+    u.do_verb(stock, vm, it, .SetScrollChild)
+    vm.end_call(was)
+}
+
+/// The last step of a frame: OnLoad comes when everything it may look for is in its place.
+priv fn Ui.finish(mut u: Ui, vm: luavm.Vm) needs { luavm.Lua } {
+    let .Some(s) = u.loading.seats.try_pop() else { return }
+    u.tie_late(vm, s.late)
+    u.fire(s.it, .OnLoad)
+    u.then(.Load(.Shown(s.it)))
+}
+
+/// Ties what has waited, from place `from` on. Whoever is anchored to something that still isn't there
+/// stays without that anchor.
+fn Ui.tie_late(mut u: Ui, vm: luavm.Vm, from: u64) needs { luavm.Lua } {
+    let todo: Vec<Late> = []
+    while u.loading.late.len() > from { if u.loading.late.try_pop() is .Some(d) { todo.push(d) } }
+    while todo.try_pop() is .Some(d) {
+        if u.store.find(d.it.raw) != NONE && !u.tie(vm, d) {
+            u.trouble("${u.who(d.it)}: Couldn't find relative frame: ${u.words.text(d.name)}")
+            if !u.store.is_frame(d.it) { u.rest(d.it) }
+        }
+    }
+}
+
+/// A region of XML without anchors gets its place, but one whose anchor waits has some.
+fn Ui.rest_unless_waiting(mut u: Ui, r: Id) {
+    for d in u.loading.late { if d.it == r { return } }
+    u.rest(r)
+}
+
+// ---- for CreateFrame, CreateTexture and CreateFontString ----
+
+/// The names in a list with commas between them.
+priv fn each_name(list: [u8], on: [u8] -> ()) {
+    let from: u64 = 0
+    for i in 0u64..=list.len() {
+        if i == list.len() || list[i] == 0x2cu8 {
+            let w = trimmed(list[from..i])
+            if w.len() > 0 { on(w) }
+            from = i + 1
+        }
+    }
+}
+
+/// The first of these templates that nobody has loaded.
+fn Ui.missing_template(u: Ui, stock: Stock, list: [u8]) -> Option<str> {
+    let miss: Option<str> = .None
+    each_name(list) { name => if miss is .None && u.template_of(stock.library.known(name)) == 0 { miss = .Some(std.text.from_utf8_lossy(name)) } }
+    miss
+}
+
+/// Makes a frame, which is there already, what its templates say: `CreateFrame`'s last part. It gets
+/// its handlers and regions at once. The frames in it come one after the other, each with its OnLoad
+/// before the next is made, and its own OnLoad is last. `numbered`: CreateFrame said its ID, which
+/// stays.
+fn Ui.inherit(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, list: [u8], numbered: bool) needs { luavm.Lua } {
+    let flat: Vec<u32> = []
+    each_name(list) { name => u.add_template(stock, stock.library.known(name), mut flat, []) }
+    if flat.is_empty() { return }
+    let number = u.store.body(it).number
+    u.sit(stock, vm, it, move flat)
+    if numbered { let b = u.store.edit_body(it); b[0].number = number }
+}
+
+/// Is there a template or, for a text, a font of that name for CreateTexture and CreateFontString?
+fn Ui.knows_region(u: Ui, stock: Stock, _vm: luavm.Vm, kind: Kind, name: [u8]) -> bool {
+    u.template_of(stock.library.known(name)) != 0 || (kind == .FontString && u.font_called(name) != NONE)
+}
+
+fn Ui.inherit_region(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, name: [u8]) needs { luavm.Lua } {
+    let n = stock.library.known(name)
+    if u.template_of(n) == 0 { let f = u.font_called(name); if f != NONE && u.store.kind(it) == .FontString { u.wear(it, f) }; return }
+    let flat: Vec<u32> = []
+    u.add_template(stock, n, mut flat, [])
+    let late = u.loading.late.len()
+    u.dress_region(stock, vm, it, flat)
+    // Everything there is to anchor to is there.
+    u.tie_late(vm, late)
+}

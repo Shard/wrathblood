@@ -1,0 +1,336 @@
+/// Which room a place is in, and so which area and which water.
+///
+/// The laws are WrathPlus's, from crates/wrathplus-world/src/wmo_portal/{seed,interior}.rs,
+/// liquid/query.rs and world_point.rs, and crates/wrathplus-formats/src/wmo_area.rs. Not here: the
+/// lights that a room casts on who is in it.
+namespace ground
+
+/// A group of a building that a place is in.
+@derive(Copy, Eq, Show)
+pub struct Inside {
+    /// The building's placement in the world, its number in WMOAreaTable.dbc and which of its names
+    /// it goes by.
+    pub placement: u32
+    pub building: u32
+    pub name_set: u32
+    pub room: u32
+    /// The room's flags and its number in WMOAreaTable.dbc.
+    pub flags: u32
+    pub area: u32
+}
+
+/// The faces, or what the client's camera goes by: portals too, and faces that only stop it.
+@derive(Copy, Eq)
+priv enum Finder { Faces, Portals }
+
+@derive(Copy)
+priv struct Crossing { inside: Inside, depth: f32, portal: bool, site: u64 }
+
+/// Feet, and where the client looks down from to tell a place's room.
+priv const FEET_LIFT: f32 = 0.1
+priv const HEAD: f32 = 1.7
+priv const DEEPEST_FACE: f32 = 1000.0
+priv const DEEPEST_PORTAL: f32 = 1760.0
+
+/// The room whose floor is the first thing below a place, among all buildings there. It may be an
+/// outdoor one, such as a porch.
+priv fn crossing(l: Lease, t: Tile, probe: V, finder: Finder) -> Option<Crossing> {
+    let best: Option<Crossing> = .None
+    let ground = ground_height(t, probe.x, probe.y)
+    for i in 0u64..t.sites.len() {
+        let s = t.sites[i]
+        if !(probe.x >= s.box.lo.x && probe.x <= s.box.hi.x && probe.y >= s.box.lo.y && probe.y <= s.box.hi.y && probe.z >= s.box.lo.z) { continue }
+        let eye = inward(s.frame, probe)
+        // The ground as the building sees it, straight below or above the place.
+        let level: Option<f32> = if ground is .Some(z) { .Some(inward(s.frame, V { x: probe.x, y: probe.y, z }).z) } else { .None }
+        let found: Option<(u64, f32, bool)> = std.sync.Shared.with(l.halls.view_linear()[s.building.to_u64()].building, { b =>
+            // One without a number and without portals isn't asked for its rooms.
+            if b.id == 0 && (b.gates.is_empty() || b.refs.is_empty()) { Option<(u64, f32, bool)>.None } else if finder == .Faces { by_faces(b, eye, level) } else { by_portals(b, eye, level) }
+        })
+        let .Some((room, depth, portal)) = found else { continue }
+        if best is .Some(x) {
+            if depth > x.depth || (depth == x.depth && (x.portal || !portal) && !(x.portal == portal && s.id < x.inside.placement)) { continue }
+        }
+        let inside = std.sync.Shared.with(l.halls.view_linear()[s.building.to_u64()].building, { b =>
+            Inside { placement: s.id, building: b.id, name_set: s.name_set, room: room.to_u32(), flags: b.rooms[room].flags, area: b.rooms[room].area }
+        })
+        best = .Some(Crossing { inside, depth, portal, site: i })
+    }
+    best
+}
+
+/// The highest face at or below a place in a building's axes, which face it is, and its room.
+/// `skip` and `need` choose among the faces' flags, and `boxed` leaves out the rooms whose box the
+/// place isn't over.
+priv fn face_below(b: Building, eye: V, skip: u8, need: u8, boxed: bool) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    let p = steps(b.solid.tree, eye)
+    let column = Box { lo: V { x: p.x, y: p.y, z: -1.0 }, hi: p }
+    let at = 0u64
+    while next_in(b.solid.tree, mut at, column) is .Some(f) {
+        for i in f.first..f.end {
+            let t = b.solid.tris[i]
+            if t.flags & skip != 0 || t.flags & need != need { continue }
+            let (x, y, z) = corners(b.solid, i)
+            let .Some(level) = level_of(x, y, z, eye.x, eye.y, 0.0) else { continue }
+            if level > eye.z { continue }
+            let room = t.group.to_u64()
+            // Of faces at one height the first room's counts.
+            if best is .Some((r, h)) { if level < h || (level == h && room >= r) { continue } }
+            if boxed && !is_over(b.rooms[room].box, eye) { continue }
+            best = .Some((room, level))
+        }
+    }
+    best
+}
+
+@inline
+priv fn is_over(b: Box, eye: V) -> bool {
+    eye.x >= b.lo.x && eye.x <= b.hi.x && eye.y >= b.lo.y && eye.y <= b.hi.y && b.lo.z <= eye.z
+}
+
+priv fn by_faces(b: Building, eye: V, ground: Option<f32>) -> Option<(u64, f32, bool)> {
+    let .Some((room, z)) = face_below(b, eye, DETAIL, 0, false) else { return .None }
+    if eye.z - z > DEEPEST_FACE { return .None }
+    if ground is .Some(g) { if g <= eye.z && g > z { return .None } }
+    .Some((room, eye.z - z, false))
+}
+
+priv fn by_portals(b: Building, eye: V, ground: Option<f32>) -> Option<(u64, f32, bool)> {
+    let best: Option<u64> = .None
+    let (height, portal) = (-3.0e38f32, false)
+    if face_below(b, eye, DETAIL, 0, true) is .Some((r, z)) { best = .Some(r); height = z }
+    for i in 0u64..b.rooms.len() {
+        let room = b.rooms[i]
+        if room.refs == 0 || !is_over(room.box, eye) { continue }
+        for k in room.first_ref.to_u64()..std.num.min((room.first_ref + room.refs).to_u64(), b.refs.len()) {
+            let r = b.refs[k]
+            if r.gate.to_u64() >= b.gates.len() { continue }
+            let g = b.gates[r.gate.to_u64()]
+            let side: f32 = dot(g.normal, eye) + g.d
+            let z = eye.z
+            if g.normal.z.abs() < 1.0e-4 {
+                // An upright one counts for who stands in it.
+                if side.abs() > 0.1 { continue }
+            } else {
+                z = -(g.normal.x * eye.x + g.normal.y * eye.y + g.d) / g.normal.z
+                if z > eye.z { continue }
+            }
+            if z < height - 1.0e-4 || g.count < 3 || !is_in_gate(b, g, V { x: eye.x, y: eye.y, z }) { continue }
+            let to = if (side >= 0.0) == (r.side > 0) { i } else { r.room.to_u64() }
+            if to >= b.rooms.len() { continue }
+            height = z
+            portal = true
+            best = .Some(to)
+        }
+    }
+    let .Some(room) = best else {
+        // Over nothing to stand on, the faces that only the camera minds.
+        if ground is .Some(g) { if g <= eye.z { return .None } }
+        let .Some((r, z)) = face_below(b, eye, NO_CAMERA, DETAIL, true) else { return .None }
+        return if eye.z - z <= DEEPEST_PORTAL { .Some((r, eye.z - z, false)) } else { .None }
+    }
+    if eye.z - height > DEEPEST_PORTAL { return .None }
+    if ground is .Some(g) { if g <= eye.z && g > height { return .None } }
+    .Some((room, eye.z - height, portal))
+}
+
+/// Is a place on a portal's plane within its corners? Looked at from the axis that its plane faces
+/// most.
+priv fn is_in_gate(b: Building, g: Gate, p: V) -> bool {
+    let (ax, ay, az) = (g.normal.x.abs(), g.normal.y.abs(), g.normal.z.abs())
+    let (u, v) = if ax >= ay && ax >= az { (1u64, 2u64) } else if ay >= az { (0u64, 2u64) } else { (0u64, 1u64) }
+    let (pu, pv) = (axis(p, u), axis(p, v))
+    let inside = false
+    let last = b.gate_corners[(g.first + g.count - 1).to_u64()]
+    for i in g.first.to_u64()..(g.first + g.count).to_u64() {
+        let c = b.gate_corners[i]
+        let (cu, cv, lu, lv) = (axis(c, u), axis(c, v), axis(last, u), axis(last, v))
+        if (cv > pv) != (lv > pv) && pu < (lu - cu) * (pv - cv) / (lv - cv) + cu { inside = !inside }
+        last = c
+    }
+    inside
+}
+
+/// The room that a body is in, with its feet at a place, or `.None` in the open and on a porch.
+/// What the client goes by for music, fog and water.
+pub fn Land.room(l: Land, map: u32, feet: [f32; 3]) -> Option<Inside> {
+    let .Some(i) = home(l, map, feet[0], feet[1]) else { return .None }
+    let lease = l.held.view_linear()[i].lease
+    let x: Option<Crossing> = std.sync.Shared.with(lease.tile, { t => crossing(lease, t, up(vec(feet), HEAD), .Portals) })
+    let .Some(c) = x else { return .None }
+    if c.inside.flags & OUTDOORS != 0 { .None } else { .Some(c.inside) }
+}
+
+/// The room of the floor at a body's feet, which names the area that it is in.
+pub fn Land.floor_room(l: Land, map: u32, feet: [f32; 3]) -> Option<Inside> {
+    let .Some(c) = at_feet(l, map, feet) else { return .None }
+    if c.flags & OUTDOORS != 0 { .None } else { .Some(c) }
+}
+priv fn at_feet(l: Land, map: u32, feet: [f32; 3]) -> Option<Inside> {
+    let .Some(i) = home(l, map, feet[0], feet[1]) else { return .None }
+    let lease = l.held.view_linear()[i].lease
+    let x: Option<Crossing> = std.sync.Shared.with(lease.tile, { t => crossing(lease, t, up(vec(feet), FEET_LIFT), .Faces) })
+    if x is .Some(c) { .Some(c.inside) } else { .None }
+}
+
+/// Does a building's own floor lie below a body: a street of Stormwind, a deck, a porch or a room?
+pub fn Land.is_on_building(l: Land, map: u32, feet: [f32; 3]) -> bool { at_feet(l, map, feet) is .Some(_) }
+
+/// Is a body with its feet there under a roof? The streets of Stormwind and Orgrimmar, which are
+/// groups of a building too, are outdoors.
+pub fn Land.is_indoors(l: Land, map: u32, feet: [f32; 3]) -> bool {
+    if at_feet(l, map, feet) is .Some(c) { c.flags & (OUTDOORS | LIT_AS_OUTDOORS) == 0 } else { false }
+}
+
+/// Areas of rooms, from WMOAreaTable.dbc.
+pub struct RoomAreas { priv rows: Map<(u32, u32, u32), u32> }
+
+pub fn RoomAreas.read(dbc: [u8]) -> RoomAreas fails { gamedata.TableError } {
+    let ix = gamedata.Index.of(dbc, 28)?
+    let t = gamedata.Table.of(dbc, ix, 0)
+    let rows: Map<(u32, u32, u32), u32> = Map.new()
+    for i in 0u64..t.len() { if t.at(i) is .Some(r) { rows.insert((r.u32(1), r.u32(2), r.u32(3)), r.u32(10)) } }
+    RoomAreas { rows: move rows }
+}
+/// The area of a room, or 0 when the table has none. The row with a room's own number goes before
+/// the one for the whole building, and the names of a placement before the building's first.
+pub fn RoomAreas.of(a: RoomAreas, i: Inside) -> u32 {
+    if i.building == 0 { return 0 }
+    for set in [i.name_set, 0] {
+        let own: Option<u32> = if (try a.rows.get((i.building, set, i.area))) is .Ok(x) { .Some(x) } else { .None }
+        let all: Option<u32> = if (try a.rows.get((i.building, set, 0xFFFF_FFFF))) is .Ok(x) { .Some(x) } else { .None }
+        if own is .None && all is .None { continue }
+        return if (own ?? 0) != 0 { own ?? 0 } else { all ?? 0 }
+    }
+    0
+}
+
+/// The area at a body's feet, a row of AreaTable.dbc: its room's, or else the ground's. 0 off the
+/// map.
+pub fn Land.area(l: Land, map: u32, feet: [f32; 3], areas: RoomAreas) -> u32 {
+    if l.floor_room(map, feet) is .Some(i) {
+        let a = areas.of(i)
+        if a != 0 { return a }
+    }
+    l.ground_area(map, feet[0], feet[1])
+}
+/// The area of the ground at a place, whatever stands on it.
+pub fn Land.ground_area(l: Land, map: u32, x: f32, y: f32) -> u32 {
+    let .Some(i) = home(l, map, x, y) else { return 0 }
+    std.sync.Shared.with(l.held.view_linear()[i].lease.tile, { t => if plot_at(t, x, y) is .Some((p, _, _)) { t.plots[p].area } else { 0 } })
+}
+
+@derive(Copy, Show)
+pub struct Surfaced {
+    /// `FLOODED` in a room that is under water as a whole.
+    pub z: f32
+    pub kind: Liquid
+}
+pub const FLOODED: f32 = std.f32.MAX
+
+/// The water at a body's place, above or below its feet. In a room only the pools of its building
+/// count. In the open those of outdoor rooms go before the water of the ground, as in the client:
+/// the canals of Stormwind are such pools. WrathPlus leaves them out, and says so.
+pub fn Land.water(l: Land, map: u32, feet: [f32; 3]) -> Option<Surfaced> {
+    let .Some(i) = home(l, map, feet[0], feet[1]) else { return .None }
+    let lease = l.held.view_linear()[i].lease
+    std.sync.Shared.with(lease.tile, { t =>
+        let c = crossing(lease, t, up(vec(feet), HEAD), .Portals)
+        let r: Option<Surfaced> = .None
+        if c is .Some(x) && x.inside.flags & OUTDOORS == 0 {
+            let s = t.sites[x.site]
+            r = std.sync.Shared.with(lease.halls.view_linear()[s.building.to_u64()].building, { b =>
+                if b.rooms[x.inside.room.to_u64()].flood is .Some(kind) { Option.Some(Surfaced { z: FLOODED, kind }) } else if pool_at(b, s.frame, vec(feet), false) is .Some((w, _)) { .Some(w) } else { .None }
+            })
+        } else { r = outside_water(lease, t, vec(feet)) }
+        r
+    })
+}
+
+/// Water for who is in no room.
+priv fn outside_water(l: Lease, t: Tile, feet: V) -> Option<Surfaced> {
+    let (around, below): (Option<Surfaced>, Option<Surfaced>) = (.None, .None)
+    for s in t.sites {
+        if !(feet.x >= s.box.lo.x && feet.x <= s.box.hi.x && feet.y >= s.box.lo.y && feet.y <= s.box.hi.y && feet.z >= s.box.lo.z) { continue }
+        let found = std.sync.Shared.with(l.halls.view_linear()[s.building.to_u64()].building, { b => pool_at(b, s.frame, feet, true) })
+        if found is .Some((w, within)) { if within { around = lower(around, w) } else { below = lower(below, w) } }
+    }
+    // A pool far below, such as one under a hill, doesn't hide a lake on it.
+    if around is .Some(_) { return around }
+    let open = open_water(t, feet.x, feet.y)
+    if open is .Some(_) { open } else { below }
+}
+@inline
+priv fn lower(a: Option<Surfaced>, b: Surfaced) -> Option<Surfaced> { if a is .Some(x) && x.z <= b.z { a } else { .Some(b) } }
+
+/// The lowest water over the ground at a place.
+priv fn open_water(t: Tile, x: f32, y: f32) -> Option<Surfaced> {
+    let .Some((plot, _, _)) = plot_at(t, x, y) else { return .None }
+    let p = t.plots[plot]
+    let best: Option<Surfaced> = .None
+    for i in p.first_water.to_u64()..p.first_water.to_u64() + p.waters.to_u64() {
+        let s = t.sheets[i]
+        let (n, w) = (s.deep.to_u64(), s.wide.to_u64())
+        let .Some((row, fy)) = cell_of((p.x - s.y.to_f32() * UNIT - x) / UNIT, n) else { continue }
+        let .Some((col, fx)) = cell_of((p.y - s.x.to_f32() * UNIT - y) / UNIT, w) else { continue }
+        if s.mask >> (row * w + col) & 1 == 0 { continue }
+        let z = if s.level { t.levels[s.first.to_u64()] } else {
+            let k = s.first.to_u64() + row * (w + 1) + col
+            blend(t.levels[k], t.levels[k + 1], t.levels[k + w + 1], t.levels[k + w + 2], fx, fy)
+        }
+        if best is .Some(b) { if b.z <= z { continue } }
+        best = .Some(Surfaced { z, kind: s.kind })
+    }
+    best
+}
+
+/// The cell of `n` that a place along a grid falls in, and how far into it.
+@inline
+priv fn cell_of(at: f32, n: u64) -> Option<(u64, f32)> {
+    if !(at >= -1.0e-3 && at <= n.to_f32() + 1.0e-3) { return .None }
+    let i = std.num.min(at.max(0.0).to_u64(), n - 1)
+    .Some((i, (at - i.to_f32()).max(0.0).min(1.0)))
+}
+@inline
+priv fn blend(a: f32, b: f32, c: f32, d: f32, fx: f32, fy: f32) -> f32 {
+    let (t, u) = (a + (b - a) * fx, c + (d - c) * fx)
+    t + (u - t) * fy
+}
+
+/// The lowest pool of a building at a place, and whether the place is no higher than its room. For
+/// who is outside only pools that don't belong to an indoor room count.
+priv fn pool_at(b: Building, f: Frame, feet: V, outside: bool) -> Option<(Surfaced, bool)> {
+    let best: Option<(Surfaced, bool)> = .None
+    let (east, north) = (turned(f, V { x: POOL_STEP, y: 0.0, z: 0.0 }), turned(f, V { x: 0.0, y: POOL_STEP, z: 0.0 }))
+    let det: f32 = east.x * north.y - east.y * north.x
+    if det.abs() < 1.0e-9 { return .None }
+    for p in b.puddles {
+        let room = b.rooms[p.room.to_u64()]
+        if outside && room.flags & INDOORS != 0 { continue }
+        // Lean the building, and its pool's far corners rise: a place is found on the grid as it
+        // lies in the world.
+        let first = b.heights[p.first_height.to_u64()]
+        let start = outward(f, V { x: p.at.x, y: p.at.y, z: first })
+        let (dx, dy) = (feet.x - start.x, feet.y - start.y)
+        let .Some((col, fx)) = cell_of((dx * north.y - dy * north.x) / det, p.wide.to_u64()) else { continue }
+        let .Some((row, fy)) = cell_of((east.x * dy - east.y * dx) / det, p.deep.to_u64()) else { continue }
+        if !bit(b.wet, p.first_wet.to_u64() + row * p.wide.to_u64() + col) { continue }
+        // Below the pool's room there is another.
+        let known = room.box.lo.x <= room.box.hi.x
+        let box = turned_box(f, room.box)
+        if known && feet.z < box.lo.z { continue }
+        let k = p.first_height.to_u64() + row * (p.wide.to_u64() + 1) + col
+        let next = p.wide.to_u64() + 1
+        let (h0, h1, h2, h3) = if p.level { (first, first, first, first) } else { (b.heights[k], b.heights[k + 1], b.heights[k + next], b.heights[k + next + 1]) }
+        let (x0, y0) = (p.at.x + col.to_f32() * POOL_STEP, p.at.y + row.to_f32() * POOL_STEP)
+        let z = blend(
+            outward(f, V { x: x0, y: y0, z: h0 }).z, outward(f, V { x: x0 + POOL_STEP, y: y0, z: h1 }).z,
+            outward(f, V { x: x0, y: y0 + POOL_STEP, z: h2 }).z, outward(f, V { x: x0 + POOL_STEP, y: y0 + POOL_STEP, z: h3 }).z, fx, fy,
+        )
+        let within = !known || feet.z <= box.hi.z
+        if best is .Some((s, was)) { if (was && !within) || (was == within && s.z <= z) { continue } }
+        best = .Some((Surfaced { z, kind: p.kind }, within))
+    }
+    best
+}

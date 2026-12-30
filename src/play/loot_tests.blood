@@ -1,0 +1,217 @@
+/// Expected values from the tests of wrathplus-app-ui/src/ui_loot/{net,wrath,mod}.rs and
+/// wrathplus-app-net/src/go_templates.rs.
+namespace play
+
+const CHEST: u64 = 0xf110_0000_0000_1234
+
+/// A window with 7 copper and rows 3, 4 and 5: free, being rolled for, and given by a master.
+priv fn window(from: u64, kind: u8, copper: u32, access: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(from)
+    b.push_byte(kind)
+    b.push_u32_le(copper)
+    b.push_byte(access.len().to_u8())
+    for i in 0u64..access.len() {
+        b.push_byte(i.to_u8() + 3)
+        for w in [25 + i.to_u32(), 1u32, 100u32, 0u32, 0u32] { b.push_u32_le(w) }
+        b.push_byte(access[i])
+    }
+    b.view_of().to_vec()
+}
+
+priv fn closed(from: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(from)
+    b.push_byte(1u8)
+    b.view_of().to_vec()
+}
+
+priv fn open_up(mut r: Rig, guid: u64) -> Option<LootRefusal> {
+    r.tx.clear()
+    r.p.open_loot(guid, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+}
+
+/// A warrior beside a dead wolf that has something for him.
+priv fn hunt() -> Option<Rig> {
+    let r = rig(1, [(1804u32, [(71u64, 33u32), (110u64, 1u32)])])?
+    for i in 0u64..2u64 {
+        put_foe(mut r.o, FOE + i, 3.0)
+        change(mut r.o, FOE + i, [(fields.UNIT_HEALTH, 0u32), (fields.UNIT_DYNAMIC_FLAGS, 1u32)])
+    }
+    .Some(move r)
+}
+
+test "one window at a time, and only over what may be looted" {
+    let assert .Some(r) = hunt()
+    put_foe(mut r.o, FOE + 5, 3.0)
+    assert open_up(mut r, FOE + 5) == .Some(.NotLootable)
+    r.p.stand.x = -9.0
+    assert open_up(mut r, FOE) == .Some(.TooFar)
+    r.p.stand.x = 0.0
+    assert open_up(mut r, FOE) is .None && sent(r.tx) == [wire.CMSG_LOOT] && !r.p.loot.is_open()
+    assert open_up(mut r, FOE + 1) == .Some(.Busy)
+    assert r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 7, [0, 1, 2])) && r.p.loot.is_open()
+    // The body becomes the target.
+    assert r.p.targets.now == FOE && sent(r.notes.tx) == [wire.CMSG_SET_SELECTION, wire.CMSG_CREATURE_QUERY]
+    r.tx.clear()
+    assert r.p.close_loot(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.notes, mut r.tx) && sent(r.tx) == [wire.CMSG_LOOT_RELEASE, wire.CMSG_SET_SELECTION]
+    // Until the server has let go of the old one nothing new opens.
+    assert open_up(mut r, FOE + 1) == .Some(.Busy)
+    assert r.got(wire.SMSG_LOOT_RELEASE_RESPONSE, closed(FOE + 1)) && open_up(mut r, FOE + 1) == .Some(.Busy)
+    assert r.got(wire.SMSG_LOOT_RELEASE_RESPONSE, closed(FOE)) && open_up(mut r, FOE + 1) is .None
+}
+
+test "rows are asked for once and go when the server says so" {
+    let assert .Some(r) = hunt()
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 7, [0, 1, 2, 3, 4]))
+    r.tx.clear()
+    // The free one and our own, with the money.
+    assert r.p.loot.take_all(mut r.tx) == 3 && sent(r.tx) == [wire.CMSG_LOOT_MONEY, wire.CMSG_AUTOSTORE_LOOT_ITEM, wire.CMSG_AUTOSTORE_LOOT_ITEM]
+    assert r.p.loot.take(0, mut r.tx) == .Some(.Nothing) && r.p.loot.take(1, mut r.tx) == .Some(.NotOurs) && r.p.loot.take(9, mut r.tx) == .Some(.Nothing)
+    assert !r.p.loot.rows[0].gone && r.p.loot.copper == 7
+    // Full bags: the first one can be asked for again, the second not yet.
+    assert r.got(wire.SMSG_INVENTORY_CHANGE_FAILURE, refusal(50, 0))
+    assert !r.p.loot.rows[0].asked && r.p.loot.rows[4].asked
+    assert r.got(wire.SMSG_LOOT_REMOVED, b"\x03") && r.p.loot.rows[0].gone && r.notes.list == [Note.Loot(.Taken { slot: 3, item: 25 })]
+    assert r.got(wire.SMSG_LOOT_CLEAR_MONEY, []) && r.p.loot.copper == 0 && r.p.loot.is_open()
+}
+
+test "the last thing closes the window, but one empty from the start stays" {
+    let assert .Some(r) = hunt()
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 0, [0]))
+    assert r.got(wire.SMSG_LOOT_REMOVED, b"\x03") && !r.p.loot.is_open() && sent(r.notes.tx) == [wire.CMSG_LOOT_RELEASE, wire.CMSG_SET_SELECTION]
+    assert r.p.targets.now == 0 && r.p.loot.rows.cap() == 0
+    assert r.got(wire.SMSG_LOOT_RELEASE_RESPONSE, closed(FOE))
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 0, [])) && r.p.loot.is_open()
+}
+
+test "a window nobody asked for is sent back, unless the server begins such loot by itself" {
+    let assert .Some(r) = hunt()
+    assert r.got(wire.SMSG_LOOT_RESPONSE, window(CHEST, 1, 0, [0])) && !r.p.loot.is_open() && sent(r.notes.tx) == [wire.CMSG_LOOT_RELEASE]
+    for kind in [2u8, 3u8, 4u8, 6u8, 7u8, 8u8] {
+        let assert .Some(x) = hunt()
+        assert x.got(wire.SMSG_LOOT_RESPONSE, window(CHEST, kind, 0, [0])) && x.p.loot.is_open() && x.p.targets.now == 0
+    }
+    // While we wait for our own it isn't let in either, and ours is off.
+    assert open_up(mut r, FOE) is .None
+    assert r.got(wire.SMSG_LOOT_RESPONSE, window(CHEST, 6, 0, [0])) && !r.p.loot.is_open()
+    // A chest that we have opened.
+    r.p.loot.expect(CHEST)
+    assert r.got(wire.SMSG_LOOT_RESPONSE, window(CHEST, 1, 0, [0])) && r.p.loot.is_open()
+}
+
+test "looting ends the attack on another" {
+    let assert .Some(r) = hunt()
+    put_foe(mut r.o, FOE + 5, 3.0)
+    assert r.pick(FOE + 5)
+    r.engaged(FOE + 5)
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 0, []))
+    assert sent(r.notes.tx) == [wire.CMSG_ATTACKSTOP, wire.CMSG_SET_SELECTION] && r.p.targets.last == FOE + 5
+}
+
+test "errors end our request, but not the window of a master looter" {
+    let assert .Some(r) = hunt()
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(FOE)
+    body.push_byte(0u8)
+    body.push_byte(4u8)
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, body.view_of()) && r.notes.list == [Note.Loot(.Refused { from: FOE, why: 4 })]
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 0, [2]))
+    body.clear()
+    body.push_u64_le(FOE)
+    body.push_byte(0u8)
+    body.push_byte(12u8)
+    assert r.got(wire.SMSG_LOOT_RESPONSE, body.view_of()) && r.p.loot.is_open()
+}
+
+priv fn prize(slot: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(FOE)
+    b.push_u32_le(slot)
+    b.push_u32_le(26)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b
+}
+
+test "a roll is answered once with what it offers, and then frees its row" {
+    let assert .Some(r) = hunt()
+    assert open_up(mut r, FOE) is .None && r.got(wire.SMSG_LOOT_RESPONSE, window(FOE, 1, 0, [0, 1]))
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(FOE)
+    for w in [0u32, 4, 26, 0, 0, 1, 60_000] { b.push_u32_le(w) }
+    b.push_byte(7u8)
+    assert r.got(wire.SMSG_LOOT_START_ROLL, b.view_of()) && r.notes.bad == 0 && r.p.loot.rolls.len() == 1
+    r.tx.clear()
+    assert r.p.loot.choose(FOE, 4, .Disenchant, r.now, mut r.tx) == .Some(.NotOurs) && r.p.loot.choose(FOE, 3, .Need, r.now, mut r.tx) == .Some(.Nothing)
+    assert r.p.loot.choose(FOE, 4, .Need, r.now + 60_000, mut r.tx) == .Some(.Nothing)
+    assert r.p.loot.choose(FOE, 4, .Need, r.now, mut r.tx) is .None && sent(r.tx) == [wire.CMSG_LOOT_ROLL]
+    assert r.p.loot.choose(FOE, 4, .Greed, r.now, mut r.tx) == .Some(.Nothing)
+    // Rolls outlive a map.
+    assert r.got(wire.SMSG_LOOT_ALL_PASSED, prize(4)) && r.p.loot.rolls.is_empty() && r.p.loot.rows[1].access == .Free
+}
+
+/// The template of an object of entry 500 and its kind, with this lock.
+priv fn object(mut r: Rig, kind: u32, lock: u32) {
+    let b = std.bytes.Bytes.new()
+    for w in [500u32 + kind, kind, 1] { b.push_u32_le(w) }
+    b.push_bytes(b"Box\0\0\0\0\0\0\0")
+    for i in 0u32..24u32 { b.push_u32_le(if i == (if kind == 0 { 1u32 } else { 0u32 }) { lock } else { 0u32 }) }
+    b.push_u32_le(bits(1.0))
+    for _ in 0u32..6u32 { b.push_u32_le(0) }
+    assert r.got(wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, b.view_of()) && r.notes.bad == 0
+}
+
+priv fn how(mut r: Rig) -> Result<Opening, LootRefusal> {
+    r.tx.clear()
+    r.p.how_to_open(CHEST, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.tx)
+}
+
+test "how things in the world open" {
+    let assert .Some(r) = hunt()
+    // Lock 5 wants lockpicking 25 or key 900, and lock 6 nothing we know.
+    let assert .Ok(_) = try r.t.load(.Locks, dbc(33, [(5u32, [(1u64, 2u32), (2u64, 1u32), (9u64, 1u32), (10u64, 900u32), (17u64, 25u32)]), (6u32, [(1u64, 2u32), (9u64, 99u32)])]))
+    put(mut r.o, CHEST, .GameObject, (4.0, 0.0, 0.0), [(fields.OBJECT_ENTRY, 503u32), (fields.GAMEOBJECT_BYTES1, 0x0301u32)])
+    assert how(mut r) == .Err(.Unknown) && sent(r.tx) == [wire.CMSG_GAMEOBJECT_QUERY]
+    object(mut r, 3, 5)
+    assert how(mut r) == .Err(.Locked)
+    // The key.
+    r.item(POTION, 900, FIRST_PACK, 1)
+    assert how(mut r) == .Ok(.Key(pack(0)))
+    hold(mut r.o, FIRST_PACK, 0)
+    // The skill: 25 is wanted, and the spell must be ours.
+    change(mut r.o, ME, [(fields.PLAYER_SKILL_INFO11, 633u32), (fields.PLAYER_SKILL_INFO11 + 1, 0x012c_0014u32), (fields.PLAYER_SKILL_INFO11 + 2, 5u32)])
+    assert skill_value(633, r.see()) == 25 && how(mut r) == .Err(.Locked)
+    assert r.got(wire.SMSG_LEARNED_SPELL, words([1804, 0])[0..6])
+    assert how(mut r) == .Ok(.Spell(1804))
+    // One that was opened already.
+    change(mut r.o, CHEST, [(fields.GAMEOBJECT_BYTES1, 0x0300u32)])
+    assert how(mut r) == .Err(.Locked)
+    // Without a lock a click will do, if we are near.
+    object(mut r, 10, 0)
+    change(mut r.o, CHEST, [(fields.OBJECT_ENTRY, 510u32)])
+    assert how(mut r) == .Ok(.Click)
+    r.tx.clear()
+    assert r.p.use_object(CHEST, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.notes, mut r.tx) == .Ok(.Sent)
+    assert sent(r.tx) == [wire.CMSG_GAMEOBJ_USE, wire.CMSG_GAMEOBJ_REPORT_USE]
+    r.p.stand.x = -2.0
+    assert r.p.use_object(CHEST, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.notes, mut r.tx) == .Err(.TooFar)
+}
+
+test "no loot packet traps" {
+    let assert .Some(r) = hunt()
+    let vote = prize(4)
+    let start = std.bytes.Bytes.new()
+    start.push_u64_le(FOE)
+    for w in [0u32, 4, 26, 0, 0, 1, 60_000] { start.push_u32_le(w) }
+    start.push_byte(7u8)
+    for (op, body) in [
+        (wire.SMSG_LOOT_RESPONSE, window(FOE, 6, 7, [0, 1, 2])), (wire.SMSG_LOOT_RELEASE_RESPONSE, closed(FOE)), (wire.SMSG_LOOT_REMOVED, b"\x03".to_vec()),
+        (wire.SMSG_LOOT_CLEAR_MONEY, words([])), (wire.SMSG_LOOT_MONEY_NOTIFY, b"\x07\x00\x00\x00\x01".to_vec()), (wire.SMSG_LOOT_MASTER_LIST, b"\x01\x07\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+        (wire.SMSG_LOOT_ALL_PASSED, vote.view_of().to_vec()), (wire.SMSG_LOOT_START_ROLL, start.view_of().to_vec()), (wire.SMSG_LOOT_ROLL, start.view_of().to_vec()),
+        (wire.SMSG_LOOT_ROLL_WON, start.view_of().to_vec()), (wire.SMSG_LOOT_LIST, b"\x08\x00\x00\x00\x00\x00\x30\xf1\x00\x00".to_vec()), (wire.SMSG_GAMEOBJECT_CUSTOM_ANIM, words([1, 2, 3])),
+        (wire.SMSG_FISH_NOT_HOOKED, words([])),
+    ] {
+        hammer(body, op.to_u64() * 17 + 9, { x => let _ = r.got(op, x) })
+    }
+}

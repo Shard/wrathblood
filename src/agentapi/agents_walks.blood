@@ -1,0 +1,333 @@
+/// Walks and routes: `AgentMoveTo`, `AgentWalk`, `AgentStop`, `AgentPath`, `AgentAvoid`, `AgentNavSource`.
+///
+/// From wrathplus-agent/src/nav.rs and nav/{api,realm}.rs. The walking itself is `game.Walk`. A route is
+/// always worked out on another thread, so all of this behaves as WrathPlus does when it asks the realm for
+/// routes: `{ pending = true }` first, and `AGENT_PATH_READY` or `AGENT_WALK_DONE` when it is there.
+/// Left out: flying, and asking a realm's mod-agent-nav.
+namespace agentapi
+
+/// An answer to `AgentPath`, or the question that is out for it.
+struct Way {
+    to: [f32; 3],
+    any_height: bool,
+    /// The question that is out, or 0, and when it was asked.
+    ticket: u32,
+    asked_ms: u64,
+    asked_from: [f32; 3],
+    /// Whether there was an answer ever, and the last one.
+    told: bool = false,
+    got_ms: u64 = 0,
+    from: [f32; 3] = [0.0f32; 3],
+    points: Vec<[f32; 3]> = [],
+    complete: bool = false,
+    steep: bool = false,
+    cut: bool = false,
+    /// Why there is no route.
+    why: Option<str> = .None,
+}
+
+/// How many targets' answers are kept, the one read last first.
+const MOST_WAYS: u64 = 12
+/// An answer is fresh for so long, and as long as we stand so near to where it was asked.
+const WAY_MS: u64 = 30_000
+const WAY_NEAR: f32 = 5.0
+/// Past this it is forgotten.
+const WAY_KEEP: f32 = 100.0
+/// A stale answer is asked for anew no more often than this.
+const WAY_AGAIN_MS: u64 = 2_000
+/// Nobody answers a question that is as old as this.
+const WAY_LOST_MS: u64 = 8_000
+
+const PARTIAL_WALK: str = "partial route: walking as far as the navmesh reaches"
+const PARTIAL_PATH: str = "partial route: the navmesh stopped short of the target"
+const STEEP: str = "the only route crosses steep ground, which may not be climbable"
+const LEG_WALK: str = "a long way: it is routed a leg at a time"
+const LEG_PATH: str = "too far for one route: this is the first leg (AgentMoveTo walks multi-leg routes a leg at a time)"
+const NO_MESH: str = "no local navmesh is set (start the client with WOW_NAV_MMAPS=<server data>/mmaps)"
+
+/// Where the arguments point.
+@derive(Copy)
+struct Aim { to: [f32; 3], any_height: bool, whom: u64 }
+
+/// `x, y[, z]`, or the GUID of something in view.
+priv fn aim(c: game.Call, vm: luavm.Vm) -> Result<Aim, str> needs { luavm.Lua } {
+    if !c.game.is_here() { return .Err("not in the world yet") }
+    if vm.kind(1) is .Num && vm.kind(2) is .Num {
+        let z: Option<f64> = if vm.kind(3) is .Num { vm.num(3) } else { .None }
+        let (x, y) = (vm.num(1) ?? 0.0, vm.num(2) ?? 0.0)
+        if !x.is_finite() || !y.is_finite() || !(z ?? 0.0).is_finite() { return .Err("a coordinate is outside of the world") }
+        return .Ok(Aim { to: [x.to_f32(), y.to_f32(), if z is .Some(h) { h.to_f32() } else { c.game.play.stand.z }], any_height: vm.kind(3) is .None | .Nil, whom: 0 })
+    }
+    if !(vm.kind(1) is .Text) { return .Err("expected x, y[, z] or a guid") }
+    let text = vm.text(1) ?? ""
+    let .Some(g) = guid_in(text) else { return .Err("not a guid: $text") }
+    let at = c.see.objects.position(g)
+    if g == c.see.me() { at = .None }
+    let .Some(p) = at else { return .Err("$text is not near (not in AgentNearby)") }
+    .Ok(Aim { to: [p.x, p.y, p.z], any_height: false, whom: g })
+}
+
+/// Why no route can be asked for at all.
+priv fn no_routes(m: Mind) -> Option<str> {
+    if m.setting.routes { return .None }
+    if m.setting.contract is .Some(rules) { return .Some("${rules.off(port.NO_REALM_ROUTES)}; $NO_MESH") }
+    .Some("no navmesh: $NO_MESH")
+}
+
+/// The question is out.
+priv fn push_pending(vm: luavm.Vm, to: [f32; 3]) needs { luavm.Lua } {
+    vm.push_table(0, 2)
+    field_bool(vm, "pending", true)
+    agents_point(vm, "goal", to)
+}
+
+/// The whole answer: that, and nil for a reason.
+priv fn pending(vm: luavm.Vm, to: [f32; 3]) -> i32 needs { luavm.Lua } {
+    push_pending(vm, to)
+    vm.push_nil()
+    2
+}
+
+/// `AgentMoveTo(x, y[, z] | guid) -> { pending = true, goal } | nil, why`
+///
+/// A refusal is announced like any other end of a walk, so that whoever waits for it wakes up.
+fn agent_move_to(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let why = ""
+    match aim(c, vm) {
+        .Err(e) => why = e.clone(),
+        .Ok(a) => {
+            // Callers ask again on every tick until it walks.
+            let w = c.game.walk.asked
+            if c.game.walk.state is .Routing && !c.game.walk.act && !c.game.walk.follows && (w[0] - a.to[0]).hypot(w[1] - a.to[1]) < 1.0 {
+                return pending(vm, a.to)
+            }
+            if no_routes(m) is .Some(e) { why = e.clone() } else {
+                // Someone who walks is met where he was. WrathPlus asks for a place, too.
+                let no = c.go(a.to, a.any_height)
+                if no is .None {
+                    return pending(vm, a.to)
+                }
+                if no is .Some(r) { why = r.text() }
+            }
+        },
+    }
+    let was = c.game.walk.is_on()
+    c.stop()
+    c.game.walk.state = .Failed
+    c.game.walk.note = why.clone()
+    c.game.walk.act = false
+    c.game.walk.follows = false
+    if !was { c.tell(.WalkDone { state: .Failed }) }
+    refuse(vm, why)
+}
+
+/// `AgentStop()`. It isn't announced.
+fn agent_stop(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    c.stop()
+    0
+}
+
+/// `AgentWalk() -> { status, remaining, goal, asked, any_height, note, route, interact, cinematic }`
+fn agent_walk(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let hide = m.setting.contract is .Some(_)
+    vm.push_table(0, 9)
+    // Following is not a walk to anywhere.
+    let none = c.game.walk.state is .Idle || c.game.walk.follows
+    field_text(vm, "status", if none { "idle" } else { c.game.walk.state.text() })
+    field_bool(vm, "cinematic", false)
+    let asked = c.game.walk.asked
+    // Before its first one, a walk fails without a goal.
+    let aimed = !none && asked != [0.0f32; 3]
+    field_bool(vm, "any_height", aimed && c.game.walk.any_height)
+    if aimed {
+        agents_point(vm, "asked", asked)
+        agents_point(vm, "goal", if hide { asked } else { c.game.walk.walker.goal() })
+    }
+    let ahead: u64 = if c.game.walk.state is .Walking && !none { c.game.walk.walker.ahead().len() } else { 0 }
+    field_num(vm, "remaining", ahead.saturating_sub(1).to_f64())
+    if !hide {
+        vm.push_table(ahead.to_u32(), 0)
+        for i in 0u64..ahead {
+            push_point(vm, c.game.walk.walker.ahead()[i])
+            let _ = vm.put_at(-2, i.to_u32() + 1)
+        }
+        let _ = vm.put(-2, "route")
+    }
+    if !none { agents_text(vm, "note", walk_note(c.game.walk)) }
+    if c.game.walk.is_on() && c.game.walk.act { agents_guid(vm, "interact", c.game.walk.toward) }
+    1
+}
+
+/// What is odd about a walk, or why it ended.
+/// WrathPlus says it with two words more.
+priv fn refused_text(why: str) -> str {
+    let ground: nav.Refused = .NoGround
+    if why == ground.text() { "no route: $why" } else { why.clone() }
+}
+
+priv fn walk_note(w: game.Walk) -> Option<str> {
+    match w.state {
+        .Failed | .Stuck => { return .Some(refused_text(w.note)) },
+        .Idle | .Routing => { return .None },
+        _ => (),
+    }
+    let r = w.walker.route()
+    if r.points.is_empty() { return .None }
+    if r.cut { return .Some(LEG_WALK) }
+    if !r.complete { return .Some(PARTIAL_WALK) }
+    if r.steep { .Some(STEEP) } else { .None }
+}
+
+/// `AgentPath(x, y[, z] | guid) -> route | { pending = true, goal } | nil, why`
+fn agent_path(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.setting.contract is .Some(rules) { return refuse(vm, rules.off(port.NO_PATH)) }
+    let a = match aim(c, vm) {
+        .Ok(a) => a,
+        .Err(why) => { return refuse(vm, why) },
+    }
+    if no_routes(m) is .Some(why) { return refuse(vm, why) }
+    let here = [c.game.play.stand.x, c.game.play.stand.y, c.game.play.stand.z]
+    let now = c.now
+    m.agents.ways.retain({ w => !w.told || w.ticket != 0 || nav.level(w.from, here) <= WAY_KEEP })
+    let i = m.agents.ways.find_index({ w => same_target(w, a) }) ?? m.agents.ways.len()
+    if i == m.agents.ways.len() {
+        if m.agents.ways.len() >= MOST_WAYS && m.agents.ways.try_pop() is .Some(old) && old.ticket != 0 {
+            path_ready(mut m, now, old.to, old.any_height, .Err("replaced by a newer AgentPath (at most $MOST_WAYS are kept)"))
+        }
+        let ticket = c.ask_route(a.to, a.any_height)
+        let _ = try m.agents.ways.insert(0, Way { to: a.to, any_height: a.any_height, ticket, asked_ms: now, asked_from: here })
+        return pending(vm, a.to)
+    }
+    // The one read last comes first.
+    if i > 0 && move (try m.agents.ways.remove(i)) is .Ok(w) { let _ = try m.agents.ways.insert(0, move w) }
+    let (told, ticket, got) = (m.agents.ways[0].told, m.agents.ways[0].ticket, m.agents.ways[0].got_ms)
+    let fresh = told && now.saturating_sub(got) < WAY_MS && nav.level(m.agents.ways[0].from, here) < WAY_NEAR
+    let lost = ticket != 0 && now.saturating_sub(m.agents.ways[0].asked_ms) >= WAY_LOST_MS
+    if !fresh && (ticket == 0 || lost) && (!told || now.saturating_sub(got) >= WAY_AGAIN_MS) {
+        m.agents.ways[0].ticket = c.ask_route(a.to, a.any_height)
+        m.agents.ways[0].asked_ms = now
+        m.agents.ways[0].asked_from = here
+    }
+    let w = m.agents.ways[0]
+    if !w.told {
+        return pending(vm, a.to)
+    }
+    if w.why is .Some(why) { return refuse(vm, why) }
+    vm.push_table(0, 6)
+    vm.push_table(w.points.len().to_u32(), 0)
+    let long: f32 = 0.0
+    for n in 0u64..w.points.len() {
+        if n > 0 { long += nav.distance(w.points[n], w.points[n - 1]) }
+        push_point(vm, w.points[n])
+        let _ = vm.put_at(-2, n.to_u32() + 1)
+    }
+    let _ = vm.put(-2, "points")
+    field_bool(vm, "complete", w.complete)
+    field_num(vm, "length", tenth(long))
+    if w.cut { field_bool(vm, "leg", true) }
+    if w.cut { field_text(vm, "note", LEG_PATH) } else if !w.complete { field_text(vm, "note", PARTIAL_PATH) } else if w.steep { field_text(vm, "note", STEEP) }
+    if !fresh {
+        field_bool(vm, "stale", true)
+        agents_point(vm, "from", w.from)
+    }
+    // The place of the reason, which there is none for.
+    vm.push_nil()
+    2
+}
+
+/// The point, whether its height was given, and the height to within a floor.
+priv fn same_target(w: Way, a: Aim) -> bool {
+    nav.level(w.to, a.to) < 1.0 && w.any_height == a.any_height && (a.any_height || (w.to[2] - a.to[2]).abs() < 2.5)
+}
+
+/// The answer to one of `AgentPath`'s questions is there.
+fn Mind.take_path(mut m: Mind, mut c: game.Call, ticket: u32) {
+    let .Some(i) = m.agents.ways.find_index({ w => w.ticket == ticket }) else { return }
+    let .Some(a) = c.take_route(ticket) else { return }
+    m.agents.ways[i].ticket = 0
+    m.agents.ways[i].told = true
+    m.agents.ways[i].got_ms = c.now
+    m.agents.ways[i].from = m.agents.ways[i].asked_from
+    let (to, any) = (m.agents.ways[i].to, m.agents.ways[i].any_height)
+    match move a {
+        .Route(r) => {
+            m.agents.ways[i].complete = r.complete
+            m.agents.ways[i].steep = r.steep
+            m.agents.ways[i].cut = r.cut
+            m.agents.ways[i].why = .None
+            path_ready(mut m, c.now, to, any, .Ok(r.complete))
+            m.agents.ways[i].points = r.points.clone()
+        },
+        .NoRoute(why) => {
+            m.agents.ways[i].why = .Some(refused_text(why.text()))
+            m.agents.ways[i].points = []
+            path_ready(mut m, c.now, to, any, .Err(refused_text(why.text())))
+        },
+        .Landing(_) => (),
+    }
+}
+
+/// We go to another map: what is known about ways on this one is worth nothing there.
+fn Mind.drop_paths(mut m: Mind, now_ms: u64) {
+    let all = std.mem.take(mut m.agents.ways)
+    for w in all { if w.ticket != 0 { path_ready(mut m, now_ms, w.to, w.any_height, .Err("left the map before the route arrived")) } }
+}
+
+/// The event names the target asked for, so that one who asks for several can tell them apart.
+priv fn path_ready(mut m: Mind, now_ms: u64, to: [f32; 3], any_height: bool, said: Result<bool, str>) {
+    m.events.add_quiet("AGENT_PATH_READY", now_ms)
+    match said {
+        .Ok(complete) => {
+            m.events.bool(true)
+            m.events.bool(complete)
+        },
+        .Err(why) => {
+            m.events.bool(false)
+            m.events.str(why)
+        },
+    }
+    m.events.num(to[0].to_f64())
+    m.events.num(to[1].to_f64())
+    if !any_height { m.events.num(to[2].to_f64()) }
+}
+
+/// `AgentAvoid({ { x, y, r }, .. }) -> count`. Every later route goes round these circles.
+fn agent_avoid(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let kind = vm.kind(1)
+    if !(kind is .None | .Nil | .Table) { return vm.fail("bad argument #1: expected a table, got ${kind_name(vm, 1)}") }
+    let list: Vec<nav.Circle> = []
+    let most = if kind is .Table { vm.len(1) } else { 0 }
+    for i in 0u64..most {
+        vm.get_at(1, i.to_u32() + 1)
+        if !(vm.kind(-1) is .Table) { return vm.fail("bad argument #1: expected a list of circles, and item ${i + 1} is no table") }
+        if circle_part(vm, 1, "x") is .Some(x) && circle_part(vm, 2, "y") is .Some(y) && circle_part(vm, 3, "r") is .Some(r) {
+            if x.is_finite() && y.is_finite() && r.is_finite() { list.push(nav.Circle { x, y, r }) }
+        }
+        vm.pop()
+    }
+    vm.push(list.len().to_f64())
+    c.game.avoid = move list
+    1
+}
+
+/// Item `n` of the circle at the top, by its name or by its place.
+priv fn circle_part(vm: luavm.Vm, n: u32, key: str) -> Option<f32> needs { luavm.Lua } {
+    vm.get(-1, key)
+    let v = vm.num(-1)
+    vm.pop()
+    if v is .Some(x) { return .Some(x.to_f32()) }
+    vm.get_at(-1, n)
+    v = vm.num(-1)
+    vm.pop()
+    if v is .Some(x) { .Some(x.to_f32()) } else { .None }
+}
+
+/// `AgentNavSource() -> "host" | "none"`
+///
+/// Routes come from navigation maps on this machine, which WrathPlus calls "local". But "local" also says
+/// that `AgentPath` answers at once, and `wp.survive` looks at sixteen ways to flee in one tick if it does.
+/// Here an answer takes a moment, as "realm" says, though no realm is asked. So it is neither.
+fn agent_nav_source(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_text(if m.setting.routes { "host" } else { "none" })
+    1
+}

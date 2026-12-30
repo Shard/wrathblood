@@ -1,0 +1,119 @@
+// Expected values are WrathPlus's: motion/tests.rs in wrathplus-app-world/src.
+namespace motion.path
+
+const CURVE: u32 = 0x4_0000
+const FLYING: u32 = 0x2000
+
+/// An object update's path, which gives each point in full.
+priv fn track(flags: u32, passed: u32, duration: u32, points: [[f32; 3]], now_ms: u64) -> Option<Track> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(flags)
+    if (flags & 0x2_0000u32) != 0u32 { b.push_u32_le((1.25f32).to_bits()) }
+    for v in [passed, duration, 42u32, 0u32, 0u32, 0u32, 0u32, points.len().to_u32()] { b.push_u32_le(v) }
+    for p in points { for v in p { b.push_u32_le(v.to_bits()) } }
+    b.push_byte(0u8)
+    for _i in 0u64..3u64 { b.push_u32_le(0u32) }
+    let r = std.bytes.Reader.new(b)
+    let p = proto.monster_move.read_ongoing(b, mut r)?
+    let t = Track {}
+    if t.set(p, b, now_ms) { .Some(move t) } else { .None }
+}
+
+const BEND: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]]
+
+test "corners are passed at one speed, facing ahead" {
+    let .Some(t) = track(0, 0, 4000, BEND, 100) else { assert false }
+    assert t.speed() == 5.0 && t.ends() == 4100 && t.id == 42u32 && !t.flying
+    assert t.at(100) == Step { at: [0.0f32; 3], facing: .Some(0.0), pitch: 0.0 } && t.at(0) == t.at(100)
+    assert motion.close(t.at(1100).at, [5.0, 0.0, 0.0], 0.001)
+    let late = t.at(3100)
+    assert motion.close(late.at, [10.0, 5.0, 0.0], 0.001) && motion.near(late.facing ?? 0.0, std.f32.HALF_PI, 0.001)
+    assert t.at(10_100).at == [10.0f32, 10.0f32, 0.0f32] && t.at(std.u64.MAX).at == [10.0f32, 10.0f32, 0.0f32]
+}
+
+test "a climb has a pitch" {
+    let .Some(t) = track(0, 0, 4000, [[0.0f32; 3], [10.0f32, 0.0f32, 10.0f32]], 0) else { assert false }
+    assert motion.near(t.at(1000).pitch, std.f32.PI / 4.0, 0.001) && t.at(1000).facing == .Some(0.0)
+    // Straight up there is no facing.
+    let .Some(up) = track(0, 0, 4000, [[0.0f32; 3], [0.0f32, 0.0f32, 10.0f32]], 0) else { assert false }
+    assert up.at(1000).facing is .None && motion.near(up.at(1000).pitch, std.f32.HALF_PI, 0.001)
+}
+
+test "a curve passes through its points and rounds the corner" {
+    for flags in [CURVE, FLYING] {
+        let .Some(t) = track(flags, 0, 4000, BEND, 0) else { assert false }
+        assert t.flying == (flags == FLYING)
+        assert motion.close(t.at(0).at, BEND[0], 0.001) && motion.close(t.at(2000).at, BEND[1], 0.001) && motion.close(t.at(4000).at, BEND[2], 0.001)
+        // Halfway along the first line: (-P0 + 9 P1 + 9 P2 - P3) / 16, with the first point twice.
+        assert motion.close(t.at(1000).at, [5.0, -0.625, 0.0], 0.001)
+        // At the corner it heads along the line between the two ends.
+        assert motion.near(t.at(2000).facing ?? 0.0, std.f32.PI / 4.0, 0.001)
+    }
+}
+
+test "a path is joined where the unit is by now" {
+    let .Some(whole) = track(0, 0, 4000, BEND, 10_000) else { assert false }
+    let .Some(half) = track(0, 1500, 4000, BEND, 11_500) else { assert false }
+    assert half.ends() == whole.ends()
+    for now in [11_500u64, 12_000u64, 13_999u64, 20_000u64] { assert half.at(now) == whole.at(now) }
+    // Older than the session itself.
+    let .Some(old) = track(0, 3000, 4000, BEND, 5) else { assert false }
+    assert motion.close(old.at(5).at, [10.0, 5.0, 0.0], 0.001) && old.ends() == 1005
+}
+
+test "the doubled ends of an object update change nothing" {
+    // Lengths that don't add up exactly.
+    let road = [[0.3f32, 0.1f32, 0.0f32], [3.7f32, 1.9f32, 0.2f32], [7.1f32, -2.3f32, 0.4f32], [9.3f32, 8.9f32, 1.1f32]]
+    for flags in [0u32, CURVE] {
+        for passed in [0u32, 500u32] {
+            let .Some(plain) = track(flags, passed, 4100, road, 0) else { assert false }
+            let .Some(doubled) = track(flags, passed, 4100, [road[0], road[0], road[1], road[2], road[3], road[3]], 0) else { assert false }
+            for now in [0u64, 900u64, 1500u64, 3400u64, 3600u64, 4100u64, 9000u64] { assert doubled.at(now) == plain.at(now) }
+            // From the first moment on, and long after the arrival, it says which way the unit goes.
+            assert doubled.at(0).facing is .Some(_) && doubled.at(9000).facing is .Some(_) && doubled.speed() == plain.speed()
+        }
+    }
+}
+
+test "a curve with a made-up point in front starts at the first real one" {
+    // From x = 0 to 100 in 10 s, seen halfway. Servers send one more point at each end of a curve: the
+    // last one twice, and before the first either itself or its mirror image of the second.
+    for flags in [CURVE, FLYING, CURVE | FLYING] {
+        for first in [0.0f32, -50.0f32] {
+            let .Some(t) = track(flags, 5000, 10_000, [[first, 0.0f32, 9.0f32], [0.0f32, 0.0f32, 9.0f32], [50.0f32, 0.0f32, 9.0f32], [100.0f32, 0.0f32, 9.0f32], [100.0f32, 0.0f32, 9.0f32]], 1000) else { assert false }
+            assert motion.near(t.speed(), 10.0, 0.001) && motion.close(t.at(1000).at, [50.0, 0.0, 9.0], 0.001)
+            assert motion.close(t.at(6000).at, [100.0, 0.0, 9.0], 0.001)
+        }
+    }
+    // Corners have none.
+    let .Some(t) = track(0, 0, 10_000, [[-50.0f32, 0.0f32, 9.0f32], [0.0f32, 0.0f32, 9.0f32], [50.0f32, 0.0f32, 9.0f32], [50.0f32, 0.0f32, 9.0f32]], 0) else { assert false }
+    assert t.at(0).at == [-50.0f32, 0.0f32, 9.0f32]
+}
+
+test "what is no path to follow" {
+    let line = [[1.0f32, 2.0f32, 3.0f32], [4.0f32, 5.0f32, 6.0f32]]
+    assert track(0, 0, 0, line, 0) is .None && track(0, 0, 2000, line[0..1], 0) is .None && track(0, 0, 2000, [], 0) is .None
+    assert track(0, 2000, 2000, line, 0) is .None
+    // Round forever, with an animation, with a jump.
+    for flags in [0x8_0000u32, 0x20_0000u32, 0x800u32] { assert track(flags, 0, 2000, line, 0) is .None }
+    // A stop ends the path that was there.
+    let .Some(t) = track(0, 0, 2000, line, 0) else { assert false }
+    assert !t.set(proto.monster_move.Path { stop: true, start: line[1] }, [], 500) && !t.under_way()
+    assert t.at(500).at == [0.0f32; 3] && t.last_facing(.None) is .None && t.speed() == 0.0
+    // All points in one place.
+    let .Some(same) = track(0, 0, 2000, [line[0], line[0]], 0) else { assert false }
+    assert same.at(1000) == Step { at: line[0], facing: .None, pitch: 0.0 }
+}
+
+test "the last facing" {
+    let o = [0.0f32; 3]
+    assert ending_facing(.Angle { facing: 1.25 }, o, .None) == .Some(1.25)
+    assert ending_facing(.Spot { at: [5.0f32, 0.0f32, 0.0f32] }, o, .None) == .Some(0.0)
+    assert ending_facing(.Spot { at: [0.0f32, 5.0f32, 0.0f32] }, o, .None) == .Some(std.f32.HALF_PI)
+    assert ending_facing(.Target { guid: 0x42 }, [1.0f32, 1.0f32, 0.0f32], .Some([1.0f32, 6.0f32, 0.0f32])) == .Some(std.f32.HALF_PI)
+    assert ending_facing(.Target { guid: 1 }, o, .None) is .None && ending_facing(.Ahead, o, .None) is .None
+    // Right overhead is no direction.
+    assert ending_facing(.Spot { at: [0.0f32, 0.0f32, 9.0f32] }, o, .None) is .None
+    let .Some(t) = track(0x2_0000, 0, 2000, BEND, 0) else { assert false }
+    assert t.last_facing(.None) == .Some(1.25)
+}

@@ -1,0 +1,289 @@
+/// How models are drawn, for everyone who has some: doodads, buildings, units.
+///
+/// Points go to the card as `models` packs them, so a mesh is uploaded once and drawn anywhere.
+///
+/// From wrathplus-world/src/model_render.rs, model_render/batch.rs and
+/// wrathplus-assets/src/materials.rs. WrathPlus makes a material for every combination of numbers.
+/// Here the numbers are given with each draw (`ModelNumbers`), and a group only holds textures.
+namespace scene
+
+/// Which shader and which state of the card. A batch of a model keeps the same one, except that it
+/// becomes `Fading` while the model is not opaque.
+@derive(Copy, Eq, Hash, Show)
+pub struct ModelKey {
+    pub mesh: ModelMesh
+    pub blend: ModelBlend
+    /// Its back shows too.
+    pub two_sided: bool = false
+    pub no_depth_write: bool = false
+    pub no_depth_test: bool = false
+    /// It lies behind everything: a building's own sky.
+    pub sky: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ModelMesh {
+    /// `models.Model.points`: it stands as its instance says.
+    Still
+    /// The same, moved by the bones of its `Painter.rig`.
+    Rigged
+    /// `models.Group.points`: the wall of a building.
+    Wall
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ModelBlend {
+    /// Solid, or with holes: `ModelNumbers` tells them apart.
+    Solid
+    Alpha
+    Add
+    Multiply
+    MultiplyTwice
+    /// A solid one or one with holes, while its model fades: mixed, and it still writes depth.
+    Fading
+    /// Only depth, before a fading body, so that one sees its near side and nothing behind it.
+    Prime
+}
+
+priv const MODEL_DEFINES: [str; 6] = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_UVS_B", "VERTEX_OUTPUT_INSTANCE_INDEX"]
+priv const WALL_DEFINES: [str; 6] = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_COLORS", "VERTEX_OUTPUT_INSTANCE_INDEX"]
+
+/// Those that most places need, made when the painter opens. Others are made when first asked for.
+priv const COMMON_MODELS: [ModelKey; 18] = [
+    ModelKey { mesh: .Still, blend: .Solid }, ModelKey { mesh: .Still, blend: .Solid, two_sided: true },
+    ModelKey { mesh: .Still, blend: .Fading }, ModelKey { mesh: .Still, blend: .Fading, two_sided: true },
+    ModelKey { mesh: .Still, blend: .Alpha, two_sided: true, no_depth_write: true }, ModelKey { mesh: .Still, blend: .Alpha, no_depth_write: true },
+    ModelKey { mesh: .Still, blend: .Add, two_sided: true, no_depth_write: true }, ModelKey { mesh: .Still, blend: .Add, no_depth_write: true },
+    ModelKey { mesh: .Rigged, blend: .Solid }, ModelKey { mesh: .Rigged, blend: .Solid, two_sided: true },
+    ModelKey { mesh: .Rigged, blend: .Alpha, no_depth_write: true }, ModelKey { mesh: .Rigged, blend: .Alpha, two_sided: true, no_depth_write: true },
+    ModelKey { mesh: .Rigged, blend: .Add, no_depth_write: true }, ModelKey { mesh: .Rigged, blend: .Add, two_sided: true, no_depth_write: true },
+    ModelKey { mesh: .Wall, blend: .Solid }, ModelKey { mesh: .Wall, blend: .Solid, two_sided: true },
+    ModelKey { mesh: .Wall, blend: .Alpha }, ModelKey { mesh: .Wall, blend: .Alpha, two_sided: true },
+]
+
+/// How `models.Model.points` and `models.Group.points` lie in memory.
+priv fn model_vertices(m: ModelMesh) -> Vec<gfx.Vertices> {
+    if m is .Wall {
+        return [gfx.Vertices { stride: models.GROUP_POINT.to_u32(), attrs: [
+            at(0, .F32x3, 0), at(1, .F32x3, models.GROUP_NORMAL), at(2, .F32x2, models.GROUP_UV), at(5, .Unorm8x4, models.GROUP_COLOUR),
+        ] }]
+    }
+    let attrs: Vec<gfx.Attr> = [at(0, .F32x3, 0), at(1, .F32x3, models.POINT_NORMAL), at(2, .F32x2, models.POINT_UV), at(3, .F32x2, models.POINT_UV2)]
+    if m is .Rigged { attrs.push(at(10, .U8x4, models.POINT_BONES)); attrs.push(at(11, .Unorm8x4, models.POINT_WEIGHTS)) }
+    [gfx.Vertices { stride: models.POINT.to_u32(), attrs }]
+}
+
+priv fn at(location: u32, format: gfx.AttrFormat, offset: u64) -> gfx.Attr { gfx.Attr { location, format, offset: offset.to_u32() } }
+
+priv fn model_style(k: ModelKey) -> Style {
+    let defines: Vec<str> = [d.clone() for d in (if k.mesh is .Wall { WALL_DEFINES } else { MODEL_DEFINES })]
+    if k.mesh is .Rigged { defines.push("WOW_RIG_SKIN") }
+    if k.sky { defines.push("WOW_SKY_DEPTH") }
+    let blend: Option<gfx.Blend> = match k.blend {
+        .Solid | .Prime => .None,
+        .Alpha | .Fading => .Some(gfx.ALPHA),
+        .Add => .Some(gfx.ADD),
+        .Multiply => .Some(gfx.MOD),
+        .MultiplyTwice => .Some(gfx.MOD2X),
+    }
+    // What mixes may stand in the water, and then shows only one side of it.
+    if !(k.blend is .Solid) { defines.push("WOW_WATER_CLIP") }
+    Style {
+        name: "model ${k.mesh} ${k.blend}", files: ["wow_model"], defines, moving: ["m"], vertices: model_vertices(k.mesh), blend,
+        depth: gfx.Depth { write: !k.no_depth_write || k.blend is .Fading | .Prime, compare: if k.no_depth_test { .Always } else { .GreaterEqual } },
+        cull: if k.two_sided { .None } else { .Back }, writes: !(k.blend is .Prime),
+    }
+}
+
+/// The look of a batch. The first time one is asked for that `Painter.open` didn't make, it is
+/// compiled, which may take 0.1 s: ask for unusual ones early.
+pub fn Painter.model_look(mut p: Painter, k: ModelKey) -> Look needs { gfx.Gpu } fails { gfx.Failed } {
+    if p.models.lookup(k) is .Some(l) { return l }
+    let l = compile(p.dev, model_style(k), p.samples)?
+    p.models.insert(k, l)
+    l
+}
+
+priv fn knows_model(p: Painter, k: ModelKey) -> bool { p.models.contains(k) }
+
+priv fn learn_models(mut p: Painter, keys: [ModelKey]) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let looks = compile_all(p.dev, [model_style(k) for k in keys], p.samples)?
+    for i in 0u64..keys.len() { p.models.insert(keys[i], looks[i]) }
+}
+
+/// How a batch of an M2 is drawn. `fades`: its model isn't opaque now.
+pub fn model_key(m: models.Model, d: models.Draw, mesh: ModelMesh, fades: bool) -> ModelKey {
+    let how = m.materials[d.material.to_u64()]
+    let blend: ModelBlend = match d.blend {
+        .Solid | .Holes => if fades { ModelBlend.Fading } else { ModelBlend.Solid },
+        .Alpha => ModelBlend.Alpha,
+        .Add => ModelBlend.Add,
+        .Multiply => ModelBlend.Multiply,
+        .MultiplyTwice => ModelBlend.MultiplyTwice,
+    }
+    ModelKey { mesh, blend, two_sided: how.flags & 4 != 0, no_depth_test: how.flags & 8 != 0, no_depth_write: how.flags & 16 != 0 }
+}
+
+/// Which light falls on a model.
+@derive(Copy, Eq, Show)
+pub enum Lighting {
+    /// A unit under the sky, whose tag has the shade of the ground.
+    Unit
+    /// Something that stands still under the sky.
+    Still
+    /// The same, on ground in the shade.
+    Shaded
+    /// By its probe.
+    Room
+}
+
+/// The numbers of one batch, wow_model.wgsl's `ModelParams`. `Painter.numbers` takes `words()`.
+@derive(Copy)
+pub struct ModelNumbers { pub f: [f32; 44] }
+
+/// Those of a batch of an M2. `key` is what it is drawn with, and `tint` its colour now.
+pub fn ModelNumbers.of(m: models.Model, d: models.Draw, key: ModelKey, light: Lighting, tint: models.Vec3) -> ModelNumbers {
+    let f = [0.0f32; 44]
+    let fog: u32 = match d.fog { .Off => 4, .Scene => 0, .Black => 1, .White => 2, .Grey => 3 }
+    let fades = key.blend is .Fading | .Prime
+    let marks = (if key.no_depth_write { 1u32 } else { 0 }) | (if key.no_depth_test { 2u32 } else { 0 })
+        | (match d.blend { .Add => 4u32, .Multiply => 128, .MultiplyTwice => 256, .Solid | .Holes => if fades { 0 } else { 8 }, .Alpha => 0 })
+        | (fog << 4) | (if key.blend is .Prime { 512 } else { 0 }) | (if fades && d.blend is .Holes { 1024 } else { 0 })
+        | (if d.one.coords is .Mirror { 4096 } else { 0 }) | (if key.sky { 8192 } else { 0 })
+    f[2] = marks.to_f32()
+    f[5] = if key.blend is .Fading { 1.0 } else { 0.0 }
+    f[6] = if light is .Room { 1.0 } else { 0.0 }
+    f[7] = if m.materials[d.material.to_u64()].flags & 1 != 0 || d.blend is .Multiply | .MultiplyTwice { 1.0 } else { 0.0 }
+    f[8] = match light { .Unit => 1.0, .Still | .Room => 0.6, .Shaded => 0.2 }
+    f[12] = tint.x
+    f[13] = tint.y
+    f[14] = tint.z
+    if d.stages == 2 {
+        f[28] = 1.0
+        f[29] = d.mix.to_f32()
+        f[30] = if d.two.coords is .Mirror { 3.0 } else { 1.0 }
+        f[31] = if d.blend is .Solid { 1.0 } else { 0.0 }
+    }
+    // The ball whose middle gathers the lamps.
+    let (lo, hi) = (m.bounds.low, m.bounds.high)
+    f[40] = (lo.x + hi.x) * 0.5
+    f[41] = (lo.y + hi.y) * 0.5
+    f[42] = (lo.z + hi.z) * 0.5
+    f[43] = m.bounds.radius
+    ModelNumbers { f }
+}
+
+/// Those of a batch of a building. `inside`: its group is a room. `turn` is its row in the group:
+/// later ones win where two lie in the same place.
+pub fn ModelNumbers.wall(b: models.Building, how: models.Surface, lit: models.Lit, inside: bool, turn: u64) -> ModelNumbers {
+    let f = [0.0f32; 44]
+    f[2] = (match how.blend { .Add => 4u32, .Multiply => 128, .MultiplyTwice => 256, .Solid | .Holes => 8, .Alpha => 0 }).to_f32()
+    f[4] = 1.0
+    f[6] = if inside { 1.0 } else { 0.0 }
+    // Only outer walls can be without light.
+    f[7] = if !inside && how.flags & 1 != 0 { 1.0 } else { 0.0 }
+    f[8] = 0.6
+    f[9] = std.num.min(turn + 1, 0xFFFF).to_f32()
+    f[12] = 1.0
+    f[13] = 1.0
+    f[14] = 1.0
+    f[15] = match lit { .Outside => 0.0, .Inside => 1.0, .Mixed => 2.0 }
+    let unified: bool = b.is_unified() && !(lit is .Mixed)
+    let glow: u32 = if how.flags & 0x10 == 0 { 0 } else if unified { how.glow2 } else { how.glow }
+    for i in 0u64..3 {
+        f[16 + i] = ((glow >> (i.to_u32() * 8)) & 255).to_f32() / 255.0
+        f[20 + i] = if unified { ((b.ambient >> (i.to_u32() * 8)) & 255).to_f32() / 255.0 } else { 0.0 }
+    }
+    f[19] = if how.flags & 0x20 != 0 { 1.0 } else { 0.0 }
+    f[23] = if unified { 1.0 } else { 0.0 }
+    ModelNumbers { f }
+}
+
+/// How a batch of a building is drawn.
+pub fn wall_key(how: models.Surface) -> ModelKey {
+    let blend: ModelBlend = match how.blend {
+        .Solid | .Holes => ModelBlend.Solid, .Alpha => ModelBlend.Alpha, .Add => ModelBlend.Add, .Multiply => ModelBlend.Multiply, .MultiplyTwice => ModelBlend.MultiplyTwice,
+    }
+    ModelKey { mesh: .Wall, blend, two_sided: how.flags & 4 != 0 }
+}
+
+/// Moves the texture of stage 0 or 1, by rows of `Painter.moves`: `UNSLID` needs none.
+pub fn ModelNumbers.slide(mut n: ModelNumbers, mut p: Painter, stage: u32, s: models.Slide) {
+    if s == models.UNSLID { return }
+    let shift = p.moves([s.shift[0], s.shift[1], 0.0, 0.0])
+    let turn = if s.stretch == [1.0f32, 1.0] && s.c == 1.0 && s.s == 0.0 { 0 } else { p.moves([s.c - 1.0, s.s, s.stretch[0] - 1.0, s.stretch[1] - 1.0]) }
+    let at: u64 = if stage == 0 { 24 } else { 32 }
+    n.f[at] = shift.to_f32()
+    n.f[at + 2] = turn.to_f32()
+}
+
+pub fn ModelNumbers.words(n: ModelNumbers) -> [u32; 44] {
+    let w = [0u32; 44]
+    for i in 0u64..44 { w[i] = n.f[i].to_bits() }
+    w
+}
+
+/// The textures of a batch.
+@derive(Copy)
+pub struct ModelArt {
+    /// `.None` is plain white.
+    pub one: Option<gfx.Texture> = .None
+    /// Whether it repeats along u and v.
+    pub one_repeats: [bool; 2] = [true, true]
+    pub two: Option<gfx.Texture> = .None
+    pub two_repeats: [bool; 2] = [true, true]
+}
+
+/// What makes groups for models, on any thread.
+@derive(Copy)
+pub struct ModelKit {
+    pub dev: gfx.Device
+    priv layout: gfx.Layout
+    priv materials: [gfx.Buffer; 6]
+    priv numbers: gfx.Buffer
+    priv white: gfx.Texture
+    priv samplers: [gfx.Sampler; 4]
+}
+
+pub fn Painter.model_kit(p: Painter) -> ModelKit {
+    ModelKit { dev: p.dev, layout: p.model_layout, materials: p.materials, numbers: p.number_room, white: p.white, samplers: p.samplers }
+}
+
+/// Group 2 for every model look. It serves all keys that agree on `two_sided` and on whether the
+/// batch is solid, has `holes` or mixes. Release it with `gfx.Device.release_group`; its textures
+/// must live as long.
+pub fn ModelKit.group(k: ModelKit, art: ModelArt, key: ModelKey, holes: bool) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } {
+    let alpha: u64 = if !(key.blend is .Solid) { 2 } else if holes { 1 } else { 0 }
+    k.dev.group("model", k.layout, [
+        (0, .Buffer(k.materials[alpha * 2 + (if key.two_sided { 1u64 } else { 0 })])),
+        (1, .Texture(art.one ?? k.white)),
+        (2, .Sampler(k.samplers[sampler_row(art.one_repeats)])),
+        (100, .Part { buffer: k.numbers, offset: 0, size: NUMBER_BYTES }),
+        (101, .Texture(art.two ?? k.white)),
+        (102, .Sampler(k.samplers[sampler_row(art.two_repeats)])),
+    ])?
+}
+priv fn sampler_row(repeats: [bool; 2]) -> u64 { (if repeats[0] { 1u64 } else { 0 }) + (if repeats[1] { 2u64 } else { 0 }) }
+
+/// One with a material of its own.
+fn ModelKit.group_of(k: ModelKit, art: ModelArt, material: gfx.Buffer) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } {
+    k.dev.group("model", k.layout, [
+        (0, .Buffer(material)), (1, .Texture(art.one ?? k.white)), (2, .Sampler(k.samplers[sampler_row(art.one_repeats)])),
+        (100, .Part { buffer: k.numbers, offset: 0, size: NUMBER_BYTES }), (101, .Texture(k.white)), (102, .Sampler(k.samplers[3])),
+    ])?
+}
+
+/// The same on the painter's own thread.
+pub fn Painter.model_group(p: Painter, art: ModelArt, key: ModelKey, holes: bool) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } { p.model_kit().group(art, key, holes)? }
+
+/// The client's alpha test, 224 of 255.
+pub const ALPHA_KEY: f32 = 0.8784314
+
+/// Bevy's part of a material: two numbers, so six of these are enough for all.
+priv fn model_materials(dev: gfx.Device) -> [gfx.Buffer; 6] needs { gfx.Gpu } fails { gfx.Failed } {
+    let out: Vec<gfx.Buffer> = []
+    for a in [gfx.Alpha.Opaque, .Mask(ALPHA_KEY), .Blend] {
+        for both in [false, true] { out.push(dev.buffer_of_words("model", gfx.material([1.0, 1.0, 1.0, 1.0], a, true, both), gfx.UNIFORM)?) }
+    }
+    [out[0], out[1], out[2], out[3], out[4], out[5]]
+}

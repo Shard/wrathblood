@@ -1,0 +1,368 @@
+/// Every object one session can see, with its descriptor words.
+///
+/// Replaces WrathPlus's TrackedObject (wrathplus-protocol/src/wrath_events.rs) and ObjectStore
+/// (wrathplus-app-core/src/app_core/session.rs), which each keep every word of every object.
+///
+/// Each kind has blocks of one size, packed side by side in slabs. When an object goes, the last
+/// block of its kind moves into the gap, so what is in use has no holes and the slab at the end
+/// goes back once it is empty. Refer to objects by GUID: a block's place can change.
+namespace world
+
+/// Where an object is, and which way it faces in radians.
+@derive(Copy)
+pub struct Pose { pub x: f32, pub y: f32, pub z: f32, pub facing: f32 }
+
+/// More objects than a session can meet. Whatever comes past it is left out, so a broken server
+/// can't fill the memory of every client in the process. Only our own character is let in past it,
+/// and there is never more than one.
+pub const MAX_OBJECTS: u64 = 8192
+
+/// Words in a slab. A block of up to 4 KiB takes a fifth to a half more memory than it holds
+/// (Blood 0.0.26 on macOS). A slab of 6,136 bytes takes 2% more.
+const SLAB: u64 = 1534
+
+/// Slabs a shard keeps for its sessions to reuse, about 800 KB. Any more are freed.
+const MAX_SPARE: u64 = 128
+
+/// How a block is laid out: `head` words of our own, then the descriptor words we keep.
+@derive(Copy)
+struct Shape { head: u64, words: u64 }
+
+// The head: whether there is a pose, or from 2 on which entry of `Roads` it is worked out from; the pose, and for players their movement flags and nine
+// speeds. Creatures move along paths that carry their own timing, so their speeds aren't kept.
+const PLACED: u64 = 0
+const POSE: u64 = 1
+const FLAGS: u64 = 5
+const SPEEDS: u64 = 6
+
+/// By type number, and then our own character, which alone keeps all of a player's words.
+const SHAPES: [Shape; 9] = [
+    Shape { head: 5, words: 6 },
+    Shape { head: 0, words: 64 },
+    Shape { head: 0, words: 138 },
+    Shape { head: 5, words: 148 },
+    Shape { head: 15, words: 324 },
+    Shape { head: 5, words: 18 },
+    Shape { head: 5, words: 12 },
+    Shape { head: 5, words: 36 },
+    Shape { head: 15, words: 1326 },
+]
+const OWN: u64 = 8
+
+/// The blocks of one kind. The first slab stays with the session and starts small. The others are
+/// whole slabs and go back to the shard.
+struct Pool { slabs: Vec<Vec<u32>> = [], count: u64 = 0 }
+
+pub struct Objects {
+    pools: [Pool; 9],
+    /// Open addressing from GUID to `Spot`. 0 is free. Never more than 3/4 full.
+    index: Vec<u32>,
+    /// Says where in `index` a GUID belongs. Whoever knows it can make every search long.
+    secret: [u64; 2],
+    count: u64,
+    me: u64,
+    /// The shard's free slabs, here only while a packet is read.
+    spare: Vec<Vec<u32>>,
+    /// Who is in motion. Only sessions that play have it: see roads.blood.
+    roads: Option<Box<Roads>>,
+}
+
+/// Which block: its shape, and its number among the blocks of that shape. In `index` it is one
+/// word, `number * 16 + shape + 1`.
+@derive(Copy)
+struct Spot { shape: u64, number: u64 }
+
+fn Spot.from_entry(e: u32) -> Spot { Spot { shape: (e & 15u32).to_u64() - 1, number: (e >> 4).to_u64() } }
+priv fn Spot.entry(s: Spot) -> u32 { (s.number * 16 + s.shape + 1).to_u32() }
+priv fn Spot.size(s: Spot) -> u64 { SHAPES[s.shape].head + SHAPES[s.shape].words }
+fn Spot.slab(s: Spot) -> u64 { s.number / (SLAB / s.size()) }
+/// Where in its slab the block starts.
+fn Spot.at(s: Spot) -> u64 { s.number % (SLAB / s.size()) * s.size() }
+
+/// Stands in for a secret where there is no server to fear.
+const PLAIN: [u64; 2] = [0x2545_f491_4f6c_dd1d, 0x9e37_79b9_7f4a_7c15]
+
+/// A table for tests and for data we trust. Sessions use `keyed`.
+pub fn Objects.new() -> Objects { Objects.with(PLAIN) }
+
+/// `secret` must be random bytes that no server can know. Servers choose the GUIDs, and one that
+/// could tell where they fall in the index would put thousands at one place. Then a single packet
+/// holds up every session of the shard for a second.
+pub fn Objects.keyed(secret: [u8; 32]) -> Objects {
+    Objects.with([std.bytes.load_u64_le(secret, 0), std.bytes.load_u64_le(secret, 8)])
+}
+
+priv fn Objects.with(secret: [u64; 2]) -> Objects {
+    Objects {
+        pools: [Pool {}, Pool {}, Pool {}, Pool {}, Pool {}, Pool {}, Pool {}, Pool {}, Pool {}],
+        index: [], secret, count: 0, me: 0, spare: [], roads: .None,
+    }
+}
+
+/// How many objects are in view, our own character and items included.
+pub fn Objects.count(o: Objects) -> u64 { o.count }
+
+/// The GUID of our own character, or 0 before it has appeared. It stays when the object goes out of
+/// view: ask `Objects.kind` whether it is there.
+pub fn Objects.me(o: Objects) -> u64 { o.me }
+
+pub fn Objects.kind(o: Objects, guid: u64) -> Option<fields.Kind> { .Some(kind_from(o.spot(guid)?.shape)) }
+
+/// Gives the GUID of every object of one kind to `on`, in no particular order. Our own character is
+/// among the players.
+pub fn Objects.each(o: Objects, kind: fields.Kind, on: u64 -> ()) {
+    let shape = kind.wire().to_u64()
+    for number in 0u64..o.pools[shape].count { on(o.guid_at(Spot { shape, number })) }
+    if kind == .Player && o.pools[OWN].count > 0 { on(o.me) }
+}
+
+/// One descriptor word, such as `fields.UNIT_HEALTH`. 0 when the server never sent it, when the
+/// object is unknown, and for the private words of other players.
+pub fn Objects.field(o: Objects, guid: u64, at: u16) -> u32 {
+    let .Some(s) = o.spot(guid) else { return 0 }
+    if at.to_u64() >= SHAPES[s.shape].words { return 0 }
+    o.pools[s.shape].slabs[s.slab()][s.at() + SHAPES[s.shape].head + at.to_u64()]
+}
+
+/// Where the object is: for a session that plays where it has got to by now, and else where it was when
+/// the server last placed it. `.None` when it is unknown or has no place, like an item.
+pub fn Objects.position(o: Objects, guid: u64) -> Option<Pose> { o.position_from(guid, 0) }
+
+/// `deep`: how many ships and vehicles this question has already gone through.
+fn Objects.position_from(o: Objects, guid: u64, deep: u32) -> Option<Pose> {
+    let s = o.spot(guid)?
+    if SHAPES[s.shape].head == 0 { return .None }
+    let slab = o.pools[s.shape].slabs[s.slab()]
+    let at = s.at()
+    if slab[at + PLACED] == 0u32 { return .None }
+    let p = Pose {
+        x: std.f32.from_bits(slab[at + POSE]),
+        y: std.f32.from_bits(slab[at + POSE + 1]),
+        z: std.f32.from_bits(slab[at + POSE + 2]),
+        facing: std.f32.from_bits(slab[at + POSE + 3]),
+    }
+    .Some(if o.going(s) is .Some(k) { o.on_the_way(k, p, deep) } else { p })
+}
+
+/// A player's movement flags and nine speeds, as `proto.update.Place` orders them.
+pub fn Objects.gait(o: Objects, guid: u64) -> Option<(u32, [f32; 9])> {
+    let s = o.spot(guid)?
+    if SHAPES[s.shape].head <= SPEEDS { return .None }
+    let slab = o.pools[s.shape].slabs[s.slab()]
+    let speeds: [f32; 9] = [0.0f32; 9]
+    for i in 0u64..9u64 { speeds[i] = std.f32.from_bits(slab[s.at() + SPEEDS + i]) }
+    .Some((slab[s.at() + FLAGS], speeds))
+}
+
+/// Forgets every object and our own GUID, and frees their memory.
+pub fn Objects.clear(mut o: Objects) { o = Objects.with(o.secret) }
+
+impl proto.update.Sink for Objects {
+    fn create(mut o: Self, guid: u64, kind: fields.Kind, place: proto.update.Place) -> Option<proto.update.Slot> {
+        if guid == 0 { return .None }
+        let own = kind == .Player && (place.own || guid == o.me)
+        if own {
+            // There is one of us. If a server names another, the first one goes.
+            if o.me != guid { o.remove(o.me) }
+            o.me = guid
+        }
+        let shape = if own { OWN } else { kind.wire().to_u64() }
+        let s = Spot { shape, number: o.pools[shape].count }
+        let old = o.spot(guid)
+        if old is .Some(known) && known.shape == shape {
+            s = known
+            o.off_road(s)
+        } else {
+            // The server may use a GUID again for another kind, a bag instead of an item.
+            if old is .Some(_) { o.remove(guid) }
+            if o.count >= MAX_OBJECTS && !own { return .None }
+            o.extend(s)
+            o.link(guid, s)
+        }
+        o.start(s, guid)
+        o.put(s, place)
+        if o.roads is .Some(_) { o.comes_aboard(s, guid, place) }
+        .Some(slot_of(s))
+    }
+
+    fn find(o: Self, guid: u64) -> Option<proto.update.Slot> { .Some(slot_of(o.spot(guid)?)) }
+
+    fn set(mut o: Self, slot: proto.update.Slot, at: u64, value: u32) {
+        let shape = slot.id & 0xff
+        if at < 2 || at >= SHAPES[shape].words { return }
+        o.pools[shape].slabs[slot.id >> 32][((slot.id >> 8) & 0xff_ffff) + at] = value
+    }
+
+    fn place(mut o: Self, guid: u64, place: proto.update.Place) -> bool {
+        // Where we are is for our own movement and the server's orders to say.
+        if place.own || guid == o.me { return false }
+        let .Some(s) = o.spot(guid) else { return false }
+        if place.placed {
+            o.put(s, place)
+            if o.roads is .Some(_) { o.comes_aboard(s, guid, place) }
+        }
+        true
+    }
+
+    fn under_way(mut o: Self, guid: u64, body: [u8], at: u64) { if o.roads is .Some(_) { o.joins(guid, body, at) } }
+
+    fn remove(mut o: Self, guid: u64) {
+        let .Some(at) = o.seek(guid) else { return }
+        let gone = Spot.from_entry(o.index[at])
+        o.off_road(gone)
+        if o.has_rounds() { o.end_round(guid) }
+        o.unlink(at)
+        o.take_out(gone)
+        // After a crowd, give the table back too. At a sixth this always halves it at least, and
+        // leaves room before it must grow again.
+        if o.index.len() > KEPT_INDEX && o.count * 6 < o.index.len() { o.fit(o.count * 2) }
+    }
+}
+
+/// `id` holds what `set` needs, so that writing a word takes no division: the slab, where in it the
+/// descriptor starts, and the shape.
+priv fn slot_of(s: Spot) -> proto.update.Slot {
+    let from = s.at() + SHAPES[s.shape].head
+    proto.update.Slot { id: (s.slab() << 32) | (from << 8) | s.shape, kind: kind_from(s.shape) }
+}
+
+priv fn kind_from(shape: u64) -> fields.Kind { fields.Kind.from_wire(shape.to_u8()) ?? .Player }
+
+/// Empties a block for `guid`. Words 0 and 1 of every object are its GUID: they are written here,
+/// whatever the server says, so the index can rely on them.
+priv fn Objects.start(mut o: Objects, s: Spot, guid: u64) {
+    let at = s.at()
+    let slab = s.slab()
+    std.slice.fill(mut o.pools[s.shape].slabs[slab][at..at + s.size()], 0u32)
+    let from = at + SHAPES[s.shape].head
+    o.pools[s.shape].slabs[slab][from] = guid.to_u32()
+    o.pools[s.shape].slabs[slab][from + 1] = (guid >> 32).to_u32()
+}
+
+fn Objects.guid_at(o: Objects, s: Spot) -> u64 {
+    let slab = o.pools[s.shape].slabs[s.slab()]
+    let from = s.at() + SHAPES[s.shape].head
+    slab[from].to_u64() | (slab[from + 1].to_u64() << 32)
+}
+
+priv fn Objects.put(mut o: Objects, s: Spot, place: proto.update.Place) {
+    let head = SHAPES[s.shape].head
+    if head == 0 { return }
+    o.off_road(s)
+    let at = s.at()
+    let slab = s.slab()
+    o.pools[s.shape].slabs[slab][at + PLACED] = if place.placed { 1u32 } else { 0u32 }
+    for (i, v) in [(0u64, place.x), (1u64, place.y), (2u64, place.z), (3u64, place.facing)] {
+        o.pools[s.shape].slabs[slab][at + POSE + i] = v.to_bits()
+    }
+    if head > SPEEDS && place.living {
+        o.pools[s.shape].slabs[slab][at + FLAGS] = place.flags
+        for i in 0u64..9u64 { o.pools[s.shape].slabs[slab][at + SPEEDS + i] = place.speeds[i].to_bits() }
+    }
+}
+
+/// Makes room for block `s`, the next one of its shape.
+priv fn Objects.extend(mut o: Objects, s: Spot) {
+    if (o.count + 1) * 4 > o.index.len() * 3 { o.fit(o.count * 2) }
+    let size = s.size()
+    let slab = s.slab()
+    if slab == o.pools[s.shape].slabs.len() {
+        let next: Vec<u32> = if slab == 0 { [] } else { o.spare.try_pop() ?? Vec.filled(SLAB, 0u32) }
+        o.pools[s.shape].slabs.push(move next)
+    }
+    // Only the first slab is ever too short. It doubles until it is whole.
+    let have = o.pools[s.shape].slabs[slab].len()
+    if have < s.at() + size {
+        let more = std.num.min(std.num.max(have, size), SLAB / size * size - have)
+        o.pools[s.shape].slabs[slab].reserve(more)
+        for _i in 0u64..more { o.pools[s.shape].slabs[slab].push(0u32) }
+    }
+    o.pools[s.shape].count = s.number + 1
+    o.count = o.count + 1
+}
+
+/// Frees a block that `index` no longer names, by moving the last one of its shape there.
+priv fn Objects.take_out(mut o: Objects, gone: Spot) {
+    let last = Spot { shape: gone.shape, number: o.pools[gone.shape].count - 1 }
+    if gone.number != last.number {
+        if o.seek(o.guid_at(last)) is .Some(at) { o.index[at] = gone.entry() }
+        let (to, from) = (gone.at(), last.at())
+        let (to_slab, from_slab) = (gone.slab(), last.slab())
+        for i in 0u64..gone.size() {
+            let w = o.pools[gone.shape].slabs[from_slab][from + i]
+            o.pools[gone.shape].slabs[to_slab][to + i] = w
+        }
+    }
+    o.pools[gone.shape].count = last.number
+    o.count = o.count - 1
+    if last.at() == 0 && last.number > 0 && o.pools[gone.shape].slabs.try_pop() is .Some(empty) && o.spare.len() < MAX_SPARE {
+        o.spare.push(move empty)
+    }
+}
+
+/// An index of this size, for up to 96 objects, never shrinks. Below that, objects come and go all
+/// the time and the table would too.
+const KEPT_INDEX: u64 = 128
+
+/// Builds the index anew with room for at least `room` objects.
+priv fn Objects.fit(mut o: Objects, room: u64) {
+    let slots: u64 = 16
+    while slots * 3 < room * 4 { slots = slots * 2 }
+    o.index = Vec.filled(slots, 0u32)
+    for shape in 0u64..9u64 {
+        for number in 0u64..o.pools[shape].count {
+            let s = Spot { shape, number }
+            o.link(o.guid_at(s), s)
+        }
+    }
+}
+
+/// Where a GUID's entry would be if the index were otherwise empty. Both halves of the product
+/// count: in the low half alone, GUIDs that differ only at the top would share a place under any
+/// secret.
+@inline
+fn Objects.home(o: Objects, guid: u64, mask: u64) -> u64 {
+    let x = guid ^ o.secret[0]
+    let by = o.secret[1] | 1
+    (x.mul_hi(by) ^ x.wrapping_mul(by)) & mask
+}
+
+priv fn Objects.link(mut o: Objects, guid: u64, s: Spot) {
+    let mask = o.index.len() - 1
+    let at = o.home(guid, mask)
+    while o.index[at] != 0u32 { at = (at + 1) & mask }
+    o.index[at] = s.entry()
+}
+
+/// Where in `index` the object's entry is.
+priv fn Objects.seek(o: Objects, guid: u64) -> Option<u64> {
+    if o.index.is_empty() { return .None }
+    let mask = o.index.len() - 1
+    let at = o.home(guid, mask)
+    // A quarter of the index is always free, so this ends.
+    while o.index[at] != 0u32 {
+        if o.guid_at(Spot.from_entry(o.index[at])) == guid { return .Some(at) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+fn Objects.spot(o: Objects, guid: u64) -> Option<Spot> { .Some(Spot.from_entry(o.index[o.seek(guid)?])) }
+
+/// Takes out the entry at `place` and closes the gap, so no search stops short.
+@overflow(wrap)
+priv fn Objects.unlink(mut o: Objects, place: u64) {
+    let mask = o.index.len() - 1
+    let gap = place
+    let at = (gap + 1) & mask
+    while o.index[at] != 0u32 {
+        let h = o.home(o.guid_at(Spot.from_entry(o.index[at])), mask)
+        // It may fill the gap unless its home lies behind the gap.
+        if ((at - h) & mask) >= ((at - gap) & mask) {
+            o.index[gap] = o.index[at]
+            gap = at
+        }
+        at = (at + 1) & mask
+    }
+    o.index[gap] = 0u32
+}

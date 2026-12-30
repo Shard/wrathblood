@@ -1,0 +1,166 @@
+// Expected values are WrathPlus's, from quest_markers/query.rs and ui_quest_share.rs.
+namespace play
+
+const SMITH_G: u64 = 0xf130_0000_1100_0001
+const COOK_G: u64 = 0xf130_0000_1200_0002
+const PILOT_G: u64 = 0xf130_0000_1300_0003
+
+priv fn marks(all: [(u64, u8)]) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([all.len().to_u32()])
+    for m in all {
+        b.guid(m.0)
+        b.byte(m.1)
+    }
+    b.b
+}
+
+/// A round goes by, and these are the opcodes that went out.
+priv fn asked(mut d: Desk) -> Vec<u32> {
+    let _ = d.tend()
+    ops_in(d.notes.tx.view_of())
+}
+
+test "marks are asked for at first sight and when something of ours changes" {
+    let d = Desk.new()
+    d.put(SMITH_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS)])
+    d.put(PILOT_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_FLIGHTS)])
+    d.put(SENTRY, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_VENDOR)])
+    let first = asked(mut d)
+    assert first.len() == 2 && first.contains(wire.CMSG_TAXINODE_STATUS_QUERY) && first.contains(wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY)
+    assert asked(mut d) == []
+    // Health and power are no reason, money is. A flight master isn't asked again.
+    d.set(ME, [(fields.UNIT_HEALTH, 50u32)])
+    assert asked(mut d) == []
+    d.set(ME, [(fields.PLAYER_COINAGE, 50u32)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY]
+    d.set(ME, [(fields.UNIT_LEVEL, 11u32)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY]
+    d.log(3, 783, 0, [0, 0])
+    assert asked(mut d).contains(wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY)
+    // A single newcomer is asked alone.
+    d.put(COOK_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_QUERY]
+    // Coming to life asks everybody, dying only the givers of quests.
+    d.set(ME, [(fields.UNIT_HEALTH, 0u32)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY]
+    d.set(ME, [(fields.UNIT_HEALTH, 1u32)])
+    assert asked(mut d).contains(wire.CMSG_TAXINODE_STATUS_QUERY)
+}
+
+test "a mark goes with what it was about" {
+    let d = Desk.new()
+    d.put(SMITH_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS)])
+    let _ = asked(mut d)
+    // Objects and strangers have none.
+    assert d.got(wire.SMSG_QUESTGIVER_STATUS_MULTIPLE, marks([(SMITH_G, 8u8), (POST, 8u8)]))
+    assert d.notes.list == [Note.Quests(.Mark { npc: SMITH_G, mark: 8 })]
+    assert d.play.quests.mark(SMITH_G) == .Some(8u8) && d.play.quests.mark(POST) is .None
+    // The same again is no news.
+    assert d.got(wire.SMSG_QUESTGIVER_STATUS_MULTIPLE, marks([(SMITH_G, 8u8)])) && d.notes.list == []
+    let one = Ink.new()
+    one.guid(SMITH_G)
+    one.byte(10)
+    assert d.got(wire.SMSG_QUESTGIVER_STATUS, one.b) && d.play.quests.mark(SMITH_G) == .Some(10u8)
+    // A question for all keeps the mark until the answer.
+    d.set(ME, [(fields.PLAYER_COINAGE, 50u32)])
+    let _ = asked(mut d)
+    assert d.play.quests.mark(SMITH_G) == .Some(10u8)
+    // Other services make another giver of it.
+    d.set(SMITH_G, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS | NPC_VENDOR)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_QUERY] && d.play.quests.mark(SMITH_G) is .None
+    d.gone(SMITH_G)
+    let _ = asked(mut d)
+    assert d.play.quests.givers.is_empty()
+    d.holds(wire.SMSG_QUESTGIVER_STATUS, one.b)
+    d.holds(wire.SMSG_QUESTGIVER_STATUS_MULTIPLE, marks([(SMITH_G, 8u8)]))
+}
+
+test "enemies have no marks" {
+    let d = Desk.new()
+    d.liked()
+    d.put(SMITH_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS), (fields.UNIT_FACTION_TEMPLATE, 14u32)])
+    assert asked(mut d) == []
+    d.set(SMITH_G, [(fields.UNIT_FACTION_TEMPLATE, 12u32)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_QUERY]
+}
+
+test "looks come four times a second at most" {
+    let d = Desk.new()
+    d.put(SMITH_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS)])
+    let _ = asked(mut d)
+    d.set(ME, [(fields.PLAYER_COINAGE, 50u32)])
+    let s = See { who: 1, objects: d.world.objects, tables: d.tables }
+    assert d.play.look_at_givers(d.now + 100, s, mut d.tx) == .Some(d.now + 250) && d.tx.is_empty()
+    assert d.play.look_at_givers(d.now + 250, s, mut d.tx) is .None && ops_in(d.tx.view_of()) == [wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY]
+    // Nothing came in since.
+    assert d.play.look_at_givers(d.now + 260, s, mut d.tx) is .None
+}
+
+test "what becomes of a shared quest" {
+    let d = Desk.new()
+    let lines: [(u8, str); 13] = [
+        (0, "ERR_QUEST_PUSH_SUCCESS_S"), (1, "ERR_QUEST_PUSH_INVALID_S"), (2, "ERR_QUEST_PUSH_ACCEPTED_S"), (3, "ERR_QUEST_PUSH_DECLINED_S"),
+        (4, "ERR_QUEST_PUSH_BUSY_S"), (5, "ERR_QUEST_PUSH_LOG_FULL_S"), (6, "ERR_QUEST_PUSH_ONQUEST_S"), (7, "ERR_QUEST_PUSH_ALREADY_DONE_S"),
+        (8, "ERR_QUEST_PUSH_NOT_DAILY_S"), (9, "ERR_QUEST_PUSH_TIMER_EXPIRED_S"), (10, "ERR_QUEST_PUSH_NOT_IN_PARTY_S"),
+        (11, "ERR_QUEST_PUSH_DIFFERENT_SERVER_DAILY_S"), (12, ""),
+    ]
+    for (code, line) in lines { assert (if share_line(code) is .Some(s) { s.key() } else { "" }) == line }
+    let b = Ink.new()
+    b.guid(SHARER)
+    b.byte(2)
+    assert d.got(wire.MSG_QUEST_PUSH_RESULT, b.b) && d.notes.list == [Note.Quests(.Shared { line: .ShareAccepted, who: SHARER })]
+    assert ops_in(d.notes.tx.view_of()) == [wire.CMSG_NAME_QUERY]
+    let s = d.see()
+    let tx = std.bytes.Bytes.new()
+    assert share_quest(783, s, mut tx) == .Some(.NoSuch)
+    d.log(3, 783, 0, [0, 0])
+    assert share_quest(783, d.see(), mut tx) is .None && ops_in(tx.view_of()) == [wire.CMSG_PUSHQUESTTOPARTY]
+    d.holds(wire.MSG_QUEST_PUSH_RESULT, b.b)
+}
+
+test "joining what a party member started" {
+    let d = Desk.new()
+    assert d.play.quests.join(mut d.tx) == .Some(.NotOpen)
+    for quest in [100u32, 155u32] {
+        let b = Ink.new()
+        b.words([quest])
+        b.text(b"The Defias Brotherhood")
+        b.guid(SHARER)
+        assert d.got(wire.SMSG_QUEST_CONFIRM_ACCEPT, b.b) && d.notes.list == [Note.Quests(.JoinAsked { who: SHARER, quest })]
+    }
+    // The last question counts, and is answered once.
+    assert d.play.quests.join(mut d.tx) is .None
+    let y = Ink.new()
+    y.words([155])
+    assert is_just(d.tx.view_of(), wire.CMSG_QUEST_CONFIRM_ACCEPT, y.b)
+    assert d.play.quests.join(mut d.tx) == .Some(.NotOpen)
+}
+
+test "all quests that we ever finished" {
+    let d = Desk.new()
+    ask_finished(mut d.tx)
+    assert is_just(d.tx.view_of(), wire.CMSG_QUERY_QUESTS_COMPLETED, [])
+    let b = Ink.new()
+    b.words([3, 7, 15, 783])
+    assert d.got(wire.SMSG_QUERY_QUESTS_COMPLETED_RESPONSE, b.b) && d.play.quests.finished == [7u32, 15u32, 783u32]
+    d.play.quests.forget_finished()
+    assert d.play.quests.heap() == 0
+    d.holds(wire.SMSG_QUERY_QUESTS_COMPLETED_RESPONSE, b.b)
+}
+
+test "after a quest is handed in every mark is asked for again" {
+    let d = Desk.new()
+    d.put(SMITH_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_QUESTS)])
+    let _ = asked(mut d)
+    let c = Ink.new()
+    c.words([7, 170, 40, 0, 0, 0])
+    assert d.got(wire.SMSG_QUESTGIVER_QUEST_COMPLETE, c.b)
+    // Every packet that says so is followed by news of some object.
+    d.set(SMITH_G, [(fields.UNIT_HEALTH, 5u32)])
+    assert asked(mut d) == [wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY]
+    // A flight master alone is no reason to ask about quests.
+    let e = Desk.new()
+    e.put(PILOT_G, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_FLIGHTS)])
+    assert asked(mut e) == [wire.CMSG_TAXINODE_STATUS_QUERY]
+}

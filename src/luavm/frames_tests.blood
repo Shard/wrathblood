@@ -1,0 +1,232 @@
+/// Frames, scripts and events. The expected values are those of WrathPlus's
+/// crates/wrathplus-ui/src/script/tests/{events,wrath_dialect}.rs and of its own client run with
+/// the same code.
+namespace luavm
+
+priv fn fire(vm: Vm, event: str) -> Outcome needs { Lua } { vm.run(.Event, event, PLENTY, { v, id => nobody(v, id) }) }
+priv fn tick(vm: Vm, elapsed: f64) -> Outcome needs { Lua } { vm.tick(elapsed, 0, PLENTY, { v, id => nobody(v, id) }) }
+
+test "a frame knows its name, parent, children and type" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, r#"local f = CreateFrame("Frame", "Foo") return f:GetName(), f:GetObjectType(), f:IsObjectType("Frame"), f:IsObjectType("Region"), f:GetID(), f:GetParent() == nil, f:IsShown(), f:IsVisible(), Foo == f"#) == r#"["Foo","Frame",1,1,0,true,1,1,true]"#
+        assert values(vm, r#"local f = CreateFrame("Button") local g = CreateFrame("Frame", "G2", f) g:SetID(7) return g:GetID(), g:GetParent() == f, f:GetNumChildren(), (f:GetChildren()) == g, f:GetName()"#) == "[7,true,1,true,null]"
+        assert values(vm, "local f = CreateFrame('Frame') return type(f[0]), f.Nope, f:SetPoint('CENTER'), f:GetAlpha()") == r#"["userdata",null,null,1]"#
+        // A name that is taken keeps what it has.
+        assert values(vm, "Taken = 5 CreateFrame('Frame', 'Taken') CreateFrame('Frame', 'strlen') return Taken, type(strlen)") == r#"[5,"function"]"#
+        for (code, want) in [
+            ("CreateFrame('Nope')", "CreateFrame: Unknown frame type 'Nope'"),
+            ("CreateFrame()", r#"Usage: CreateFrame(\"frameType\" [, \"name\"] [, parent] [, \"template\"] [, id])"#),
+            ("CreateFrame('Frame', nil, {})", "CreateFrame: Couldn't find 'this' in parent object"),
+            ("CreateFrame('Frame'):SetScript('OnNope', print)", r#"<unnamed> doesn't have a \"OnNope\" script"#),
+            ("CreateFrame('Frame', 'Named'):GetScript('OnClick')", r#"Named doesn't have a \"OnClick\" script"#),
+            ("CreateFrame('Frame').Show({[0] = newproxy()})", "Attempt to find 'this' in non-framescript object"),
+            ("local f = CreateFrame('Frame') local g = CreateFrame('Frame', nil, f) f:SetParent(g)", "a frame can't be inside itself"),
+            ("local f for i = 1, 100 do f = CreateFrame('Frame', nil, f) end", "frames inside each other"),
+        ] { assert eval(vm, code).contains(want) }
+        shut(r)
+    }
+}
+
+test "show and hide tell the children first, and only when something changes" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, r#"
+            local log = {} local f = CreateFrame("Frame") local g = CreateFrame("Frame", nil, f)
+            for name, x in pairs({f = f, g = g}) do
+                x:SetScript("OnShow", function() log[#log + 1] = name .. "s" end) x:SetScript("OnHide", function() log[#log + 1] = name .. "h" end)
+            end
+            f:Hide() f:Hide() f:Show() g:Hide() return table.concat(log, ","), g:IsShown(), g:IsVisible()"#) == r#"["gh,fh,gs,fs,gh",null,null]"#
+        assert eval(vm, r#"local f = CreateFrame("Frame") f:SetScript("onshow", function(self, ...) print("a", select('#', ...)) end) f:HookScript("OnShow", function(self, ...) print("b", self == f) end) f:Hide() f:Show() return f:HasScript("OnClick"), f:HasScript("OnLoad")"#) == r#"{"ok":true,"output":["a\t0","b\ttrue"],"values":[null,1]}"#
+        shut(r)
+    }
+}
+
+test "handlers get arguments and the old globals, which are put back" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, r#"
+            this, event, arg1 = "t", "e", "a"
+            f = CreateFrame("Button", "WrathButton") f:RegisterEvent("E")
+            f:SetScript("OnEvent", function(self, event, ...) EVENT = {self == f, event, ...} OLD = {this == f, _G.event, arg1, arg2} end)
+            f:SetScript("OnUpdate", function(self, elapsed) UPDATE = {self == f, elapsed, arg1} end)
+            f:SetScript("OnClick", function(self, button, down) CLICK = {self == f, button, down} end)"#)
+        vm.push_text("payload")
+        vm.push(9.0)
+        assert fire(vm, "E") == .Ok && tick(vm, 0.25) == .Ok && fire(vm, "OTHER") == .Ok
+        assert values(vm, "WrathButton:Click('RightButton') return EVENT, OLD, UPDATE, CLICK, this, event, arg1, arg2") == r#"[[true,"E","payload",9],[true,"E","payload",9],[true,0.25,0.25],[true,"RightButton"],"t","e","a",null]"#
+        assert values(vm, "GetTime()") == "[0.25]"
+        // One dispatch inside another.
+        let _ = eval(vm, r#"this, event, arg1 = nil inner = CreateFrame("Frame") inner:SetScript("OnShow", function() INNER = this == inner end)
+            outer = CreateFrame("Frame") outer:RegisterEvent("OUT") outer:SetScript("OnEvent", function() inner:Hide() inner:Show() AFTER = {this == outer, event, arg1} end)"#)
+        vm.push(7.0)
+        let _ = fire(vm, "OUT")
+        assert values(vm, "INNER, AFTER, this, event, arg1") == r#"[true,[true,"OUT",7],null,null,null]"#
+        shut(r)
+    }
+}
+
+test "listeners are called in the order they asked, whatever they do meanwhile" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, r#"LOG, F = "", {}
+            for i = 1, 4 do F[i] = CreateFrame("Frame") F[i]:SetScript("OnEvent", function(self, e) LOG = LOG .. i .. e:sub(1, 1) .. " " if DO then DO(i) end end) end
+            F[3]:RegisterEvent("A") F[1]:RegisterEvent("A") F[2]:RegisterEvent("A") F[1]:RegisterEvent("A") F[4]:RegisterAllEvents() F[1]:RegisterEvent("B")"#)
+        let _ = fire(vm, "A")
+        assert values(vm, "local l = LOG LOG = '' return l, #{GetFramesRegisteredForEvent('A')}") == r#"["3A 1A 2A 4A ",3]"#
+        // Leaving while being called skips nobody; taking the next one out ends the walk.
+        let _ = eval(vm, "DO = function(i) if i == 3 then F[3]:UnregisterEvent('A') end end")
+        let _ = fire(vm, "A")
+        assert values(vm, "local l = LOG LOG = '' return l, F[3]:IsEventRegistered('A'), F[1]:IsEventRegistered('A')") == r#"["3A 1A 2A 4A ",null,1]"#
+        let _ = eval(vm, "DO = function(i) if i == 1 then F[2]:UnregisterAllEvents() end end")
+        let _ = fire(vm, "A")
+        assert values(vm, "local l = LOG LOG = '' F[1]:UnregisterAllEvents() F[4]:UnregisterAllEvents() return l") == r#"["1A 4A "]"#
+        let _ = fire(vm, "A")
+        let _ = fire(vm, "B")
+        assert values(vm, "LOG") == r#"[""]"#
+        shut(r)
+    }
+}
+
+test "a tick runs the visible frames in the order they were made" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, r#"LOG, F = "", {}
+            for i = 1, 4 do F[i] = CreateFrame("Frame") end
+            for i = 4, 1, -1 do F[i]:SetScript("OnUpdate", function() LOG = LOG .. i if i == 1 then F[2]:Hide() CreateFrame("Frame"):SetScript("OnUpdate", function() LOG = LOG .. "n" end) end end) end
+            F[3]:Hide()"#)
+        assert tick(vm, 0.1) == .Ok
+        assert values(vm, "local l = LOG LOG = '' F[1]:SetScript('OnUpdate', nil) return l") == r#"["124"]"#
+        assert tick(vm, 0.1) == .Ok
+        assert values(vm, "LOG") == r#"["4n"]"#
+        shut(r)
+    }
+}
+
+test "one handler's trouble is its own" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, r#"HEARD = 0 seterrorhandler(function(m) HEARD = HEARD + 1 LAST = m end) N = 0
+            for i = 1, 3 do CreateFrame("Frame"):SetScript("OnUpdate", function() if i == 1 then error("bad") elseif i == 2 then while true do end end N = N + 1 end) end"#)
+        assert vm.tick(0.1, 0, 1_000_000, { v, id => nobody(v, id) }) == .Budget
+        assert vm.spent() > 1_000_000 && vm.spent() < 1_100_000
+        assert values(vm, "N, HEARD, LAST") == r#"[1,1,"agent:2: bad"]"#
+        let (kept, all) = vm.errors()
+        assert all == 2 && kept[0].starts_with("agent:2: bad\nstack traceback:\n") && kept[1].contains("instruction budget exhausted")
+        for _ in 0u32..40 { let _ = vm.tick(0.1, 0, 20_000, { v, id => nobody(v, id) }) }
+        let (some, many) = vm.errors()
+        assert some.len() == 32 && many == 80
+        assert values(vm, "N") == "[41]"
+        shut(r)
+    }
+}
+
+test "a listener that uses up its budget doesn't silence the next one" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, r#"RAN, HEARD = 0, 0 for i = 1, 3 do local f = CreateFrame("Frame") f:RegisterEvent("E")
+            f:SetScript("OnEvent", function() if i == 2 then RAN = RAN + 1 while true do end end HEARD = HEARD + 1 end) end"#)
+        for _ in 0u32..3 { assert vm.run(.Event, "E", 1_000_000, { v, id => nobody(v, id) }) == .Budget }
+        assert values(vm, "RAN, HEARD") == "[3,6]"
+        let (_, all) = vm.errors()
+        assert all == 3
+        shut(r)
+    }
+}
+
+/// Eight budgets for all of them together. The next tick goes on where this one stopped, so that
+/// the frames at the end have their turn too.
+test "a tick has an end however many handlers don't" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        let _ = eval(vm, "RAN = {} for i = 1, 30 do CreateFrame('Frame'):SetScript('OnUpdate', function() RAN[#RAN + 1] = i while true do end end) end")
+        for _ in 0u32..4 {
+            assert vm.tick(0.1, 0, 100_000, { v, id => nobody(v, id) }) == .Budget
+            assert vm.spent() > 700_000 && vm.spent() < 1_000_000
+        }
+        assert values(vm, "table.concat(RAN, ' ')") == r#"["1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 1 2"]"#
+        // The same for an event. Nobody is owed a turn there: the next event starts from the front.
+        let _ = eval(vm, "RAN = {} for i = 1, 30 do local f = CreateFrame('Frame') f:RegisterEvent('E') f:SetScript('OnEvent', function() RAN[#RAN + 1] = i while true do end end) end")
+        assert vm.run(.Event, "E", 100_000, { v, id => nobody(v, id) }) == .Budget
+        assert vm.spent() < 1_000_000
+        assert values(vm, "table.concat(RAN, ' ')") == r#"["1 2 3 4 5 6 7 8"]"#
+        // One that stays within its budget hears of nothing.
+        let _ = eval(vm, "local f = EnumerateFrames() while f do f:SetScript('OnUpdate', nil) f = EnumerateFrames(f) end N = 0 for i = 1, 30 do CreateFrame('Frame'):SetScript('OnUpdate', function() N = N + 1 end) end")
+        assert vm.tick(0.1, 0, 100_000, { v, id => nobody(v, id) }) == .Ok
+        assert values(vm, "N") == "[30]"
+        shut(r)
+    }
+}
+
+test "frames nest only so deep, whichever end they are built from" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        // From the bottom up. Hiding such a chain used to go down one C call for each of them.
+        assert eval(vm, "TOP = CreateFrame('Frame') N = 1 for i = 1, 16000 do local p = CreateFrame('Frame') TOP:SetParent(p) TOP = p N = N + 1 end").contains("SetParent: more than 64 frames inside each other")
+        assert values(vm, "TOP:Hide() return N") == "[64]"
+        // Two halves that are each allowed.
+        assert values(vm, r#"local function chain(n) local top = CreateFrame("Frame") local f = top for i = 2, n do f = CreateFrame("Frame", nil, f) end return top, f end
+            local a, enda = chain(40) local b, endb = chain(25) local c, endc = chain(24)
+            local ok, why = pcall(b.SetParent, b, enda) c:SetParent(enda) LOG = 0
+            for _, f in pairs{endc, enda, a} do f:SetScript("OnHide", function() LOG = LOG + 1 end) end a:Hide()
+            return ok, why, LOG, endc:IsVisible(), endc:IsShown()"#) == r#"[false,"SetParent: more than 64 frames inside each other",3,null,1]"#
+        // A handler that hangs more frames under those the walk has still to visit.
+        let reply = eval(vm, r#"local top = CreateFrame("Frame") local deep = top COUNT = 0
+            for i = 1, 60 do local f = CreateFrame("Frame", nil, top) f:SetScript("OnHide", function(self) COUNT = COUNT + 1 local n = CreateFrame("Frame", nil, top) n:SetScript("OnHide", self:GetScript("OnHide")) n:Show() end) end
+            top:Hide() return COUNT >= 60"#)
+        assert reply == r#"{"ok":true,"output":[],"values":[true]}"#
+        shut(r)
+    }
+}
+
+test "natives raise events, which are heard as soon as they return" {
+    provide { Lua } {
+        let r = rig(NATIVES)
+        let vm = r.vm
+        let h = Host {}
+        assert ask(mut h, vm, r#"
+            local log = {} local f = CreateFrame("Frame") f:RegisterEvent("PING") f:RegisterEvent("PONG") f:RegisterEvent("EMPTY")
+            f:SetScript("OnEvent", function(_, e, ...) log[#log + 1] = strjoin(":", e, tostringall(...)) end)
+            local r = Ping() log[#log + 1] = "back " .. r Junk() return table.concat(log, " ")"#) == r#"["PING:1:two PONG back 3 EMPTY"]"#
+        shut(r)
+    }
+}
+
+test "a tooltip keeps its lines as font strings" {
+    provide { Lua } {
+        let r = rig([])
+        let vm = r.vm
+        assert values(vm, r#"
+            local t = CreateFrame("GameTooltip", "Tip", nil, "GameTooltipTemplate") t:SetOwner(CreateFrame("Frame"), "ANCHOR_NONE")
+            t:AddLine("Potion") t:AddDoubleLine("left", "right") local n = t:NumLines()
+            local a, b, c = TipTextLeft1:GetText(), TipTextRight2:GetText(), TipTextRight1
+            t:ClearLines() return n, a, b, c, t:NumLines(), TipTextLeft1:GetText()"#) == r#"[2,"Potion","right",null,0,null]"#
+        let assert .Ok(image) = Image.new(["GameTooltip:SetBagItem"], [])
+        let assert .Some(other) = Vm.new(image, ROOM, 1)
+        let _ = other.run(.Eval, r#"local t = CreateFrame("GameTooltip", "Scan") t:SetBagItem(3, 4) return ScanTextLeft1:GetText(), ScanTextLeft2:GetText(), ScanTextRight2:GetText(), t:IsShown()"#, PLENTY, { v, _id =>
+            v.push_table()
+            v.push_text("bag ${(v.num(2) ?? 0.0).to_u32()} slot ${(v.num(3) ?? 0.0).to_u32()}")
+            let _ = v.put_at(-2, 1)
+            v.push_table()
+            v.push_text("Charges")
+            let _ = v.put_at(-2, 1)
+            v.push_text("5")
+            let _ = v.put_at(-2, 2)
+            let _ = v.put_at(-2, 2)
+            1
+        })
+        assert std.text.from_utf8_lossy(other.reply()) == r#"{"ok":true,"output":[],"values":["bag 3 slot 4","Charges","5",1]}"#
+        other.close()
+        image.free()
+        shut(r)
+    }
+}

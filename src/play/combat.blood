@@ -1,0 +1,314 @@
+/// Attacking, who attacks us, combo points, threat and why a swing fails.
+///
+/// From WrathPlus: wrathplus-app-world/src/{creature_anim,swing_refusal}.rs,
+/// target/attack_gate.rs and the attack acquire of target/scan.rs, wrathplus-app-ui's
+/// ui_action/drain.rs (AttackPress), wrathplus-app-net/src/net/{wrath_melee,wrath_threat,
+/// wrath_combo_points}.rs. Left out: animation, the combat log's text and floating numbers, whose
+/// packets `proto.combat_log` reads, and the custom "auto ranged combat" of some private realms.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum CombatNote {
+    /// Our attack started, or stopped when `victim` is 0.
+    Attacking { victim: u64 },
+    /// Someone has turned on us.
+    AttackedBy { attacker: u64 },
+    LeftAlone { attacker: u64 },
+    /// A swing we gave or took. See `proto.combat` for `hit`.
+    Swing { attacker: u64, victim: u64, damage: u32, hit: u32 },
+    /// The server refused our swing. The game repeats its line every four seconds: see
+    /// `Combat.complaint`.
+    Trouble(proto.combat.Trouble),
+    Combo { target: u64, points: u8 },
+    Threat { unit: u64 },
+    Killed { victim: u64 },
+}
+
+/// Someone who swings at us.
+@derive(Copy)
+pub struct Attacker { pub guid: u64, pub since_ms: u64 }
+
+priv struct ThreatList { unit: u64, highest: u64, rows: Vec<(u64, u32)> }
+
+pub struct Combat {
+    /// Whom we attack, as the server last said, or 0.
+    pub victim: u64,
+    /// Who attacks us with a weapon, as the server says.
+    pub attackers: Vec<Attacker>,
+    pub combo_target: u64,
+    pub combo_points: u8,
+    /// Why our swings don't land, and when to say so next.
+    trouble: Option<proto.combat.Trouble>,
+    trouble_at: u64,
+    threats: Vec<ThreatList>,
+}
+
+pub fn Combat.new() -> Combat {
+    Combat { victim: 0, attackers: [], combo_target: 0, combo_points: 0u8, trouble: .None, trouble_at: 0, threats: [] }
+}
+
+/// How often the game repeats that we are too far away or face the wrong way.
+const COMPLAIN_MS: u64 = 4_000
+
+/// The line to show now, at most every four seconds while the trouble lasts. Asking takes it.
+pub fn Combat.complaint(mut c: Combat, now_ms: u64) -> Option<proto.combat.Trouble> {
+    if c.victim == 0 || now_ms < c.trouble_at { return .None }
+    if c.trouble is .Some(_) { c.trouble_at = later(now_ms, COMPLAIN_MS) }
+    c.trouble
+}
+
+/// Why our swings don't land, for one who asks. It lasts until one does.
+pub fn Combat.swing_trouble(c: Combat) -> Option<proto.combat.Trouble> { if c.victim == 0 { .None } else { c.trouble } }
+
+// --- Threat -------------------------------------------------------------------------------------
+
+/// How much a creature hates one player or pet, 0 when it isn't known. The server's numbers are a
+/// hundred times what it counts with.
+pub fn Combat.threat(c: Combat, unit: u64, of: u64) -> u32 {
+    for t in c.threats { if t.unit == unit { for (who, value) in t.rows { if who == of { return value } } } }
+    0
+}
+
+/// Whom the creature attacks by its threat, or 0.
+pub fn Combat.hates_most(c: Combat, unit: u64) -> u64 {
+    for t in c.threats { if t.unit == unit { return t.highest } }
+    0
+}
+
+/// Creatures whose lists we keep, and names on one of them.
+const MAX_THREATS: u64 = 64
+const MAX_HATED: u64 = 128
+
+priv fn Combat.set_threats(mut c: Combat, t: proto.combat.Threats) {
+    let rows: Vec<(u64, u32)> = Vec.with_capacity(std.num.min(t.count, MAX_HATED))
+    let (highest, most) = (0u64, 0u32)
+    t.each({ x =>
+        if rows.len() < MAX_HATED { rows.push((x.victim, x.value)) }
+        if x.value >= most {
+            highest = x.victim
+            most = x.value
+        }
+    })
+    if t.highest is .Some(h) { highest = h }
+    c.threats.retain({ old => old.unit != t.unit })
+    if rows.len() > 0 && c.threats.len() < MAX_THREATS { c.threats.push(ThreatList { unit: t.unit, highest, rows: move rows }) }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Why we may not attack, in the order in which the game looks.
+@derive(Copy, Eq, Show)
+pub enum AttackRefusal {
+    Dead,
+    Charmed,
+    Stunned,
+    Pacified,
+    Fleeing,
+    Confused,
+    Mounted,
+    /// Nothing is selected and nobody is near.
+    NoTarget,
+    /// It can't be attacked, or is dead.
+    BadTarget,
+    /// The target isn't in view. The game says nothing.
+    OutOfView,
+}
+
+/// What keeps us, or a pet of ours, from attacking anyone at all.
+pub fn attack_blocked(actor: u64, see: See) -> Option<AttackRefusal> {
+    if !see.known(actor) { return .None }
+    if see.is_dead_or_ghost(actor) { return .Some(.Dead) }
+    let charmer = see.guid(actor, fields.UNIT_CHARMEDBY)
+    if charmer != 0 && charmer != see.me() { return .Some(.Charmed) }
+    let f = see.unit_flags(actor)
+    if f & 0x0004_0000 != 0 { return .Some(.Stunned) }
+    if f & 0x0002_0000 != 0 { return .Some(.Pacified) }
+    if f & 0x0080_0000 != 0 { return .Some(.Fleeing) }
+    if f & 0x0040_0000 != 0 { return .Some(.Confused) }
+    if see.field(actor, fields.UNIT_MOUNT_DISPLAY_ID).to_i32() > 0 { return .Some(.Mounted) }
+    .None
+}
+
+/// Whether this unit is a fair target: alive, or only feigning, and one we can attack.
+pub fn Play.fair_target(p: Play, guid: u64, see: See) -> bool {
+    (see.health(guid) > 0 || see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 0x20 != 0) && p.can_attack(guid, see)
+}
+
+/// Starts to attack: `whom`, or with 0 the target. When there is none, or it is a friend, the
+/// nearest enemy is selected first, as the client does. Nothing happens while we attack
+/// already.
+pub fn Play.attack(mut p: Play, whom: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<AttackRefusal> {
+    if attack_blocked(see.me(), see) is .Some(why) { return .Some(why) }
+    if whom != 0 {
+        if !see.known(whom) { return .Some(.OutOfView) }
+        if !p.fair_target(whom, see) { return .Some(.BadTarget) }
+        let _ = p.select(whom, now_ms, see, mut shared, mut notes, mut tx)
+    } else if !p.keeps(p.targets.now, see) {
+        let _ = p.target_near(.Enemy, now_ms, see, mut shared, mut notes, mut tx)
+    }
+    let guid = p.targets.now
+    if guid == 0 { return .Some(.NoTarget) }
+    if !see.known(guid) { return .Some(.OutOfView) }
+    if !p.fair_target(guid, see) { return .Some(.BadTarget) }
+    if p.combat.victim == 0 { p.swing(guid, false, see, mut tx) }
+    .None
+}
+
+/// Whether the target stays when we start to attack: not ourselves and nobody friendly.
+pub fn Play.keeps(p: Play, guid: u64, see: See) -> bool {
+    guid != 0 && guid != see.me() && (!see.known(guid) || p.reaction(see.me(), guid, see) < 4)
+}
+
+/// Sends the attack itself. `again` also when we attack already, to go over to another.
+pub fn Play.swing(mut p: Play, guid: u64, again: bool, see: See, mut tx: std.bytes.Bytes) {
+    if p.combat.victim == 0 || again { send_guid(mut tx, wire.CMSG_ATTACKSWING, guid) }
+    stand_up(see, mut tx)
+    draw(.Melee, see, mut tx)
+    p.casting.end_repeat(mut tx)
+}
+
+/// Stops attacking, and takes back a strike that waits for the next swing.
+pub fn Play.stop_attack(mut p: Play, mut tx: std.bytes.Bytes) { p.halt(mut tx) }
+
+pub fn Play.halt(mut p: Play, mut tx: std.bytes.Bytes) {
+    if p.combat.victim == 0 { return }
+    send_empty(mut tx, wire.CMSG_ATTACKSTOP)
+    p.casting.drop_strike(mut tx)
+}
+
+/// Gets up from sitting or lying. Nothing is sent when we stand.
+pub fn stand_up(see: See, mut tx: std.bytes.Bytes) {
+    let now = see.field(see.me(), fields.UNIT_BYTES1) & 0xff
+    if now == 0 || now == 7 { return }
+    let at = begin(mut tx, wire.CMSG_STANDSTATECHANGE)
+    proto.combat.put_stance(mut tx, .Stand)
+    end(mut tx, at)
+}
+
+/// Takes a weapon in hand, or puts them away. Nothing is sent when it is so already.
+pub fn draw(w: proto.combat.Weapon, see: See, mut tx: std.bytes.Bytes) {
+    let want = match w { .None => 0u32, .Melee => 1u32, .Ranged => 2u32 }
+    if see.field(see.me(), fields.UNIT_BYTES2) & 0xff == want { return }
+    let at = begin(mut tx, wire.CMSG_SET_SHEATHED)
+    proto.combat.put_weapon(mut tx, w)
+    end(mut tx, at)
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+const MAX_ATTACKERS: u64 = 64
+
+priv fn Combat.attacked_by(mut c: Combat, guid: u64, now_ms: u64, mut notes: Notes) {
+    for a in c.attackers { if a.guid == guid { return } }
+    if c.attackers.len() >= MAX_ATTACKERS { return }
+    c.attackers.push(Attacker { guid, since_ms: now_ms })
+    notes.add(.Combat(.AttackedBy { attacker: guid }))
+}
+
+priv fn Combat.left_by(mut c: Combat, guid: u64, mut notes: Notes) {
+    let before = c.attackers.len()
+    c.attackers.retain({ a => a.guid != guid })
+    if c.attackers.len() != before { notes.add(.Combat(.LeftAlone { attacker: guid })) }
+}
+
+pub fn Combat.engage(mut c: Combat, victim: u64, mut notes: Notes) {
+    if c.victim == victim { return }
+    c.victim = victim
+    c.trouble = .None
+    notes.add(.Combat(.Attacking { victim }))
+}
+
+pub fn Play.combat_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> bool {
+    let me = see.me()
+    match op {
+        wire.SMSG_ATTACKSTART => {
+            let .Some(a) = proto.combat.read_attack(body) else { return notes.spoiled() }
+            if a.attacker == me && me != 0 { p.combat.engage(a.victim, mut notes) }
+            if a.victim == me && me != 0 { p.combat.attacked_by(a.attacker, now_ms, mut notes) }
+        },
+        wire.SMSG_ATTACKSTOP => {
+            let .Some(a) = proto.combat.read_attack_end(body) else { return notes.spoiled() }
+            if a.attacker == me && me != 0 { p.combat.engage(0, mut notes) }
+            if a.victim == me || a.dead { p.combat.left_by(a.attacker, mut notes) }
+        },
+        wire.SMSG_ATTACKERSTATEUPDATE => {
+            // Most of these are other people's fights: look at who fights before reading it all.
+            let .Some(s) = proto.combat.read_swing(body) else { return notes.spoiled() }
+            if me == 0 || (s.attacker != me && s.victim != me) { return true }
+            if s.attacker == me && see.known(s.victim) { p.combat.trouble = .None }
+            notes.add(.Combat(.Swing { attacker: s.attacker, victim: s.victim, damage: s.damage, hit: s.hit }))
+            if s.victim == me {
+                p.combat.attacked_by(s.attacker, now_ms, mut notes)
+                // Who is hit without a target selects the attacker, and doesn't strike back.
+                if p.targets.now == 0 && see.known(s.attacker) {
+                    let tx = std.bytes.Bytes.new()
+                    let _ = p.select(s.attacker, now_ms, see, mut shared, mut notes, mut tx)
+                    notes.tx.push_bytes(tx.view_of())
+                }
+            }
+        },
+        wire.SMSG_ATTACKSWING_NOTINRANGE | wire.SMSG_ATTACKSWING_BADFACING | wire.SMSG_ATTACKSWING_DEADTARGET | wire.SMSG_ATTACKSWING_CANT_ATTACK => {
+            let .Some(t) = proto.combat.trouble(op, body) else { return notes.spoiled() }
+            if t == .NotInRange || t == .BadFacing {
+                p.combat.trouble = .Some(t)
+                p.combat.trouble_at = now_ms
+            } else { p.halt(mut notes.tx) }
+            notes.add(.Combat(.Trouble(t)))
+        },
+        wire.SMSG_CANCEL_COMBAT => {
+            if proto.combat.read_cancel(body) is .None { return notes.spoiled() }
+            p.halt(mut notes.tx)
+        },
+        wire.SMSG_UPDATE_COMBO_POINTS => {
+            let .Some(c) = proto.combat.read_combo(body) else { return notes.spoiled() }
+            p.combat.combo_target = c.target
+            p.combat.combo_points = c.points
+            notes.add(.Combat(.Combo { target: c.target, points: c.points }))
+        },
+        wire.SMSG_THREAT_UPDATE | wire.SMSG_HIGHEST_THREAT_UPDATE => {
+            let read = if op == wire.SMSG_THREAT_UPDATE { proto.combat.read_threats(body) } else { proto.combat.read_highest_threat(body) }
+            let .Some(t) = read else { return notes.spoiled() }
+            p.combat.set_threats(t)
+            notes.add(.Combat(.Threat { unit: t.unit }))
+        },
+        wire.SMSG_THREAT_CLEAR => {
+            let .Some(unit) = proto.combat.read_threat_clear(body) else { return notes.spoiled() }
+            p.combat.threats.retain({ t => t.unit != unit })
+            notes.add(.Combat(.Threat { unit }))
+        },
+        wire.SMSG_THREAT_REMOVE => {
+            let .Some(f) = proto.combat.read_threat_remove(body) else { return notes.spoiled() }
+            for i in 0u64..p.combat.threats.len() {
+                if p.combat.threats[i].unit == f.unit {
+                    p.combat.threats[i].rows.retain({ r => r.0 != f.victim })
+                    if p.combat.threats[i].highest == f.victim { p.combat.threats[i].highest = 0 }
+                }
+            }
+            notes.add(.Combat(.Threat { unit: f.unit }))
+        },
+        wire.SMSG_PARTYKILLLOG => {
+            let .Some(k) = proto.combat.read_kill(body) else { return notes.spoiled() }
+            if k.killer == me { notes.add(.Combat(.Killed { victim: k.victim })) }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// After objects changed: who left the view or died attacks nobody.
+pub fn Combat.settle(mut c: Combat, see: See, mut notes: Notes) {
+    let i = c.attackers.len()
+    while i > 0 {
+        i -= 1
+        let guid = c.attackers[i].guid
+        if !see.known(guid) || see.is_dead(guid) { c.left_by(guid, mut notes) }
+    }
+    if c.threats.len() > 0 { c.threats.retain({ t => see.known(t.unit) }) }
+}
+
+/// The bytes it holds beside itself.
+pub fn Combat.heap(c: Combat) -> u64 {
+    let n = c.attackers.cap() * std.mem.size_of<Attacker>() + c.threats.cap() * std.mem.size_of<ThreatList>()
+    for t in c.threats { n += t.rows.cap() * 16 }
+    n
+}

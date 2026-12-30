@@ -1,0 +1,255 @@
+/// A scripted fake realm for tests and benchmarks: a logon server and a world server in one value,
+/// without sockets or a clock. It is also the judge of the client: `Realm.faults` lists what clients
+/// did wrong.
+///
+/// New code, from wrathplus-protocol's server fixtures (wrath_world.rs, wrath_gameplay/tests.rs,
+/// wrath_native_stream_tests.rs) and the earlier Rust fake realm. It shares only `srp` and the
+/// realm's half of `wire` with the client, and has an update encoder of its own.
+///
+/// A host does this:
+///     let conn = r.open(.World)                       // a client connected
+///     let after = r.bytes(conn, data, now, mut to)    // it sent data; empty right after `open`
+///     r.tick(now) { conn, data, after => .. }         // about 20 times a second
+///     r.closed(conn)                                  // it hung up
+/// All clients see the same creatures, so an event is built once and only its header is made for each.
+namespace realm
+
+/// Which server a connection reached.
+@derive(Copy, Eq, Show)
+pub enum Kind { Auth, World }
+
+/// What becomes of a connection. After `.Close` the realm has forgotten it: send what it wrote,
+/// then hang up.
+@derive(Copy, Eq, Show)
+pub enum After { Keep, Close }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Good logons and world entries, ever.
+    pub logons: u64 = 0,
+    pub logins: u64 = 0,
+    /// Clients in the world now.
+    pub in_world: u64 = 0,
+    /// Packets of the world server.
+    pub packets_in: u64 = 0,
+    pub packets_out: u64 = 0,
+    pub pings: u64 = 0,
+    pub syncs: u64 = 0,
+    /// How many faults there were. `Realm.faults` keeps only the first `FAULTS_MAX`.
+    pub faults: u64 = 0,
+}
+
+pub const FAULTS_MAX: u64 = 4096
+
+struct Account { name: str, key: Option<[u8; 40]> }
+
+/// All that belongs to no single connection.
+struct Shared {
+    script: Script,
+    mont: srp.Mont,
+    rng: Rng,
+    accounts: Vec<Account>,
+    by_name: Map<str, u32>,
+    scene: Scene,
+    /// How many clients the trouble has met.
+    met: u32,
+    wrongs: Vec<Fault>,
+    stats: Stats,
+    /// The addon list every client must send, unpacked.
+    addons: std.bytes.Bytes,
+    work: std.bytes.Bytes,
+    /// The call being served.
+    now_ms: u64,
+    conn: u64,
+}
+
+pub struct Realm {
+    logons: std.SlotMap<Logon>,
+    clients: std.SlotMap<Client>,
+    shared: Shared,
+    out: std.bytes.Bytes,
+    ended: Vec<u64>,
+}
+
+/// Tells the ids of the two servers apart. No slot map ever sets this bit.
+const WORLD_BIT: u64 = 0x8000_0000_0000_0000
+
+pub fn Realm.new(move script: Script) -> Realm {
+    let addons = std.bytes.Bytes.new()
+    wire.put_addons(mut addons)
+    let scene = Scene.new(script)
+    Realm {
+        logons: std.SlotMap.new(),
+        clients: std.SlotMap.new(),
+        shared: Shared {
+            mont: srp.prime(),
+            // Not the scene's numbers again.
+            rng: Rng { state: ~script.seed },
+            accounts: [],
+            by_name: Map.new(),
+            scene: move scene,
+            met: 0,
+            wrongs: [],
+            stats: Stats {},
+            addons: move addons,
+            work: std.bytes.Bytes.new(),
+            now_ms: 0,
+            conn: 0,
+            script: move script,
+        },
+        out: std.bytes.Bytes.new(),
+        ended: [],
+    }
+}
+
+/// A client connected. A world server speaks first, so call `Realm.bytes` with no data right away;
+/// otherwise the greeting waits for the next tick.
+pub fn Realm.open(mut r: Realm, kind: Kind) -> u64 {
+    match kind {
+        .Auth => r.logons.insert(Logon.new()).raw(),
+        .World => r.clients.insert(Client.new()).raw() | WORLD_BIT,
+    }
+}
+
+/// A client sent `data`. The answer is appended to `to`.
+pub fn Realm.bytes(mut r: Realm, conn: u64, data: [u8], now_ms: u64, mut to: std.bytes.Bytes) -> After {
+    r.shared.now_ms = now_ms
+    r.shared.conn = conn
+    let after = After.Close
+    if conn & WORLD_BIT != 0 {
+        let .Some(at) = r.client(conn) else { return .Close }
+        let all = r.clients.values_mut()
+        after = Client.bytes(mut all[at], mut r.shared, data, mut to)
+        r.shared.stats.packets_out = r.shared.stats.packets_out + std.mem.take(mut all[at].sent)
+    } else {
+        let .Some(key) = std.SlotMap.Key.from_raw<Logon>(conn) else { return .Close }
+        let .Some(at) = r.logons.index_of(key) else { return .Close }
+        let all = r.logons.values_mut()
+        after = Logon.bytes(mut all[at], mut r.shared, data, mut to)
+    }
+    if after == .Close { r.closed(conn) }
+    after
+}
+
+/// Time went on. Calls `on` for each connection that gets something or has to be closed. About
+/// 20 calls a second are enough.
+pub fn Realm.tick(mut r: Realm, now_ms: u64, on: |u64, [u8], After|) {
+    r.shared.now_ms = now_ms
+    if r.shared.stats.in_world > 0 { r.shared.scene.step(now_ms) }
+    for i in 0u64..r.clients.len() {
+        let conn = r.clients.keys_view()[i].raw() | WORLD_BIT
+        r.shared.conn = conn
+        r.out.clear()
+        let all = r.clients.values_mut()
+        let after = Client.tick(mut all[i], mut r.shared, mut r.out)
+        r.shared.stats.packets_out = r.shared.stats.packets_out + std.mem.take(mut all[i].sent)
+        if after == .Close { r.ended.push(conn) }
+        if after == .Close || !r.out.is_empty() { on(conn, r.out.view_of(), after) }
+    }
+    for conn in std.mem.take(mut r.ended) { r.closed(conn) }
+}
+
+/// The client hung up. Harmless for a connection the realm has closed itself.
+pub fn Realm.closed(mut r: Realm, conn: u64) {
+    if conn & WORLD_BIT != 0 {
+        let .Some(at) = r.client(conn) else { return }
+        let all = r.clients.values_mut()
+        Client.leave_world(mut all[at], mut r.shared)
+        let key = r.clients.keys_view()[at]
+        let _ = r.clients.remove(key)
+    } else if std.SlotMap.Key.from_raw<Logon>(conn) is .Some(key) { let _ = r.logons.remove(key) }
+}
+
+/// What clients did wrong, oldest first.
+pub fn Realm.faults(r: Realm) -> [Fault] { r.shared.wrongs }
+
+pub fn Realm.stats(r: Realm) -> Stats { r.shared.stats }
+
+/// Everything in the world but the clients' own characters, as they should see it by now.
+pub fn Realm.units(r: Realm) -> [Unit] { r.shared.scene.units }
+
+/// The character of an account that has logged on.
+pub fn Realm.character(r: Realm, account: str) -> Option<u64> {
+    let .Some(at) = r.shared.by_name.lookup_str(account) else { return .None }
+    .Some(guid_of(at))
+}
+
+/// The money in a character's purse. It differs for each, so a mix-up between sessions shows.
+pub fn purse(guid: u64) -> u32 { (guid & 0xffff).to_u32() * 3 + 10_001 }
+
+/// Accounts are numbered as they come. The upper bytes only make a packed GUID longer.
+priv fn guid_of(account: u32) -> u64 { 0x0001_0001 + account.to_u64() }
+
+priv fn Realm.client(r: Realm, conn: u64) -> Option<u64> {
+    r.clients.index_of(std.SlotMap.Key.from_raw<Client>(conn & ~WORLD_BIT)?)
+}
+
+fn Shared.fault(mut s: Shared, wrong: Wrong) {
+    s.stats.faults = s.stats.faults + 1
+    if s.wrongs.len() < FAULTS_MAX { s.wrongs.push(Fault { conn: s.conn, at_ms: s.now_ms, wrong }) }
+}
+
+/// The number of an account, new or known.
+fn Shared.account(mut s: Shared, name: str) -> u32 {
+    if s.by_name.lookup_str(name) is .Some(at) { return at }
+    let at = s.accounts.len().to_u32()
+    s.accounts.push(Account { name: name.clone(), key: .None })
+    s.by_name.insert(name.clone(), at)
+    at
+}
+
+/// The trick for the client that has just reached `step`, if it is one of those that meet it.
+fn Shared.trick(mut s: Shared, step: Step) -> Trick {
+    let t = s.script.trouble
+    if t.at != step || t.trick is .None | .Refuse { .. } | .Impostor || s.met >= t.clients { return .None }
+    s.met = s.met + 1
+    t.trick
+}
+
+/// The code to refuse this client with, if the script says so.
+fn Shared.refusal(mut s: Shared, step: Step) -> Option<u8> {
+    let t = s.script.trouble
+    let .Refuse { code } = t.trick else { return .None }
+    if t.at != step || s.met >= t.clients { return .None }
+    s.met = s.met + 1
+    .Some(code)
+}
+
+fn Shared.impostor(mut s: Shared) -> bool {
+    let t = s.script.trouble
+    if t.trick != .Impostor || t.at != .Proof || s.met >= t.clients { return false }
+    s.met = s.met + 1
+    true
+}
+
+/// Whether CMSG_AUTH_SESSION ends with exactly the addons of a clean install.
+fn Shared.addons_ok(s: Shared, body: [u8]) -> bool {
+    // Build and login server, the account's name, then 48 bytes up to the list.
+    if body.len() < 8 { return false }
+    let at = std.bytes.find_byte(body, 8, body.len(), 0u8) + 1 + 48
+    if at + 4 > body.len() { return false }
+    if std.bytes.load_u32_le(body, at).to_u64() != s.addons.len() { return false }
+    let options = std.compress.deflate.Options { max_out: s.addons.len(), size_hint: s.addons.len() }
+    let .Ok(plain) = try std.compress.deflate.inflate_zlib(body[at + 4..], options) else { return false }
+    plain == s.addons.view_of()
+}
+
+/// Turns the good answer that begins at `mark` into what the script wants.
+priv fn spoil(trick: Trick, mark: u64, mut to: std.bytes.Bytes, mut mute: bool) -> After {
+    match trick {
+        .Close => {
+            to.truncate(mark)
+            .Close
+        },
+        .Half => {
+            to.truncate(mark + (to.len() - mark) / 2)
+            .Close
+        },
+        .Silence => {
+            to.truncate(mark)
+            mute = true
+            .Keep
+        },
+        .None | .Refuse { .. } | .Warden | .Impostor => .Keep,
+    }
+}

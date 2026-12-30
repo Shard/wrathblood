@@ -1,0 +1,574 @@
+/// The text of an edit box: cursor, selection, what an edit does to them, and the lines typed before.
+/// No widget and no Lua in it.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/widget/kinds/editbox.rs and markup.rs (`ClassMap`).
+/// There a text is UTF-8; here Lua may put any bytes into it, and a place between two characters is
+/// one that no continuation byte stands at.
+namespace ui
+
+/// What stands at each byte of a text with the game's marks in it (`|cff..`, `|H..|h`, `||`, `|n`): a
+/// mark or a character begins there, or it goes on. One entry more than bytes, the last is 0.
+///
+/// An entry is its length, its sort from bit 24 on, and `IN_LINK`.
+pub struct Marks { at: Vec<u32> }
+
+@derive(Copy, Eq)
+priv enum Sort { Char, Color, Reset, Break, Pipe, Open, Close, Picture }
+
+const IN_LINK: u32 = 0x1000_0000
+priv const LENGTH: u32 = 0xff_ffff
+
+priv fn Sort.bits(s: Sort) -> u32 {
+    (match s { .Char => 0u32, .Color => 1, .Reset => 2, .Break => 3, .Pipe => 4, .Open => 5, .Close => 6, .Picture => 7 }) << 24
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= 0x30u8 && c <= 0x39u8) || (lower(c) >= 0x61u8 && lower(c) <= 0x66u8) }
+
+/// What begins at a place, and how long it is.
+priv fn mark_at(t: [u8], at: u64) -> (Sort, u64) {
+    let n = t.len()
+    let c = t[at]
+    if c == 0x0du8 { return (.Break, if at + 1 < n && t[at + 1] == 0x0au8 { 2 } else { 1 }) }
+    if c == 0x0au8 { return (.Break, 1) }
+    if c != 0x7cu8 {
+        let k = at + 1
+        if c >= 0xc0u8 { while k < n && k < at + 4 && t[k] & 0xc0u8 == 0x80u8 { k += 1 } }
+        return (.Char, k - at)
+    }
+    if at + 1 >= n { return (.Char, 1) }
+    match t[at + 1] {
+        // |c and |C, r, n
+        0x63 | 0x43 => {
+            if at + 10 > n { return (.Char, 1) }
+            for k in at + 2..at + 10 { if !is_hex(t[k]) { return (.Char, 1) } }
+            (.Color, 10)
+        }
+        0x72 | 0x52 => (.Reset, 2),
+        0x6e | 0x4e => (.Break, 2),
+        0x7c => (.Pipe, 2),
+        // |H up to |h, not an empty one, and not before another |h
+        0x48 => {
+            let k = at + 2
+            while k + 1 < n && !(t[k] == 0x7cu8 && t[k + 1] == 0x68u8) { k += 1 }
+            if k + 1 >= n || k == at + 2 || (k + 3 < n && t[k + 2] == 0x7cu8 && t[k + 3] == 0x68u8) { return (.Char, 1) }
+            (.Open, k + 2 - at)
+        }
+        0x68 => (.Close, 2),
+        // |T up to |t
+        0x54 => {
+            let k = at + 2
+            while k + 1 < n && !(t[k] == 0x7cu8 && t[k + 1] == 0x74u8) { k += 1 }
+            if k + 1 >= n { (.Char, 1) } else { (.Picture, k + 2 - at) }
+        }
+        _ => (.Char, 1),
+    }
+}
+
+pub fn Marks.of(t: [u8]) -> Marks {
+    let at = Vec.filled<u32>(t.len() + 1, 0u32)
+    let link = false
+    let k: u64 = 0
+    while k < t.len() {
+        let (s, n) = mark_at(t, k)
+        if s == .Open { link = true }
+        at[k] = std.num.min(n, LENGTH.to_u64()).to_u32() | s.bits() | (if link { IN_LINK } else { 0u32 })
+        if s == .Close { link = false }
+        k += n
+    }
+    Marks { at: move at }
+}
+
+priv fn Marks.end(m: Marks) -> u64 { m.at.len() - 1 }
+priv fn Marks.is(m: Marks, k: u64, s: Sort) -> bool { m.at[k] != 0 && (m.at[k] >> 24) & 7 == s.bits() >> 24 }
+priv fn Marks.linked(m: Marks, k: u64) -> bool { m.at[k] & IN_LINK != 0 }
+priv fn Marks.next(m: Marks, k: u64) -> u64 { k + (m.at[k] & LENGTH).to_u64() }
+/// Where the one before starts; `k` itself at the start.
+priv fn Marks.before(m: Marks, k: u64) -> u64 {
+    if k == 0 { return 0 }
+    let i = k - 1
+    while i > 0 && m.at[i] == 0 { i -= 1 }
+    i
+}
+priv fn Marks.counts(m: Marks, k: u64) -> bool { m.is(k, .Char) || m.is(k, .Break) || m.is(k, .Pipe) }
+
+/// Characters from `from` to `to` that take room: colours and links take none.
+fn Marks.letters(m: Marks, from: u64, to: u64) -> u64 {
+    let k = from
+    let n: u64 = 0
+    while k < std.num.min(to, m.end()) && m.at[k] != 0 {
+        if m.counts(k) { n += 1 }
+        k = m.next(k)
+    }
+    n
+}
+
+/// One step to the right: marks before a character belong to it, and those that end something after
+/// it too. With `whole` a link is one step.
+fn Marks.right(m: Marks, from: u64, whole: bool) -> u64 {
+    let k = from
+    while k < m.end() && m.at[k] != 0 {
+        let (link, last, passes) = (m.linked(k), m.is(k, .Close), m.is(k, .Color) || m.is(k, .Open))
+        k = m.next(k)
+        if passes { continue }
+        if !whole || !link || last { break }
+    }
+    while k < m.end() && (m.is(k, .Reset) || m.is(k, .Close)) { k = m.next(k) }
+    k
+}
+
+fn Marks.left(m: Marks, from: u64, whole: bool) -> u64 {
+    let k = from
+    while k > 0 { let p = m.before(k); if m.is(p, .Reset) || m.is(p, .Close) { k = p } else { break } }
+    while k > 0 {
+        k = m.before(k)
+        if !whole || !m.linked(k) || m.is(k, .Open) { break }
+    }
+    while k > 0 { let p = m.before(k); if m.is(p, .Color) || m.is(p, .Open) { k = p } else { break } }
+    k
+}
+
+/// A piece to delete, made larger so that no link is cut in two.
+priv fn Marks.piece(m: Marks, from: u64, to: u64) -> (u64, u64) {
+    let (a, b) = (from, to)
+    if m.linked(a) {
+        while a > 0 && !m.is(a, .Color) && !m.is(a, .Open) { a = m.before(a) }
+        while a > 0 { let p = m.before(a); if m.is(p, .Color) || m.is(p, .Open) { a = p } else { break } }
+    }
+    if m.linked(b) {
+        while b < m.end() && m.at[b] != 0 && !m.is(b, .Close) { b = m.next(b) }
+        while b < m.end() && (m.is(b, .Reset) || m.is(b, .Close)) { b = m.next(b) }
+    }
+    (a, b)
+}
+
+/// Nobody types into a link.
+priv fn Marks.takes_text(m: Marks, k: u64) -> bool { !m.linked(k) || k == 0 || !m.linked(m.before(k)) }
+
+/// The text of an edit box and all that goes with editing it.
+pub struct Edit {
+    pub text: std.bytes.Bytes,
+    /// Between which bytes the cursor stands, and from where to where is selected.
+    pub cursor: u64,
+    pub from: u64,
+    pub to: u64,
+
+    pub auto_focus: bool,
+    pub multi: bool,
+    pub numeric: bool,
+    pub password: bool,
+    pub alt_arrows: bool,
+    /// Two flags that scripts set and read, and nothing else.
+    count_hidden: bool,
+    /// Letters and bytes it takes. 0, and -1, for any number.
+    pub most: u64,
+    pub most_bytes: i64,
+
+    /// Its font string, `NONE` for none.
+    line: Id,
+    /// Left, right, top, bottom.
+    insets: [f32; 4],
+    /// By Lua's names: 1 to 3 across and down.
+    across: u8,
+    down: u8,
+
+    /// The lines entered before, the newest last, and how many are kept.
+    history: Vec<std.bytes.Bytes>,
+    remembers: u64,
+    /// Which one is shown while going through them, and what stood there before.
+    recalled: Option<u64>,
+    draft: std.bytes.Bytes,
+
+    /// `TEXT_NEW` and `CURSOR_NEW`: OnTextChanged and OnCursorChanged are still to come.
+    fresh: u32,
+    /// The x behind each byte of what is shown, for the text as it was when `measured` was `edits`.
+    steps: Vec<f32>,
+    /// Where each row begins.
+    rows: Vec<u64>,
+    edits: u32,
+    measured: u32,
+    /// The width the rows were made for.
+    width: f32,
+    /// The first byte that is seen of a line longer than its box.
+    first: u64,
+
+    /// Seconds a blink takes, and since the last.
+    blink: f32,
+    blinked: f32,
+    lit: bool,
+    /// The mouse is selecting.
+    drag: bool,
+    /// The size the text was last laid into.
+    seat: [f32; 2],
+    pub glow: [f32; 4],
+}
+
+const TEXT_NEW: u32 = 1
+const CURSOR_NEW: u32 = 4
+
+pub fn Edit.new() -> Edit {
+    Edit {
+        text: std.bytes.Bytes.new(), cursor: 0, from: 0, to: 0, auto_focus: true, multi: false, numeric: false, password: false,
+        alt_arrows: false, count_hidden: false, most: 0, most_bytes: -1, line: NONE, insets: [0.0, 0.0, 0.0, 0.0], across: 1, down: 2, history: [],
+        remembers: 0, recalled: .None, draft: std.bytes.Bytes.new(), fresh: TEXT_NEW, steps: [], rows: [], edits: 1, measured: 0, width: 0.0,
+        first: 0, blink: 0.5, blinked: 0.0, lit: true, drag: false, seat: [0.0, 0.0], glow: [96.0 / 255.0, 96.0 / 255.0, 96.0 / 255.0, 1.0],
+    }
+}
+
+/// How far a key moves or deletes.
+@derive(Copy, Eq, Show)
+pub enum Unit { Char, Word
+    /// To the start or the end of the line, up to the next line break.
+    Line
+    /// Of the whole text.
+    Edge
+    /// A row up or down. In a box of one line this goes through the lines entered before.
+    Row
+}
+
+/// What an editing key means. Which key means what is the host's business: the arrows, Home, End,
+/// Backspace, Delete, with shift, control, alt or command as the machine has it.
+@derive(Copy, Eq, Show)
+pub enum Editing { Move { unit: Unit, back: bool, extend: bool }, Delete { unit: Unit, back: bool }, SelectAll }
+
+priv fn is_word(c: u8) -> bool { (c >= 0x30u8 && c <= 0x39u8) || (lower(c) >= 0x61u8 && lower(c) <= 0x7au8) || c >= 0x80u8 }
+
+/// The place at or before `k` that is between two characters.
+priv fn between(t: [u8], k: u64) -> u64 {
+    let i = std.num.min(k, t.len())
+    while i > 0 && i < t.len() && t[i] & 0xc0u8 == 0x80u8 { i -= 1 }
+    i
+}
+
+fn count_chars(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in t { if c & 0xc0u8 != 0x80u8 { n += 1 } }
+    n
+}
+
+/// What is shown: a password as stars.
+fn Edit.shown(e: Edit) -> std.bytes.Bytes {
+    if !e.password { return e.text.clone() }
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..count_chars(e.text) { out.push_byte(0x2au8) }
+    out
+}
+
+/// A place in the text as one in what is shown, and back.
+fn Edit.to_shown(e: Edit, k: u64) -> u64 { let t: [u8] = e.text; if e.password { count_chars(t[0..std.num.min(k, t.len())]) } else { std.num.min(k, t.len()) } }
+fn Edit.of_shown(e: Edit, k: u64) -> u64 {
+    if !e.password { return std.num.min(k, e.text.len()) }
+    let t: [u8] = e.text
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < t.len() { if t[i] & 0xc0u8 != 0x80u8 { if n == k { return i }; n += 1 }; i += 1 }
+    t.len()
+}
+
+/// The text is another one now, or has another font.
+fn Edit.changed(mut e: Edit) {
+    e.edits = e.edits.wrapping_add(1)
+    e.fresh = e.fresh | TEXT_NEW | CURSOR_NEW
+}
+
+fn Edit.wake(mut e: Edit) { e.lit = true; e.blinked = 0.0 }
+fn Edit.collapse(mut e: Edit) { e.from = e.cursor; e.to = e.cursor }
+fn Edit.leave_history(mut e: Edit) { e.recalled = .None; e.draft = std.bytes.Bytes.new() }
+
+/// Puts `ins` in the place of the bytes from `a` to `b`.
+priv fn Edit.splice(mut e: Edit, a: u64, b: u64, ins: [u8]) {
+    let t: [u8] = e.text
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(t[0..a])
+    out.push_bytes(ins)
+    out.push_bytes(t[b..])
+    e.text = move out
+}
+
+priv fn Edit.delete_piece(mut e: Edit, a: u64, b: u64) {
+    let (x, y) = Marks.of(e.text).piece(a, b)
+    e.splice(x, y, [])
+    e.cursor = x
+    e.collapse()
+    e.changed()
+}
+
+/// False when nothing is selected.
+fn Edit.delete_selected(mut e: Edit) -> bool {
+    if e.from == e.to { return false }
+    e.delete_piece(std.num.min(e.from, e.to), std.num.max(e.from, e.to))
+    true
+}
+
+/// What an edit did: is the text another one, and was something put in?
+@derive(Copy)
+pub struct Did { pub changed: bool = false, pub inserted: bool = false }
+
+/// Types or pastes at the cursor, over what is selected. A box for numbers takes digits only.
+fn Edit.insert(mut e: Edit, ins: [u8]) -> Did {
+    if !Marks.of(e.text).takes_text(e.cursor) { return Did {} }
+    let replaced = e.delete_selected()
+    if e.numeric && !all_digits(ins) {
+        if replaced { e.leave_history(); e.wake() }
+        return Did { changed: replaced }
+    }
+    e.leave_history()
+    e.splice(e.cursor, e.cursor, ins)
+    e.cursor += ins.len()
+    e.collapse()
+    e.cap()
+    e.wake()
+    e.changed()
+    Did { changed: true, inserted: true }
+}
+
+priv fn all_digits(t: [u8]) -> bool { for c in t { if c < 0x30u8 || c > 0x39u8 { return false } }; true }
+
+/// Pastes without what a line can't hold.
+fn Edit.paste(mut e: Edit, text: [u8]) -> Did {
+    let clean = std.bytes.Bytes.new()
+    for c in text { if c >= 0x20u8 || (e.multi && c == 0x0au8) { clean.push_byte(c) } }
+    if clean.is_empty() { Did {} } else { e.insert(clean) }
+}
+
+/// What a script says. False when it's the same text.
+fn Edit.set_text(mut e: Edit, text: [u8]) -> bool {
+    e.collapse()
+    let old: [u8] = e.text
+    let same_text = old.len() == text.len()
+    if same_text { for k in 0u64..text.len() { if old[k] != text[k] { same_text = false; break } } }
+    if same_text { return false }
+    let fresh = std.bytes.Bytes.new()
+    if !e.numeric || all_digits(text) { fresh.push_bytes(text) }
+    e.text = move fresh
+    e.cursor = e.text.len()
+    e.collapse()
+    e.cap()
+    e.wake()
+    e.changed()
+    true
+}
+
+/// Cuts at its end what is more than the box takes.
+priv fn Edit.cap(mut e: Edit) {
+    let n = e.text.len()
+    if e.most_bytes >= 0 && n > e.most_bytes.to_u64() { n = between(e.text, e.most_bytes.to_u64()) }
+    if n < e.text.len() { let t: [u8] = e.text; let cut = std.bytes.Bytes.new(); cut.push_bytes(t[0..n]); e.text = move cut }
+    if e.most > 0 {
+        let m = Marks.of(e.text)
+        let left = m.letters(0, n)
+        while left > e.most {
+            let cut = m.left(n, true)
+            if cut >= n { break }
+            left -= m.letters(cut, n)
+            n = cut
+        }
+        if n < e.text.len() { let t: [u8] = e.text; let cut = std.bytes.Bytes.new(); cut.push_bytes(t[0..n]); e.text = move cut }
+    }
+    e.cursor = between(e.text, e.cursor)
+    e.from = between(e.text, e.from)
+    e.to = between(e.text, e.to)
+}
+
+fn Edit.selected(e: Edit) -> std.bytes.Bytes {
+    let t: [u8] = e.text
+    let piece = t[std.num.min(e.from, e.to)..std.num.max(e.from, e.to)]
+    let out = std.bytes.Bytes.new()
+    if e.password { for _ in 0u64..count_chars(piece) { out.push_byte(0x2au8) } } else { out.push_bytes(piece) }
+    out
+}
+
+/// HighlightText: an end below 0 or before the start is the text's.
+fn Edit.select(mut e: Edit, from: i64, to: i64) {
+    let n = e.text.len().to_i64()
+    let a = std.num.clamp(from, 0, n)
+    let b = if to < 0 || to > n || to < a { n } else { to }
+    e.from = between(e.text, a.to_u64())
+    e.to = between(e.text, b.to_u64())
+}
+
+/// Moves the cursor with shift held: the end of the selection it stands at goes along.
+priv fn Edit.extend_to(mut e: Edit, to: u64) {
+    if e.from == e.to { e.collapse() }
+    if to < e.cursor { if to < e.from { e.from = to } else { e.to = to } }
+    else if to > e.cursor { if to > e.to { e.to = to } else { e.from = to } }
+    e.cursor = to
+}
+
+/// The mouse puts the cursor somewhere, or draws the selection there.
+fn Edit.put_cursor(mut e: Edit, to: u64, extend: bool) {
+    let was = e.cursor
+    let at = between(e.text, to)
+    if extend {
+        let anchor = if e.from == e.cursor { e.to } else { e.from }
+        e.cursor = at
+        e.from = std.num.min(anchor, at)
+        e.to = std.num.max(anchor, at)
+    } else { e.cursor = at; e.collapse() }
+    e.wake()
+    if e.cursor != was { e.fresh = e.fresh | CURSOR_NEW }
+}
+
+/// Where the word at the cursor ends, or begins.
+priv fn Edit.word_edge(e: Edit, back: bool) -> u64 {
+    let t: [u8] = e.text
+    let k = e.cursor
+    if back {
+        while k > 0 && !is_word(t[k - 1]) { k -= 1 }
+        while k > 0 && is_word(t[k - 1]) { k -= 1 }
+    } else {
+        while k < t.len() && !is_word(t[k]) { k += 1 }
+        while k < t.len() && is_word(t[k]) { k += 1 }
+    }
+    k
+}
+
+/// An editing key. Says whether the text changed. Rows are known only while the text is measured.
+fn Edit.apply(mut e: Edit, a: Editing) -> bool {
+    match a {
+        .SelectAll => { e.select(0, -1); false }
+        .Move { unit, back, extend } => {
+            let was = e.cursor
+            if unit == .Row { if e.multi { e.move_row(back, extend) }; return false }
+            if unit == .Char && !extend && e.from != e.to { e.cursor = if back { e.from } else { e.to } }
+            else {
+                let m = Marks.of(e.text)
+                let word = e.word_edge(back)
+                while true {
+                    let to = if back { m.left(e.cursor, true) } else { m.right(e.cursor, true) }
+                    if to == e.cursor { break }
+                    let t: [u8] = e.text
+                    let goes = match unit {
+                        .Word => if back { to >= word } else { to <= word },
+                        .Line => if back { t[e.cursor - 1] != 0x0au8 } else { t[e.cursor] != 0x0au8 },
+                        _ => true,
+                    }
+                    if !goes { break }
+                    if extend { e.extend_to(to) } else { e.cursor = to }
+                    if unit == .Char { break }
+                }
+            }
+            if !extend { e.collapse() }
+            if e.cursor != was { e.wake(); e.fresh = e.fresh | CURSOR_NEW }
+            false
+        }
+        .Delete { unit, back } => {
+            if unit == .Line || unit == .Row { return false }
+            e.leave_history()
+            let did = e.delete_selected()
+            if !did {
+                let to = match unit {
+                    .Char => { let m = Marks.of(e.text); if back { m.left(e.cursor, true) } else { m.right(e.cursor, true) } }
+                    .Word => e.word_edge(back),
+                    _ => if back { 0 } else { e.text.len() },
+                }
+                if to == e.cursor { return false }
+                e.delete_piece(std.num.min(to, e.cursor), std.num.max(to, e.cursor))
+            }
+            e.wake()
+            true
+        }
+    }
+}
+
+/// Whether `steps` and `rows` are of the text as it is.
+fn Edit.is_measured(e: Edit) -> bool { e.measured == e.edits && !e.rows.is_empty() }
+
+/// The row a place of what is shown is in.
+fn Edit.row_of(e: Edit, k: u64) -> u64 {
+    let r: u64 = 0
+    while r + 1 < e.rows.len() && e.rows[r + 1] <= k { r += 1 }
+    r
+}
+
+/// A row up or down, as many letters into it.
+priv fn Edit.move_row(mut e: Edit, back: bool, extend: bool) {
+    let starts: Vec<u64> = []
+    if e.is_measured() { for d in e.rows { starts.push(between(e.text, e.of_shown(d))) } } else { starts.push(0) }
+    let rows = starts.len()
+    let end = e.text.len()
+    let row: u64 = 0
+    while row + 1 < rows && e.cursor >= starts[row + 1] { row += 1 }
+    let to_row = if back { if row == 0 { 0 } else { row - 1 } } else { std.num.min(row + 1, rows - 1) }
+    if to_row == row { if !extend { e.collapse() }; return }
+    let m = Marks.of(e.text)
+    let left = m.letters(starts[row], e.cursor)
+    let next = if to_row + 1 < rows { starts[to_row + 1] } else { end }
+    let to = starts[to_row]
+    while left > 0 {
+        let k = m.right(to, false)
+        if k == to { break }
+        to = k
+        left -= 1
+    }
+    if to_row + 1 < rows && next > starts[to_row] && to >= next { to = m.left(next, false) }
+    if extend { e.extend_to(to) } else { e.cursor = to; e.collapse() }
+    e.wake()
+    e.fresh = e.fresh | CURSOR_NEW
+}
+
+// ---- the lines entered before ----
+
+fn Edit.remember(mut e: Edit, line: [u8]) {
+    if e.remembers == 0 || line.len() == 0 { return }
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(line)
+    e.history.push(move own)
+    e.trim_history()
+    e.leave_history()
+}
+
+/// Forgets the oldest beyond what it remembers.
+fn Edit.trim_history(mut e: Edit) { while e.history.len() > e.remembers { let _ = e.history.try_remove(0) } }
+
+/// The line entered before the one that is shown, or after it. After the newest comes what stood
+/// there first.
+fn Edit.recall(mut e: Edit, older: bool) -> Option<std.bytes.Bytes> {
+    if e.history.is_empty() { return .None }
+    let last = e.history.len() - 1
+    match e.recalled {
+        .None => { if !older { return .None }; e.draft = e.text.clone(); e.recalled = .Some(last) }
+        .Some(p) => {
+            let at = std.num.min(p, last)
+            if older { if at == 0 { return .None }; e.recalled = .Some(at - 1) }
+            else if at < last { e.recalled = .Some(at + 1) }
+            else { e.recalled = .None; return .Some(std.mem.replace(mut e.draft, move std.bytes.Bytes.new())) }
+        }
+    }
+    .Some(e.history[e.recalled ?? 0].clone())
+}
+
+// ---- where things are ----
+
+/// The place in what is shown that is nearest to `x`, measured from where the row of `y` begins.
+fn Edit.place_at(e: Edit, shown: [u8], x: f32, y: f32, high: f32) -> u64 {
+    if !e.is_measured() || e.steps.len() != shown.len() + 1 { return shown.len() }
+    let row = if e.rows.len() > 1 && high > 0.0 { std.num.min(whole((y / high).to_f64(), 0, 1_000_000).to_u64(), e.rows.len() - 1) } else { 0u64 }
+    let start = std.num.min(e.rows[row], shown.len())
+    let end = if row + 1 < e.rows.len() { std.num.min(e.rows[row + 1], shown.len()) } else { shown.len() }
+    let m = Marks.of(shown)
+    let origin = e.steps[start]
+    let last = start
+    while last < end {
+        let k = std.num.min(m.right(last, false), end)
+        if k <= last { k = end }
+        let (a, b) = (e.steps[last] - origin, e.steps[k] - origin)
+        if b >= x { return if x - a <= b - x { last } else { k } }
+        last = k
+    }
+    end
+}
+
+/// Moves the window over a long line so that the cursor is seen.
+fn Edit.scroll(mut e: Edit, shown: [u8], room: f32) {
+    if e.multi { e.first = 0; return }
+    if e.steps.len() != shown.len() + 1 || room <= 0.0 { return }
+    let at = std.num.min(e.to_shown(e.cursor), shown.len())
+    e.first = between(shown, e.first)
+    if at < e.first { e.first = at; return }
+    while e.first < at && e.steps[at] - e.steps[e.first] > room {
+        let k = e.first + 1
+        while k < shown.len() && shown[k] & 0xc0u8 == 0x80u8 { k += 1 }
+        if k > at { break }
+        e.first = k
+    }
+}

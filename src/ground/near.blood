@@ -1,0 +1,163 @@
+/// The faces round a body, collected once and used by every sweep of a step. They lie round their
+/// own middle, so that a body far from the middle of the map moves as finely as one near it.
+namespace ground
+
+@derive(Copy)
+priv struct Near { a: V, b: V, c: V, normal: V, surface: Surface }
+
+/// Faces near one body. Keep one for each body that moves often: it serves until the body leaves
+/// its box or the `Land` changes. One for all bodies of a thread works too, and collects more often.
+/// It belongs to one `Land`: take a new one for another.
+pub struct Nearby {
+    priv map: u32
+    priv version: u64
+    /// Everything in this box is here.
+    priv box: Box
+    priv middle: V
+    priv faces: Vec<Near>
+    /// How often it had to collect.
+    pub collected: u64
+}
+
+pub fn Nearby.new() -> Nearby { Nearby { map: 0, version: 0, box: NOWHERE, middle: ZERO, faces: [], collected: 0 } }
+pub fn Nearby.faces(n: Nearby) -> u64 { n.faces.len() }
+
+/// More than fits in any box that a body needs. A broken model can't make a step last long.
+priv const MAX_FACES: u64 = 20000
+
+@inline
+priv fn covers(a: Box, b: Box) -> bool {
+    a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && a.lo.z <= b.lo.z && a.hi.x >= b.hi.x && a.hi.y >= b.hi.y && a.hi.z >= b.hi.z
+}
+
+/// Makes sure that the faces in `box` are there. Collects some more round it when they aren't.
+priv fn need(l: Land, map: u32, box: Box, mut n: Nearby) {
+    if n.map == map && n.version == l.version && covers(n.box, box) { return }
+    let wide = grown(box, 0.75)
+    n.map = map
+    n.version = l.version
+    n.box = wide
+    n.middle = mul(add(wide.lo, wide.hi), 0.5)
+    n.faces.clear()
+    n.collected += 1
+    if !finite(wide.lo) || !finite(wide.hi) { return }
+    let (x0, y0) = tile_of(wide.hi.x + MAX_SPILL, wide.hi.y + MAX_SPILL)
+    let (x1, y1) = tile_of(wide.lo.x - MAX_SPILL, wide.lo.y - MAX_SPILL)
+    let seen = Seen { ids: [0; 16], n: 0 }
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            let .Ok(i) = try l.at.get(tile_key(map, tx, ty)) else { continue }
+            let lease = l.held.view_linear()[i.to_u64()].lease
+            std.sync.Shared.with(lease.tile, { t =>
+                if over(t, wide, false) || t.x == TILES {
+                    near_ground(t, wide, mut n)
+                    for s in t.sites { if meets(s.box, wide) && is_new(mut seen, s.id) { near_site(lease, s, wide, mut n) } }
+                }
+                if over(t, wide, true) {
+                    let q = Box { lo: steps(t.prop_tree, wide.lo), hi: steps(t.prop_tree, wide.hi) }
+                    let at = 0u64
+                    while next_in(t.prop_tree, mut at, q) is .Some(f) {
+                        for k in f.first..f.end {
+                            let p = t.props[k]
+                            std.sync.Shared.with(lease.hulls.view_linear()[p.hull.to_u64()], { h => near_solid(h.solid, p.frame, wide, .Doodad { placement: p.id }, 0, mut n) })
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// The triangles of the ground and of buildings that touch a box: what a shadow or a ring on the
+/// ground is laid on. It goes on up a wall. Doodads take none.
+pub fn Land.faces_in(l: Land, map: u32, lo: [f32; 3], hi: [f32; 3], mut n: Nearby, mut out: Vec<[[f32; 3]; 3]>) {
+    let box = Box { lo: vec(lo), hi: vec(hi) }
+    need(l, map, box, mut n)
+    let (a, b) = (sub(box.lo, n.middle), sub(box.hi, n.middle))
+    for f in n.faces {
+        if f.surface is .Doodad { .. } { continue }
+        let (p, q) = (low(low(f.a, f.b), f.c), high(high(f.a, f.b), f.c))
+        if p.x > b.x || q.x < a.x || p.y > b.y || q.y < a.y || p.z > b.z || q.z < a.z { continue }
+        out.push([arr(add(f.a, n.middle)), arr(add(f.b, n.middle)), arr(add(f.c, n.middle))])
+    }
+}
+
+priv fn near_site(l: Lease, s: Site, box: Box, mut n: Nearby) {
+    let hall = l.halls.view_linear()[s.building.to_u64()]
+    std.sync.Shared.with(hall.building, { b =>
+        near_solid(b.solid, s.frame, box, .Building { placement: s.id, id: b.id, room: 0, material: 0 }, DETAIL, mut n)
+        let inner = inward_box(s.frame, box)
+        for k in 0u32..2 {
+            let .Some(set) = set_of(b, s, k) else { continue }
+            let tree = b.sets[set].tree
+            let q = Box { lo: steps(tree, inner.lo), hi: steps(tree, inner.hi) }
+            let at = 0u64
+            while next_in(tree, mut at, q) is .Some(f) {
+                for j in f.first..f.end {
+                    let p = b.props[b.sets[set].first.to_u64() + j]
+                    std.sync.Shared.with(l.hulls.view_linear()[hall.first_hull + p.hull.to_u64()], { h => near_solid(h.solid, within(s.frame, p.frame), box, .Doodad { placement: s.id }, 0, mut n) })
+                }
+            }
+        }
+    })
+}
+
+/// The triangles of a model that the box touches, but for those with a flag of `skip`.
+priv fn near_solid(s: Solid, f: Frame, box: Box, surface: Surface, skip: u8, mut n: Nearby) {
+    let inner = inward_box(f, box)
+    let q = Box { lo: steps(s.tree, inner.lo), hi: steps(s.tree, inner.hi) }
+    // Shifted first and turned then, so that nothing is lost far from the middle of the map.
+    let shift = sub(f.at, n.middle)
+    let at = 0u64
+    while next_in(s.tree, mut at, q) is .Some(l) {
+        for i in l.first..l.end {
+            let t = s.tris[i]
+            if t.flags & skip != 0 { continue }
+            let (a, b, c) = corners(s, i)
+            let what = if surface is .Building { placement, id, .. } { Surface.Building { placement, id, room: t.group.to_u32(), material: t.material } } else { surface }
+            near_face(add(shift, turned(f, a)), add(shift, turned(f, b)), add(shift, turned(f, c)), what, mut n)
+        }
+    }
+}
+
+/// Keeps a triangle that lies round the middle, if it is in the box and has a surface.
+@inline
+priv fn near_face(a: V, b: V, c: V, surface: Surface, mut n: Nearby) {
+    let h = mul(sub(n.box.hi, n.box.lo), 0.5)
+    let (lo, hi) = (low(low(a, b), c), high(high(a, b), c))
+    if lo.x > h.x || hi.x < -h.x || lo.y > h.y || hi.y < -h.y || lo.z > h.z || hi.z < -h.z || n.faces.len() >= MAX_FACES { return }
+    let .Some(normal) = unit(cross(sub(b, a), sub(c, a))) else { return }
+    n.faces.push(Near { a, b, c, normal, surface })
+}
+
+priv fn near_ground(t: Tile, box: Box, mut n: Nearby) {
+    if t.plots.is_empty() { return }
+    let (north, west) = (line_at((t.y * 128).to_i64()), line_at((t.x * 128).to_i64()))
+    let r0 = ((north - box.hi.x) / UNIT - 0.01).max(0.0).to_u64()
+    let r1 = ((north - box.lo.x) / UNIT + 0.01).min(127.0)
+    let c0 = ((west - box.hi.y) / UNIT - 0.01).max(0.0).to_u64()
+    let c1 = ((west - box.lo.y) / UNIT + 0.01).min(127.0)
+    if r1 < 0.0 || c1 < 0.0 { return }
+    for row in r0..=r1.to_u64() {
+        for col in c0..=c1.to_u64() {
+            let p = t.plots[(row >> 3) * 16 + (col >> 3)]
+            if p.kind == .Gap || p.lo > box.hi.z || p.hi < box.lo.z { continue }
+            let .Some(c) = cell_at(t, row, col) else { continue }
+            for i in 0u64..4 {
+                let (x, y, z) = side_of(c, i)
+                near_face(sub(x, n.middle), sub(y, n.middle), sub(z, n.middle), .Ground, mut n)
+            }
+        }
+    }
+    for i in 0u64..256 {
+        if !t.plots[i].forbidden || !meets(fence_box(t, i), box) { continue }
+        for k in 0u64..8 {
+            let (x, y, z) = fence(t, i, k)
+            // Only as high as the box needs it, to keep the numbers small.
+            let (lid, base) = (box.hi.z + 10.0, x.z.max(box.lo.z - 10.0))
+            let clip: [V; 3] = [x, y, z]
+            for j in 0u64..3 { clip[j].z = if clip[j].z > x.z { lid } else { base } }
+            near_face(sub(clip[0], n.middle), sub(clip[1], n.middle), sub(clip[2], n.middle), .Ground, mut n)
+        }
+    }
+}

@@ -1,0 +1,166 @@
+/// One archive: its header, its tables and the ways its files are packed.
+/// From crates/wrathplus-mpq/src/lib.rs.
+namespace archive
+
+priv const HEADER_MAGIC: u32 = 0x1A51_504D
+/// A block of the maker's own data in front, which points at the real header.
+priv const USER_DATA_MAGIC: u32 = 0x1B51_504D
+priv const HEADER_STEP: u64 = 512
+priv const TABLE_ROW: u64 = 16
+
+pub const FLAG_IMPLODE: u32 = 0x0000_0100
+pub const FLAG_COMPRESS: u32 = 0x0000_0200
+pub const FLAG_ENCRYPTED: u32 = 0x0001_0000
+/// The key also depends on where the file lies. Only set together with `FLAG_ENCRYPTED`.
+pub const FLAG_FIX_KEY: u32 = 0x0002_0000
+pub const FLAG_PATCH_FILE: u32 = 0x0010_0000
+/// One compressed piece and no sector table.
+pub const FLAG_SINGLE_UNIT: u32 = 0x0100_0000
+/// The name is deleted from every archive below.
+pub const FLAG_DELETED: u32 = 0x0200_0000
+/// A table of sector checksums follows the last sector offset. It is not used here: zlib and
+/// bzip2 bring their own.
+pub const FLAG_SECTOR_CRC: u32 = 0x0400_0000
+pub const FLAG_EXISTS: u32 = 0x8000_0000
+
+pub const CODEC_ZLIB: u8 = 0x02
+pub const CODEC_BZIP2: u8 = 0x10
+
+/// The most that one compressed file may unpack to. The largest in build 12340's archives has 49 MB.
+/// Zeros pack a thousand to one, so without a limit an archive of 4 MB could fill 4 GB.
+pub const MAX_FILE: u64 = 256 * 1024 * 1024
+
+/// Where the parts of an archive lie. All offsets count from the start of the mapped file and
+/// were checked against its length.
+@derive(Copy, Eq, Show)
+priv struct Header { base: u64, sector: u64, hash_at: u64, hash_rows: u64, block_at: u64, block_rows: u64 }
+
+/// One file's place in its archive, straight from the block table and not checked yet.
+@derive(Copy, Eq, Show)
+pub struct Packed { pub at: u64, pub packed: u32, pub size: u32, pub flags: u32 }
+
+pub fn Packed.is_deleted(p: Packed) -> bool { p.flags & FLAG_DELETED != 0 }
+
+/// The scratch one reader reuses from file to file. Make one per thread, not one per file.
+pub struct Unpacker { priv zlib: std.compress.deflate.InflateScratch, priv bzip2: BzScratch }
+
+pub fn Unpacker.new() -> Unpacker {
+    Unpacker { zlib: std.compress.deflate.InflateScratch.new(), bzip2: BzScratch.new() }
+}
+
+/// The four bytes at `at`, or 0 past the end. Callers check the range first; the fallback only
+/// means that a mistake there can't end the process.
+@inline
+priv fn word(b: [u8], at: u64) -> u32 {
+    if b.len() < 4 || at > b.len() - 4 { 0 } else { std.bytes.load_u32_le(b, at) }
+}
+
+/// The header lies at some multiple of 512 bytes, or where a user-data block says.
+priv fn find_header(b: [u8]) -> Option<u64> {
+    let at = 0u64
+    while at < b.len() && b.len() - at >= 4 {
+        let magic = word(b, at)
+        if magic == HEADER_MAGIC { return .Some(at) }
+        if magic == USER_DATA_MAGIC {
+            let real = at + word(b, at + 8).to_u64()
+            return if word(b, real) == HEADER_MAGIC { .Some(real) } else { .None }
+        }
+        at += HEADER_STEP
+    }
+    .None
+}
+
+priv fn read_header(b: [u8]) -> Header fails { Error } {
+    let .Some(base) = find_header(b) else { fail .NotMpq }
+    if b.len() - base < 32 { fail .Corrupt { part: .Header } }
+    let version = (word(b, base + 12) & 0xFFFF).to_u16()
+    let shift = word(b, base + 12) >> 16
+    if version > 1 { fail .Unsupported { what: .Version { number: version } } }
+    // Version 1 can keep its tables beyond 4 GiB. 3.3.5a's own archives never do.
+    if version == 1 && word(b, base + 4) >= 44 {
+        let high = word(b, base + 32) | word(b, base + 36) | word(b, base + 40)
+        if high != 0 { fail .Unsupported { what: .LargeArchive } }
+    }
+    if shift > 23 { fail .Corrupt { part: .Header } }
+    let hash_at = base + word(b, base + 16).to_u64()
+    let block_at = base + word(b, base + 20).to_u64()
+    let hash_rows = word(b, base + 24).to_u64()
+    let block_rows = word(b, base + 28).to_u64()
+    if !holds(b, hash_at, hash_rows * TABLE_ROW) { fail .Corrupt { part: .HashTable } }
+    if !holds(b, block_at, block_rows * TABLE_ROW) { fail .Corrupt { part: .BlockTable } }
+    Header { base, sector: 512u64 << shift, hash_at, hash_rows, block_at, block_rows }
+}
+
+/// Whether `len` bytes lie at `at`. Neither can be large enough here for the sum to matter.
+@inline
+priv fn holds(b: [u8], at: u64, len: u64) -> bool { at <= b.len() && len <= b.len() - at }
+
+/// Unpacks one file onto the end of `out`. When it fails, `out` is as it was.
+priv fn unpack(b: [u8], sector: u64, p: Packed, mut u: Unpacker, mut out: Vec<u8>) fails { Error } {
+    if p.is_deleted() { fail .Deleted }
+    if p.flags & FLAG_EXISTS == 0 { fail .NotFound }
+    if p.flags & FLAG_ENCRYPTED != 0 { fail .Unsupported { what: .Encrypted } }
+    if p.flags & FLAG_PATCH_FILE != 0 { fail .Unsupported { what: .PatchFile } }
+    let size: u64 = p.size.to_u64()
+    let compressed = p.flags & (FLAG_COMPRESS | FLAG_IMPLODE) != 0
+    let implode = p.flags & FLAG_COMPRESS == 0
+    let start: u64 = out.len()
+    errdefer out.truncate(start)
+
+    if p.flags & FLAG_SINGLE_UNIT != 0 {
+        let packed: u64 = p.packed.to_u64()
+        if !holds(b, p.at, packed) || packed > size || (size != 0 && packed == 0) { fail .Corrupt { part: .File } }
+        if !compressed && packed != size { fail .Corrupt { part: .File } }
+        if compressed && size > MAX_FILE { fail .Unsupported { what: .TooLarge } }
+        if size > 0 { unpack_sector(b[p.at..p.at + packed], 0, size, implode, mut u, mut out)? }
+        return
+    }
+    if !compressed {
+        if !holds(b, p.at, size) { fail .Corrupt { part: .File } }
+        out.push_bytes(b[p.at..p.at + size])
+        return
+    }
+
+    // One offset per sector and one for the end, all counted from the start of the file.
+    let sectors: u64 = (size + sector - 1) / sector
+    if !holds(b, p.at, (sectors + 1) * 4) { fail .Corrupt { part: .SectorTable } }
+    if size > MAX_FILE { fail .Unsupported { what: .TooLarge } }
+    // Even within the limit, don't take a header's word: deflate can't grow data more than about 1,000 times.
+    out.reserve(std.num.min(size, (b.len() - p.at) * 1024))
+    for i in 0u64..sectors {
+        let from: u64 = p.at + word(b, p.at + i * 4).to_u64()
+        let to: u64 = p.at + word(b, p.at + i * 4 + 4).to_u64()
+        if from >= to || to > b.len() { fail .Corrupt { part: .Sector } }
+        let want = std.num.min(size - i * sector, sector)
+        unpack_sector(b[from..to], i.to_u32(), want, implode, mut u, mut out)?
+    }
+}
+
+/// Unpacks one sector to exactly `want` bytes. A longer one is cut, as in WrathPlus; a longer
+/// zlib stream is then not checked, because its checksum is never reached.
+priv fn unpack_sector(
+    raw: [u8], sector: u32, want: u64, implode: bool, mut u: Unpacker, mut out: Vec<u8>,
+) fails { Error } {
+    // A sector that compression would not shrink is stored as it is, without a method byte.
+    if raw.len() >= want {
+        out.push_bytes(raw[0..want])
+        return
+    }
+    if implode { fail .Unsupported { what: .Implode } }
+    let from: u64 = out.len()
+    let body: [u8] = raw[1..raw.len()]
+    match raw[0] {
+        CODEC_ZLIB => {
+            let opts = std.compress.deflate.Options { max_out: want, size_hint: want }
+            try {
+                let _ = std.compress.deflate.inflate_zlib_prefix_with_scratch_into(body, opts, mut u.zlib, mut out)?
+            } catch { _ => fail .BadSector { sector } }
+        },
+        CODEC_BZIP2 => {
+            try { bunzip2_into(body, want, mut u.bzip2, mut out)? } catch { _ => fail .BadSector { sector } }
+        },
+        mask => fail .Unsupported { what: .Codec { mask } },
+    }
+    let got: u64 = out.len() - from
+    if got < want { fail .ShortSector { sector, got: got.to_u32(), want: want.to_u32() } }
+}

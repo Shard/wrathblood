@@ -1,0 +1,254 @@
+/// Expected values from WrathPlus's script/tests/{events,visibility,setparent,wrath_dialect,
+/// wrath_script_kinds}.rs, script/wrath_frame_queries.rs and object/events_regions.rs. The Lua is
+/// theirs.
+namespace ui
+
+test "a handler gets its frame, the event and its arguments, and the old globals" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("this, event, arg1 = 'outer_this', 'outer_event', 'outer_arg1'
+            local f = CreateFrame('Frame', 'EF') f:RegisterEvent('UNIT_HEALTH')
+            f:SetScript('OnEvent', function(self, e, a, b) GOT = { self == EF, e, a, b, this == EF, event, arg1, arg2, arg3 == nil } end)")
+        assert r.fire("UNIT_HEALTH", { vm => vm.push_text("player"); vm.push(42.0) }) == .Ok
+        r.says([
+            ("unpack(GOT)", "true,\"UNIT_HEALTH\",\"player\",42,true,\"UNIT_HEALTH\",\"player\",42,true"),
+            ("this, event, arg1, arg2", "\"outer_this\",\"outer_event\",\"outer_arg1\",null"),
+        ])
+        // Handlers inside of handlers, each with its own globals.
+        r.lua("this, event, arg1 = nil
+            local f = CreateFrame('Button', 'OldAddonFrame')
+            f:SetScript('OnUpdate', function() UP = { this == f, arg1 } end)
+            f:SetScript('OnClick', function() CL = { this == f, arg1 } end)
+            local inner = CreateFrame('Frame', 'OldInner') inner:Hide()
+            inner:SetScript('OnShow', function() INNER_THIS = this end)
+            local outer = CreateFrame('Frame', 'OldOuter') outer:RegisterEvent('OUTER')
+            outer:SetScript('OnEvent', function() OldInner:Show() AFTER = { this == OldOuter, event, arg1 } end)")
+        assert r.fire("OUTER") { vm => vm.push(9.0) } == .Ok
+        assert r.tick(0.5) == .Ok
+        r.lua("OldAddonFrame:Click('LeftButton')")
+        r.says([
+            ("INNER_THIS == OldInner, unpack(AFTER)", "true,true,\"OUTER\",9"),
+            ("UP[1], UP[2], CL[1], CL[2]", "true,0.5,true,\"LeftButton\""),
+            ("this == nil and event == nil and arg1 == nil", "true"),
+        ])
+        assert r.errors() == ""
+        // What handlers were given takes no room once they have run.
+        assert r.u.agenda.args.len() == 0 && r.u.agenda.steps.len() == 0
+        r.done()
+    }
+}
+
+test "an event's bytes come through as they are" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("local f = CreateFrame('Frame') f:RegisterEvent('CHAT_MSG_ADDON') f:SetScript('OnEvent', function(_, _, a, b, c) A, B, C, D = a, b, c, arg2 end)")
+        let all: Vec<u8> = []
+        for i in 0u64..256 { all.push(i.to_u8()) }
+        assert r.fire("CHAT_MSG_ADDON") { vm => vm.push_text("PREFIX"); vm.push_bytes(all); vm.push_text("PARTY") } == .Ok
+        r.says([("#B, B == D, B:byte(1), B:byte(128), B:byte(256), A .. C", "256,true,0,127,255,\"PREFIXPARTY\"")])
+        r.done()
+    }
+}
+
+test "who asked first hears first" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("order = '' for _, n in ipairs({ 'A', 'B', 'C' }) do local f = CreateFrame('Frame', 'F' .. n)
+            f:RegisterEvent('E') f:SetScript('OnEvent', function() order = order .. n end) end")
+        for (code, want) in [("", "ABC"), ("FA:RegisterEvent('E')", "ABC"), ("FB:UnregisterEvent('E') FB:RegisterEvent('E')", "ACB"), ("FA:UnregisterEvent('E')", "CB"), ("FB:UnregisterAllEvents()", "C"), ("FC:UnregisterEvent('E')", ""), ("FB:RegisterEvent('E')", "B")] {
+            r.lua("order = '' $code")
+            assert r.fire("E") { _vm => () } == .Ok
+            r.says([("order", "\"$want\"")])
+        }
+        // An error ends one handler only, and is told.
+        r.lua("order = '' FA:RegisterEvent('E') FB:SetScript('OnEvent', function() error('boom') end)")
+        assert r.fire("E") { _vm => () } == .Ok
+        r.says([("order", "\"A\"")])
+        assert r.errors().contains("boom")
+        r.done()
+    }
+}
+
+test "listeners that come and go while an event is told" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("log = '' function reg(n, e, body) local f = CreateFrame('Frame', n) f:RegisterEvent(e)
+            f:SetScript('OnEvent', function() log = log .. n if body then body() end end) end
+            reg('A', 'E1') reg('B', 'E1', function() B:UnregisterEvent('E1') end) reg('C', 'E1')
+            reg('D', 'E2', function() E:UnregisterEvent('E2') end) reg('E', 'E2') reg('F', 'E2')
+            reg('G', 'E3', function() if not L then reg('L', 'E3') end end) reg('H', 'E3')")
+        // One that goes by itself doesn't take the next one with it.
+        assert r.fire("E1") { _vm => () } == .Ok
+        assert r.fire("E1") { _vm => () } == .Ok
+        r.says([("log", "\"ABCAC\"")])
+        // The game holds on to the next one. When that is gone, nobody after it hears.
+        r.lua("log = ''")
+        assert r.fire("E2") { _vm => () } == .Ok
+        r.says([("log", "\"D\"")])
+        r.lua("log = ''")
+        assert r.fire("E3") { _vm => () } == .Ok
+        r.says([("log", "\"GHL\"")])
+        r.done()
+    }
+}
+
+test "those who hear everything" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("seen = {} All = CreateFrame('Frame', 'AllEv') All:SetScript('OnEvent', function(_, e) table.insert(seen, e) end)
+            Named = CreateFrame('Frame') Named:RegisterEvent('UNIT_HEALTH') Named:SetScript('OnEvent', function() table.insert(seen, 'named') end)")
+        r.says([("select('#', All:RegisterAllEvents())", "0")])
+        for e in ["PLAYER_LOGIN", "UNIT_HEALTH", "NOBODY_LISTED"] { assert r.fire(e) { _vm => () } == .Ok }
+        r.says([("table.concat(seen, ' ')", "\"PLAYER_LOGIN named UNIT_HEALTH NOBODY_LISTED\"")])
+        // By its name too: still once.
+        r.lua("seen = {} All:RegisterAllEvents() All:RegisterEvent('UNIT_HEALTH')")
+        assert r.fire("UNIT_HEALTH") { _vm => () } == .Ok
+        r.says([("table.concat(seen, ' ')", "\"named UNIT_HEALTH\"")])
+        r.lua("seen = {} All:UnregisterAllEvents()")
+        for e in ["PLAYER_LOGIN", "UNIT_HEALTH"] { assert r.fire(e) { _vm => () } == .Ok }
+        r.says([("table.concat(seen, ' ')", "\"named\""), ("All:IsEventRegistered('UNIT_HEALTH')", "null"), ("Named:IsEventRegistered('UNIT_HEALTH')", "1")])
+        r.lua("A = CreateFrame('Frame') B = CreateFrame('Frame') C = CreateFrame('Frame')
+            B:RegisterEvent('PROBE_EVENT') A:RegisterEvent('PROBE_EVENT') C:RegisterAllEvents()
+            local x, y, z, w = GetFramesRegisteredForEvent('PROBE_EVENT') assert(x == B and y == A and z == C and w == nil)
+            A:UnregisterEvent('PROBE_EVENT') C:UnregisterAllEvents() assert(GetFramesRegisteredForEvent('PROBE_EVENT') == B)
+            assert(select('#', GetFramesRegisteredForEvent('NO_SUCH_EVENT')) == 0)")
+        r.says([("select(2, pcall(GetFramesRegisteredForEvent))", "\"Usage: GetFramesRegisteredForEvent(\\\"event\\\")\"")])
+        r.done()
+    }
+}
+
+test "OnShow and OnHide only when it really comes and goes" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("shows, hides, kid = 0, 0, 0 local f = CreateFrame('Frame', 'Vis')
+            f:SetScript('OnShow', function() shows = shows + 1 end) f:SetScript('OnHide', function() hides = hides + 1 end)
+            f:Hide() f:Hide() f:Show() f:Show()
+            local p = CreateFrame('Frame') local c = CreateFrame('Frame', nil, p) c:SetScript('OnHide', function() kid = kid + 1 end)
+            p:Hide() assert(c:IsShown() and not c:IsVisible())
+            ticks = 0 UF = CreateFrame('Frame') UF:SetScript('OnUpdate', function(_, e) ticks = ticks + 1 last = e end)")
+        r.says([("shows, hides, kid", "1,1,1")])
+        for code in ["", "UF:Hide()", "UF:Show()"] { r.lua(code); assert r.tick(0.25) == .Ok }
+        r.says([("ticks, last", "2,0.25")])
+        r.done()
+    }
+}
+
+test "children before their parent, and each as the walk reaches it" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("log = {} local p = CreateFrame('Frame', 'OrdP') p:Hide() local c = CreateFrame('Frame', 'OrdC', p)
+            for _, f in ipairs({ p, c }) do
+                f:SetScript('OnShow', function(self) table.insert(log, 'show:' .. self:GetName()) end)
+                f:SetScript('OnHide', function(self) table.insert(log, 'hide:' .. self:GetName()) end)
+            end p:Show() p:Hide()")
+        r.says([("table.concat(log, ' ')", "\"show:OrdC show:OrdP hide:OrdC hide:OrdP\"")])
+        r.lua("log = {} local p = CreateFrame('Frame') p:Hide() local a = CreateFrame('Frame', nil, p) local b = CreateFrame('Frame', nil, p)
+            local function vis() return (p:IsVisible() and 'P' or 'p') .. (b:IsVisible() and 'B' or 'b') end
+            a:SetScript('OnShow', function() table.insert(log, 'ashow:' .. vis()) end)
+            a:SetScript('OnHide', function() table.insert(log, 'ahide:' .. vis()) end)
+            p:SetScript('OnShow', function() table.insert(log, 'pshow:' .. vis()) end) p:Show() p:Hide()")
+        r.says([("table.concat(log, ' ')", "\"ashow:Pb pshow:PB ahide:pB\"")])
+        // A sibling that is hidden before its turn gets nothing, one that is shown again gets it once.
+        r.lua("counts = {} local p = CreateFrame('Frame') p:Hide() local a = CreateFrame('Frame', nil, p) local b = CreateFrame('Frame', nil, p)
+            for _, e in ipairs({ 'OnShow', 'OnHide' }) do b:SetScript(e, function() counts[e] = (counts[e] or 0) + 1 end) end
+            a:SetScript('OnShow', function() b:Hide() end) p:Show()
+            shown, first = b:IsShown(), (counts.OnShow or 0) + (counts.OnHide or 0)
+            a:SetScript('OnShow', function() b:Hide() b:Show() end) p:Hide() b:Show() counts = {} p:Show()")
+        r.says([("shown, first, counts.OnShow, counts.OnHide", "null,0,1,null")])
+        // One that leaves in the middle of the walk.
+        r.lua("log = {} local p = CreateFrame('Frame') p:Hide() local away = CreateFrame('Frame') away:Hide()
+            for _, n in ipairs({ 'MoveA', 'MoveB', 'MoveC' }) do local f = CreateFrame('Frame', n, p)
+                f:SetScript('OnShow', function(self) table.insert(log, n) if n == 'MoveA' then self:SetParent(away) end end) end p:Show()")
+        r.says([("table.concat(log, ' '), MoveA:IsVisible(), MoveB:IsVisible()", "\"MoveA MoveB MoveC\",null,1")])
+        assert r.errors() == ""
+        r.done()
+    }
+}
+
+test "another parent" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("High = CreateFrame('Frame', 'High') High:SetFrameStrata('DIALOG') High:SetFrameLevel(6)
+            Panel = CreateFrame('Frame', 'Panel') Child = CreateFrame('Frame', 'Child', Panel) Panel:SetParent(High)
+            F = CreateFrame('Frame', 'SPF', High) F:SetParent(nil)")
+        r.says([
+            ("Panel:GetFrameStrata(), Panel:GetFrameLevel(), Child:GetFrameStrata(), Child:GetFrameLevel()", "\"DIALOG\",7,\"DIALOG\",8"),
+            ("F:GetFrameStrata(), F:GetFrameLevel(), F:GetParent()", "\"MEDIUM\",0,null"),
+        ])
+        r.lua("log = {} Old = CreateFrame('Frame', 'RTOld') New = CreateFrame('Frame', 'RTNew') New:SetFrameLevel(4)
+            Mover = CreateFrame('Frame', 'RTMover', Old) Kid = CreateFrame('Frame', 'RTKid', Mover)
+            Mover:SetScript('OnHide', function() table.insert(log, 'hide:' .. Mover:GetParent():GetName()) end)
+            Mover:SetScript('OnShow', function() table.insert(log, 'show:' .. Mover:GetParent():GetName()) end)
+            Kid:SetScript('OnShow', function() Kid:SetFrameLevel(Kid:GetParent():GetFrameLevel() + 1) table.insert(log, 'kidshow') end)
+            Mover:SetParent(New)")
+        r.says([("table.concat(log, ' '), RTMover:GetFrameLevel(), RTKid:GetFrameLevel()", "\"hide:RTOld kidshow show:RTNew\",5,6")])
+        r.lua("A = CreateFrame('Frame', 'ErrA') B = CreateFrame('Frame', 'ErrB', A) n = 0
+            B:SetFrameLevel(9) B:SetScript('OnHide', function() n = n + 1 end) B:SetScript('OnShow', function() n = n + 1 end) B:SetParent(A)
+            function why(f, ...) return (select(2, pcall(f, ...))) end")
+        r.says([
+            ("n, B:GetFrameLevel()", "0,9"),
+            ("why(A.SetParent, A, B)", "\"ErrA:SetParent(): Would create a loop parenting to ErrB\""),
+            ("why(A.SetParent, A, A)", "\"ErrA:SetParent(): Would create a loop parenting to ErrA\""),
+            ("why(A.SetParent, A, 'NoSuchFrame')", "\"ErrA:SetParent(): Couldn't find region named 'NoSuchFrame'\""),
+            ("why(A.SetParent, A)", "\"ErrA:SetParent(): Couldn't find region named ''\""),
+        ])
+        // From a hidden window into an open one.
+        r.lua("local hidden = CreateFrame('Frame') hidden:Hide() pane = CreateFrame('Frame', nil, hidden) before = pane:IsVisible() pane:SetParent(High)")
+        r.says([("before, pane:IsVisible()", "null,1")])
+        // Its level goes up with those in it, at most 128 at once, and never below 0.
+        r.lua("Parent = CreateFrame('Frame') C1 = CreateFrame('Frame', nil, Parent) C2 = CreateFrame('Frame', nil, C1) Parent:SetFrameLevel(7)")
+        r.says([("Parent:GetFrameLevel(), C1:GetFrameLevel(), C2:GetFrameLevel()", "7,8,9")])
+        r.lua("Parent:SetFrameLevel(1000)")
+        r.says([("Parent:GetFrameLevel(), C1:GetFrameLevel(), (pcall(Parent.SetFrameLevel, Parent, -1))", "135,136,false")])
+        r.done()
+    }
+}
+
+test "scripts by class, and hooks" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("f = CreateFrame('Frame', 'Probe') function why(f, ...) return (select(2, pcall(f, ...))) end
+            function hooks(kind, script) local f = CreateFrame(kind) if f:HasScript(string.lower(script)) ~= 1 then return false end
+                local t = {} f:SetScript(string.lower(script), function(...) t[#t + 1] = 'set' .. select('#', ...) end)
+                f:HookScript(string.upper(script), function(...) t[#t + 1] = 'hook' .. select('#', ...) end) f:GetScript(script)(f, 1, nil)
+                return table.concat(t, ' ') end")
+        r.says([
+            ("f:HasScript('OnMouseDown'), f:HasScript('OnNotARealScript'), f:HasScript('OnClick'), CreateFrame('Button'):HasScript('onclick')", "1,null,null,1"),
+            ("why(f.SetScript, f, 'OnClick', print)", "\"Probe doesn't have a \\\"OnClick\\\" script\""),
+            ("f:GetScript('OnShow')", "null"),
+            ("hooks('Frame', 'OnEvent'), hooks('Button', 'OnClick'), hooks('EditBox', 'OnEditFocusGained'), hooks('StatusBar', 'OnValueChanged'), hooks('Frame', 'OnAttributeChanged')", "\"set3 hook3\",\"set3 hook3\",\"set3 hook3\",\"set3 hook3\",\"set3 hook3\""),
+        ])
+        // The function that comes back is the one that was given, until it's taken away.
+        r.lua("local g = function() end f:SetScript('OnShow', g) assert(f:GetScript('OnShow') == g) f:SetScript('OnShow', nil) assert(f:GetScript('OnShow') == nil)
+            ran = 0 f:HookScript('OnShow', function() ran = ran + 1 end) f:Hide() f:Show()")
+        r.says([("ran", "1")])
+        r.done()
+    }
+}
+
+test "every OnUpdate that was due when the tick began" {
+    provide { luavm.Lua } {
+        let r = rig()
+        // In the order the frames were made, not that of SetScript.
+        r.lua("log = '' for i = 1, 5 do _G['U' .. i] = CreateFrame('Frame') end
+            for i = 5, 1, -1 do _G['U' .. i]:SetScript('OnUpdate', function() log = log .. i if i == 2 then U3:Hide() U4:SetScript('OnUpdate', nil) end end) end")
+        assert r.tick(0.1) == .Ok
+        assert r.tick(0.1) == .Ok
+        r.says([("log", "\"1235125\"")])
+        r.done()
+    }
+}
+
+priv fn pick_up(vm: luavm.Vm) -> i32 needs { luavm.Lua } { vm.push(5.0); vm.push_nil(); vm.raise("CURSOR_UPDATE", 2); 0 }
+
+test "an event that another package's function raises" {
+    provide { luavm.Lua } {
+        let r = rig_with(move Library.new(), [], ["PickUp"])
+        r.lua("log = '' f = CreateFrame('Frame') f:RegisterEvent('CURSOR_UPDATE') f:RegisterEvent('GO') f:SetScript('OnEvent', function(self, e, a, b) log = log .. e .. tostring(a) .. tostring(b) .. ' ' if e == 'GO' then PickUp() log = log .. 'end ' end end)")
+        // Heard before the function returns, inside of another handler too.
+        assert r.run_with(.Eval, "PickUp() log = log .. 'back '", BUDGET, { _id: u32, vm: luavm.Vm => pick_up(vm) }) == .Ok
+        assert r.run_with(.Event, "GO", BUDGET, { _id: u32, vm: luavm.Vm => pick_up(vm) }) == .Ok
+        r.says([("log", "\"CURSOR_UPDATE5nil back GOnilnil CURSOR_UPDATE5nil end \"")])
+        r.done()
+    }
+}

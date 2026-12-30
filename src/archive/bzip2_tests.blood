@@ -1,0 +1,158 @@
+namespace archive
+
+// All vectors are Python's bz2.compress, level 9 unless the name says otherwise.
+priv const BZ_TEXT: str = "425a68393141592653592a84a36300002d9980400010003e64d590200050a1a698000aaa0c868f4652e704106e60b9820d1a2882c49624e4a24a3e1e1f8bb9229c2848154251b180"
+priv const BZ_W8192: str = "425a6839314159265359cf818e4b0000122080800400800008200030cc05536a620500f177245385090cf818e4b0"
+/// Six million zeros at level 1: two blocks, so the checksum of the whole stream counts too.
+priv const BZ_ZEROS_1: str = "425a68313141592653597eb243c4000d04c000c0000008200020a40834a82a312a0a8e6282b24ca6b2cb59b770000dcc8201800004000010400061981354d351426d48a13c5dc914e14242632170c0"
+priv const BZ_EMPTY: str = "425a683917724538509000000000"
+priv const BZ_RUNS: str = "425a68393141592653596c1edbf5000005c080e00000600008200030cd00c9b29a1d28a56ede2ee48a70a120d83db7ea"
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+priv fn bunzip(src: [u8], max: u64) -> Result<Vec<u8>, BzError> {
+    let s = BzScratch.new()
+    let out: Vec<u8> = []
+    try { bunzip2_into(src, max, mut s, mut out)?; .Ok(move out) } catch { e => .Err(e) }
+}
+
+priv fn repeated(b: u8, n: u64) -> Vec<u8> { Vec.filled<u8>(n, b) }
+
+test "bzip2 text, whole, open-ended and as a prefix" {
+    let text = b"wrathblood bzip2 vector wrathblood bzip2 vector wrathblood bzip2 vector wrathblood bzip2 vector "
+    let v = unhex(BZ_TEXT)
+    for max in [96u64, 1000] {
+        let got = bunzip(v, max)?
+        assert std.bytes.eq(got, text)
+    }
+    assert std.bytes.eq(bunzip(v, 10)?, b"wrathblood")
+    assert bunzip(v, 0)?.is_empty()
+}
+
+test "bzip2 runs, blocks and an empty stream" {
+    assert std.bytes.eq(bunzip(unhex(BZ_W8192), 8192)?, repeated('w', 8192))
+    let zeros = bunzip(unhex(BZ_ZEROS_1), 7_000_000)?
+    assert zeros.len() == 6_000_000
+    assert std.bytes.eq(zeros, repeated(0, 6_000_000))
+    assert bunzip(unhex(BZ_EMPTY), 100)?.is_empty()
+    // 259 is the longest run one count can hold.
+    let want = repeated('x', 259)
+    want.push_bytes(repeated('y', 5))
+    want.push_bytes(repeated('x', 4))
+    assert std.bytes.eq(bunzip(unhex(BZ_RUNS), 268)?, want)
+}
+
+test "bzip2 checks every block it touches" {
+    let v = unhex(BZ_TEXT)
+    // The block's own checksum, then the stream's.
+    v[10] = v[10] ^ 1
+    for max in [96u64, 95, 1] { assert bunzip(v, max) is .Err(.Checksum) }
+    v[10] = v[10] ^ 1
+    let last: u64 = v.len() - 2
+    v[last] = v[last] ^ 1
+    assert bunzip(v, 96)?.len() == 96
+    assert bunzip(v, 97) is .Err(.Checksum)
+}
+
+test "bzip2 appends, and leaves the output alone when it fails" {
+    let s = BzScratch.new()
+    let out: Vec<u8> = [1, 2, 3]
+    bunzip2_into(unhex(BZ_TEXT), 5, mut s, mut out)?
+    assert std.bytes.eq(out, b"\x01\x02\x03wrath")
+    let bad = unhex(BZ_TEXT)
+    bad[40] = bad[40] ^ 0x10
+    let r: Result<(), BzError> = try bunzip2_into(bad, 96, mut s, mut out)
+    assert r is .Err(_)
+    assert std.bytes.eq(out, b"\x01\x02\x03wrath")
+}
+
+/// One block of 115,830 bytes before the run lengths are undone, made at level 9.
+priv const BZ_ZEROS_9: str = "425a68393141592653590317e2e2002df4c100c00002000008200030cc09aa69948116d52408bc5dc914e142400c5f8b88"
+
+test "bzip2 refuses a block larger than its level allows" {
+    let v = unhex(BZ_ZEROS_9)
+    assert bunzip(v, 6_000_000)?.len() == 6_000_000
+    v[3] = '1'
+    assert bunzip(v, 6_000_000) is .Err(.Malformed)
+}
+
+/// Bits for a stream made by hand, which no compressor would write.
+pub struct BitWriter { pub bytes: Vec<u8>, pub used: u64 }
+priv fn put(mut w: BitWriter, v: u64, n: u64) {
+    for i in 0u64..n {
+        if w.used % 8 == 0 { w.bytes.push(0) }
+        let last: u64 = w.bytes.len() - 1
+        let bit = ((v >> (n - 1 - i)) & 1).to_u8()
+        w.bytes[last] = w.bytes[last] | (bit << (7 - w.used % 8).to_u8())
+        w.used += 1
+    }
+}
+
+/// One level 1 block over the bytes 'a' and 'b'. Its symbols are 2 bits each: 0 and 1 are the
+/// digits of a run, 2 is the other byte and 3 ends the block.
+priv fn by_hand(members: u64, symbols: [u64]) -> Vec<u8> {
+    let w = BitWriter { bytes: b"BZh1".to_vec(), used: 32 }
+    for (v, n) in [(0x31_4159u64, 24u64), (0x26_5359, 24), (0, 32), (0, 1), (0, 24)] { put(mut w, v, n) }
+    put(mut w, 1 << 9, 16)
+    put(mut w, members, 16)
+    let picks: u64 = symbols.len() / 50 + 1
+    put(mut w, 2, 3)
+    put(mut w, picks, 15)
+    for _ in 0u64..picks { put(mut w, 0, 1) }
+    // Both tables: every code 2 bits long.
+    for _ in 0u64..2 { put(mut w, 2, 5); put(mut w, 0, 4) }
+    for v in symbols { put(mut w, v, 2) }
+    w.bytes
+}
+
+test "bzip2 refuses blocks that outgrow their level" {
+    // The checksum of a fine block is wrong here, so it gets as far as that.
+    assert bunzip(by_hand(0x6000, [2, 2, 3]), 100) is .Err(.Checksum)
+    let long: Vec<u64> = Vec.filled<u64>(100_000, 2)
+    long.push(3)
+    assert bunzip(by_hand(0x6000, long), 100) is .Err(.Checksum)
+    long[100_000] = 2
+    long.push(3)
+    assert bunzip(by_hand(0x6000, long), 100) is .Err(.Malformed)
+    // Two bytes, then a run length of 64 binary digits, which no counter holds.
+    let endless: Vec<u64> = Vec.filled<u64>(67, 0)
+    endless[0] = 2
+    endless[1] = 2
+    endless[66] = 3
+    assert bunzip(by_hand(0x6000, endless), 100) is .Err(.Malformed)
+}
+
+test "bzip2 refuses a block that names no bytes" {
+    assert bunzip(by_hand(0, [0, 0, 1, 1]), 100) is .Err(.Malformed)
+}
+
+test "bzip2 cut anywhere fails and never traps" {
+    for hex in [BZ_TEXT, BZ_W8192, BZ_RUNS] {
+        let v = unhex(hex)
+        for n in 0u64..4 { assert bunzip(v.view_of()[0..n], 100_000) is .Err(.Magic) }
+        for n in 4u64..v.len() { assert bunzip(v.view_of()[0..n], 100_000) is .Err(.Truncated) }
+    }
+}
+
+test "bzip2 survives damage" {
+    let r = Junk.new(1)
+    let s = BzScratch.new()
+    let out: Vec<u8> = []
+    let refused = 0u64
+    for hex in [BZ_TEXT, BZ_RUNS, BZ_EMPTY] {
+        let good = unhex(hex)
+        for _ in 0u64..3000 {
+            let v = good.clone()
+            for _ in 0u64..r.below(4) + 1 { r.spoil(mut v) }
+            out.clear()
+            let got: Result<(), BzError> = try bunzip2_into(v, 5000, mut s, mut out)
+            if got is .Err(_) { refused += 1 }
+            assert out.len() <= 5000
+        }
+    }
+    assert refused > 5000
+}

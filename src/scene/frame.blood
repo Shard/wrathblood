@@ -1,0 +1,557 @@
+/// One picture: its targets, the order of its passes, and how everything gets into it.
+///
+/// A `Painter` belongs to one device and one thread and stays between pictures. For each picture
+/// the caller begins it, lets every part of the world add itself in any order, and finishes it:
+///
+/// ```blood
+/// p.begin(eye, seconds)          // empties the lists; the light is a clear noon
+/// sky.add(mut p, ..)?            // changes p.light and p.after, adds its shells
+/// world.add(mut p, ..)?          // ground, buildings and still models
+/// units.add(mut p, ..)?          // rigs, their bones, effects
+/// p.finish()?                    // one submit; p.picture has the bytes
+/// ```
+///
+/// HOW A PART ADDS DRAWS. When it opens, once:
+///
+/// - `p.learn(styles)` compiles its shaders, on all threads at once, and `p.look(name)` gives one of
+///   them back. `p.model_look(key)` has those of models, which need no `learn`.
+/// - `p.dev` makes its buffers, textures and groups. `Look.things` and `Look.material` are the
+///   layouts of groups 1 and 2. `p.white` stands in for a missing texture, and `p.sampler(..)`
+///   gives one of the four that differ in whether a texture repeats.
+///
+/// Then for each picture:
+///
+/// - `p.place(rows, tag)` puts an instance into group 1, which the shaders call `mesh`, and returns
+///   its row, for `gfx.Indexed.instance`. Consecutive calls give consecutive rows, so many
+///   instances make one draw. `rows` go straight into the shaders' axes: `placed` makes them.
+/// - `p.numbers(words)` stores up to 256 bytes for one draw and returns where. The shader's uniform
+///   reads them if its style lists it in `moving`; pass the place as `Draw.at`.
+/// - `p.rig(..)`, `p.moves(..)`, `p.probe(..)` and `p.lamp(..)` fill the tables behind the light
+///   that wow_model.wgsl reads: skeletons, moving textures and tints, light in rooms, point lights.
+/// - `p.solid(d)`, `p.holes(d)` and `p.mixed(rung, far, d)` add the draw itself.
+///
+/// The tables start empty in each picture. What doesn't fit is left out of it and counted in
+/// `p.stats.left_out`; nothing fails for it.
+///
+/// THE ORDER. Solid draws, then those with holes (alpha tested), each in the order they were added,
+/// so near ones first is best. Then the mixed ones: by `Rung`, within a rung from far to near, and
+/// at the same distance in the order they were added, which keeps the batches of a model in order.
+/// The world is drawn as gamma bytes into half floats, never decoded. FFXGlow then blurs it, adds
+/// the glow, and decodes it once. Depth is reversed: 1 near, 0 infinitely far, cleared to 0. Sky
+/// shaders write depth 0, so the sky fills what the world left open, although it is drawn later.
+///
+/// From wrathplus-world/src/{sky_order,ffx_glow,mesh_tag,mat_anim_table,rig_palette}.rs and
+/// lighting/global_light.rs. Left out: Plus mode with its shadows and ambient occlusion. The floats
+/// that ordered its transparent draws are the variants of `Rung` here.
+namespace scene
+
+/// When a mixed draw's turn comes, first to last.
+@derive(Copy, Eq, Show)
+pub enum Rung {
+    /// The sky's gradient. It covers all that is still open.
+    Dome
+    Stars
+    Sun
+    Moon
+    SecondMoon
+    Clouds
+    /// The sky of its own that a building may have. It takes the place of those above.
+    OwnSky
+    /// On the ground, before the water: the ring round a target, shadows, footprints, the circle of
+    /// a spell that is being aimed.
+    Ring
+    Shadow
+    Footprint
+    Reticle
+    /// Mixed parts of models beyond the water's surface, as seen from the eye.
+    BeyondWater
+    Water
+    Foam
+    /// Mixed parts of models, and effects.
+    World
+    /// Spell effects that lie on the ground.
+    GroundEffect
+    /// Specks that drift by under water.
+    Drift
+    Glare
+    /// Names over heads.
+    Name
+}
+
+/// One call to the card.
+@derive(Copy)
+pub struct Draw {
+    pub look: Look
+    /// Group 1. Without it, the instances of `Painter.place`.
+    pub things: Option<gfx.Group> = .None
+    /// Group 2.
+    pub material: Option<gfx.Group> = .None
+    /// What `Painter.numbers` returned, for a look that moves.
+    pub at: u32 = 0
+    pub vertices: gfx.Buffer
+    /// Where in `vertices` the first one lies, in bytes.
+    pub from: u64 = 0
+    pub indices: gfx.Buffer
+    /// Its indices have 32 bits, not 16.
+    pub wide: bool = false
+    pub what: gfx.Indexed
+}
+
+/// What happens to the finished world on its way to the screen.
+@derive(Copy)
+pub struct After {
+    /// How much bright places glow: a number of the zone's light.
+    pub glow: f32 = 0.45
+    /// How far it goes over into its own blur: drunk, or 84/255 under water.
+    pub haze: f32 = 0.0
+    /// The world as the dead see it.
+    pub ghost: bool = false
+    /// It sways, while the eye is in a liquid.
+    pub sways: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub draws: u64
+    pub instances: u64
+    pub triangles: u64
+    /// Things that found no room in a table.
+    pub left_out: u64
+}
+
+pub struct Painter {
+    pub dev: gfx.Device
+    pub w: u32
+    pub h: u32
+    /// The finished picture, `gfx.Format.Bgra8Srgb`.
+    pub picture: gfx.Texture
+    /// One white texel.
+    pub white: gfx.Texture
+    /// Set by `begin`.
+    pub eye: Eye
+    pub sight: Sight
+    pub seconds: f64
+    /// For the sky to change.
+    pub light: Light
+    pub after: After
+    pub stats: Stats
+    priv samples: u32
+    priv targets: Targets
+    priv glow: Glow
+    priv styles: Map<str, u32>
+    priv looks: Vec<Look>
+    priv models: Map<ModelKey, Look>
+    priv samplers: [gfx.Sampler; 4]
+    priv materials: [gfx.Buffer; 6]
+    priv model_layout: gfx.Layout
+    /// What the shaders read, on the card.
+    priv view: gfx.Buffer
+    priv clock: gfx.Buffer
+    priv tables: gfx.Buffer
+    priv number_room: gfx.Buffer
+    priv seen: gfx.Group
+    priv rows_layout: gfx.Layout
+    priv row_room: gfx.Buffer
+    priv row_group: gfx.Group
+    priv row_space: u64
+    /// The same for the picture that is being put together.
+    priv rows: Vec<u32>
+    priv number_words: Vec<u32>
+    priv lamps: Vec<Lamp>
+    priv probes: Vec<f32>
+    priv rigs: Vec<Rig>
+    priv bones: Vec<f32>
+    priv move_rows: Vec<f32>
+    priv solids: Vec<Draw>
+    priv holed: Vec<Draw>
+    priv mixes: Vec<Draw>
+    priv mix_keys: Vec<u64>
+    /// Squares that are made anew for each picture, and the draws in `mixes` that take them.
+    priv quads: Quads
+    priv quad_words: Vec<u32>
+    priv quad_draws: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Lamp { at: [f32; 3], range: f32, colour: [f32; 3], far: f32 }
+@derive(Copy)
+priv struct Rig { first: u32, tint: u32, at: [f32; 3], line: f32, side: f32 }
+
+/// How many of each a picture can have. The first five are fixed in the shaders.
+pub const MAX_LAMPS: u64 = 256
+pub const MAX_PROBES: u64 = 8192
+pub const MAX_RIGS: u64 = 2048
+pub const MAX_MOVES: u64 = 2048
+pub const MAX_BONES: u64 = 65536
+pub const MAX_NUMBERS: u64 = 16384
+priv const NUMBER_BYTES: u64 = 256
+/// Squares of effects.
+pub const MAX_SQUARES: u64 = 65536
+/// Lamps farther away than this light nothing one could see.
+priv const LAMP_REACH: f32 = 300.0
+
+pub struct PainterDesc {
+    pub w: u32 = 1280
+    pub h: u32 = 720
+    /// 4 smooths edges, which the client of the time did by a setting. 1 is its default.
+    pub samples: u32 = 1
+}
+
+/// Targets, buffers and the shaders every picture needs. All of it stays until the device closes.
+pub fn Painter.open(dev: gfx.Device, desc: PainterDesc) -> Painter needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let view = dev.buffer("view", gfx.VIEW_BYTES, gfx.UNIFORM)?
+    let clock = dev.buffer("clock", 16, gfx.UNIFORM)?
+    let tables = dev.buffer("light", (gfx.LIGHT_BONES + MAX_BONES * 3) * 16, gfx.STORAGE)?
+    let number_room = dev.buffer("numbers", MAX_NUMBERS * NUMBER_BYTES, gfx.UNIFORM)?
+    let white = dev.texture(gfx.TextureDesc { label: "white", w: 1, h: 1, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN })?
+    dev.upload(white, .{}, [255, 255, 255, 255])?
+    let samplers = [plain_sampler(dev, false, false)?, plain_sampler(dev, true, false)?, plain_sampler(dev, false, true)?, plain_sampler(dev, true, true)?]
+    // Any shader that sees the world has the same first two groups.
+    let any = dev.load("groups", ["wow_model"], MODEL_DEFINES, ["m"])?
+    let seen = dev.group("view", any.layouts[0], [(0, .Buffer(view)), (11, .Buffer(clock)), (90, .Buffer(tables))])?
+    let row_space = 4096u64
+    let row_room = dev.buffer("instances", row_space * gfx.INSTANCE_BYTES, gfx.STORAGE)?
+    let row_group = dev.group("instances", any.layouts[1], [(0, .Buffer(row_room))])?
+    let targets = Targets.open(dev, desc.w, desc.h, desc.samples)?
+    let eye = Eye { at: [0.0, 0.0, 0.0], yaw: 0.0, pitch: 0.0, w: desc.w, h: desc.h }
+    let p = Painter {
+        dev, w: desc.w, h: desc.h, picture: targets.picture, white, eye, sight: eye.sight(), seconds: 0.0, light: NOON, after: .{},
+        stats: NO_STATS, samples: desc.samples, targets, glow: open_glow(dev, targets, white, samplers)?, styles: Map.new(), looks: [],
+        models: Map.new(), samplers, materials: model_materials(dev)?, model_layout: any.layouts[2], view, clock, tables, number_room, seen, rows_layout: any.layouts[1], row_room, row_group, row_space,
+        rows: [], number_words: [], lamps: [], probes: [], rigs: [], bones: [], move_rows: [], solids: [], holed: [], mixes: [], mix_keys: [], quads: no_quads(), quad_words: [], quad_draws: [],
+    }
+    learn_models(mut p, COMMON_MODELS)?
+    move p
+}
+
+priv const NO_STATS: Stats = Stats { draws: 0, instances: 0, triangles: 0, left_out: 0 }
+
+priv fn plain_sampler(dev: gfx.Device, u: bool, v: bool) -> gfx.Sampler needs { gfx.Gpu } fails { gfx.Failed } {
+    dev.sampler("world", gfx.SamplerDesc { u: if u { .Repeat } else { .Clamp }, v: if v { .Repeat } else { .Clamp } })?
+}
+
+/// The samplers of the world's art, trilinear as the client's default is. Whether a texture repeats
+/// belongs to who uses it, not to the file.
+pub fn Painter.sampler(p: Painter, repeats_u: bool, repeats_v: bool) -> gfx.Sampler {
+    p.samplers[(if repeats_u { 1u64 } else { 0 }) + (if repeats_v { 2u64 } else { 0 })]
+}
+
+/// Another size, for a window that changed. It also frees the old targets.
+pub fn Painter.resize(mut p: Painter, w: u32, h: u32) needs { gfx.Gpu } fails { gfx.Failed } {
+    if w == p.w && h == p.h { return }
+    let targets = Targets.open(p.dev, std.num.max(w, 1), std.num.max(h, 1), p.samples)?
+    errdefer targets.release(p.dev)
+    aim_glow(mut p.glow, p.dev, targets, p.white, p.samplers)?
+    p.targets.release(p.dev)
+    p.targets = targets
+    p.picture = targets.picture
+    p.w = std.num.max(w, 1)
+    p.h = std.num.max(h, 1)
+}
+
+/// Starts a picture. The eye's size is that of the painter, whatever it says.
+pub fn Painter.begin(mut p: Painter, eye: Eye, seconds: f64) {
+    p.eye = Eye { w: p.w, h: p.h, ..eye }
+    p.sight = p.eye.sight()
+    p.seconds = seconds
+    p.light = NOON
+    p.after = .{}
+    p.stats = NO_STATS
+    p.rows.clear()
+    p.number_words.clear()
+    p.lamps.clear()
+    p.probes.clear()
+    p.bones.clear()
+    p.rigs.clear()
+    p.move_rows.clear()
+    p.solids.clear()
+    p.holed.clear()
+    p.mixes.clear()
+    p.mix_keys.clear()
+    p.quad_words.clear()
+    p.quad_draws.clear()
+    // Row 0 of these two means "none".
+    p.rigs.push(Rig { first: 0, tint: 0, at: [0.0, 0.0, 0.0], line: 0.0, side: 0.0 })
+    for _ in 0u64..4 { p.move_rows.push(0.0) }
+}
+
+// ---- what a part puts into a picture ----
+
+/// The rows for `Painter.place`, from the game's axes: a matrix that takes the mesh, as the file
+/// has it, to where it stands in the world.
+pub fn placed(m: models.Mat) -> [f32; 12] {
+    // x east is -y, y up is z, z south is -x.
+    [
+        -m.x.y, -m.y.y, -m.z.y, -m.at.y,
+        m.x.z, m.y.z, m.z.z, m.at.z,
+        -m.x.x, -m.y.x, -m.z.x, -m.at.x,
+    ]
+}
+
+/// What `Painter.place` says of an instance beside its place.
+pub struct Tag {
+    /// 1 is opaque.
+    pub alpha: f32 = 1.0
+    /// How far it stands in the shade of the ground's own shadows, for things under the sky.
+    pub shade: f32 = 0.0
+    /// What `Painter.probe` returned, for things in a room. It takes the place of `shade`.
+    pub probe: Option<u32> = .None
+    /// What `Painter.rig` returned.
+    pub rig: u32 = 0
+    /// It takes the fog of the camera's room.
+    pub room_fog: bool = false
+    /// Brightened, as what the mouse is over.
+    pub bright: bool = false
+}
+
+pub fn Tag.bits(t: Tag) -> u32 {
+    // An alpha of 0 would read as no tag at all, and that is opaque.
+    let a = std.num.max((t.alpha.clamp(0.0, 1.0) * 63.0).round().to_u32(), 1)
+    let middle: u32 = if t.probe is .Some(n) { (n & 8191) << 6 } else { (t.shade.clamp(0.0, 1.0) * 255.0).round().to_u32() << 6 }
+    a | middle | ((t.rig & 2047) << 19) | (if t.room_fog { 0x4000_0000 } else { 0 }) | (if t.bright { 0x8000_0000 } else { 0 })
+}
+
+/// An instance: returns its row.
+@inline
+pub fn Painter.place(mut p: Painter, rows: [f32; 12], tag: u32) -> u32 {
+    let at = (p.rows.len() / 16).to_u32()
+    for r in rows { p.rows.push(r.to_bits()) }
+    p.rows.push(tag)
+    for _ in 0u64..3 { p.rows.push(0) }
+    at
+}
+
+/// Up to 64 words for one draw: returns their place, or `.None` when there is no more room.
+pub fn Painter.numbers(mut p: Painter, words: [u32]) -> Option<u32> {
+    let at = p.number_words.len() * 4
+    if words.len() > 64 || at + NUMBER_BYTES > MAX_NUMBERS * NUMBER_BYTES { p.stats.left_out += 1; return .None }
+    for w in words { p.number_words.push(w) }
+    for _ in words.len()..64 { p.number_words.push(0) }
+    .Some(at.to_u32())
+}
+
+/// A skeleton for models of `rigged` looks: 12 floats a bone, three rows of a matrix that takes a
+/// point of the mesh to where it is, measured from `at`, both in the shaders' axes. Returns what
+/// `Tag.rig` wants.
+pub struct RigDesc {
+    /// Where the bones are measured from, in the shaders' axes. Close to them, so that nothing
+    /// trembles far from the middle of the map.
+    pub at: [f32; 3]
+    /// Colours the whole body, 0xFFRRGGBB. 0 leaves it alone.
+    pub tint: u32 = 0
+    /// The height of the water it stands in, and which side of it draws in rung World: 1 above, -1
+    /// below, 0 for not standing in any.
+    pub water: f32 = 0.0
+    pub side: f32 = 0.0
+}
+pub fn Painter.rig(mut p: Painter, bones: [f32], r: RigDesc) -> Option<u32> {
+    if p.rigs.len() >= MAX_RIGS || p.bones.len() + bones.len() > MAX_BONES * 12 { p.stats.left_out += 1; return .None }
+    p.rigs.push(Rig { first: (p.bones.len() / 12).to_u32(), tint: r.tint, at: r.at, line: r.water, side: r.side })
+    for v in bones { p.bones.push(v) }
+    .Some((p.rigs.len() - 1).to_u32())
+}
+
+/// Four numbers for `ModelNumbers.moves`. Row 0, which changes nothing, when there is no more room.
+pub fn Painter.moves(mut p: Painter, row: [f32; 4]) -> u32 {
+    if p.move_rows.len() >= MAX_MOVES * 4 { p.stats.left_out += 1; return 0 }
+    for v in row { p.move_rows.push(v) }
+    (p.move_rows.len() / 4 - 1).to_u32()
+}
+
+/// How light falls on a thing in a room, from `probe`. Returns what `Tag.probe` wants.
+pub fn Painter.probe(mut p: Painter, rows: [f32; 28]) -> Option<u32> {
+    if p.probes.len() >= MAX_PROBES * 28 { p.stats.left_out += 1; return .None }
+    for v in rows { p.probes.push(v) }
+    .Some((p.probes.len() / 28 - 1).to_u32())
+}
+
+/// Whether a lamp there is near enough to light anything one could see.
+@inline
+pub fn Painter.lamp_counts(p: Painter, at: [f32; 3]) -> bool {
+    let d = [at[0] - p.eye.at[0], at[1] - p.eye.at[1], at[2] - p.eye.at[2]]
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < LAMP_REACH * LAMP_REACH
+}
+
+/// A point light at a place in the game's axes. It lights models that stand within `range`, and the
+/// ground. Colours may be brighter than 1. The nearest 256 count.
+pub fn Painter.lamp(mut p: Painter, at: [f32; 3], range: f32, colour: [f32; 3]) {
+    let d = [at[0] - p.eye.at[0], at[1] - p.eye.at[1], at[2] - p.eye.at[2]]
+    let far = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    if far < LAMP_REACH * LAMP_REACH { p.lamps.push(Lamp { at, range, colour: [colour[0].max(0.0), colour[1].max(0.0), colour[2].max(0.0)], far }) }
+}
+
+@inline
+pub fn Painter.solid(mut p: Painter, d: Draw) { p.solids.push(d) }
+@inline
+pub fn Painter.holes(mut p: Painter, d: Draw) { p.holed.push(d) }
+
+/// `far` is how many yards ahead of the eye the thing's middle lies: `p.sight.depth(place)`.
+pub fn Painter.mixed(mut p: Painter, rung: Rung, far: f32, d: Draw) {
+    let turn = match rung {
+        .Dome => 0u64, .Stars => 1, .Sun => 2, .Moon => 3, .SecondMoon => 4, .Clouds => 5, .OwnSky => 6, .Ring => 7, .Shadow => 8, .Footprint => 9,
+        .Reticle => 10, .BeyondWater => 11, .Water => 12, .Foam => 13, .World => 14, .GroundEffect => 15, .Drift => 16, .Glare => 17, .Name => 18,
+    }
+    let near = 0xFFFF_FFFFu64 - ((far.clamp(-8000.0, 8000.0) + 8000.0) * 65536.0).to_u64()
+    p.mix_keys.push(turn << 56 | near << 24 | p.mixes.len() & 0xFF_FFFF)
+    p.mixes.push(d)
+}
+
+/// Squares of four points each, six words a point as `gfx.Mesh.Effect` has them, in yards from the
+/// eye.
+fn Painter.squares(mut p: Painter, words: [u32], rung: Rung, far: f32, look: Look, group: gfx.Group) {
+    let n = words.len() / 24
+    let from = p.quad_words.len() / 6
+    if n == 0 { return }
+    if from / 4 + n > MAX_SQUARES { p.stats.left_out += 1; return }
+    for w in words { p.quad_words.push(w) }
+    // Their buffer may have to grow, so its name is filled in at the end.
+    p.quad_draws.push(p.mixes.len().to_u32())
+    p.mixed(rung, far, Draw { look, things: .Some(group), vertices: p.view, indices: p.view, wide: true, what: gfx.Indexed { first: 0, count: (n * 6).to_u32(), base: from.to_i32() } })
+}
+
+// ---- the passes ----
+
+/// Hands the picture to the card, without waiting for it.
+pub fn Painter.finish(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } { p.finish_in(p.picture)? }
+
+/// The same, into a texture of the painter's size and of `gfx.Format.Bgra8Srgb`, such as a window's
+/// next picture. `Painter.picture` keeps what it had.
+pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fails { gfx.Failed } {
+    p.fill()?
+    p.mix_keys.sort()
+    let f = p.dev.frame("world")?
+    let fog = p.light.fog
+    let clear: [f64; 4] = [fog[0].to_f64(), fog[1].to_f64(), fog[2].to_f64(), 1.0]
+    let t = p.targets
+    let many = if t.many is .Some(m) {
+        gfx.Colour { to: m.whole(), resolve: .Some(t.world.whole()), clear: .Some(clear), store: false }
+    } else {
+        gfx.Colour { to: t.world.whole(), clear: .Some(clear) }
+    }
+    let pass = f.pass("world", [many], .Some(gfx.DepthTo { to: t.depth.whole() }))?
+    pass.bind(0, p.seen)
+    let last = Bound { pipe: .None, things: .None, material: .None, at: 0, vertices: .None, from: 0, indices: .None, wide: false }
+    for d in p.solids { p.draw(pass, mut last, d) }
+    for d in p.holed { p.draw(pass, mut last, d) }
+    for k in p.mix_keys { p.draw(pass, mut last, p.mixes[k & 0xFF_FFFF]) }
+    pass.end()
+    draw_glow(p.glow, p.dev, f, t, to, p.after, p.seconds)?
+    f.submit()?
+    p.stats.draws = p.solids.len() + p.holed.len() + p.mixes.len()
+    p.stats.instances = p.rows.len() / 16
+    for list in [p.solids.view_of(), p.holed.view_of(), p.mixes.view_of()] {
+        for d in list { p.stats.triangles += (d.what.count / 3).to_u64() * d.what.instances.to_u64() }
+    }
+}
+
+/// What the pass has bound, so that nothing is bound twice.
+@derive(Copy)
+priv struct Bound {
+    pipe: Option<gfx.Pipeline>, things: Option<gfx.Group>, material: Option<gfx.Group>, at: u32,
+    vertices: Option<gfx.Buffer>, from: u64, indices: Option<gfx.Buffer>, wide: bool,
+}
+
+@inline
+priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw) needs { gfx.Gpu } {
+    if last.pipe != .Some(d.look.pipe) { pass.pipeline(d.look.pipe); last.pipe = .Some(d.look.pipe) }
+    let things = d.things ?? p.row_group
+    if last.things != .Some(things) { pass.bind(1, things); last.things = .Some(things) }
+    if d.material is .Some(m) && (last.material != d.material || last.at != d.at) {
+        if d.look.moves { pass.bind_at(2, m, [d.at]) } else { pass.bind(2, m) }
+        last.material = d.material
+        last.at = d.at
+    }
+    if last.vertices != .Some(d.vertices) || last.from != d.from { pass.vertices(0, d.vertices, d.from); last.vertices = .Some(d.vertices); last.from = d.from }
+    if last.indices != .Some(d.indices) || last.wide != d.wide { pass.indices(d.indices, d.wide, 0); last.indices = .Some(d.indices); last.wide = d.wide }
+    pass.draw_indexed(d.what)
+}
+
+/// Copies the tables to the card, as much of each as this picture uses.
+priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let d = p.dev
+    d.write_floats(p.view, 0, p.eye.camera().view())?
+    d.write_floats(p.clock, 0, [(p.seconds % 3600.0).to_f32(), 0.0, 0.0, 0.0])?
+    let head = Vec.with_capacity<f32>(84 + p.lamps.len() * 8)
+    for v in light_rows(p.light, p.eye.far) { head.push(v) }
+    p.lamps.sort_by({ (a: Lamp, b: Lamp) -> std.Ordering => (a.far.to_bits()).cmp(b.far.to_bits()) })
+    if p.lamps.len() > MAX_LAMPS { p.stats.left_out += p.lamps.len() - MAX_LAMPS; p.lamps.truncate(MAX_LAMPS) }
+    for v in [p.lamps.len().to_f32(), 0.0, 0.0, 0.0] { head.push(v) }
+    for l in p.lamps {
+        for v in to_card(l.at) { head.push(v) }
+        head.push(l.range)
+        for v in l.colour { head.push(v) }
+        head.push(0.0)
+    }
+    d.write_floats(p.tables, 0, head)?
+    if !p.probes.is_empty() { d.write_floats(p.tables, gfx.LIGHT_PROBES * 16, p.probes)? }
+    if p.move_rows.len() > 4 { d.write_floats(p.tables, gfx.LIGHT_MATERIALS * 16, p.move_rows)? }
+    if p.rigs.len() > 1 {
+        d.write_words(p.tables, gfx.LIGHT_RIG_BONES * 16, [r.first for r in p.rigs])?
+        d.write_words(p.tables, gfx.LIGHT_RIG_TINTS * 16, [r.tint for r in p.rigs])?
+        let at: Vec<f32> = []
+        let water: Vec<f32> = []
+        for r in p.rigs {
+            for v in r.at { at.push(v) }
+            at.push(0.0)
+            water.push(r.line)
+            water.push(r.side)
+        }
+        d.write_floats(p.tables, gfx.LIGHT_RIG_PLACES * 16, at)?
+        d.write_floats(p.tables, gfx.LIGHT_WATER * 16, water)?
+        d.write_floats(p.tables, gfx.LIGHT_BONES * 16, p.bones)?
+    }
+    if !p.number_words.is_empty() { d.write_words(p.number_room, 0, p.number_words)? }
+    if !p.quad_draws.is_empty() {
+        fill_quads(mut p.quads, d, p.quad_words)?
+        if p.quads.vertices is .Some(v) && p.quads.indices is .Some(i) { for n in p.quad_draws { p.mixes[n.to_u64()].vertices = v; p.mixes[n.to_u64()].indices = i } }
+    }
+    let rows = p.rows.len() / 16
+    if rows > p.row_space {
+        let space = p.row_space
+        while space < rows { space *= 2 }
+        let room = d.buffer("instances", space * gfx.INSTANCE_BYTES, gfx.STORAGE)?
+        errdefer d.release_buffer(room)
+        let group = d.group("instances", p.rows_layout, [(0, .Buffer(room))])?
+        d.release_group(p.row_group)
+        d.release_buffer(p.row_room)
+        p.row_room = room
+        p.row_group = group
+        p.row_space = space
+    }
+    if rows > 0 { d.write_words(p.row_room, 0, p.rows)? }
+}
+
+/// The picture's bytes, blue first, rows packed. It waits for the card.
+pub fn Painter.read(p: Painter) -> Vec<u8> needs { gfx.Gpu } fails { gfx.Failed } { p.dev.read(p.picture, p.w, p.h, .Bgra8Srgb)? }
+
+// ---- targets ----
+
+@derive(Copy)
+priv struct Targets {
+    world: gfx.Texture
+    /// With several samples: where the world is drawn before they are averaged.
+    many: Option<gfx.Texture>
+    depth: gfx.Texture
+    /// A quarter of the size, for the glow.
+    small: gfx.Texture
+    small_too: gfx.Texture
+    picture: gfx.Texture
+}
+
+priv fn Targets.open(dev: gfx.Device, w: u32, h: u32, samples: u32) -> Targets needs { gfx.Gpu } fails { gfx.Failed } {
+    let both = gfx.TARGET | gfx.SAMPLED
+    let (sw, sh) = (std.num.max(w / 4, 1), std.num.max(h / 4, 1))
+    Targets {
+        world: dev.texture(gfx.TextureDesc { label: "world", w, h, format: .Rgba16Float, usage: both })?
+        many: if samples > 1 { .Some(dev.texture(gfx.TextureDesc { label: "samples", w, h, format: .Rgba16Float, usage: gfx.TARGET, samples })?) } else { .None }
+        depth: dev.texture(gfx.TextureDesc { label: "depth", w, h, format: .Depth32, usage: gfx.TARGET, samples })?
+        small: dev.texture(gfx.TextureDesc { label: "glow", w: sw, h: sh, format: .Rgba16Float, usage: both })?
+        small_too: dev.texture(gfx.TextureDesc { label: "glow", w: sw, h: sh, format: .Rgba16Float, usage: both })?
+        picture: dev.texture(gfx.TextureDesc { label: "picture", w, h, format: .Bgra8Srgb, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })?
+    }
+}
+
+priv fn Targets.release(t: Targets, dev: gfx.Device) needs { gfx.Gpu } {
+    for x in [t.world, t.depth, t.small, t.small_too, t.picture] { dev.release_texture(x) }
+    if t.many is .Some(x) { dev.release_texture(x) }
+}

@@ -1,0 +1,7 @@
+# What comes from others
+
+- **[WrathPlus](https://github.com/artivus-labs/wrathplus)**, MIT or Apache-2.0. wrathblood is ported from it, at commit `1cba98f`. Test values are taken from its tests. Its licences are `LICENSE-MIT` and `LICENSE-APACHE`. Its Lua library for agents, `wp.*`, is in `src/wp` word for word.
+- **`uint`**, one of [Blood](https://blood-lang.org)'s own packages, MIT. It is fetched when building, not kept here.
+- **[Recast Navigation](https://github.com/recastnavigation/recastnavigation)'s Detour**, zlib licence, as WrathPlus has it. In `src/nav/native`, with its `License.txt`.
+- **[skrifa](https://github.com/googlefonts/fontations) 0.40**, MIT or Apache-2.0, copyright 2019 Colin Rothfels. `src/ui/hint.blood`, which runs the programs in TrueType fonts, is ported from it.
+- **[Lua](https://www.lua.org) 5.1.5**, MIT, with WrathPlus's changes and ours. In `src/luavm/native/lua`, with its `LICENSE`; `src/luavm/native/PATCHES.md` lists our changes.

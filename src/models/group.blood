@@ -1,0 +1,327 @@
+/// The groups of a building: rooms and outer walls, each in a file of its own.
+///
+/// From wrathplus-wmo/src/lib.rs and wrathplus-formats/src/models/wmo/group.rs. Left out: the 1.12
+/// way of brightening doors, and the lists of collision faces, which `Group.faces` is the source of.
+namespace models
+
+/// Which light falls on a batch of a room.
+@derive(Copy, Eq, Show)
+pub enum Lit {
+    /// Between the sun and the room's own light, by the alpha of its points.
+    Mixed,
+    /// By the room. The alpha of its points says how much they glow.
+    Inside,
+    /// By the sun.
+    Outside,
+}
+
+@derive(Copy)
+pub struct Batch {
+    /// Its indices.
+    pub first: u32,
+    pub count: u32,
+    /// A row of `Building.surfaces`, or NONE.
+    pub surface: u16,
+    pub lit: Lit,
+    /// Whether the alpha of its points means anything. If not, take it as full.
+    pub alpha: bool,
+}
+
+pub struct Group {
+    /// 0x8 open to the sky, 0x40 lit like the outside, 0x2000 indoors, 0x80000 sea.
+    pub flags: u32,
+    pub low: Vec3,
+    pub high: Vec3,
+    /// Its rows of `Building.doorways`.
+    pub first_doorway: u32,
+    pub doorways: u32,
+    /// Rows of `Building.fogs`.
+    pub fogs: [u8; 4],
+    /// Its number in WMOAreaTable.
+    pub area: u32,
+    /// `GROUP_POINT` bytes for each point: place and normal (3 floats each), texture coordinates (2
+    /// floats), and red, green, blue and alpha in a byte each.
+    pub points: Vec<u8>,
+    /// False if the file has no colours. The points are white then.
+    pub coloured: bool,
+    /// For surfaces with two layers, 12 bytes for each point: the second texture coordinates and a
+    /// second colour, whose alpha mixes the layers. Empty in almost every group.
+    pub second: Vec<u8>,
+    /// Three to a triangle, for all triangles, also those that only stop a body.
+    pub indices: Vec<u16>,
+    /// Two bytes for each triangle: flags (0x4 nothing for the camera, 0x8 only to bump into, 0x20
+    /// drawn) and a row of `Building.surfaces`, or 255.
+    pub faces: Vec<u8>,
+    pub batches: Vec<Batch>,
+    /// Rows of `Building.doodads` that stand in this group.
+    pub doodads: Vec<u16>,
+    /// Rows of `Building.lamps` that shine on them.
+    pub lamps: Vec<u16>,
+    pub liquid: Liquid,
+}
+
+pub const GROUP_POINT: u64 = 36
+pub const GROUP_NORMAL: u64 = 12
+pub const GROUP_UV: u64 = 24
+pub const GROUP_COLOUR: u64 = 32
+
+/// Neither open to the sky nor lit like the outside.
+pub fn Group.is_inside(g: Group) -> bool { g.flags & 0x48 == 0 }
+
+/// Water, lava or slime in a group.
+pub struct Liquid {
+    /// A row of LiquidType (13 water, 14 sea, 19 lava, 20 slime), or 0 for none.
+    pub kind: u32,
+    /// Points along x and y, or 0. A group with a kind and without these is under water all over.
+    pub columns: u32,
+    pub rows: u32,
+    /// `LIQUID_POINT` bytes each, along x first: place (3 floats) and what the file says of it. For
+    /// water the first byte is how deep it looks, for lava two shorts are 256 times its texture
+    /// coordinates. Water repeats its texture every `LIQUID_STEP`.
+    pub points: Vec<u8>,
+    pub indices: Vec<u32>,
+    /// For each tile: 1 wet, 2 another group has it as well, so only one of them should draw it.
+    pub tiles: Vec<u8>,
+    /// A row of `Building.surfaces`, whose colour is that of water indoors.
+    pub surface: u16,
+    /// The client's old number of a liquid: 0 to 3 say what it is, 4 and 8 how fast it flows. The
+    /// key of SoundWaterType.
+    pub flow: u8,
+}
+
+pub const LIQUID_POINT: u64 = 16
+/// Yards from one point to the next: an eighth of a chunk of terrain.
+pub const LIQUID_STEP: f32 = 4.1666665
+
+priv const GROUP_HEADER: u64 = 68
+
+/// Reads one of the group files of a building.
+pub fn Building.group(b: Building, file: [u8]) -> Group fails { Fault } {
+    let c = chunk(file, "MOGP", 0)
+    if c.is_empty() { fail .NotThis }
+    if c.len() < GROUP_HEADER { fail .Short { part: .Header } }
+    let parts: [u8] = c[GROUP_HEADER..]
+    let flags = word(c, 8)
+    let places = chunk(parts, "MOVT", 0)
+    let n: u64 = places.len() / 12
+    let first: u64 = half(c, 0x24).to_u64()
+    let count: u64 = half(c, 0x26).to_u64()
+    let known = first + count <= b.doorways.len()
+
+    let raw = chunk(parts, "MOVI", 0)
+    let indices = Vec.with_capacity<u16>(raw.len() / 2)
+    for i in 0u64..raw.len() / 2 { indices.push(half(raw, i * 2)) }
+
+    let raw = chunk(parts, "MOBA", 0)
+    let mixed: u64 = half(c, 0x28).to_u64()
+    let inner: u64 = mixed + half(c, 0x2a).to_u64()
+    let indoors = flags & 0x48 == 0
+    let batches = Vec.with_capacity<Batch>(raw.len() / 24)
+    for i in 0u64..raw.len() / 24 {
+        let from: u64 = word(raw, i * 24 + 12).to_u64()
+        let many: u64 = half(raw, i * 24 + 16).to_u64()
+        let surface: u8 = raw[i * 24 + 23]
+        if many == 0 || from + many > indices.len() || !all_below(indices[from..from + many], n) { continue }
+        let lit: Lit = if i < mixed { .Mixed } else if i < inner { .Inside } else { .Outside }
+        batches.push(Batch {
+            first: from.to_u32(), count: many.to_u32(), surface: if surface.to_u64() < b.surfaces.len() { surface.to_u16() } else { NONE }, lit,
+            alpha: (b.is_unified() && !(lit is .Mixed)) || (indoors && !(lit is .Outside)),
+        })
+    }
+
+    let g = Group {
+        flags, low: vec(c, 0xc), high: vec(c, 0x18), first_doorway: if known { first.to_u32() } else { 0 }, doorways: if known { count.to_u32() } else { 0 },
+        fogs: [c[0x30], c[0x31], c[0x32], c[0x33]], area: word(c, 0x38), points: Vec.with_capacity<u8>(n * GROUP_POINT), coloured: false, second: [],
+        indices: move indices, faces: chunk(parts, "MOPY", 0).to_vec(), batches: move batches, doodads: row_list(chunk(parts, "MODR", 0)),
+        lamps: row_list(chunk(parts, "MOLR", 0)), liquid: read_liquid(b.flags, flags, word(c, 0x34), parts)?,
+    }
+    let normals = chunk(parts, "MONR", 0)
+    let coords = chunk(parts, "MOTV", 0)
+    let colours = chunk(parts, "MOCV", 0)
+    // One file of the game ends a byte early, and lacks its last colour.
+    g.coloured = n > 0 && colours.len() / 4 + 1 >= n && colours.len() >= 4
+    for i in 0u64..n {
+        put(mut g.points, places, i * 12, 12)
+        if i * 12 + 12 <= normals.len() { put(mut g.points, normals, i * 12, 12) } else { for v in [0.0f32, 0.0, 1.0] { g.points.push_u32_le(v.to_bits()) } }
+        if i * 8 + 8 <= coords.len() { put(mut g.points, coords, i * 8, 8) } else { g.points.push_u64_le(0) }
+        g.points.push_u32_le(if g.coloured { swapped(word(colours, std.num.min(i, colours.len() / 4 - 1) * 4)) } else { 0xFFFF_FFFF })
+    }
+    if g.coloured {
+        // The points of the mixed batches come first. The last of those batches names the last.
+        let end: u64 = if mixed > 0 && mixed * 24 <= raw.len() { half(raw, mixed * 24 - 4).to_u64() + 1 } else { 0 }
+        if b.flags & 8 == 0 { dim(mut g.points, n, end) }
+        if b.flags & 1 == 0 { b.light_doors(mut g, std.num.min(end, n)) }
+    }
+
+    let coords = chunk(parts, "MOTV", 1)
+    let colours = chunk(parts, "MOCV", 1)
+    if n > 0 && coords.len() / 8 >= n {
+        g.second.reserve(n * 12)
+        for i in 0u64..n {
+            put(mut g.second, coords, i * 8, 8)
+            g.second.push_u32_le(if i * 4 + 4 <= colours.len() { swapped(word(colours, i * 4)) } else { 0xFFFF_FFFF })
+        }
+    }
+    move g
+}
+
+@inline
+priv fn put(mut out: Vec<u8>, from: [u8], at: u64, n: u64) { out.push_bytes(from[at..at + n]) }
+
+priv fn all_below(l: [u16], n: u64) -> bool {
+    let most = 0u16
+    for i in l { most = std.num.max(most, i) }
+    most.to_u64() < n
+}
+
+priv fn row_list(b: [u8]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(b.len() / 2)
+    for i in 0u64..b.len() / 2 { out.push(half(b, i * 2)) }
+    move out
+}
+
+/// What the client does to the colours of old buildings: it halves them all, and brightens by their
+/// alpha those that only the room lights. So 127 is full light, and a lamp can be brighter.
+priv fn dim(mut points: Vec<u8>, n: u64, mixed: u64) {
+    for i in 0u64..n {
+        let at: u64 = i * GROUP_POINT + GROUP_COLOUR
+        let a: u32 = points[at + 3].to_u32()
+        for k in at..at + 3 {
+            let v: u32 = points[k].to_u32()
+            points[k] = (if i < mixed { v >> 1 } else { std.num.min((v + ((v * a) >> 6)) >> 1, 255) }).to_u8()
+        }
+        if i >= mixed { points[at + 3] = 255 }
+    }
+}
+
+/// Points near a door to the outside fade to full light, and their alpha says how much the sun
+/// lights them.
+priv fn Building.light_doors(b: Building, mut g: Group, mixed: u64) {
+    for i in 0u64..mixed {
+        let at: u64 = i * GROUP_POINT
+        let p = vec(g.points, at)
+        let fade: f32 = 0.0
+        for d in b.doorways[g.first_doorway.to_u64()..g.first_doorway.to_u64() + g.doorways.to_u64()] {
+            let corners = b.corners(d.portal)
+            if corners.len() < 3 { continue }
+            let plane = b.portals[d.portal.to_u64()]
+            let height: f32 = plane.normal.dot(p) + plane.away
+            let (inside, edge) = beside(corners, plane.normal, p, height)
+            let far: f32 = if inside { height * d.side.to_f32() } else { edge }
+            if d.room.to_u64() < b.rooms.len() && !b.rooms[d.room.to_u64()].is_inside() {
+                let share: f32 = 1.0 - far.max(0.0) * 0.15
+                if share > 0.001 { fade += share }
+            } else if far > -1.0 && far < 1.0 {
+                // On the threshold of another room, which has its own light.
+                fade = 0.0
+                break
+            }
+        }
+        let fade: f32 = if fade > 0.001 { fade.min(1.0) } else { 0.0 }
+        for k in at + GROUP_COLOUR..at + GROUP_COLOUR + 3 {
+            let v = g.points[k].to_f32()
+            g.points[k] = (v + (127.0 - v) * fade).round_ties_even().to_u8()
+        }
+        g.points[at + GROUP_COLOUR + 3] = (255.0 * fade).round_ties_even().to_u8()
+    }
+}
+
+/// Whether a point lies in front of or behind a flat outline, and how far it is from its edges. Within
+/// a sixth of a yard of the outline that is nothing.
+priv fn beside(corners: [Vec3], normal: Vec3, p: Vec3, height: f32) -> (bool, f32) {
+    let foot = p.sub(normal.times(height))
+    let inside = true
+    let best = std.f32.MAX
+    for i in 0u64..corners.len() {
+        let a = corners[i]
+        let e = corners[(i + 1) % corners.len()].sub(a)
+        let out = Vec3 { x: e.y * normal.z - e.z * normal.y, y: e.z * normal.x - e.x * normal.z, z: e.x * normal.y - e.y * normal.x }
+        if !(out.dot(foot.sub(a)) <= 0.0) { inside = false }
+        let w = p.sub(a)
+        let long = e.dot(e)
+        let t: f32 = if long > 0.0 { (w.dot(e) / long).clamp(0.0, 1.0) } else { 0.0 }
+        best = best.min(w.sub(e.times(t)).length())
+    }
+    (inside, best)
+}
+
+/// Which row of LiquidType a number in a group means. Old buildings count from 0 and mean "none" by
+/// 15, new ones have the row itself, though the first twenty are only four kinds.
+pub fn liquid_kind(building: u32, group: u32, number: u32) -> u32 {
+    kind_of(group, liquid_number(building, number))
+}
+
+@overflow(wrap)
+priv fn liquid_number(building: u32, number: u32) -> u32 {
+    if building & 4 != 0 { number } else if number == 15 { 0 } else { number + 1 }
+}
+
+priv fn kind_of(group: u32, n: u32) -> u32 {
+    if n == 0 || n > 20 { return n }
+    match (n - 1) & 3 { 0 => if group & 0x8_0000 != 0 { 14 } else { 13 }, 1 => 14, 2 => 19, _ => 20 }
+}
+
+/// No tile has liquid.
+priv const HOLE: u8 = 15
+
+/// The liquid of a group. A broken one is refused: taken for none, it would drown the whole room.
+priv fn read_liquid(building: u32, group: u32, number: u32, parts: [u8]) -> Liquid fails { Fault } {
+    let n = liquid_number(building, number)
+    let l = Liquid { kind: kind_of(group, n), columns: 0, rows: 0, points: [], indices: [], tiles: [], surface: NONE, flow: 0 }
+    if group & 0x1000 == 0 { return move l }
+    let b = chunk(parts, "MLIQ", 0)
+    if b.len() < 30 { fail .Short { part: .Liquid } }
+    let columns: u64 = word(b, 0).to_u64()
+    let lines: u64 = word(b, 4).to_u64()
+    let wide: u64 = word(b, 8).to_u64()
+    let long: u64 = word(b, 12).to_u64()
+    // Sides of real ones have a few dozen points.
+    if columns > 4096 || lines > 4096 { fail .Bad { part: .Liquid } }
+    let tiles_at: u64 = 30 + columns * lines * 8
+    if wide != 0 && long != 0 && (wide > 4096 || long > 4096) { fail .Bad { part: .Liquid } }
+    let count: u64 = if wide == 0 || long == 0 { 0 } else { wide * long }
+    if tiles_at + count > b.len() { fail .Short { part: .Liquid } }
+    let tiles: [u8] = b[tiles_at..tiles_at + count]
+    let first: u8 = HOLE
+    for t in tiles { if t & 15 != HOLE { first = t & 15; break } }
+    if l.kind == 0 && first != HOLE { l.kind = kind_of(group, first.to_u32() + 1) }
+    if count == 0 { return move l }
+    l.surface = half(b, 28)
+    l.columns = columns.to_u32()
+    l.rows = lines.to_u32()
+    // Its speed stays as the file has it. What it is comes from the kind.
+    let speed: u8 = if n == 0 { if first == HOLE { 0 } else { first & 12 } } else if n <= 20 { ((n - 1) & 12).to_u8() } else { 0 }
+    l.flow = speed | (match l.kind { 14 => 1u8, 19 => 2, 20 => 3, _ => 0 })
+    if columns != wide + 1 || lines != long + 1 { fail .Bad { part: .Liquid } }
+
+    let drawn = Vec.filled<bool>(columns * lines, false)
+    for y in 0u64..long {
+        for x in 0u64..wide {
+            let t = tiles[y * wide + x]
+            if t & 15 == HOLE { l.tiles.push(0); continue }
+            l.tiles.push(if t & 0x80 != 0 { 3 } else { 1 })
+            let a: u64 = y * columns + x
+            let c: u64 = a + columns
+            for i in [a, c, c + 1, a, c + 1, a + 1] { l.indices.push(i.to_u32()); drawn[i] = true }
+        }
+    }
+    if l.indices.is_empty() { return move l }
+    // Points of holes have any height, often 0. The lowest real one keeps the box of the pool tight.
+    let low = std.f32.INFINITY
+    for i in 0u64..columns * lines {
+        let h = float(b, 30 + i * 8 + 4)
+        if drawn[i] && h.is_finite() { low = low.min(h) }
+    }
+    let base = vec(b, 16)
+    if !low.is_finite() { low = base.z }
+    l.points.reserve(columns * lines * LIQUID_POINT)
+    for y in 0u64..lines {
+        for x in 0u64..columns {
+            let i: u64 = y * columns + x
+            let h = float(b, 30 + i * 8 + 4)
+            for v in [base.x + x.to_f32() * LIQUID_STEP, base.y + y.to_f32() * LIQUID_STEP, if drawn[i] && h.is_finite() { h } else { low }] { l.points.push_u32_le(v.to_bits()) }
+            l.points.push_u32_le(word(b, 30 + i * 8))
+        }
+    }
+    move l
+}

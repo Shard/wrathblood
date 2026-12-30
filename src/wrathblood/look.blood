@@ -1,0 +1,147 @@
+/// The port's questions about a session, answered from the session itself without running Lua.
+///
+/// From `STATUS_LUA`, `serve_jobs` and `player_of` of wrathplus-agent/src/lib.rs, console.rs, and
+/// `snapshot` in world.rs. There the first two go through Lua.
+namespace wrathblood
+
+/// WrathPlus's names for the screens. While we are on the way to the character screen it shows the
+/// login screen, and a map change belongs to the world.
+fn screen_of(stage: session.Stage) -> port.Screen {
+    match stage {
+        .Entering | .InWorld | .Transfer | .LoggingOut => .InWorld,
+        .Choosing => .CharSelect,
+        _ => .Login,
+    }
+}
+
+/// Where routes come from, in WrathPlus's words.
+fn routes_from(mmaps: str, contract: Option<port.Contract>) -> str {
+    if mmaps.is_empty() {
+        return if contract is .Some(k) { k.off(port.NO_REALM_ROUTES) } else { "no navmesh: set WOW_NAV_MMAPS to the server's mmaps folder" }
+    }
+    let local = "routes come from local mmaps ($mmaps)"
+    if contract is .Some(k) { "$local; ${k.off("the realm's mod-agent-nav is never asked")}" } else { local }
+}
+
+fn status(mut c: game.Call, mmaps: str, contract: Option<port.Contract>) -> port.Status {
+    let s = port.Status { screen: screen_of(c.session.stage()), nav_source: if mmaps.is_empty() { "none" } else { "local" }, nav_detail: routes_from(mmaps, contract) }
+    if s.screen != .InWorld || !c.game.is_here() { return s }
+    s.place = .Some(place(c))
+    s.player = player(mut c)
+    s
+}
+
+/// The realm sends no area, so that is the zone's own when it is unknown.
+priv fn place(c: game.Call) -> port.Place {
+    let at = c.game.play.stand
+    let zone: Option<u32> = if c.game.zone == 0 { .None } else { .Some(c.game.zone) }
+    port.Place { map: c.game.map, x: at.x, y: at.y, z: at.z, facing: at.facing, area: if c.game.area == 0 { zone } else { .Some(c.game.area) }, zone }
+}
+
+priv fn player(mut c: game.Call) -> Option<port.Player> {
+    let me = c.see.me()
+    // These may ask the server, so they come before anything is looked at.
+    let name = name_of(mut c, me) ?? ""
+    let whom = c.game.play.targets.now
+    let target = if whom == 0 { Option<str>.None } else { name_of(mut c, whom) }
+    let see = c.see
+    let class = see.tables.data.class(see.class(me))
+    let race = see.tables.data.race(see.race(me))
+    let kind = see.power_type(me)
+    // Rage and runic power are counted in tenths.
+    let scale: u32 = if kind == 1 || kind == 6 { 10 } else { 1 }
+    let power = fields.UNIT_POWER + std.num.min(kind, 6).to_u16()
+    let max = fields.UNIT_MAX_POWER + std.num.min(kind, 6).to_u16()
+    let area = c.game.area
+    let zone = c.game.zone
+    let at = c.game.play.stand
+    let (map_x, map_y) = on_the_map(see.tables, zone, at.x, at.y)
+    .Some(port.Player {
+        name, level: see.level(me),
+        class: if class is .Some(k) { std.text.from_utf8_lossy(k.file_name()) } else { "" },
+        class_name: if class is .Some(k) { std.text.from_utf8_lossy(k.name()) } else { "" },
+        race: if race is .Some(r) { std.text.from_utf8_lossy(r.file_name()) } else { "" },
+        health: see.health(me), health_max: see.field(me, fields.UNIT_MAX_HEALTH),
+        power: see.field(me, power) / scale, power_max: see.field(me, max) / scale,
+        dead: see.is_dead_or_ghost(me), combat: see.unit_flags(me) & IN_COMBAT != 0,
+        zone: area_name(see.tables, zone), subzone: if area == zone { "" } else { area_name(see.tables, area) },
+        map_x, map_y, target,
+    })
+}
+
+priv const IN_COMBAT: u32 = 0x0008_0000
+
+priv fn area_name(t: play.Tables, id: u32) -> str { if t.data.area(id) is .Some(a) { std.text.from_utf8_lossy(a.name()) } else { "" } }
+
+/// Where a place is on its zone's map, from 0 to 1. WorldMapArea has the edges: left and right on the
+/// y axis, top and bottom on the x axis.
+priv fn on_the_map(t: play.Tables, zone: u32, x: f32, y: f32) -> (f64, f64) {
+    let rows = t.table(.WorldMapAreas)
+    for i in 0u64..rows.len() {
+        let .Some(r) = rows.at(i) else { break }
+        if zone == 0 || r.u32(2) != zone { continue }
+        let (left, right, top, bottom) = (r.f32(4), r.f32(5), r.f32(6), r.f32(7))
+        if left == right || top == bottom { break }
+        return (((left - y) / (left - right)).to_f64(), ((top - x) / (top - bottom)).to_f64())
+    }
+    (0.0, 0.0)
+}
+
+/// The name of a unit or an object, if the server has told it. If not, this asks.
+priv fn name_of(mut c: game.Call, guid: u64) -> Option<str> {
+    let name = match wire.kind_of(guid) {
+        .Some(.Player) => {
+            if !c.ask(.Player, guid, guid) { return .None }
+            c.kit.shared.player(guid)?.name
+        },
+        .Some(.Pet) => {
+            let n = wire.pet_number(guid) ?? 0
+            if !c.ask(.Pet, n.to_u64(), guid) { return .None }
+            c.kit.shared.pet(n)?.name
+        },
+        .Some(.Unit) | .Some(.Vehicle) => {
+            let entry = c.see.entry(guid)
+            if !c.ask(.Creature, entry.to_u64(), guid) { return .None }
+            c.kit.shared.creature(entry)?.name
+        },
+        .Some(.GameObject) => {
+            let entry = c.see.entry(guid)
+            if !c.ask(.Object, entry.to_u64(), guid) { return .None }
+            c.kit.shared.object(entry)?.name
+        },
+        _ => return .None,
+    }
+    if name.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(name)) }
+}
+
+/// Why a session isn't in the world, for a person. After it stands what `reason` says, for the rest.
+///
+/// The cases are those of wrathplus-app-ui/src/login/text.rs. The words are shorter, and don't send
+/// anybody to web pages that are gone.
+fn trouble(s: shard.Shard, i: u64) -> str {
+    let words = match s.session(i).why() {
+        .Some(.LogonRefused { code }) => match code {
+            3 => "the account is closed",
+            4 | 5 => "the account name or the password is wrong",
+            6 => "the account is already logged in",
+            7 => "the account has no time left",
+            8 => "the logon server is busy",
+            9 => "the server wants another version of the client",
+            12 => "the account is suspended for a while",
+            _ => "the logon server refused the login",
+        },
+        .Some(.BadLogin) => "the account name or the password can't be right",
+        .Some(.Security { .. }) => "the account needs a PIN, a matrix card or a token, which isn't supported",
+        .Some(.Impostor) => "the logon server doesn't know the password itself, so it may be a false one",
+        .Some(.NoRealm) => "there is no realm of that name",
+        .Some(.RealmOffline) => "the realm is offline",
+        .Some(.WorldRefused { .. }) => "the realm refused the login",
+        .Some(.NoCharacter { .. }) => "the account has no character of that name",
+        .Some(.LoginRefused { .. }) => "the realm didn't let the character in",
+        .Some(.Warden) => "the server uses Warden, which can't be answered",
+        .Some(.Silent { .. }) => "the server didn't answer",
+        .Some(.Lost { .. }) => "no connection to the server, or it was lost",
+        _ => { return reason(s, i) }
+    }
+    "$words (${reason(s, i)})"
+}

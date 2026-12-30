@@ -1,0 +1,25 @@
+// Where there is no window yet: everything draws offscreen.
+#ifndef __APPLE__
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct { uint32_t kind, key, mods, number; float x, y, dx, dy; } GxEvent;
+
+void *gx_window_layer(uint64_t window) { (void)window; return NULL; }
+uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, int32_t how, uint8_t *why, size_t cap, uint64_t *len) {
+    (void)title; (void)n; (void)w; (void)h; (void)how;
+    static const char text[] = "gfx has no windows on this system yet";
+    *len = sizeof text - 1 < cap ? sizeof text - 1 : cap;
+    memcpy(why, text, *len);
+    return 0;
+}
+int32_t gx_window_next(uint64_t window, GxEvent *e) { (void)window; (void)e; return 0; }
+void gx_window_wait(uint64_t window, double seconds) { (void)window; (void)seconds; }
+int32_t gx_window_size(uint64_t window, uint32_t *w, uint32_t *h, float *scale) { (void)window; *w = *h = 0; *scale = 1; return 0; }
+void gx_window_resize(uint64_t window, uint32_t w, uint32_t h) { (void)window; (void)w; (void)h; }
+void gx_window_title(uint64_t window, const uint8_t *title, size_t n) { (void)window; (void)title; (void)n; }
+void gx_window_cursor(uint64_t window, int32_t shown, int32_t held) { (void)window; (void)shown; (void)held; }
+void gx_window_pretend(uint64_t window, const GxEvent *e) { (void)window; (void)e; }
+void gx_window_close(uint64_t window) { (void)window; }
+#endif

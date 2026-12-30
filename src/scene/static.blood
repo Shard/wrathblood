@@ -1,0 +1,406 @@
+/// Models that stand in the world: trees, fences, lamps, the furniture of buildings.
+///
+/// Each file is on the card once, and each place that has it keeps one row: where, how large and in
+/// which light. They stay as they are until their tile goes. For a picture the rows in sight are
+/// sorted by model, and all that stand alike are one draw for each batch of the model. Those that
+/// fade with distance, and batches that are mixed, get draws of their own.
+///
+/// From wrathplus-world/src/{model_fade,static_merge}.rs, terrain_stream/spawn/{mod,assemble}.rs and
+/// doodad_anim/mod.rs. WrathPlus copies the points of still models into large meshes, cell by cell
+/// (static_gx). Here nothing is copied, and what a model looks like doesn't depend on whether it
+/// moves. Left out: sounds of doodads, and choosing among variations of their idling.
+namespace scene
+
+/// A model's file on the card.
+pub struct ThingArt {
+    pub file: str
+    /// Without its points.
+    pub model: models.Model
+    pub skin: models.Skin
+    /// The sequence it idles in, and its keys, if they have a file of their own.
+    priv stand: u64
+    priv keys: models.Keys
+    /// Its bones do something in that sequence, or turn to the camera.
+    pub moves: bool
+    priv turns: bool
+    /// The ball that decides when it fades, and one that holds it however it moves.
+    pub mid: models.Vec3
+    pub radius: f32
+    priv reach: f32
+    priv points: gfx.Buffer
+    priv indices: gfx.Buffer
+    priv parts: Vec<PartArt>
+    /// The textures of its particles, for each source. Empty for a model without any.
+    priv smoke: Vec<Option<gfx.Texture>>
+    /// Its textures, as the loader counts them.
+    priv textures: Vec<u32>
+    pub bytes: u64
+}
+
+@derive(Copy)
+priv struct PartArt { draw: models.Draw, key: ModelKey, group: gfx.Group, faded: ModelKey, faded_group: gfx.Group }
+
+/// One model in one place.
+@derive(Copy)
+priv struct Placed {
+    model: u32
+    light: Lighting
+    /// For `.Room`: its row in the probes of its building.
+    probe: u32
+    rows: [f32; 12]
+    mid: [f32; 3]
+    radius: f32
+    reach: f32
+}
+
+/// Beyond this size a doodad never fades: only the last wall ends it.
+pub const NEVER_FADES: f32 = 7.0
+
+/// How much of a doodad shows, by its size and by how far along the ground its middle is. Small ones
+/// go first. 0 is not at all.
+pub fn doodad_alpha(radius: f32, along: f32) -> f32 {
+    if !(radius <= NEVER_FADES) { return 1.0 }
+    let (from, range): (f32, f32) = if radius <= 0.5 { (40.0, 10.0) } else if radius <= 2.5 { (100.0, 25.0) } else { (150.0, 50.0) }
+    (1.0 - (along - radius - from) / range).clamp(0.0, 1.0)
+}
+
+/// How a thing stands: the turns of MDDF and MODF, in degrees, as files have them. The same as what
+/// `ground` walks on, down to quarter turns that come out exact.
+pub fn stand(turn: [f32; 3], size: f32, at: [f32; 3]) -> models.Mat {
+    let (sa, ca) = turn_of(turn[1] - 180.0)
+    let (sb, cb) = turn_of(-turn[0])
+    let (sc, cc) = turn_of(turn[2] - 90.0)
+    // A quarter turn round x, then round y, z and x again.
+    models.Mat {
+        x: axis(ca * cb, sa * cb, sb, size), y: axis(-ca * sb * cc + sa * sc, -sa * sb * cc - ca * sc, cb * cc, size),
+        z: axis(ca * sb * sc + sa * cc, sa * sb * sc - ca * cc, -cb * sc, size), at: vec_of(at),
+    }
+}
+
+priv fn axis(x: f64, y: f64, z: f64, size: f32) -> models.Vec3 { models.Vec3 { x: x.to_f32() * size, y: y.to_f32() * size, z: z.to_f32() * size } }
+
+/// Sine and cosine of an angle in degrees.
+priv fn turn_of(degrees: f32) -> (f64, f64) {
+    let quarters: f64 = degrees.to_f64() / 90.0
+    if quarters == quarters.round() && quarters.abs() < 1.0e6 {
+        return match quarters.to_i64() & 3 { 0 => (0.0, 1.0), 1 => (1.0, 0.0), 2 => (0.0, -1.0), _ => (-1.0, 0.0) }
+    }
+    let a: f64 = degrees.to_f64() * 0.017453292519943295
+    (a.sin(), a.cos())
+}
+
+@inline
+priv fn vec_of(a: [f32; 3]) -> models.Vec3 { models.Vec3 { x: a[0], y: a[1], z: a[2] } }
+@inline
+priv fn list_of(a: models.Vec3) -> [f32; 3] { [a.x, a.y, a.z] }
+
+// ---- from the file ----
+
+/// Reads a model and copies its mesh to the card. What it is drawn with comes later, by `dress`,
+/// when its textures are there. `.None` for a file that is no model.
+priv fn read_thing(d: gfx.Device, c: archive.Chain, file: str) -> Option<ThingArt> needs { gfx.Gpu } fails { gfx.Failed } {
+    let b: Vec<u8> = []
+    if !read_file(c, file, mut b) { return .None }
+    let read: Result<models.Model, models.Fault> = try models.Model.read(b)
+    let .Ok(m) = move read else { return .None }
+    let s: Vec<u8> = []
+    if !read_file(c, m.skin_file(file, 0), mut s) { return .None }
+    let read: Result<models.Skin, models.Fault> = try m.skin(s)
+    let .Ok(skin) = move read else { return .None }
+    let idle: u64 = if m.sequence_of.is_empty() || m.sequence_of[0] == models.NONE { 0 } else { m.sequence_of[0].to_u64() }
+    let keys = models.Keys.none()
+    if m.anim_file(file, idle) is .Some(f) {
+        let b: Vec<u8> = []
+        if read_file(c, f, mut b) {
+            let read: Result<models.Keys, models.Fault> = try m.anim(idle, b)
+            if move read is .Ok(k) { keys = k }
+        }
+    }
+    let (lo, hi) = (m.bounds.low, m.bounds.high)
+    let radius: f32 = if m.bounds.radius.is_finite() { m.bounds.radius } else { std.f32.INFINITY }
+    let turns = false
+    for d in skin.draws { if d.faces_camera { turns = true } }
+    let moves: bool = turns || idles(m, keys, idle)
+    let words = m.points.len() + skin.indices.len() * 2
+    // A model may be nothing but lights or particles.
+    let points = if m.points.is_empty() { d.buffer("model", 48, gfx.VERTICES)? } else { d.buffer_of("model", m.points, gfx.VERTICES)? }
+    errdefer d.release_buffer(points)
+    let indices = if skin.indices.is_empty() { d.buffer("model", 4, gfx.INDICES)? } else { d.buffer_of("model", halves(skin.indices), gfx.INDICES)? }
+    m.points = []
+    .Some(ThingArt {
+        file: file.clone(), model: move m, skin: move skin, stand: idle, keys: move keys, moves, turns, mid: lo.add(hi).times(0.5), radius,
+        reach: std.num.max(radius, hi.sub(lo).length() * 0.5), points, indices, parts: [], smoke: [], textures: [], bytes: words,
+    })
+}
+
+/// Whether its bones ever leave their places while it idles. Most doodads have a skeleton and stand
+/// still, and then they need none.
+priv fn idles(m: models.Model, keys: models.Keys, stand: u64) -> bool {
+    let p = models.Pose.new()
+    let out: Vec<f32> = []
+    let length: f32 = if stand < m.sequences.len() { m.sequences[stand].ms.to_f32() } else { 0.0 }
+    for i in 0u64..7 {
+        // Uneven steps, so that a wave isn't met at the same height each time.
+        let t = i.to_f32() * 0.147
+        p.start(m)
+        out.clear()
+        p.add(m, keys, m.moment(stand, t * length, (i * 377).to_f64()), 1.0, 0)
+        p.finish(m, (i * 377).to_f64(), .None, mut out)
+        for k in 0u64..out.len() {
+            let rest: f32 = if k % 12 % 5 == 0 { 1.0 } else { 0.0 }
+            if !((out[k] - rest).abs() < 1.0e-3) { return true }
+        }
+    }
+    false
+}
+
+/// Makes the groups of its batches. `at` finds a texture by its number in `ThingArt.textures`,
+/// which has a row for each of the model's, 0 for none.
+priv fn dress(a: ThingArt, k: ModelKit, textures: [Option<gfx.Texture>]) -> Vec<PartArt> needs { gfx.Gpu } fails { gfx.Failed } {
+    let m = a.model
+    let parts: Vec<PartArt> = []
+    for d in a.skin.draws {
+        let art = ModelArt {}
+        if d.stages > 0 && d.one.texture != models.NONE {
+            let t = m.textures[d.one.texture.to_u64()]
+            art.one = texture_of(textures, a.textures[d.one.texture.to_u64()])
+            art.one_repeats = [t.wrap_x, t.wrap_y]
+        }
+        if d.stages > 1 && d.two.texture != models.NONE {
+            let t = m.textures[d.two.texture.to_u64()]
+            art.two = texture_of(textures, a.textures[d.two.texture.to_u64()])
+            art.two_repeats = [t.wrap_x, t.wrap_y]
+        }
+        let mesh: ModelMesh = if a.moves { .Rigged } else { .Still }
+        let (key, faded) = (model_key(m, d, mesh, false), model_key(m, d, mesh, true))
+        let group = k.group(art, key, d.blend is .Holes)?
+        parts.push(PartArt { draw: d, key, group, faded, faded_group: if faded == key { group } else { k.group(art, faded, false)? } })
+    }
+    parts
+}
+
+@inline
+priv fn texture_of(all: [Option<gfx.Texture>], n: u32) -> Option<gfx.Texture> { if n.to_u64() < all.len() { all[n.to_u64()] } else { .None } }
+
+pub fn ThingArt.release(a: ThingArt, d: gfx.Device) needs { gfx.Gpu } {
+    for p in a.parts {
+        d.release_group(p.group)
+        if p.faded != p.key { d.release_group(p.faded_group) }
+    }
+    d.release_buffer(a.points)
+    d.release_buffer(a.indices)
+}
+
+/// Its place in the world, as a picture needs it.
+priv fn put_thing(a: ThingArt, model: u32, m: models.Mat, light: Lighting, probe: u32) -> Placed {
+    let size = m.x.length()
+    Placed { model, light, probe, rows: placed(m), mid: list_of(m.point(a.mid)), radius: a.radius * size, reach: a.reach * size }
+}
+
+// ---- into a picture ----
+
+/// One thing in sight.
+@derive(Copy)
+priv struct Pick { model: u32, light: Lighting, alpha: f32, tag: u32, rows: [f32; 12], far: f32 }
+
+/// A light that a thing gives.
+@derive(Copy)
+priv struct Lantern { model: u32, light: u32, at: [f32; 3], thing: u32 }
+
+/// Notes the lamps of a thing, which stay where they are however it moves.
+priv fn note_lanterns(a: ThingArt, model: u32, m: models.Mat, thing: u64, mut out: Vec<Lantern>) {
+    for i in 0u64..a.model.lights.len() {
+        let l = a.model.lights[i]
+        if l.kind == 1 { out.push(Lantern { model, light: i.to_u32(), at: list_of(m.point(l.at)), thing: thing.to_u32() }) }
+    }
+}
+
+priv fn light_lantern(l: Lantern, things: [Option<ThingArt>], mut p: Painter) {
+    if !p.lamp_counts(l.at) { return }
+    if things[l.model.to_u64()] is .Some(a) {
+        let ms = p.seconds * 1000.0
+        let (colour, strength) = a.model.light_now(a.keys, l.light.to_u64(), a.model.moment(a.stand, (ms % 3600000.0).to_f32(), ms))
+        if strength > 0.0 { p.lamp(l.at, LAMP_RANGE, list_of(colour.times(strength))) }
+    }
+}
+
+/// What a picture needs while things are picked, kept between pictures for its room.
+priv struct Picks { all: Vec<Pick>, starts: Vec<u32>, order: Vec<u32>, pose: models.Pose, bones: Vec<f32>, own: Vec<f32>, smoke: Smoke, sources: Vec<f32> }
+priv fn no_picks() -> Picks { Picks { all: [], starts: [], order: [], pose: models.Pose.new(), bones: [], own: [], smoke: no_smoke(), sources: [] } }
+
+/// Puts a thing that is in the picture on the list, unless it is too far away for its size. `extra`
+/// is a tag with the light of its room.
+@inline
+priv fn offer(mut k: Picks, s: Sight, t: Placed, extra: Tag) {
+    // What stands in a room is there or not, by the room.
+    let alpha: f32 = if t.light is .Room { 1.0 } else {
+        let (dx, dy) = (t.mid[0] - s.at[0], t.mid[1] - s.at[1])
+        doodad_alpha(t.radius, (dx * dx + dy * dy).sqrt())
+    }
+    if alpha <= 0.0 { return }
+    k.all.push(Pick { model: t.model, light: t.light, alpha, tag: extra.bits() & 0xFFFF_FFC0, rows: t.rows, far: s.depth(t.mid) })
+}
+
+/// Lights are drawn apart, for the shader has them in the numbers of a batch.
+priv const LIGHTS: u64 = 3
+priv fn light_row(l: Lighting) -> u64 { match l { .Unit | .Still => 0, .Shaded => 1, .Room => 2 } }
+
+/// Draws all that was picked.
+priv fn draw_picks(mut k: Picks, mut p: Painter, things: [Option<ThingArt>], moves: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    k.smoke.start()
+    defer k.smoke.end()
+    if k.all.is_empty() { return }
+    // Sorted by model and light, by counting.
+    let kinds = things.len() * LIGHTS
+    k.starts.clear()
+    for _ in 0u64..kinds + 1 { k.starts.push(0) }
+    for t in k.all { k.starts[t.model.to_u64() * LIGHTS + light_row(t.light) + 1] += 1 }
+    for i in 0u64..kinds { k.starts[i + 1] += k.starts[i] }
+    k.order.clear()
+    for _ in 0u64..k.all.len() { k.order.push(0) }
+    for i in 0u64..k.all.len() {
+        let kind = k.all[i].model.to_u64() * LIGHTS + light_row(k.all[i].light)
+        k.order[k.starts[kind].to_u64()] = i.to_u32()
+        k.starts[kind] += 1
+    }
+    // Each start has moved on to its end.
+    let from = 0u64
+    for kind in 0u64..kinds {
+        let to = k.starts[kind].to_u64()
+        if to > from && things[kind / LIGHTS] is .Some(a) { k.draw_kind(mut p, a, from, to, moves)? }
+        from = to
+    }
+}
+
+/// All of one model in one light: rows `from` to `to` of the order.
+priv fn Picks.draw_kind(mut k: Picks, mut p: Painter, a: ThingArt, from: u64, to: u64, moves: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    if a.parts.is_empty() && a.model.particles.is_empty() { return }
+    let light = k.all[k.order[from].to_u64()].light
+    let ms = p.seconds * 1000.0
+    let now = a.model.moment(a.stand, (ms % 3600000.0).to_f32(), ms)
+    if a.moves { k.pose_kind(mut p, a, from, to, ms, moves) }
+    // The steady ones first, in one row: they are one draw.
+    let first = 0u32
+    let steady = 0u32
+    for i in from..to {
+        let t = k.all[k.order[i].to_u64()]
+        if t.alpha < 1.0 { continue }
+        let row = p.place(t.rows, t.tag | 63)
+        if steady == 0 { first = row }
+        steady += 1
+    }
+    for q in a.parts {
+        let look = a.model.look(a.keys, q.draw, now)
+        if !(look.alpha > 0.0) || q.draw.count == 0 { continue }
+        let solid = q.key.blend is .Solid
+        let what = gfx.Indexed { first: q.draw.first, count: q.draw.count, instance: first, instances: steady }
+        let slide = (a.model.slide(a.keys, q.draw.one, now), if q.draw.stages > 1 { a.model.slide(a.keys, q.draw.two, now) } else { models.UNSLID })
+        let plain: Option<u32> = .None
+        if steady > 0 && solid && look.alpha >= 1.0 {
+            plain = numbers_for(mut p, a, q, q.key, light, look.tint, slide)
+            let .Some(at) = plain else { continue }
+            let d = Draw { look: p.model_look(q.key)?, material: .Some(q.group), at, vertices: a.points, indices: a.indices, what }
+            if q.draw.blend is .Holes { p.holes(d) } else { p.solid(d) }
+        }
+        // What is mixed goes one by one, each at its own depth.
+        let all: bool = !solid || look.alpha < 1.0
+        if !all && to - from == steady.to_u64() { continue }
+        let .Some(at) = numbers_for(mut p, a, q, q.faded, light, look.tint, slide) else { continue }
+        let how = p.model_look(q.faded)?
+        for i in from..to {
+            let t = k.all[k.order[i].to_u64()]
+            if !all && t.alpha >= 1.0 { continue }
+            let row = p.place(t.rows, t.tag | Tag { alpha: t.alpha * look.alpha }.bits())
+            p.mixed(.World, t.far, Draw { look: how, material: .Some(q.faded_group), at, vertices: a.points, indices: a.indices, what: gfx.Indexed { instance: row, instances: 1, ..what } })
+        }
+    }
+    // Its particles come after its own parts.
+    let sources = a.model.particles.len()
+    if sources == 0 { return }
+    let places: Vec<models.Mat> = []
+    for i in from..to {
+        let t = k.all[k.order[i].to_u64()]
+        places.clear()
+        for s in 0u64..sources {
+            let bone = ((i - from) * sources + s) * 12
+            places.push(standing(t.rows, if a.moves && bone + 12 <= k.sources.len() { k.sources[bone..bone + 12] } else { k.sources[0..0] }))
+        }
+        let row = ((t.tag >> 6) & 8191).to_u64() * 28
+        let light: Option<[f32; 3]> = if t.light is .Room && row + 28 <= p.probes.len() { .Some(from_above(p.probes[row..row + 28])) } else { .None }
+        let key = SmokeKey { a: t.rows[3].to_bits().to_u64() << 32 | t.rows[11].to_bits().to_u64(), b: t.model.to_u64() << 32 | t.rows[7].to_bits().to_u64() }
+        k.smoke.add(mut p, a.model, a.keys, Smoking { key, model: t.model, now, alpha: t.alpha, far: t.far, light }, places, a.smoke)?
+    }
+}
+
+priv fn numbers_for(mut p: Painter, a: ThingArt, q: PartArt, key: ModelKey, light: Lighting, tint: models.Vec3, slide: (models.Slide, models.Slide)) -> Option<u32> {
+    let n = ModelNumbers.of(a.model, q.draw, key, light, tint)
+    n.slide(mut p, 0, slide.0)
+    n.slide(mut p, 1, slide.1)
+    p.numbers(n.words())
+}
+
+/// Gives each of them a skeleton. They idle in four groups, each a little later than the other, so
+/// that a row of banners doesn't wave as one.
+priv fn Picks.pose_kind(mut k: Picks, mut p: Painter, a: ThingArt, from: u64, to: u64, ms: f64, moves: bool) {
+    let bones = a.model.bones.len() * 12
+    k.bones.clear()
+    k.sources.clear()
+    let made = [false; 4]
+    if !a.turns {
+        for g in 0u64..4 {
+            for i in from..to { if phase(k.all[k.order[i].to_u64()]) == g { made[g] = true; break } }
+            if made[g] { pose_one(mut k.pose, a, g, ms, moves, .None, mut k.bones) } else { for _ in 0u64..bones { k.bones.push(0.0) } }
+        }
+    }
+    for i in from..to {
+        let n = k.order[i].to_u64()
+        let t = k.all[n]
+        let at = phase(t) * bones
+        if a.turns {
+            k.bones.clear()
+            at = 0
+            pose_one(mut k.pose, a, phase(t), ms, moves, .Some(camera_seen_from(p.sight, t.rows)), mut k.bones)
+        }
+        // The bones, carried to where the thing stands, but measured from there.
+        k.own.clear()
+        let r = [t.rows[0], t.rows[1], t.rows[2], 0.0, t.rows[4], t.rows[5], t.rows[6], 0.0, t.rows[8], t.rows[9], t.rows[10], 0.0]
+        put_after(r, k.bones[at..at + bones], mut k.own)
+        let rig = p.rig(k.own, RigDesc { at: [t.rows[3], t.rows[7], t.rows[11]] })
+        for q in a.model.particles {
+            let b = at + q.bone.to_u64() * 12
+            for c in 0u64..12 { k.sources.push(if b + 12 <= at + bones { k.bones[b + c] } else if c % 5 == 0 { 1.0 } else { 0.0 }) }
+        }
+        // Row 0 is no skeleton at all: it stands still.
+        k.all[n].tag = t.tag | (rig ?? 0) << 19
+    }
+}
+
+priv fn phase(t: Pick) -> u64 { ((t.rows[3] * 7.0 + t.rows[11] * 13.0).abs() % 4096.0).to_u64() % 4 }
+
+priv fn pose_one(mut p: models.Pose, a: ThingArt, phase: u64, ms: f64, moves: bool, facing: Option<models.Facing>, mut out: Vec<f32>) {
+    let t = ms + (phase * 1130).to_f64()
+    p.start(a.model)
+    if moves { p.add(a.model, a.keys, a.model.moment(a.stand, (t % 3600000.0).to_f32(), t), 1.0, 0) }
+    p.finish(a.model, if moves { t } else { 0.0 }, facing, mut out)
+}
+
+/// Rows of three by four, one matrix applied after each of many.
+priv fn put_after(a: [f32; 12], b: [f32], mut out: Vec<f32>) {
+    let i = 0u64
+    while i + 12 <= b.len() {
+        for r in 0u64..3 {
+            let (x, y, z) = (a[r * 4], a[r * 4 + 1], a[r * 4 + 2])
+            for c in 0u64..4 { out.push(x * b[i + c] + y * b[i + 4 + c] + z * b[i + 8 + c] + (if c == 3 { a[r * 4 + 3] } else { 0.0 })) }
+        }
+        i += 12
+    }
+}
+
+/// The camera's directions in the axes of a thing that stands as `rows` say.
+priv fn camera_seen_from(s: Sight, rows: [f32; 12]) -> models.Facing {
+    models.Facing { forward: seen_from(rows, s.ahead), right: seen_from(rows, s.right), up: seen_from(rows, s.up) }
+}
+priv fn seen_from(r: [f32; 12], way: [f32; 3]) -> models.Vec3 {
+    let c = to_card(way)
+    models.Vec3 { x: r[0] * c[0] + r[4] * c[1] + r[8] * c[2], y: r[1] * c[0] + r[5] * c[1] + r[9] * c[2], z: r[2] * c[0] + r[6] * c[1] + r[10] * c[2] }.unit_or(models.Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+}

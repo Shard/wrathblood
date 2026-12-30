@@ -1,0 +1,162 @@
+/// The weather: what the server says of it, how it comes and goes, and what falls.
+///
+/// ```blood
+/// let weather = Weather.new()
+/// weather.tell(kinds.of(packet.state), packet.grade, packet.at_once, seconds)
+/// // For each picture:
+/// weather.pass(.{ seconds, eye, feet, yaw, speed, hidden: hides_weather(world) }, { place => .. })
+/// sky.add(mut p, .{ storm: weather.storm, .. }, ..)?
+/// art.add(mut p, weather)?                                // weather_draw.blood
+/// ```
+///
+/// The sky darkens before the first drops and clears as soon as the rain eases. Drops are held back
+/// for some seconds, so that rain is seen 5 to 14 s after the fog closes in, and it stops later.
+///
+/// From wrathplus-world/src/weather/{mod,precip/mod}.rs, with the client's addresses there. Left
+/// out: its switches for looking for mistakes, and the sounds. Sandstorms darken the sky and bring
+/// dust as rain brings mist; nothing falls in them, as in WrathPlus.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub enum Falling { Nothing, Rain, Snow, Sand }
+
+/// What the server's numbers for weather mean, from Weather.dbc.
+pub struct WeatherKinds { priv rows: Map<u32, Falling> }
+
+pub fn WeatherKinds.read(read: (str, mut Vec<u8>) -> bool) -> WeatherKinds {
+    let rows: Map<u32, Falling> = Map.new()
+    let b: Vec<u8> = []
+    if read("DBFilesClient\\Weather.dbc", mut b) {
+        let ix: Result<gamedata.Index, gamedata.TableError> = try gamedata.Index.of(b, 8)
+        if ix is .Ok(ix) {
+            let t = gamedata.Table.of(b, ix, 0)
+            for i in 0u64..t.len() {
+                if t.at(i) is .Some(r) { rows.insert(r.id(), match r.u32(2) { 1 => Falling.Rain, 2 => Falling.Snow, 3 => Falling.Sand, _ => Falling.Nothing }) }
+            }
+        }
+    }
+    WeatherKinds { rows: move rows }
+}
+
+/// The table has all that AzerothCore sends. Without the table, its own list.
+pub fn WeatherKinds.of(k: WeatherKinds, state: u32) -> Falling {
+    if k.rows.lookup(state) is .Some(f) { return f }
+    match state { 3 | 4 | 5 | 86 | 90 => .Rain, 6 | 7 | 8 | 106 => .Snow, 22 | 41 | 42 => .Sand, _ => .Nothing }
+}
+
+/// A number on its way from one value to another.
+@derive(Copy)
+priv struct Ramp { from: f32 = 0.0, to: f32 = 0.0, start: f64 = 0.0, scale: f32 }
+
+priv fn ramp_at(r: Ramp, now: f64) -> f32 {
+    let long: f32 = ((r.to - r.from) * r.scale + 0.001).abs() * 10.0
+    r.from + (r.to - r.from) * ((now - r.start).to_f32() / long).clamp(0.0, 1.0)
+}
+/// It starts from where it was going, not from where it is: the client jumps there, too.
+priv fn turn_ramp(mut r: Ramp, to: f32, now: f64, at_once: bool) {
+    r.from = if at_once { to } else { r.to }
+    r.to = to
+    r.start = now
+}
+
+/// How many drops the client makes for its four settings, `weatherDensity` 0 to 3.
+priv const DENSITIES: [f32; 4] = [0.1, 0.33, 0.66, 1.0]
+
+/// The weather of one session. It needs no card.
+pub struct Weather {
+    pub falls: Falling
+    /// For `Hour.storm`: 0 clear to 1 storm.
+    pub storm: f32
+    /// How much falls, from 0 to 1.
+    pub density: f32
+    /// The player's setting, 0 to 3.
+    pub setting: u32
+    priv strength: Ramp
+    priv sky: Ramp
+    priv seconds: Option<f64>
+    /// Nothing of it can be seen from where the eye is.
+    priv hidden: bool
+    priv wind: Wind
+    priv roofs: Roofs
+    priv rain: Drops
+    priv snow: Drops
+    priv mist: Mist
+    priv dice: Dice
+}
+
+pub fn Weather.new() -> Weather {
+    Weather {
+        falls: .Nothing, storm: 0.0, density: 0.0, setting: 3, strength: Ramp { scale: 1.0 }, sky: Ramp { scale: 4.0 }, seconds: .None, hidden: false, wind: Wind {},
+        roofs: no_roofs(), rain: no_drops(), snow: no_drops(), mist: no_mist(), dice: Dice { x: 0x9E37_79B9 },
+    }
+}
+
+/// SMSG_WEATHER. `now` is the same clock as `Passing.seconds`.
+pub fn Weather.tell(mut w: Weather, what: Falling, grade: f32, at_once: bool, now: f64) {
+    let to: f32 = if what is .Nothing || !grade.is_finite() { 0.0 } else { grade.clamp(0.0, 1.0) }
+    if what != w.falls {
+        // Another kind ends the old one: what is in the air still falls, what was held back doesn't.
+        w.falls = what
+        cut_drops(mut w.rain, now)
+        cut_drops(mut w.snow, now)
+        w.mist.budget = 0.0
+    }
+    turn_ramp(mut w.strength, to, now, at_once)
+    // A quarter of full strength makes the sky as dark as it gets.
+    turn_ramp(mut w.sky, to.min(0.25), now, at_once)
+}
+
+/// Where the eye and its player are while time passes.
+@derive(Copy)
+pub struct Passing {
+    /// Any clock that only goes forward.
+    pub seconds: f64
+    pub eye: [f32; 3]
+    /// The player's feet, which way it faces, and how fast it means to run, in yards a second. Rain
+    /// leans against who runs.
+    pub feet: [f32; 3]
+    pub yaw: f32 = 0.0
+    pub speed: f32 = 0.0
+    /// The eye is in a room without a view of the open: `hides_weather`. The weather then waits.
+    pub hidden: bool = false
+}
+
+/// What all that falls and drifts needs to know.
+@derive(Copy)
+priv struct Moment { seconds: f64, passed: f32, eye: [f32; 3], gain: f32 }
+
+/// Whether the last picture showed nothing of the open.
+pub fn hides_weather(w: World) -> bool { !w.doors.all && w.doors.open.is_empty() }
+
+/// Lets time pass. `roof` gives the height of the first thing below a place, ground or building, no
+/// more than 250 yards down: rain falls on roofs, and rooms stay dry.
+pub fn Weather.pass(mut w: Weather, now: Passing, roof: ([f32; 3]) -> Option<f32>) {
+    let a = ramp_at(w.strength, now.seconds)
+    // The weakest quarter only darkens the sky.
+    w.density = ((a - 0.25) * (4.0f32 / 3.0)).max(0.0)
+    w.storm = (ramp_at(w.sky, now.seconds) * 4.0).clamp(0.0, 1.0)
+    let passed: f32 = if w.seconds is .Some(s) { (now.seconds - s).clamp(0.0, 10.0).to_f32() } else { 0.0 }
+    w.seconds = .Some(now.seconds)
+    w.hidden = now.hidden
+    if now.hidden || !(passed > 0.0) { return }
+    blow(mut w.wind, now.feet, now.yaw, now.speed, passed)
+    let gain = DENSITIES[std.num.min(w.setting, 3).to_u64()]
+    let air = Moment { seconds: now.seconds, passed, eye: now.eye, gain }
+    let_fall(mut w.rain, RAINING, if w.falls is .Rain { w.density } else { 0.0 }, air, w.wind, mut w.roofs, mut w.dice, roof)
+    let_fall(mut w.snow, SNOWING, if w.falls is .Snow { w.density } else { 0.0 }, air, w.wind, mut w.roofs, mut w.dice, roof)
+    drift(mut w.mist, w.falls, w.density, air, w.wind, mut w.roofs, mut w.dice, roof)
+}
+
+/// How many drops and flakes are in the air, for whoever watches the costs.
+pub fn Weather.count(w: Weather) -> u64 { w.rain.falling.len() + w.snow.falling.len() }
+
+/// Repeatable chance, from 0 up to 1. The client has another generator, but only needs it even.
+@derive(Copy)
+priv struct Dice { x: u32 }
+@inline
+priv fn throw_dice(mut d: Dice) -> f32 {
+    d.x = d.x ^ (d.x << 13)
+    d.x = d.x ^ (d.x >> 17)
+    d.x = d.x ^ (d.x << 5)
+    (d.x >> 8).to_f32() / 16777216.0
+}

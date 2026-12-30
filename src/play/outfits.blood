@@ -1,0 +1,209 @@
+/// Sets of equipment: saving what we wear under a name and putting it on again.
+///
+/// From wrathplus-app-ui/src/ui_native/wrath_equipment_sets.rs. The list itself lies in `Bags` as
+/// the server sent it, once at login. After that the server only numbers new sets, so whatever we
+/// change is changed in our copy as well. Left out: codes for places as Lua wants them, beyond
+/// `lua_place`.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum OutfitNote {
+    /// The sets changed: EQUIPMENT_SETS_CHANGED.
+    Changed,
+    /// EQUIPMENT_SWAP_FINISHED: the set in this place is on, or the bags were full.
+    Worn { place: u8, done: bool },
+}
+
+pub const MAX_OUTFITS: u8 = 10
+
+/// The item number that leaves a slot as it is.
+pub const LEAVE_ALONE: u64 = 1
+
+pub struct Outfits {
+    /// The set we are putting on, or `NONE`.
+    wearing: u8,
+    /// Sets that were deleted before the server had numbered them, as bits.
+    doomed: u16,
+}
+
+const NONE: u8 = 255
+
+pub fn Outfits.new() -> Outfits { Outfits { wearing: NONE, doomed: 0 } }
+
+@derive(Copy, Eq, Show)
+pub enum OutfitRefusal {
+    /// The server hasn't sent the list yet.
+    NotYet,
+    /// There is no set of that name.
+    NoSuch,
+    /// There are ten already.
+    Full,
+    /// Another set has this name, or it is empty, too long, or holds a 0.
+    BadName,
+}
+
+/// The longest name the game's window takes, and more than an icon's.
+const LONGEST_OUTFIT_NAME: u64 = 64
+
+priv fn is_name(s: [u8]) -> bool { !s.is_empty() && s.len() <= LONGEST_OUTFIT_NAME && std.bytes.find_byte(s, 0, s.len(), 0u8) == s.len() }
+
+/// A set by its name.
+pub fn Bags.outfit(b: Bags, name: [u8]) -> Option<proto.items.Outfit> from { b } { b.outfit_at(b.outfit_list()?.place_of(name)?) }
+
+/// A set by its place.
+pub fn Bags.outfit_at(b: Bags, place: u32) -> Option<proto.items.Outfit> from { b } { proto.items.read_outfits(b.outfits)?.at_place(place) }
+
+/// Writes the list anew without the set in `place`, and with `new` if there is one.
+priv fn Bags.keep_outfits(mut b: Bags, place: u32, new: Option<proto.items.Outfit>) {
+    let out = std.bytes.Bytes.with_capacity(b.outfits.len() + 64)
+    let count = 0u32
+    out.push_u32_le(0)
+    if b.outfit_list() is .Some(list) {
+        list.each({ o =>
+            if o.place != place {
+                proto.items.put_save_outfit(mut out, o)
+                count += 1
+            }
+        })
+    }
+    if new is .Some(o) {
+        proto.items.put_save_outfit(mut out, o)
+        count += 1
+    }
+    out.put_u32_le(0, count)
+    b.outfits = out.view_of().to_vec()
+}
+
+/// What we wear in the 19 slots. `except` has a bit for each slot that the set leaves alone.
+priv fn worn_now(except: u32, see: See) -> [u64; 19] {
+    let items: [u64; 19] = [0u64; 19]
+    for i in 0u64..19u64 { items[i] = if except >> i.to_u32() & 1 == 1 { LEAVE_ALONE } else { see.item_at(At { bag: OURSELVES, slot: i.to_u8() }) } }
+    items
+}
+
+/// Saves what we wear. A set of that name is written over, else it is a new one.
+pub fn Play.save_outfit(mut p: Play, name: [u8], icon: [u8], except: u32, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<OutfitRefusal> {
+    let .Some(list) = p.bags.outfit_list() else { return .Some(.NotYet) }
+    if !is_name(name) || !(icon.is_empty() || is_name(icon)) { return .Some(.BadName) }
+    let (id, place) = (0u64, MAX_OUTFITS.to_u32())
+    if p.bags.outfit(name) is .Some(old) {
+        id = old.id
+        place = old.place
+    } else {
+        // The first place that is free.
+        let used = 0u32
+        list.each({ o => if o.place < 32 { used = used | (1u32 << o.place) } })
+        place = (~used).trailing_zeros()
+    }
+    if place >= MAX_OUTFITS.to_u32() { return .Some(.Full) }
+    p.put_outfit(proto.items.Outfit { id, place, name, icon, items: worn_now(except, see) }, mut notes, mut tx)
+    .None
+}
+
+/// Gives a set another name, and what we wear now.
+pub fn Play.rename_outfit(mut p: Play, name: [u8], new: [u8], except: u32, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<OutfitRefusal> {
+    let .Some(old) = p.bags.outfit(name) else { return .Some(.NoSuch) }
+    if !is_name(new) || p.bags.outfit(new) is .Some(_) { return .Some(.BadName) }
+    let icon = old.icon.to_vec()
+    p.put_outfit(proto.items.Outfit { id: old.id, place: old.place, name: new, icon, items: worn_now(except, see) }, mut notes, mut tx)
+    .None
+}
+
+priv fn Play.put_outfit(mut p: Play, o: proto.items.Outfit, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    p.bags.keep_outfits(o.place, .Some(o))
+    let at = begin(mut tx, wire.CMSG_EQUIPMENT_SET_SAVE)
+    proto.items.put_save_outfit(mut tx, o)
+    end(mut tx, at)
+    notes.add(.Outfits(.Changed))
+}
+
+/// Deletes a set. One that the server hasn't numbered yet is deleted once it has.
+pub fn Play.delete_outfit(mut p: Play, name: [u8], mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<OutfitRefusal> {
+    let .Some(old) = p.bags.outfit(name) else { return .Some(.NoSuch) }
+    let (id, place) = (old.id, old.place)
+    p.bags.keep_outfits(place, .None)
+    if id != 0 { delete_order(id, mut tx) } else { p.outfits.doomed = p.outfits.doomed | (1u16 << (place & 15).to_u16()) }
+    notes.add(.Outfits(.Changed))
+    .None
+}
+
+priv fn delete_order(id: u64, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_DELETEEQUIPMENT_SET)
+    proto.items.put_delete_outfit(mut tx, id)
+    end(mut tx, at)
+}
+
+/// Puts a set on. `OutfitNote.Worn` says how it went.
+pub fn Play.wear_outfit(mut p: Play, name: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<OutfitRefusal> {
+    let .Some(o) = p.bags.outfit(name) else { return .Some(.NoSuch) }
+    let pieces = [proto.items.Piece { item: 0, bag: 0, slot: 0 }; 19]
+    for i in 0u64..19u64 {
+        let item = o.items[i]
+        let at = if item == 0 || item == LEAVE_ALONE { At { bag: 0, slot: 0 } } else { see.place_of(item) ?? At { bag: OURSELVES, slot: 255 } }
+        pieces[i] = proto.items.Piece { item, bag: at.bag, slot: at.slot }
+    }
+    let place = o.place
+    let at = begin(mut tx, wire.CMSG_EQUIPMENT_SET_USE)
+    proto.items.put_wear_outfit(mut tx, pieces)
+    end(mut tx, at)
+    p.outfits.wearing = place.to_u8()
+    .None
+}
+
+/// Where we have an item: on us, or in a bag.
+fn See.place_of(s: See, item: u64) -> Option<At> {
+    let found: Option<At> = .None
+    for w in [Where.Worn, Where.Carried] {
+        s.each_item(w, { at, guid =>
+            if guid == item && found is .None { found = .Some(at) }
+            found is .None
+        })
+    }
+    found
+}
+
+/// The number that Lua's `GetEquipmentSetLocations` gives for a place, `.None` for a key or a bag.
+pub fn lua_place(at: At) -> Option<i32> {
+    let (bag, slot) = (at.bag.to_i32(), at.slot.to_i32())
+    if bag == 255 {
+        if slot <= 18 { return .Some(0x10_0001 + slot) }
+        if slot >= 23 && slot <= 38 { return .Some(0x30_0001 + slot - 23) }
+        if slot >= 39 && slot <= 66 { return .Some(0x40_0001 + slot) }
+        return .None
+    }
+    if bag >= 19 && bag <= 22 { return .Some(0x30_0000 | ((bag - 18) << 8) | (slot + 1)) }
+    if bag >= 67 && bag <= 73 { return .Some(0x60_0000 | ((bag - 66) << 8) | (slot + 1)) }
+    .None
+}
+
+/// Reads what the server says of our sets. `Bags` keeps the list and tells of it, so for that one
+/// this answers false.
+pub fn Play.outfit_packet(mut p: Play, op: u16, body: [u8], mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_EQUIPMENT_SET_LIST => {
+            if proto.items.read_outfits(body) is .Some(_) { p.outfits.doomed = 0 }
+            return false
+        },
+        wire.SMSG_EQUIPMENT_SET_SAVED => {
+            let .Some(s) = proto.items.read_saved_outfit(body) else { return notes.spoiled() }
+            let bit = if s.place < 16 { 1u16 << s.place.to_u16() } else { 0u16 }
+            if p.outfits.doomed & bit != 0 {
+                p.outfits.doomed = p.outfits.doomed & ~bit
+                delete_order(s.id, mut notes.tx)
+            } else if p.bags.outfit_at(s.place) is .Some(o) {
+                let (name, icon, items) = (o.name.to_vec(), o.icon.to_vec(), o.items)
+                p.bags.keep_outfits(s.place, .Some(proto.items.Outfit { id: s.id, place: s.place, name, icon, items }))
+                notes.add(.Outfits(.Changed))
+            }
+        },
+        wire.SMSG_EQUIPMENT_SET_USE_RESULT => {
+            if proto.items.read_outfit_worn(body) is .Some(error) && p.outfits.wearing != NONE {
+                notes.add(.Outfits(.Worn { place: p.outfits.wearing, done: error == 0u8 }))
+                p.outfits.wearing = NONE
+            }
+            return false
+        },
+        _ => { return false },
+    }
+    true
+}

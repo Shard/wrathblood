@@ -1,0 +1,377 @@
+/// The character screen: the list, entering, creating and deleting, and its events.
+///
+/// From wrathplus-ui/src/script/glue/api.rs and glue_create/{api,mod}.rs, and wrathplus-app-ui/src/
+/// {char_select,char_create}/mod.rs with ui_script/{glue/host,glue_create}.rs.
+///
+/// Left out: login and the realm list, which the host does before; how a character looks, since the
+/// table of faces and hair isn't loaded, so each is made with the first of everything; random names;
+/// renaming and the paid changes; and all that only paints.
+namespace agentapi
+
+/// What was picked, and what the screen has said.
+pub struct GlueMind {
+    /// `Session.screen_changes` when we last looked.
+    seen: Option<u8> = .None,
+    /// Which character is selected, from 1. 0 is none.
+    picked: u32 = 0,
+    /// We asked for one, and its name is to be selected when the list has it.
+    creating: str = "",
+    /// That was before the screen was there, and is sent once it is.
+    early: bool = false,
+    deleting: bool = false,
+    race: u8 = 0,
+    class: u8 = 0,
+    gender: u8 = 0,
+    screen: str = "",
+    turned: f64 = 0.0,
+}
+
+/// The races in the order of the screen: the Alliance's, then the Horde's.
+const GLUE_RACES: [u8; 10] = [1, 3, 4, 7, 11, 2, 5, 6, 8, 10]
+/// The classes by id. There is no tenth.
+const GLUE_CLASSES: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+
+/// Which race may be which class: a 1 at the class's place, a line for each of `GLUE_RACES`. Of
+/// CharBaseInfo.dbc.
+const GLUE_ALLOWED: [str; 10] = [
+    "1101110110", "1111110000", "1011110001", "1001010110", "1110111100", "1011011010", "1001110110", "1010011001", "1011111100", "0111110110",
+]
+
+const DEATH_KNIGHT: u8 = 6
+
+priv fn race_place(race: u8) -> Option<u64> { GLUE_RACES.find_index({ r => r == race }) }
+
+priv fn class_place(class: u8) -> Option<u64> { GLUE_CLASSES.find_index({ k => k == class }) }
+
+priv fn may_be(race: u8, class: u8) -> bool {
+    let .Some(r) = race_place(race) else { return false }
+    let .Some(k) = class_place(class) else { return false }
+    std.bytes.of_str(GLUE_ALLOWED[r])[k] == 0x31u8
+}
+
+/// A death knight needs a character of level 55 beside it.
+priv fn class_open(c: game.Call, class: u8) -> bool {
+    if class != DEATH_KNIGHT { return true }
+    for x in c.session.roster() { if x.level >= 55 { return true } }
+    false
+}
+
+/// Keeps the class if the race may be it, and else takes the first that it may.
+priv fn GlueMind.settle(mut g: GlueMind, c: game.Call) {
+    if g.class != 0 && may_be(g.race, g.class) && class_open(c, g.class) { return }
+    for k in GLUE_CLASSES { if may_be(g.race, k) && class_open(c, k) { g.class = k; return } }
+}
+
+/// The name of a function that a WrathPlus client in the world doesn't have, since it is the character
+/// screen's and does or tells something there. Empty for all others.
+fn AgentsFn.of_screen(f: AgentsFn) -> str {
+    match f {
+        .GetNumCharacters => "GetNumCharacters", .GetCharacterInfo => "GetCharacterInfo", .SelectCharacter => "SelectCharacter",
+        .EnterWorld => "EnterWorld", .DeleteCharacter => "DeleteCharacter", .GetCharacterListUpdate => "GetCharacterListUpdate",
+        .CreateCharacter => "CreateCharacter", _ => "",
+    }
+}
+
+// --- The list -----------------------------------------------------------------------------------
+
+/// A row number, or 0 for what is none.
+priv fn row_arg(vm: luavm.Vm, at: i32) -> u64 needs { luavm.Lua } {
+    let .Some(x) = vm.num(at) else { return 0 }
+    if x >= 1.0 && x < 1000.0 { x.to_u64() } else { 0 }
+}
+
+fn get_num_characters(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(c.session.roster().len().to_f64())
+    1
+}
+
+/// `name, race, class, level, zone, sex, ghost, customize, raceChange, factionChange`. Nothing for a row
+/// that isn't there.
+fn get_character_info(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let i = row_arg(vm, 1)
+    let all = c.session.roster()
+    if i == 0 || i > all.len() { return 0 }
+    let x: view wire.Character = all[i - 1]
+    let d: view gamedata.Data = c.see.tables.data
+    vm.push_text(x.name)
+    if d.race(x.race.to_u32()) is .Some(r) { vm.push_bytes(r.name()) } else { vm.push_text("") }
+    if d.class(x.class.to_u32()) is .Some(k) { vm.push_bytes(k.name()) } else { vm.push_text("") }
+    vm.push(x.level.to_f64())
+    if d.area(x.zone) is .Some(a) { vm.push_bytes(a.name()) } else { vm.push_text("") }
+    vm.push(x.gender.to_f64())
+    for on in [x.flags & 0x2000 != 0, x.customise & 0x1 != 0, x.customise & 0x10_0000 != 0, x.customise & 0x1_0000 != 0] { push_flag(vm, on) }
+    10
+}
+
+fn select_character(c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let i = row_arg(vm, 1)
+    if i == 0 || i > c.session.roster().len() { return 0 }
+    m.agents.glue.picked = i.to_u32()
+    m.events.add("UPDATE_SELECTED_CHARACTER", c.now)
+    m.events.int(i.to_i64())
+    0
+}
+
+/// `EnterWorld()`: with the selected character, or the first.
+fn enter_world(mut c: game.Call, m: Mind) -> i32 {
+    let all = c.session.roster()
+    let i = std.num.max(m.agents.glue.picked.to_u64(), 1)
+    if i <= all.len() { c.wants.push(.Enter { guid: all[i - 1].guid }) }
+    0
+}
+
+fn delete_character(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let i = row_arg(vm, 1)
+    let all = c.session.roster()
+    if i == 0 || i > all.len() { return 0 }
+    m.agents.glue.deleting = true
+    c.wants.push(.Delete { guid: all[i - 1].guid })
+    m.events.add("OPEN_STATUS_DIALOG", c.now)
+    m.events.str("CANCEL")
+    m.events.say("CHAR_DELETE_IN_PROGRESS")
+    0
+}
+
+/// `GetServerName() -> name, pvp, rp`. What kind of realm it is, the session doesn't know.
+fn get_server_name(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_text(m.realm)
+    vm.push_nil()
+    vm.push_nil()
+    3
+}
+
+fn is_connected(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, !(c.session.stage() is .Closed | .Waiting | .LogonDial | .WorldDial))
+    1
+}
+
+// --- Creating -----------------------------------------------------------------------------------
+
+/// A name by sex. Most languages have one for both.
+priv fn by_sex(row: gamedata.Row, first: u64, female: bool) -> [u8] {
+    let her = row.local(first + 17)
+    if female && !her.is_empty() { her } else { row.local(first) }
+}
+
+/// Three values for each race: its name, its file's name and 1.
+fn get_available_races(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n: i32 = 0
+    for id in GLUE_RACES {
+        let .Some(r) = c.see.tables.data.race(id.to_u32()) else { continue }
+        vm.push_bytes(by_sex(r.row, 14, m.agents.glue.gender == 1u8))
+        vm.push_bytes(r.file_name())
+        vm.push(1.0)
+        n += 3
+    }
+    n
+}
+
+/// Three values for each class: its name, its file's name, and whether it can be picked.
+fn get_available_classes(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n: i32 = 0
+    for id in GLUE_CLASSES {
+        let .Some(k) = c.see.tables.data.class(id.to_u32()) else { continue }
+        vm.push_bytes(by_sex(k.row, 4, m.agents.glue.gender == 1u8))
+        vm.push_bytes(k.file_name())
+        vm.push(if class_open(c, id) { 1.0 } else { 0.0 })
+        n += 3
+    }
+    n
+}
+
+fn get_selected_race(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if race_place(m.agents.glue.race) is .Some(i) { i.to_f64() + 1.0 } else { 0.0 })
+    1
+}
+
+/// `name, file, index, tank, healer, damage`, or nothing.
+fn get_selected_class(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let id = m.agents.glue.class
+    let .Some(i) = class_place(id) else { return 0 }
+    let .Some(k) = c.see.tables.data.class(id.to_u32()) else { return 0 }
+    vm.push_bytes(by_sex(k.row, 4, m.agents.glue.gender == 1u8))
+    vm.push_bytes(k.file_name())
+    vm.push(i.to_f64() + 1.0)
+    vm.push_bool(match id { 1 | 2 | 6 | 11 => true, _ => false })
+    vm.push_bool(match id { 2 | 5 | 7 | 11 => true, _ => false })
+    vm.push_bool(true)
+    6
+}
+
+/// 2 for a man and 3 for a woman, as `UnitSex` has it.
+fn get_selected_sex(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(m.agents.glue.gender.to_f64() + 2.0)
+    1
+}
+
+/// The place that a number names, rounded as the client does. `.None` when it is no number.
+priv fn place_arg(vm: luavm.Vm, at: i32) -> Option<u64> needs { luavm.Lua } {
+    let x = vm.num(at)?
+    .Some(if x >= 0.5 && x < 100.0 { (x + 0.5).to_u64() } else { 0 })
+}
+
+fn set_selected_race(c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(i) = place_arg(vm, 1) else { return vm.fail("Usage: SetSelectedRace(index)") }
+    if i == 0 || i > GLUE_RACES.len() { return 0 }
+    m.agents.glue.race = GLUE_RACES[i - 1]
+    m.agents.glue.settle(c)
+    0
+}
+
+/// One that the race can't be is refused without a word.
+fn set_selected_class(c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(i) = place_arg(vm, 1) else { return vm.fail("Usage: SetSelectedClass(index)") }
+    if i == 0 || i > GLUE_CLASSES.len() { return 0 }
+    let k = GLUE_CLASSES[i - 1]
+    if may_be(m.agents.glue.race, k) && class_open(c, k) { m.agents.glue.class = k }
+    0
+}
+
+fn set_selected_sex(c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(x) = vm.num(1) else { return vm.fail("Usage: SetSelectedSex(index)") }
+    if x >= 2.0 && x < 3.0 { m.agents.glue.gender = 0 } else if x >= 3.0 && x < 4.0 { m.agents.glue.gender = 1 } else { return 0 }
+    m.agents.glue.settle(c)
+    0
+}
+
+/// The faction of the race at a place, twice: its name and its tag.
+fn get_faction_for_race(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(i) = place_arg(vm, 1) else { return vm.fail("Usage: GetFactionForRace(index)") }
+    for _ in 0..2 { if i == 0 || i > GLUE_RACES.len() { vm.push_nil() } else { vm.push_text(if i <= 5 { "Alliance" } else { "Horde" }) } }
+    2
+}
+
+fn get_name_for_race(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if c.see.tables.data.race(m.agents.glue.race.to_u32()) is .Some(r) && m.agents.glue.race != 0 {
+        vm.push_bytes(by_sex(r.row, 14, m.agents.glue.gender == 1u8))
+        vm.push_bytes(r.file_name())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    2
+}
+
+/// 1 or nil, and nothing at all for a class that isn't there.
+fn is_race_class_valid(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(r) = place_arg(vm, 1) else { return vm.fail("Usage: IsRaceClassValid(raceIndex, classIndex)") }
+    let .Some(k) = place_arg(vm, 2) else { return vm.fail("Usage: IsRaceClassValid(raceIndex, classIndex)") }
+    if k == 0 || k > GLUE_CLASSES.len() { return 0 }
+    push_flag(vm, r != 0 && r <= GLUE_RACES.len() && may_be(GLUE_RACES[r - 1], GLUE_CLASSES[k - 1]))
+    1
+}
+
+/// Back to the first race, a man and its first class.
+fn reset_char_customize(c: game.Call, mut m: Mind) -> i32 {
+    m.agents.glue.race = GLUE_RACES[0]
+    m.agents.glue.class = 0
+    m.agents.glue.gender = 0
+    m.agents.glue.settle(c)
+    0
+}
+
+/// `CreateCharacter(name)`. How it went comes as an event.
+fn create_character(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let name = if vm.text(1) is .Some(t) { t.clone() } else { "" }
+    if m.agents.glue.race == 0 {
+        m.agents.glue.race = GLUE_RACES[0]
+        m.agents.glue.settle(c)
+    }
+    m.events.add("OPEN_STATUS_DIALOG", c.now)
+    m.events.str("CANCEL")
+    m.events.say("CHAR_CREATE_IN_PROGRESS")
+    m.agents.glue.creating = move name
+    // WrathPlus too keeps it until it is on the screen.
+    m.agents.glue.early = !(c.session.stage() is .Choosing)
+    if !m.agents.glue.early { m.agents.glue.create(mut c) }
+    0
+}
+
+priv fn GlueMind.create(g: GlueMind, mut c: game.Call) {
+    c.wants.push(.Create { who: wire.Create { name: g.creating.clone(), race: g.race, class: g.class, gender: g.gender } })
+}
+
+fn set_glue_screen(c: game.Call, mut m: Mind, vm: luavm.Vm, tell: bool) -> i32 needs { luavm.Lua } {
+    let name = if vm.text(1) is .Some(t) { t.clone() } else { "" }
+    if tell {
+        m.events.add("SET_GLUE_SCREEN", c.now)
+        m.events.str(name)
+    }
+    m.agents.glue.screen = move name
+    0
+}
+
+// --- Its events ---------------------------------------------------------------------------------
+
+/// The key of a result's text, for the codes of creating, deleting and entering.
+fn screen_key(code: u8) -> str {
+    match code {
+        0x2e => "CHAR_CREATE_IN_PROGRESS", 0x2f => "CHAR_CREATE_SUCCESS", 0x30 => "CHAR_CREATE_ERROR", 0x31 => "CHAR_CREATE_FAILED",
+        0x32 => "CHAR_CREATE_NAME_IN_USE", 0x33 => "CHAR_CREATE_DISABLED", 0x34 => "CHAR_CREATE_PVP_TEAMS_VIOLATION",
+        0x35 => "CHAR_CREATE_SERVER_LIMIT", 0x36 => "CHAR_CREATE_ACCOUNT_LIMIT", 0x37 => "CHAR_CREATE_SERVER_QUEUE",
+        0x38 => "CHAR_CREATE_ONLY_EXISTING", 0x39 => "CHAR_CREATE_EXPANSION", 0x3a => "CHAR_CREATE_EXPANSION_CLASS",
+        0x3b => "CHAR_CREATE_LEVEL_REQUIREMENT", 0x3c => "CHAR_CREATE_UNIQUE_CLASS_LIMIT", 0x3d => "CHAR_CREATE_CHARACTER_IN_GUILD",
+        0x3e => "CHAR_CREATE_RESTRICTED_RACECLASS", 0x46 => "CHAR_DELETE_IN_PROGRESS", 0x47 => "CHAR_DELETE_SUCCESS", 0x48 => "CHAR_DELETE_FAILED",
+        0x49 => "CHAR_DELETE_FAILED_LOCKED_FOR_TRANSFER", 0x4a => "CHAR_DELETE_FAILED_GUILD_LEADER", 0x4b => "CHAR_DELETE_FAILED_ARENA_CAPTAIN",
+        0x4c => "CHAR_LOGIN_IN_PROGRESS", 0x4d => "CHAR_LOGIN_SUCCESS", 0x4e => "CHAR_LOGIN_NO_WORLD", 0x4f => "CHAR_LOGIN_DUPLICATE_CHARACTER",
+        0x50 => "CHAR_LOGIN_NO_INSTANCES", 0x51 => "CHAR_LOGIN_FAILED", 0x52 => "CHAR_LOGIN_DISABLED", 0x53 => "CHAR_LOGIN_NO_CHARACTER",
+        0x54 => "CHAR_LOGIN_LOCKED_FOR_TRANSFER", 0x57 => "CHAR_NAME_SUCCESS", 0x58 => "CHAR_NAME_FAILURE", 0x59 => "CHAR_NAME_NO_NAME",
+        0x5a => "CHAR_NAME_TOO_SHORT", 0x5b => "CHAR_NAME_TOO_LONG", 0x5c => "CHAR_NAME_INVALID_CHARACTER", 0x5d => "CHAR_NAME_MIXED_LANGUAGES",
+        0x5e => "CHAR_NAME_PROFANE", 0x5f => "CHAR_NAME_RESERVED", 0x60 => "CHAR_NAME_INVALID_APOSTROPHE", 0x61 => "CHAR_NAME_MULTIPLE_APOSTROPHES",
+        0x62 => "CHAR_NAME_THREE_CONSECUTIVE", 0x63 => "CHAR_NAME_INVALID_SPACE", 0x64 => "CHAR_NAME_CONSECUTIVE_SPACES", _ => "CHAR_CREATE_FAILED",
+    }
+}
+
+/// Makes events of a new list or an answer.
+fn Mind.look_at_glue(mut m: Mind, mut c: game.Call) {
+    if !(c.session.stage() is .Choosing) {
+        if m.agents.glue.seen is .Some(_) { m.agents.glue.seen = .None }
+        if c.session.stage() is .InWorld && m.agents.glue.early {
+            m.agents.glue.early = false
+            m.agents.glue.creating = ""
+        }
+        return
+    }
+    let now = c.session.screen_changes()
+    let first = m.agents.glue.seen is .None
+    if m.agents.glue.seen is .Some(x) && x == now { return }
+    m.agents.glue.seen = .Some(now)
+    let at = c.now
+    let all = c.session.roster()
+    let shut = first
+    if !first && c.session.verdict() is .Some(v) {
+        let waits = match v.deed { .Create => !m.agents.glue.creating.is_empty(), .Delete => m.agents.glue.deleting, .Enter => true }
+        if waits && !v.good() {
+            m.agents.glue.creating = ""
+            m.agents.glue.deleting = false
+            m.events.add("UPDATE_STATUS_DIALOG", at)
+            m.events.say(screen_key(v.code))
+            m.events.say("OKAY")
+            return
+        }
+        if waits {
+            shut = true
+            if v.deed == .Create {
+                let want = m.agents.glue.creating.lower()
+                m.agents.glue.picked = if all.find_index({ x => x.name.lower() == want }) is .Some(i) { i.to_u32() + 1 } else { 0 }
+            }
+            m.agents.glue.creating = ""
+            m.agents.glue.deleting = false
+        }
+    }
+    if shut {
+        m.events.add("CLOSE_STATUS_DIALOG", at)
+        m.events.add("SET_GLUE_SCREEN", at)
+        m.events.str("charselect")
+    }
+    if m.agents.glue.picked.to_u64() > all.len() || (m.agents.glue.picked == 0 && !all.is_empty()) { m.agents.glue.picked = if all.is_empty() { 0 } else { 1 } }
+    if m.agents.glue.picked != 0 {
+        m.events.add("UPDATE_SELECTED_CHARACTER", at)
+        m.events.int(m.agents.glue.picked.to_i64())
+    }
+    m.events.add("CHARACTER_LIST_UPDATE", at)
+    if m.agents.glue.early {
+        m.agents.glue.early = false
+        m.agents.glue.create(mut c)
+    }
+}

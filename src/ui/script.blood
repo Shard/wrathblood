@@ -1,0 +1,373 @@
+/// The handlers of widgets, and the list of what is still to do.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/{script_kinds,event,raise}.rs and
+/// object/events_regions.rs. WrathPlus calls Lua from the middle of its own functions. Here nothing
+/// calls Lua: a function that wants a handler to run says so with `Ui.fire`, one that has more to do
+/// after that says so with `Ui.then`, and both only add to a list. When the native has returned, the
+/// loop in luavm's widgets.c takes one step after the other, before the Lua code that called the
+/// native goes on. So while Lua runs nobody holds the session, and nothing here has to fear what a
+/// handler does.
+namespace ui
+
+@derive(Copy, Eq, Show, std.Name)
+pub enum Script {
+    OnEvent, OnLoad, OnSizeChanged, OnUpdate, OnShow, OnHide, OnEnter, OnLeave, OnMouseDown, OnMouseUp, OnMouseWheel,
+    OnDragStart, OnDragStop, OnReceiveDrag, OnChar, OnKeyDown, OnKeyUp, OnAttributeChanged, OnEnable, OnDisable,
+    PreClick, OnClick, PostClick, OnDoubleClick,
+    OnEnterPressed, OnEscapePressed, OnSpacePressed, OnTabPressed, OnTextChanged, OnTextSet, OnCursorChanged,
+    OnInputLanguageChanged, OnEditFocusGained, OnEditFocusLost, OnCharComposition,
+    OnTooltipSetDefaultAnchor, OnTooltipCleared, OnTooltipAddMoney, OnTooltipSetUnit, OnTooltipSetItem, OnTooltipSetSpell,
+    OnTooltipSetQuest, OnTooltipSetAchievement, OnTooltipSetEquipmentSet, OnTooltipSetFrameStack,
+    OnMovieFinished, OnMovieShowSubtitle, OnMovieHideSubtitle, OnUpdateModel, OnAnimFinished,
+    OnValueChanged, OnMinMaxChanged, OnHorizontalScroll, OnVerticalScroll, OnScrollRangeChanged, OnColorSelect,
+    OnHyperlinkEnter, OnHyperlinkLeave, OnHyperlinkClick, OnMessageScrollChanged,
+    // Of animations and their groups.
+    OnPlay, OnPause, OnStop, OnFinished, OnLoop,
+}
+
+const BASE: [Script; 20] = [
+    .OnEvent, .OnLoad, .OnSizeChanged, .OnUpdate, .OnShow, .OnHide, .OnEnter, .OnLeave, .OnMouseDown, .OnMouseUp,
+    .OnMouseWheel, .OnDragStart, .OnDragStop, .OnReceiveDrag, .OnChar, .OnKeyDown, .OnKeyUp, .OnAttributeChanged,
+    .OnEnable, .OnDisable,
+]
+/// The scripts that only some classes have. `Kind.own_scripts` says from where to where theirs are.
+const OWN: [Script; 40] = [
+    .PreClick, .OnClick, .PostClick, .OnDoubleClick,
+    .OnEnterPressed, .OnEscapePressed, .OnSpacePressed, .OnTabPressed, .OnTextChanged, .OnTextSet, .OnCursorChanged,
+    .OnInputLanguageChanged, .OnEditFocusGained, .OnEditFocusLost, .OnCharComposition,
+    .OnTooltipSetDefaultAnchor, .OnTooltipCleared, .OnTooltipAddMoney, .OnTooltipSetUnit, .OnTooltipSetItem,
+    .OnTooltipSetSpell, .OnTooltipSetQuest, .OnTooltipSetAchievement, .OnTooltipSetEquipmentSet, .OnTooltipSetFrameStack,
+    .OnMovieFinished, .OnMovieShowSubtitle, .OnMovieHideSubtitle,
+    .OnUpdateModel, .OnAnimFinished,
+    .OnValueChanged, .OnMinMaxChanged,
+    .OnHorizontalScroll, .OnVerticalScroll, .OnScrollRangeChanged,
+    .OnColorSelect,
+    .OnMessageScrollChanged, .OnHyperlinkEnter, .OnHyperlinkLeave, .OnHyperlinkClick,
+]
+/// Those of animations, and at the end the one that only groups have.
+const MOVES: [Script; 8] = [.OnEvent, .OnLoad, .OnPlay, .OnPause, .OnStop, .OnFinished, .OnUpdate, .OnLoop]
+
+priv fn Kind.own_scripts(k: Kind) -> (u64, u64) {
+    match k {
+        .Button | .CheckButton | .LootButton => (0, 4),
+        .EditBox => (4, 15),
+        .GameTooltip => (15, 25),
+        .MovieFrame => (25, 28),
+        .Model | .PlayerModel | .DressUpModel | .TabardModel => (28, 30),
+        .StatusBar | .Slider => (30, 32),
+        .ScrollFrame => (32, 35),
+        .ColorSelect => (35, 36),
+        .ScrollingMessageFrame => (36, 40),
+        .SimpleHTML | .MessageFrame => (37, 40),
+        _ => (0, 0),
+    }
+}
+
+/// Whether a class has this script.
+fn Kind.runs(k: Kind, s: Script) -> bool {
+    let (from, to) = k.own_scripts()
+    for x in OWN[from..to] { if x == s { return true } }
+    if k.is_frame() { for x in BASE { if x == s { return true } } }
+    for x in MOVES[0..k.move_scripts()] { if x == s { return true } }
+    false
+}
+
+priv fn Kind.move_scripts(k: Kind) -> u64 { match k { .AnimationGroup => 8, .Animation | .Translation | .Rotation | .Scale | .Alpha | .Path => 7, _ => 0 } }
+
+/// Whether this is its name in Lua: `on_show`, as the compiler has it, against `OnShow`.
+priv fn Script.is_called(s: Script, name: [u8]) -> bool {
+    let own = s.name()
+    let bytes: [u8] = own
+    let k: u64 = 0
+    for c in bytes {
+        if c == 0x5fu8 { continue }
+        if k == name.len() || lower(name[k]) != c { return false }
+        k += 1
+    }
+    k == name.len()
+}
+
+/// The script a class has under a name, whatever the case of the letters.
+pub fn Script.of(k: Kind, name: [u8]) -> Option<Script> {
+    let (from, to) = k.own_scripts()
+    for s in OWN[from..to] { if s.is_called(name) { return .Some(s) } }
+    if k.is_frame() { for s in BASE { if s.is_called(name) { return .Some(s) } } }
+    for s in MOVES[0..k.move_scripts()] { if s.is_called(name) { return .Some(s) } }
+    .None
+}
+
+/// A function that Lua has, or that it will have when somebody asks. 0 is none.
+@derive(Copy, Eq)
+pub struct Func { pub raw: u32 }
+
+const CODE: u32 = 0x8000_0000
+
+/// The handler in chunk `n` of the image, `return function(self) .. end`. Each session makes its own
+/// function of it, but only when it first runs. This is how XML's handlers cost next to nothing.
+pub fn Func.code(n: u32) -> Func { Func { raw: n | CODE } }
+
+@derive(Copy)
+pub struct Handler { script: Script, next: u32, func: Func }
+
+pub struct Scripts { all: Pool<Handler>, updates: Vec<Id> }
+
+pub fn Scripts.new() -> Scripts { Scripts { all: Pool.new(), updates: [] } }
+
+fn Ui.handler(u: Ui, it: Id, s: Script) -> u32 {
+    let n = u.store.handlers(it)
+    while n != 0 {
+        let h = u.scripts.all.at(n)
+        if h.script == s { return n }
+        n = h.next
+    }
+    0
+}
+
+/// Does it have a handler for this script?
+pub fn Ui.has_script(u: Ui, it: Id, s: Script) -> bool { u.handler(it, s) != 0 }
+
+/// Takes away all it has.
+fn Ui.drop_scripts(mut u: Ui, vm: luavm.Vm, it: Id) needs { luavm.Lua } {
+    while u.store.handlers(it) != 0 { u.set_func(vm, it, u.scripts.all.at(u.store.handlers(it)).script, Func { raw: 0 }) }
+}
+
+/// Gives a frame the function on top of the stack as its handler, or takes the handler away when
+/// that is nil. The value goes.
+pub fn Ui.set_script(mut u: Ui, vm: luavm.Vm, it: Id, s: Script) needs { luavm.Lua } {
+    let f = Func { raw: vm.keep(-1) }
+    vm.pop()
+    u.set_func(vm, it, s, f)
+}
+
+/// The same for a function from the image or one that is kept already. `Func { raw: 0 }` for none.
+pub fn Ui.set_func(mut u: Ui, vm: luavm.Vm, it: Id, s: Script, f: Func) needs { luavm.Lua } {
+    let n = u.handler(it, s)
+    if n != 0 {
+        let h = u.scripts.all.edit(n)
+        let old = h[0].func
+        h[0].func = f
+        old.drop(vm)
+        if f.raw == 0 { u.unlink_handler(it, n) }
+    } else if f.raw != 0 {
+        let next = u.store.handlers(it)
+        let fresh = u.scripts.all.take(move Handler { script: s, next, func: f })
+        u.store.set_handlers(it, fresh)
+    }
+    if s == .OnUpdate && u.store.is_frame(it) { u.note_update(it, f.raw != 0) }
+    if s == .OnSizeChanged && u.store.is_frame(it) { u.watch_size(it, f.raw != 0) }
+}
+
+priv fn Ui.unlink_handler(mut u: Ui, it: Id, n: u32) {
+    let after = u.scripts.all.at(n).next
+    let at = u.store.handlers(it)
+    if at == n { u.store.set_handlers(it, after) }
+    while at != n {
+        let h = u.scripts.all.edit(at)
+        at = h[0].next
+        if at == n { h[0].next = after }
+    }
+    u.scripts.all.drop(n)
+}
+
+/// The frames with an OnUpdate, in the order they were made.
+priv fn Ui.note_update(mut u: Ui, it: Id, on: bool) {
+    let lo: u64 = 0
+    let hi = u.scripts.updates.len()
+    // Most often it's the newest.
+    if hi > 0 && u.scripts.updates[hi - 1].index() < it.index() { lo = hi }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u.scripts.updates[mid].index() < it.index() { lo = mid + 1 } else { hi = mid }
+    }
+    let there = lo < u.scripts.updates.len() && u.scripts.updates[lo] == it
+    if on == there { return }
+    u.work += (u.scripts.updates.len() - lo) / 16
+    if on { let _ = try { u.scripts.updates.insert(lo, it)? } } else { let _ = u.scripts.updates.try_remove(lo) }
+}
+
+priv fn Func.drop(f: Func, vm: luavm.Vm) needs { luavm.Lua } { if f.raw & CODE == 0 { vm.drop_kept(f.raw) } }
+
+/// The place Lua keeps the function of handler `n` in, which is made now if it's still only code.
+fn Ui.place(mut u: Ui, vm: luavm.Vm, n: u32) -> u32 needs { luavm.Lua } {
+    let f = u.scripts.all.at(n).func
+    if f.raw & CODE == 0 { return f.raw }
+    let _ = vm.push_code(f.raw & (CODE - 1), true)
+    let made = vm.keep(-1)
+    vm.pop()
+    let h = u.scripts.all.edit(n)
+    h[0].func = Func { raw: made }
+    made
+}
+
+/// Push a frame's handler, or nil.
+pub fn Ui.push_script(mut u: Ui, vm: luavm.Vm, it: Id, s: Script) needs { luavm.Lua } {
+    let n = u.handler(it, s)
+    if n == 0 { vm.push_nil(); return }
+    let place = u.place(vm, n)
+    vm.push_kept(place)
+}
+
+// ---- what is to do ----
+
+/// What a handler gets besides its widget.
+pub enum Arg { Nil, Num(f64), Bool(bool), Text(str), Widget(Id)
+    /// A value Lua keeps, dropped after the call.
+    Kept(u32)
+    /// Its call is over, and its room isn't free yet.
+    Used
+}
+
+/// One thing to do. Each author has one case, with an enum in their own file.
+@derive(Copy)
+pub enum Step {
+    /// Run a widget's handler, with `count` arguments from `from` on in `Agenda.args`.
+    Fire { it: Id, script: Script, from: u32, count: u32 }
+    /// The walks of Show and Hide: see event.blood.
+    Show(Id)
+    ShowIn { it: Id, last: Id, links: u32 }
+    Shown(Id)
+    Hide(Id)
+    HideIn { it: Id, last: Id, links: u32 }
+    Hidden(Id)
+    /// The middle of SetParent, between the two walks.
+    Move { it: Id, to: Id }
+    /// Tell the one after the other of an event, or of those who hear all of them. `ear` is where
+    /// `to` was in the list.
+    Tell { event: Word, to: Id, ear: u32 }
+    TellAll { event: Word, to: Id }
+    /// OnUpdate: settle who gets one, then number `at` of them.
+    Updates
+    Update(u32)
+    Load(LoadStep)
+    Layout(LayoutStep)
+    Methods(MethodStep)
+}
+
+/// The steps, the next one last.
+pub struct Agenda {
+    steps: Vec<Step>,
+    /// From here on they are in the order they were said, and still have to be turned round.
+    fresh: u64,
+    args: Vec<Arg>,
+}
+
+pub fn Agenda.new() -> Agenda { Agenda { steps: [], fresh: 0, args: [] } }
+
+/// More than any walk needs. Past it steps are dropped, or a handler could fill the memory.
+const MAX_STEPS: u64 = 1_000_000
+
+/// Do this once what was said before it is done.
+pub fn Ui.then(mut u: Ui, s: Step) { if u.agenda.steps.len() < MAX_STEPS { u.agenda.steps.push(s) } }
+
+/// Run a widget's handler, if it still has one when its turn comes. The handler gets the widget and
+/// then these.
+pub fn Ui.fire(mut u: Ui, it: Id, script: Script, move args: Vec<Arg> = []) {
+    let from = u.agenda.args.len().to_u32()
+    let count = args.len().to_u32()
+    if u.agenda.steps.len() >= MAX_STEPS { return }
+    for a in move args { u.agenda.args.push(move a) }
+    u.then(.Fire { it, script, from, count })
+}
+
+/// Brings what has been said since the last time into the order it's taken in.
+fn Ui.turn(mut u: Ui) {
+    let a = u.agenda.fresh
+    let b = u.agenda.steps.len()
+    while a + 1 < b {
+        b -= 1
+        u.agenda.steps.swap(a, b)
+        a += 1
+    }
+    u.agenda.fresh = u.agenda.steps.len()
+}
+
+/// Forgets the steps above `base` without doing them.
+fn Ui.forget(mut u: Ui, vm: luavm.Vm, base: u64) needs { luavm.Lua } {
+    while u.agenda.steps.len() > base {
+        if u.agenda.steps.try_pop() is .Some(.Fire { from, count, .. }) { u.push_args(vm, from, count); vm.pop(count) }
+    }
+    u.agenda.fresh = base
+}
+
+/// Answers `luavm.UI_STEP`: does what needs no Lua, and pushes the first call that does.
+fn Ui.step(mut u: Ui, stock: Stock, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let base = vm.steps_base().to_u64()
+    while u.agenda.steps.len() > base {
+        let .Some(s) = u.agenda.steps.try_pop() else { break }
+        u.agenda.fresh = u.agenda.steps.len()
+        u.work += 1
+        let n = u.perform(stock, vm, s)
+        u.turn()
+        if n > 0 { return n }
+    }
+    0
+}
+
+/// Answers `luavm.UI_CUT`: the same without the calls. What the interface has to do itself is done.
+fn Ui.cut(mut u: Ui, stock: Stock, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let base = vm.steps_base().to_u64()
+    let left = MAX_STEPS
+    while u.agenda.steps.len() > base && left > 0 {
+        let .Some(s) = u.agenda.steps.try_pop() else { break }
+        u.agenda.fresh = u.agenda.steps.len()
+        left -= 1
+        // The next tick starts with those who had no turn in this one.
+        if s is .Update(at) { u.ticking.late = u.ticking.due[at.to_u64()]; continue }
+        let n = u.perform(stock, vm, s)
+        if n > 0 { vm.pop(n.to_u32()) }
+        u.turn()
+    }
+    u.forget(vm, base)
+    0
+}
+
+/// Does one step. Returns how many values it pushed for a call, the function first, or 0.
+priv fn Ui.perform(mut u: Ui, stock: Stock, vm: luavm.Vm, s: Step) -> i32 needs { luavm.Lua } {
+    match s {
+        .Fire { it, script, from, count } => {
+            let n = if u.store.find(it.raw) == NONE { 0u32 } else { u.handler(it, script) }
+            if n == 0 { u.push_args(vm, from, count); vm.pop(count); return 0 }
+            let place = u.place(vm, n)
+            u.call_handler(stock, vm, it, place)
+            u.push_args(vm, from, count)
+            count.to_i32() + 2
+        }
+        .Show(it) => { u.show_walk(it); 0 }
+        .ShowIn { it, last, links } => { u.show_next(it, last, links); 0 }
+        .Shown(it) => { u.shown(stock, it); 0 }
+        .Hide(it) => { u.hide_walk(it); 0 }
+        .HideIn { it, last, links } => { u.hide_next(it, last, links); 0 }
+        .Hidden(it) => { u.hidden(stock, it); 0 }
+        .Move { it, to } => { u.move_frame(it, to); 0 }
+        .Tell { event, to, ear } => u.tell(stock, vm, event, to, ear),
+        .TellAll { event, to } => u.tell_all(stock, vm, event, to),
+        .Updates => { u.settle_updates(); 0 }
+        .Update(at) => u.update(stock, vm, at),
+        .Load(l) => u.load_step(stock, vm, l),
+        .Layout(l) => u.layout_step(stock, vm, l),
+        .Methods(m) => u.method_step(stock, vm, m),
+    }
+}
+
+/// Pushes the function from a place and its widget: the start of every call of a handler.
+fn Ui.call_handler(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, place: u32, how: u32 = 0) needs { luavm.Lua } {
+    let kind = u.store.kind(it)
+    u.ready(stock, vm, kind)
+    vm.call_kept(place, it.raw, kind.number(), how)
+}
+
+/// Pushes the arguments of a call, and frees the room at the end that nobody needs any more.
+priv fn Ui.push_args(mut u: Ui, vm: luavm.Vm, from: u32, count: u32) needs { luavm.Lua } {
+    if count == 0 { return }
+    for i in from.to_u64()..(from + count).to_u64() {
+        match std.mem.replace(mut u.agenda.args[i], .Used) {
+            .Nil | .Used => vm.push_nil(),
+            .Num(n) => vm.push(n),
+            .Bool(b) => vm.push_bool(b),
+            .Text(s) => vm.push_text(s),
+            .Widget(w) => u.push(vm, w),
+            .Kept(place) => { vm.push_kept(place); vm.drop_kept(place) }
+        }
+    }
+    while u.agenda.args.len() > 0 && u.agenda.args[u.agenda.args.len() - 1] is .Used { let _ = u.agenda.args.try_pop() }
+}

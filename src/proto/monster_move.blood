@@ -1,0 +1,182 @@
+/// SMSG_MONSTER_MOVE and SMSG_MONSTER_MOVE_TRANSPORT: a unit sets out along a path, or stops. Also
+/// the path in an object update, of a unit that was already under way when we first saw it.
+///
+/// From wrathplus-protocol/src/wrath_movement.rs, monster_move_seat in wrath_vehicle.rs, and
+/// CreateSpline in wrath_gameplay/mod.rs. There every path is copied into a list, with the extra points
+/// at the ends of a curve. Here `Path` keeps where its points are in the packet, and `point` unpacks
+/// one at a time.
+namespace proto.monster_move
+
+const MAX_NODES: u32 = 65535
+
+// Path flags that matter to us.
+pub const FALLING: u32 = 0x0000_0200
+pub const PARABOLIC: u32 = 0x0000_0800
+pub const FLYING: u32 = 0x0000_2000
+pub const FINAL_SPOT: u32 = 0x0000_8000
+pub const FINAL_TARGET: u32 = 0x0001_0000
+pub const FINAL_ANGLE: u32 = 0x0002_0000
+pub const CATMULL_ROM: u32 = 0x0004_0000
+pub const CYCLIC: u32 = 0x0008_0000
+pub const ANIMATION: u32 = 0x0020_0000
+/// Both make the points the control points of a curve, and send each in full.
+const SMOOTH: u32 = 0x0004_2000
+
+/// Which way the unit faces once it has arrived.
+@derive(Copy, Eq, Show)
+pub enum Ending { Ahead, Spot { at: [f32; 3] }, Target { guid: u64 }, Angle { facing: f32 } }
+
+/// A path. Its points are read from the packet's body with `point`.
+@derive(Copy, Eq, Show)
+pub struct Path {
+    pub guid: u64 = 0,
+    /// The transport whose frame the points are in, or 0, and the seat of a vehicle or -1.
+    pub deck: u64 = 0,
+    pub seat: i8 = -1,
+    /// Where the unit is now. A stop says nothing more.
+    pub start: [f32; 3] = [0.0f32; 3],
+    /// Ours to repeat in CMSG_MOVE_SPLINE_DONE.
+    pub id: u32 = 0,
+    pub stop: bool = false,
+    pub ending: Ending = Ending.Ahead,
+    pub flags: u32 = 0,
+    pub duration_ms: u32 = 0,
+    /// How much of the duration was over when the packet was sent.
+    pub passed_ms: u32 = 0,
+    /// Points in the path, the first being `start`. 0 when there is no path.
+    pub points: u64 = 0,
+    /// Where in the body the points after the first are, and whether all but the last are packed.
+    at: u64 = 0,
+    packed: bool = false,
+}
+
+/// Whether the points are the control points of a curve and not corners.
+pub fn Path.smooth(p: Path) -> bool { (p.flags & SMOOTH) != 0u32 }
+
+/// Whether the points give the height. Without it a unit walks on the ground beneath them.
+pub fn Path.flying(p: Path) -> bool { (p.flags & FLYING) != 0u32 }
+
+/// Whether following the points is all there is to it. The others bring a jump or an animation
+/// with them or go round forever, and WrathPlus lets the unit wait at `start` for the next packet.
+pub fn Path.plain(p: Path) -> bool {
+    !p.stop && p.points >= 2 && p.duration_ms > 0u32 && p.passed_ms < p.duration_ms && (p.flags & (CYCLIC | ANIMATION | PARABOLIC)) == 0u32
+}
+
+/// Whether our own character must report the end of this path with CMSG_MOVE_SPLINE_DONE, as it does
+/// for each leg of a flight.
+pub fn Path.owes_done(p: Path) -> bool { p.flying() && !p.stop && p.deck == 0 && (p.flags & CYCLIC) == 0u32 }
+
+/// Reads a path. `op` is SMSG_MONSTER_MOVE or SMSG_MONSTER_MOVE_TRANSPORT.
+pub fn read(op: u16, body: [u8]) -> Option<Path> {
+    let r = std.bytes.Reader.new(body)
+    let p = Path { guid: wire.packed(mut r)? }
+    if op == wire.SMSG_MONSTER_MOVE_TRANSPORT {
+        p.deck = wire.packed(mut r)?
+        p.seat = r.i8()?
+    }
+    // Whether the unit keeps still about its height. Servers send 0.
+    r.skip(1)?
+    p.start = point3(mut r)?
+    p.id = r.u32_le()?
+    match r.u8()? {
+        0 => (),
+        1 => {
+            p.stop = true
+            return if r.is_empty() { .Some(p) } else { .None }
+        },
+        2 => { p.ending = Ending.Spot { at: point3(mut r)? } },
+        3 => { p.ending = Ending.Target { guid: r.u64_le()? } },
+        4 => { p.ending = Ending.Angle { facing: proto.movement.number(mut r)? } },
+        _ => return .None,
+    }
+    p.flags = r.u32_le()?
+    if (p.flags & ANIMATION) != 0u32 && (p.flags & PARABOLIC) != 0u32 { return .None }
+    // An animation and when it starts, the duration, then a jump's gravity and when that starts.
+    if (p.flags & ANIMATION) != 0u32 { r.skip(5)? }
+    p.duration_ms = r.u32_le()?
+    if (p.flags & PARABOLIC) != 0u32 {
+        let _ = proto.movement.number(mut r)?
+        r.skip(4)?
+    }
+    let count = r.u32_le()?
+    if count > MAX_NODES { return .None }
+    p.at = r.pos()
+    p.packed = !p.smooth()
+    if count > 0u32 {
+        p.points = count.to_u64() + 1
+        // The last point comes first, and the ones on the way there as offsets.
+        for _i in 0u32..(if p.packed { 1u32 } else { count }) { let _ = point3(mut r)? }
+        if p.packed { r.skip((count.to_u64() - 1) * 4)? }
+    }
+    if r.is_empty() { .Some(p) } else { .None }
+}
+
+/// Reads the path inside an object update, right after the unit's speeds. `body` is the whole
+/// packet, and `r` reads it. The GUID is left at 0. A path with a point that is no place at all is
+/// read past and has no points.
+pub fn read_ongoing(body: [u8], mut r: std.bytes.Reader) -> Option<Path> {
+    let p = Path { flags: r.u32_le()? }
+    match p.flags & (FINAL_SPOT | FINAL_TARGET | FINAL_ANGLE) {
+        0 => (),
+        FINAL_SPOT => { p.ending = Ending.Spot { at: [loose(mut r)?, loose(mut r)?, loose(mut r)?] } },
+        FINAL_TARGET => { p.ending = Ending.Target { guid: r.u64_le()? } },
+        FINAL_ANGLE => { p.ending = Ending.Angle { facing: loose(mut r)? } },
+        // Two endings at once.
+        _ => return .None,
+    }
+    p.passed_ms = r.u32_le()?
+    p.duration_ms = r.u32_le()?
+    p.id = r.u32_le()?
+    // Two factors on the duration, a jump's gravity and when it starts.
+    r.skip(16)?
+    let count = r.u32_le()?
+    if count > MAX_NODES { return .None }
+    let nodes = r.pos()
+    r.skip(count.to_u64() * 12)?
+    // How the points are to be joined, which the flags say too, and the last point once more.
+    if r.u8()? > 1u8 { return .None }
+    r.skip(12)?
+    let again = std.bytes.Reader.new(body)
+    again.seek(nodes)?
+    for i in 0u32..count {
+        let .Some(at) = point3(mut again) else { return .Some(p) }
+        if i == 0u32 { p.start = at }
+    }
+    p.at = nodes + 12
+    p.points = count.to_u64()
+    // A curve needs a point beyond each end to be worked out, and servers send those too: the last one
+    // twice, and before the first either itself or one made up. The unit passes neither.
+    if p.smooth() && p.points >= 4 && p.point(body, p.points - 1) == p.point(body, p.points - 2) {
+        p.start = p.point(body, 1)
+        p.at = p.at + 12
+        p.points = p.points - 2
+    }
+    .Some(p)
+}
+
+/// Point `i` of the path, in the order the unit passes them. `body` is what the path was read from.
+pub fn Path.point(p: Path, body: [u8], i: u64) -> [f32; 3] {
+    if i == 0 || i >= p.points { return p.start }
+    if !p.packed { return place(body, p.at + (i - 1) * 12) }
+    let last = place(body, p.at)
+    if i + 1 == p.points { return last }
+    let r = std.bytes.Reader.new(body)
+    let _ = r.seek(p.at + 12 + (i - 1) * 4)
+    let off = wire.packed_offset(r.u32_le() ?? 0u32)
+    // Offsets are taken from the middle between the two ends.
+    [(p.start[0] + last[0]) * 0.5 - off[0], (p.start[1] + last[1]) * 0.5 - off[1], (p.start[2] + last[2]) * 0.5 - off[2]]
+}
+
+/// The point at `at`, where one is known to be.
+priv fn place(body: [u8], at: u64) -> [f32; 3] {
+    let r = std.bytes.Reader.new(body)
+    let _ = r.seek(at)
+    point3(mut r) ?? [0.0f32; 3]
+}
+
+fn point3(mut r: std.bytes.Reader) -> Option<[f32; 3]> {
+    .Some([proto.movement.number(mut r)?, proto.movement.number(mut r)?, proto.movement.number(mut r)?])
+}
+
+/// A float that may be anything.
+priv fn loose(mut r: std.bytes.Reader) -> Option<f32> { .Some(std.f32.from_bits(r.u32_le()?)) }

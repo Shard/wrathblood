@@ -1,0 +1,151 @@
+/// What a Lua chunk returns, as JSON.
+///
+/// From `run` and `to_json` in wrathplus-agent/src/lua.rs. Left out: running the chunk, which is
+/// the Lua host's.
+namespace port
+
+/// Tables nest this deep in an answer. A deeper one reads `"<table>"`.
+pub const MAX_DEPTH: u64 = 8
+/// Entries per table in an answer. A longer one ends with an ellipsis.
+pub const MAX_ENTRIES: u64 = 2000
+
+/// A Lua value, copied out of its VM.
+pub enum Value {
+    Nil,
+    Bool(bool),
+    /// Every Lua number. A whole one is written without a fraction.
+    Num(f64),
+    Text(Vec<u8>),
+    /// A table's pairs in any order, and `#t` measured without metamethods. Copy at most
+    /// `MAX_ENTRIES + 1` pairs, and none below `MAX_DEPTH`.
+    Table { len: u64, pairs: Vec<Pair> },
+    Function,
+    Userdata,
+    Thread,
+}
+
+pub struct Pair { pub key: Value, pub value: Value }
+
+/// Appends a Lua value as JSON: an array for a table that is just `1..n`, else an object. An empty
+/// table is `{}`, since Lua can't say which it was.
+pub fn put_value(mut to: std.bytes.Bytes, v: Value, depth: u64) {
+    match v {
+        .Nil => to.push_str("null"),
+        .Bool(b) => put_bool(mut to, b),
+        .Num(x) => put_lua_num(mut to, x),
+        .Text(b) => put_text(mut to, b),
+        .Table { len, pairs } => {
+            if depth >= MAX_DEPTH {
+                to.push_str("\"<table>\"")
+            } else if len > 0 && pairs.len() == len {
+                put_list(mut to, pairs, depth)
+            } else {
+                put_object(mut to, pairs, depth)
+            }
+        },
+        .Function => to.push_str("\"<function>\""),
+        .Userdata => to.push_str("\"<userdata>\""),
+        .Thread => to.push_str("\"<thread>\""),
+    }
+}
+
+/// Whole numbers that fit an `i64` lose their `.0`, but -0.0 keeps it.
+priv fn put_lua_num(mut to: std.bytes.Bytes, x: f64) {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.to_i64().to_f64().to_bits() == x.to_bits() {
+        to.push_i64(x.to_i64())
+    } else {
+        put_num(mut to, x)
+    }
+}
+
+/// `pairs` has as many entries as the table is long, which makes it a list. An index without an
+/// entry reads null.
+priv fn put_list(mut to: std.bytes.Bytes, pairs: Vec<Pair>, depth: u64) {
+    let at: Vec<u64> = Vec.filled(pairs.len(), std.u64.MAX)
+    for i in 0u64..pairs.len() {
+        if pairs[i].key is .Num(k) && k >= 1.0 && k <= pairs.len().to_f64() && k.to_u64().to_f64() == k {
+            at[k.to_u64() - 1] = i
+        }
+    }
+    to.push_byte('[')
+    for i in 0u64..std.num.min(at.len(), MAX_ENTRIES) {
+        if i > 0 { to.push_byte(',') }
+        if at[i] == std.u64.MAX { to.push_str("null") } else { put_value(mut to, pairs[at[i]].value, depth + 1) }
+    }
+    if at.len() > MAX_ENTRIES { to.push_str(",\"…\"") }
+    to.push_byte(']')
+}
+
+priv struct Named { key: str, at: u64 }
+
+priv fn put_object(mut to: std.bytes.Bytes, pairs: Vec<Pair>, depth: u64) {
+    let named: Vec<Named> = Vec.with_capacity(std.num.min(pairs.len(), MAX_ENTRIES) + 1)
+    for i in 0u64..std.num.min(pairs.len(), MAX_ENTRIES) { named.push(Named { key: name_of(pairs[i].key), at: i }) }
+    if pairs.len() > MAX_ENTRIES { named.push(Named { key: "…", at: std.u64.MAX }) }
+    named.sort_by { (a: Named, b: Named) -> Ordering => if a.key == b.key { a.at.cmp(b.at) } else { a.key.cmp(b.key) } }
+    to.push_byte('{')
+    let first = true
+    for i in 0u64..named.len() {
+        // `t[1]` and `t["1"]` get the same key: the later one stays.
+        if i + 1 < named.len() && named[i + 1].key == named[i].key { continue() }
+        if !first { to.push_byte(',') }
+        first = false
+        put_text(mut to, named[i].key)
+        to.push_byte(':')
+        if named[i].at == std.u64.MAX {
+            to.push_str("\"truncated\"")
+        } else {
+            put_value(mut to, pairs[named[i].at].value, depth + 1)
+        }
+    }
+    to.push_byte('}')
+}
+
+/// A key that isn't text goes by its own JSON, quotes included.
+priv fn name_of(k: Value) -> str {
+    if k is .Text(b) { return std.text.from_utf8_lossy(b) }
+    let b = std.bytes.Bytes.new()
+    put_value(mut b, k, MAX_DEPTH)
+    std.text.from_utf8_lossy(b)
+}
+
+/// What a chunk came to: the answer to `POST /lua` as it goes out, and its error for the log.
+pub struct LuaReply { pub error: Option<str>, pub body: Vec<u8> }
+
+/// The chunk ran. `output` holds what it printed, one entry per `print`, its arguments joined by
+/// tabs.
+pub fn LuaReply.values(values: Vec<Value>, output: Vec<Vec<u8>>) -> LuaReply {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"output\":")
+    put_output(mut b, output)
+    b.push_str(",\"values\":[")
+    for i in 0u64..values.len() {
+        if i > 0 { b.push_byte(',') }
+        put_value(mut b, values[i], 0)
+    }
+    b.push_str("]}")
+    LuaReply { error: .None, body: b.into_vec() }
+}
+
+/// The chunk failed. That is an answer too, with status 200.
+pub fn LuaReply.failed(error: str, output: Vec<Vec<u8>>) -> LuaReply {
+    let b = std.bytes.Bytes.new()
+    put_error(mut b, error)
+    b.truncate(b.len() - 1)
+    b.push_str(",\"ok\":false,\"output\":")
+    put_output(mut b, output)
+    b.push_byte('}')
+    LuaReply { error: .Some(error.clone()), body: b.into_vec() }
+}
+
+/// The error for a chunk that comes before there is a VM.
+pub const UI_LOADING: str = "the UI is loading; try again"
+
+priv fn put_output(mut to: std.bytes.Bytes, output: Vec<Vec<u8>>) {
+    to.push_byte('[')
+    for i in 0u64..output.len() {
+        if i > 0 { to.push_byte(',') }
+        put_text(mut to, output[i])
+    }
+    to.push_byte(']')
+}

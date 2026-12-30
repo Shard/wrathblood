@@ -1,0 +1,146 @@
+/// Ships, zeppelins and lifts, whoever is on one, and units that were on their way when they came
+/// into view. Only sessions that play have any of it, like the rest of `Roads`.
+///
+/// The server says once how far a ship is in its round. Where that is, `motion.deck` knows from the
+/// game's tables, which this package hasn't got: whoever has them asks `each_round` and says where the
+/// ship is with `stands` or `hides`. The places of those aboard follow from the ship's when somebody
+/// asks for them.
+///
+/// From wrathplus-app-world/src/transport.rs (arm_transports, tick_transports, compose_riders) and
+/// motion/spline.rs, which move everything on each frame. Left out: the height of the deck under one
+/// who walks on it, and marking what is aboard for effects.
+namespace world
+
+/// A ship or a lift in view: how far it was in its rounds, and when.
+@derive(Copy)
+pub struct Round { pub guid: u64, pub progress_ms: u32, pub heard_ms: u64 }
+
+/// How far it is by now.
+pub fn Round.progress(r: Round, now_ms: u64) -> u64 { r.progress_ms.to_u64() + now_ms.saturating_sub(r.heard_ms) }
+
+/// Someone in a turret on a tank on a ship. Deeper than that nobody sits, and a server that puts two
+/// units on each other would lead us round in a circle.
+const DEEPEST: u32 = 4
+
+/// Brings the clock up to `low`, the lower half of the time, in a session that has one.
+fn Objects.tick(mut o: Objects, low: u32) {
+    if o.roads is .None { return }
+    o.change({ mut r =>
+        let now = (r.now_ms & 0xffff_ffff_0000_0000) | low.to_u64()
+        // A little back is the same moment, and far back the lower half has begun anew.
+        if now + 0x8000_0000 < r.now_ms { now += 0x1_0000_0000 }
+        r.now_ms = std.num.max(r.now_ms, now)
+    })
+}
+
+fn is_aboard(i: proto.movement.Info) -> bool { i.has(proto.movement.ON_TRANSPORT) && i.deck.guid != 0 }
+
+/// Whether any ship or lift is in view.
+pub fn Objects.has_rounds(o: Objects) -> bool { if o.roads is .Some(b) { !b.view().rounds.is_empty() } else { false } }
+
+/// Every ship and lift in view.
+pub fn Objects.each_round(o: Objects, on: Round -> ()) { if o.roads is .Some(b) { for r in b.view().rounds { on(r) } } }
+
+/// Ships and lifts that one session keeps the time of. A map has some twenty.
+const MAX_ROUNDS: u64 = 256
+
+fn Objects.end_round(mut o: Objects, guid: u64) { o.change({ mut r => r.rounds.retain({ x => x.guid != guid }) }) }
+
+/// The object is on none of the maps we can see: a ship at the other end of its way.
+pub fn Objects.hides(mut o: Objects, guid: u64) {
+    let .Some(s) = o.spot(guid) else { return }
+    if SHAPES[s.shape].head == 0 { return }
+    o.off_road(s)
+    let slab = s.slab()
+    o.pools[s.shape].slabs[slab][s.at() + PLACED] = 0u32
+}
+
+/// The deck an object is on, and its place there now. `.None` when it is on its own feet.
+pub fn Objects.aboard(o: Objects, guid: u64) -> Option<proto.movement.Deck> {
+    let k = o.going(o.spot(guid)?)?
+    let .Some(b) = o.roads else { return .None }
+    let r = b.view()
+    if r.all[k].track.deck != 0 {
+        let step = r.all[k].track.at(r.now_ms)
+        return .Some(proto.movement.Deck { guid: r.all[k].track.deck, x: step.at[0], y: step.at[1], z: step.at[2], facing: step.facing ?? 0.0 })
+    }
+    if is_aboard(r.all[k].free) { .Some(r.all[k].free.deck) } else { .None }
+}
+
+/// Whether an object is a ship, or goes where one goes.
+pub fn Objects.is_carried(o: Objects, guid: u64) -> bool {
+    if o.aboard(guid) is .Some(_) { return true }
+    let found = false
+    o.each_round({ r => if r.guid == guid { found = true } })
+    found
+}
+
+/// The create block of an object said that it is a ship, or on one.
+fn Objects.comes_aboard(mut o: Objects, s: Spot, guid: u64, place: proto.update.Place) {
+    if place.round_ms is .Some(ms) && kind_from(s.shape) == .GameObject {
+        o.change({ mut r =>
+            r.rounds.retain({ x => x.guid != guid })
+            if r.rounds.len() < MAX_ROUNDS { r.rounds.push(Round { guid, progress_ms: ms, heard_ms: r.now_ms }) }
+        })
+    }
+    if place.deck.guid == 0 || place.deck.guid == guid { return }
+    let i = proto.movement.Info { flags: (place.flags & (proto.movement.MOVING | proto.movement.TURN | proto.movement.WALKING)) | proto.movement.ON_TRANSPORT, x: place.x, y: place.y, z: place.z, facing: place.facing, deck: place.deck }
+    for v in [i.deck.x, i.deck.y, i.deck.z, i.deck.facing, i.x, i.y, i.z, i.facing] { if !v.is_finite() { return } }
+    if !place.living {
+        i.flags = proto.movement.ON_TRANSPORT
+        // Things say which way they lie in the world.
+        i.deck.facing = if o.position(place.deck.guid) is .Some(p) { motion.facing(place.facing - p.facing) } else { 0.0 }
+    }
+    o.on_road(s, guid, proto.monster_move.Path {}, [], i)
+}
+
+/// A unit that has just come into view was on a path already.
+fn Objects.joins(mut o: Objects, guid: u64, body: [u8], at: u64) {
+    let r = std.bytes.Reader.new(body)
+    let _ = r.seek(at)
+    let .Some(p) = proto.monster_move.read_ongoing(body, mut r) else { return }
+    p.guid = guid
+    // The points are in the frame of what carries it.
+    if o.aboard(guid) is .Some(d) {
+        p.deck = d.guid
+        p.seat = d.seat
+    }
+    // Where it is by now is in the packet too. If it isn't going anywhere, it stays there.
+    if p.plain() { let _ = o.follow(p, body) }
+}
+
+/// Puts a unit on a path aboard: one who walks about on deck, or gets into a seat.
+fn Objects.follow_aboard(mut o: Objects, s: Spot, p: proto.monster_move.Path, body: [u8]) -> bool {
+    let was = o.position(p.guid)
+    let facing = if o.aboard(p.guid) is .Some(d) { d.facing } else { 0.0 }
+    o.off_road(s)
+    if was is .Some(w) { o.pose_at(s, w) }
+    if p.plain() {
+        o.on_road(s, p.guid, p, body, proto.movement.Info {})
+        return true
+    }
+    if p.ending is .Angle { facing: f } { facing = f }
+    let deck = proto.movement.Deck { guid: p.deck, x: p.start[0], y: p.start[1], z: p.start[2], facing: motion.facing(facing), seat: p.seat }
+    o.on_road(s, p.guid, proto.monster_move.Path {}, [], proto.movement.Info { flags: proto.movement.ON_TRANSPORT, deck })
+    true
+}
+
+/// Where one who moves by himself is on his deck after `ms`, and in the world. While the ship isn't in
+/// view he is where he said he was.
+fn Objects.carried(o: Objects, i: proto.movement.Info, speeds: [f32; 9], ms: u64, deep: u32) -> proto.movement.Info {
+    if deep >= DEEPEST { return i }
+    let .Some(p) = o.position_from(i.deck.guid, deep + 1) else { return i }
+    motion.deck.carry(motion.deck.glide(i, speeds, ms, p.facing), [p.x, p.y, p.z], p.facing)
+}
+
+/// Where one on a path of the server's is, aboard.
+fn Objects.walks_aboard(o: Objects, t: motion.path.Track, now_ms: u64, was: Pose, deep: u32) -> Pose {
+    if deep >= DEEPEST { return was }
+    let .Some(p) = o.position_from(t.deck, deep + 1) else { return was }
+    let step = t.at(now_ms)
+    let facing = step.facing ?? 0.0
+    if now_ms >= t.ends() && t.ending is .Angle { facing: f } { facing = f }
+    let i = proto.movement.Info { deck: proto.movement.Deck { x: step.at[0], y: step.at[1], z: step.at[2], facing } }
+    let n = motion.deck.carry(i, [p.x, p.y, p.z], p.facing)
+    Pose { x: n.x, y: n.y, z: n.z, facing: n.facing }
+}

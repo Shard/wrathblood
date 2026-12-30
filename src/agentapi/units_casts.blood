@@ -1,0 +1,288 @@
+/// Casts under way, threat, runes, totems and the shapes on the stance bar.
+///
+/// From wrathplus-ui/src/script/{wrath_unit_casts,threat,wrath_runes,wrath_totems,shapeshift}.rs and
+/// wrathplus-app-ui/src/{ui_shapeshift,ui_runes,ui_totems}.rs.
+///
+/// Left out: the number of a cast and whether we could interrupt it, which are nil here; and the
+/// spells of a shaman's four-totem button.
+namespace agentapi
+
+/// `UnitCastingInfo` and `UnitChannelInfo`: `name, rank, shown name, icon, start, end, trade skill`, the
+/// times in the milliseconds of `GetTime`. Nothing while the unit does neither.
+fn unit_cast_info(mut c: game.Call, m: Mind, vm: luavm.Vm, channel: bool) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, if channel { "UnitChannelInfo(\"unit\")" } else { "UnitCastingInfo(\"unit\")" }) }
+    let ours = vm.bytes(1) is .Some(t) && same_text(t, std.bytes.of_str("player"))
+    let .Some(b) = c.game.play.casting.bar(who, c.now) else { return 0 }
+    if who == 0 || b.channel != channel || c.now >= b.end { return 0 }
+    let .Some(s) = c.see.spell(b.spell) else { return 0 }
+    vm.push_bytes(s.name())
+    vm.push_bytes(s.rank())
+    if channel {
+        if ours && s.attributes(1) & 0x2000_0000 == 0 { vm.push_text("Channeling") } else { vm.push_bytes(s.name()) }
+    } else if s.attributes(3) & 0x4 != 0 { vm.push_text("") } else { vm.push_bytes(s.name()) }
+    put_icon(c, vm, s.icon())
+    vm.push(b.start.to_f64())
+    vm.push(b.end.to_f64())
+    vm.push_bool(s.attributes(0) & 0x20 != 0)
+    if !channel { vm.push_nil() }
+    vm.push_nil()
+    if channel { 8 } else { 9 }
+}
+
+// --- Threat -------------------------------------------------------------------------------------
+
+/// How a creature sees one of its enemies: as an amount, and as a part of the first one's in per cent.
+@derive(Copy)
+priv struct Hate { first: bool, status: u32, raw: u32, value: i32 }
+
+/// One value as a part of the first one's, 250 per cent at most. Both can be negative.
+priv fn part_of(value: i32, first: i32) -> u32 {
+    if first == 0 { return 100 }
+    if value <= 0 { return 0 }
+    let q = value.to_i64() * 100 / first.to_i64()
+    if q < 0 { (q & 0xff).to_u32() } else { std.num.min(q, 250).to_u32() }
+}
+
+priv fn hate(c: game.Call, unit: u64, mob: u64) -> Option<Hate> {
+    if unit == 0 || mob == 0 { return .None }
+    let fight = c.game.play.combat
+    let value = fight.threat(mob, unit).to_i32()
+    let first = fight.hates_most(mob)
+    if value == 0 && first != unit { return .None }
+    // Nobody is said to be the first: it is on the list, and that's all.
+    if first == 0 { return .Some(Hate { first: false, status: 0, raw: 0, value: 0 }) }
+    let most = fight.threat(mob, first).to_i32()
+    if first != unit {
+        let raw = part_of(value, most)
+        return .Some(Hate { first: false, status: if raw >= 100 { 1 } else { 0 }, raw, value })
+    }
+    // The first one is safe unless somebody else is as high.
+    let close = false
+    for kind in [fields.Kind.Player, fields.Kind.Unit] {
+        c.see.objects.each(kind, { g => if g != unit && fight.threat(mob, g) != 0 && part_of(fight.threat(mob, g).to_i32(), most) >= 100 { close = true } })
+    }
+    .Some(Hate { first: true, status: if close { 2 } else { 3 }, raw: 100, value })
+}
+
+priv fn place_of(c: game.Call, who: u64) -> Option<world.Pose> { if who == c.see.me() { .Some(c.game.play.stand.pose()) } else { c.see.objects.position(who) } }
+
+/// How far a unit's hands reach. A server may send anything.
+priv fn arm_of(c: game.Call, who: u64) -> f32 {
+    let r = std.f32.from_bits(c.see.field(who, fields.UNIT_COMBATREACH))
+    if r > 0.0 && r < 1000.0 { r } else { 0.0 }
+}
+
+/// Whether two units stand so near that they can hit each other with their hands.
+priv fn at_arms_length(c: game.Call, a: u64, b: u64) -> bool {
+    let (Some(p), Some(q)) = (place_of(c, a), place_of(c, b)) else { return false }
+    play.apart(p, q) <= std.num.max(arm_of(c, a) + arm_of(c, b) + 4.0 / 3.0, 5.0)
+}
+
+/// The unit that argument `at` names. `.None` when it is no token at all.
+priv fn token_at(c: game.Call, m: Mind, vm: luavm.Vm, at: i32) -> Option<u64> needs { luavm.Lua } {
+    let n = resolve(c, m, vm.bytes(at)?)
+    if n.ok { .Some(n.unit()) } else { .None }
+}
+
+/// `UnitDetailedThreatSituation(unit, mob) -> is first, 0 .. 3, scaled per cent, raw per cent, value`
+fn unit_threat_details(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (.Some(unit), .Some(mob)) = (token_at(c, m, vm, 1), token_at(c, m, vm, 2)) else { return usage(vm, "UnitDetailedThreatSituation(\"unit\" [, \"mob\"])") }
+    let .Some(h) = hate(c, unit, mob) else { return 0 }
+    put_flag(vm, h.first)
+    vm.push(h.status.to_f64())
+    // Those near it take it over at 110 per cent, and others at 130.
+    let part = if at_arms_length(c, unit, mob) { std.f32.from_bits(0x3f68_ba2e) } else { std.f32.from_bits(0x3f44_ec4f) }
+    vm.push(if h.first { 100.0 } else { (h.raw.to_f32() * part).to_f64() })
+    vm.push(h.raw.to_f64())
+    vm.push(h.value.to_f64())
+    5
+}
+
+/// `UnitThreatSituation(unit[, mob]) -> 0 .. 3 | nil`. Without a creature the worst of all.
+fn unit_threat_situation(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let how = "UnitThreatSituation(\"unit\" [, \"mob\"])"
+    let .Some(unit) = token_at(c, m, vm, 1) else { return usage(vm, how) }
+    let worst: Option<u32> = .None
+    if vm.count() >= 2 && !(vm.kind(2) is .Nil) {
+        let .Some(mob) = token_at(c, m, vm, 2) else { return usage(vm, how) }
+        if hate(c, unit, mob) is .Some(h) { worst = .Some(h.status) }
+    } else {
+        let mobs: Vec<u64> = []
+        c.see.objects.each(.Unit, { g => if c.game.play.combat.hates_most(g) != 0 { mobs.push(g) } })
+        for mob in mobs { if hate(c, unit, mob) is .Some(h) && (worst is .None || (worst is .Some(w) && h.status > w)) { worst = .Some(h.status) } }
+    }
+    if worst is .Some(w) { number(vm, w.to_f64()) } else { 0 }
+}
+
+/// `GetThreatStatusColor(status) -> red, green, blue`
+fn threat_color(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let word: u32 = match whole(vm.num(1)) ?? 0 { -1 => 0xffffff, 1 => 0xffff77, 2 => 0xff9900, 3 => 0xff0000, _ => 0xb0b0b0 }
+    // The game's own factor, a hair under 1 / 255.
+    for shift in [16u32, 8, 0] { vm.push(((word >> shift) & 0xff).to_f64() * std.f32.from_bits(0x3b80_806e).to_f64()) }
+    3
+}
+
+// --- Runes and totems ---------------------------------------------------------------------------
+
+/// The rune that argument 1 names. The outer `.None` is for no number.
+priv fn rune_at(vm: luavm.Vm) -> Option<Option<u64>> needs { luavm.Lua } {
+    let n = whole(vm.num(1))?
+    .Some(if n >= 1 && n <= 8 { .Some(n.to_u64() - 1) } else { .None })
+}
+
+priv fn has_runes(c: game.Call) -> bool { c.see.class(c.see.me()) == 6 }
+
+/// `GetRuneType(slot) -> 1 blood, 2 unholy, 3 frost, 4 death`
+fn get_rune_type(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(at) = rune_at(vm) else { return vm.fail("Usage: Script_GetRuneType(slot)") }
+    if at is .Some(i) && has_runes(c) { number(vm, (c.game.play.casting.rune_kinds[i] + 1u8).to_f64()) } else { 0 }
+}
+
+/// A rune is back after this long.
+const RUNE_MS: u64 = 10_000
+
+/// `GetRuneCooldown(slot) -> start, duration, ready`
+fn get_rune_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(at) = rune_at(vm) else { return usage(vm, "GetRuneCooldown(slot)") }
+    let .Some(i) = at else { return 0 }
+    let left = if has_runes(c) { c.game.play.casting.rune_wait(i, c.now) } else { 0 }
+    vm.push(if left == 0 { 0.0 } else { (c.now + left).to_f64() / 1000.0 - RUNE_MS.to_f64() / 1000.0 })
+    vm.push(if has_runes(c) { RUNE_MS.to_f64() / 1000.0 } else { 0.0 })
+    vm.push_bool(left == 0)
+    3
+}
+
+/// `GetRuneCount(slot) -> 1 | 0`
+fn get_rune_count(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(at) = rune_at(vm) else { return usage(vm, "GetRuneCount(slot)") }
+    let .Some(i) = at else { return 0 }
+    number(vm, if has_runes(c) && c.game.play.casting.rune_wait(i, c.now) == 0 { 1.0 } else { 0.0 })
+}
+
+/// The totem slots as Lua counts them: fire, earth, water, air.
+priv fn totem_at(c: game.Call, vm: luavm.Vm) -> Option<play.Totem> needs { luavm.Lua } {
+    let n = nearest_whole(vm.num(1))?
+    if n < 1 || n > 4 { return .None }
+    c.game.play.totems.at(n.to_u64() - 1, c.now)
+}
+
+/// `GetTotemInfo(slot) -> there, name, start, duration, icon`
+fn get_totem_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("bad argument #1 to 'GetTotemInfo' (number expected)") }
+    if totem_at(c, vm) is .Some(t) && c.see.spell(t.spell) is .Some(s) {
+        vm.push_bool(true)
+        vm.push_bytes(s.name())
+        vm.push(t.since.to_f64() / 1000.0)
+        vm.push(t.ms.to_f64() / 1000.0)
+        put_icon(c, vm, s.icon())
+        return 5
+    }
+    vm.push_bool(false)
+    vm.push_text("")
+    vm.push(0.0)
+    vm.push(0.0)
+    vm.push_text("")
+    5
+}
+
+fn get_totem_time_left(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("bad argument #1 to 'GetTotemTimeLeft' (number expected)") }
+    number(vm, if totem_at(c, vm) is .Some(t) { (t.since + t.ms.to_u64()).saturating_sub(c.now).to_f64() / 1000.0 } else { 0.0 })
+}
+
+fn destroy_totem(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = nearest_whole(vm.num(1)) else { return usage(vm, "DestroyTotem(slot)") }
+    if n < 1 || n > 4 { return vm.fail("Totem slot must be in range of 1 to 4") }
+    let _ = c.game.play.totems.destroy(n.to_u64() - 1, c.now, mut c.kit.tx)
+    0
+}
+
+// --- Shapes -------------------------------------------------------------------------------------
+
+/// The spells of the stance bar, in its order: those with a shape, and those marked for it. A new list
+/// each time, since it is short and rarely asked for.
+fn stance_bar(c: game.Call) -> Vec<u32> {
+    let list: Vec<(i64, u32)> = []
+    for id in c.game.play.spells.all() {
+        let .Some(s) = c.see.spell(id) else { continue }
+        if s.attributes(2) & 0x2 != 0 || (form_of(s) == 0 && s.attributes(2) & 0x10 == 0) { continue }
+        let key = if s.stance_order() < 0 { 0x1_0000_0000i64 } else { s.stance_order().to_i64() }
+        list.push((key, id))
+        let k = list.len() - 1
+        while k > 0 && list[k - 1].0 > key {
+            list[k] = list[k - 1]
+            k -= 1
+        }
+        list[k] = (key, id)
+    }
+    [x.1 for x in list]
+}
+
+/// Whether a spell runs on us and pressing it again would end it.
+fn is_lit(c: game.Call, spell: u32) -> bool {
+    let .Some(s) = c.see.spell(spell) else { return false }
+    let form = form_of(s)
+    if form != 0 { return form == c.see.form(c.see.me()) }
+    (s.active_icon() != 0 || (s.effect(0) is .Some(e) && e.aura() == 78)) && c.game.play.auras.find(c.see.me(), spell, c.now) is .Some(a) && a.flags & 0x10 != 0
+}
+
+fn get_num_forms(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } { number(vm, stance_bar(c).len().to_f64()) }
+
+/// `GetShapeshiftForm([flag]) -> slot`, 0 for none
+fn get_form(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let form = c.see.form(c.see.me())
+    if switch(vm, 1, false) && form == 0 { return number(vm, 0.0) }
+    let list = stance_bar(c)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if is_lit(c, list[i]) { return number(vm, (i + 1).to_f64()) }
+    }
+    number(vm, if form != 0 { (list.len() + 1).to_f64() } else { 0.0 })
+}
+
+/// `GetShapeshiftFormInfo(slot) -> icon, name, active, castable`
+fn get_form_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetShapeshiftFormInfo(index)") }
+    let list = stance_bar(c)
+    if n < 1 || n.to_u64() > list.len() {
+        vm.push_nil()
+        return 1
+    }
+    let id = list[n.to_u64() - 1]
+    let .Some(s) = c.see.spell(id) else { return 0 }
+    let lit = is_lit(c, id)
+    put_icon(c, vm, if lit && s.active_icon() != 0 { s.active_icon() } else { s.icon() })
+    vm.push_bytes(s.name())
+    put_flag(vm, lit)
+    let (yes, _) = c.game.play.usable(s, c.see, c.kit.shared)
+    put_flag(vm, yes)
+    4
+}
+
+/// `GetShapeshiftFormCooldown(slot) -> start, duration, 1`
+fn get_form_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetShapeshiftFormCooldown(index)") }
+    let list = stance_bar(c)
+    let id = if n >= 1 && n.to_u64() <= list.len() { list[n.to_u64() - 1] } else { 0u32 }
+    put_wait(vm, if id != 0 { c.game.play.cooldowns.of(id, 0, 0, c.now, c.see) } else { play.Wait { start: 0, left_ms: 0, full_ms: 0, running: true } })
+    3
+}
+
+/// `CastShapeshiftForm(slot)`: into it, or out of it when we are in it.
+fn cast_form(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "CastShapeshiftForm(index)") }
+    let list = stance_bar(c)
+    if n >= 1 && n.to_u64() <= list.len() { cast_here(mut c, mut m, list[n.to_u64() - 1], .Selected) }
+    0
+}
+
+/// `CancelShapeshiftForm()`: ends the aura that gives us our shape.
+fn cancel_form(mut c: game.Call) -> i32 {
+    let form = c.see.form(c.see.me())
+    if form == 0 { return 0 }
+    let spell: u32 = 0
+    c.game.play.auras.each(c.see.me(), c.now, { a => if c.see.spell(a.spell) is .Some(s) && form_of(s) == form { spell = a.spell } })
+    if spell != 0 { let _ = c.game.play.cancel_aura(spell, c.now, c.see, mut c.kit.tx) }
+    0
+}

@@ -1,0 +1,253 @@
+/// Dying, being a ghost, and coming back.
+///
+/// From WrathPlus: wrathplus-app-world/src/death/net.rs, wrathplus-app-core/src/app_core/death.rs
+/// and wrathplus-app-ui/src/ui_death.rs. Left out: the texts, and the line about what a spirit
+/// healer's sickness costs.
+///
+/// Whether we are dead or a ghost is a field of our character. `Death` remembers what it was, to
+/// tell when it changes.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum DeathNote {
+    Died,
+    /// Our spirit was released.
+    Released,
+    /// We are alive again.
+    Back,
+    /// Where our corpse lies is known, or that there is none.
+    Corpse { found: bool },
+    /// The corpse can be taken back at this time.
+    Reclaim { at_ms: u64 },
+    /// Someone would raise us. See `Death.offer`.
+    Offer { by: u64 },
+    /// A spirit healer asks whether we take the sickness.
+    Healer { npc: u64 },
+    /// Our gear lost durability.
+    GearWorn,
+    Summon { by: u64, zone: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Life { Unknown, Alive, Dead, Ghost }
+
+@derive(Copy)
+pub struct CorpseAt {
+    /// The map to go to, which for a dungeon is where its door is.
+    pub map: i32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// The map it lies on.
+    pub real_map: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Raising { pub by: u64, pub sickness: bool, pub waits: bool }
+
+@derive(Copy, Eq, Show)
+pub struct Summoned { pub by: u64, pub zone: u32, pub until: u64 }
+
+pub struct Death {
+    pub life: Life,
+    pub corpse: Option<CorpseAt>,
+    /// When the corpse may be taken back.
+    pub reclaim_at: u64,
+    /// When the spirit is released by itself. 0 means never.
+    pub release_at: u64,
+    pub offer: Option<Raising>,
+    pub healer: u64,
+    pub summon: Option<Summoned>,
+    /// The graveyard our spirit goes to.
+    pub graveyard: Option<CorpseAt>,
+}
+
+pub fn Death.new() -> Death {
+    Death { life: .Unknown, corpse: .None, reclaim_at: 0, release_at: 0, offer: .None, healer: 0, summon: .None, graveyard: .None }
+}
+
+/// How near the corpse we must be to take it back, in yards.
+pub const CORPSE_REACH: f32 = 40.0
+/// How long the client waits before it releases the spirit by itself.
+const RELEASE_MS: u64 = 360_000
+
+@derive(Copy, Eq, Show)
+pub enum DeathRefusal {
+    NotDead,
+    NotGhost,
+    /// Something keeps us from releasing or raising ourselves.
+    Held,
+    NoCorpse,
+    TooFar,
+    /// It can't be taken back yet.
+    TooSoon { ms: u64 },
+    NoOffer,
+    NoMeans,
+}
+
+/// Releases the spirit. It goes to the nearest graveyard.
+pub fn Play.release(p: Play, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    let me = see.me()
+    if !see.is_dead(me) || see.is_ghost(me) { return .Some(.NotDead) }
+    if p.raising_held(now_ms, see) { return .Some(.Held) }
+    let at = begin(mut tx, wire.CMSG_REPOP_REQUEST)
+    proto.death.put_release(mut tx)
+    end(mut tx, at)
+    .None
+}
+
+/// An aura that forbids to come back, as in some boss fights, unless the self-raising spell ignores
+/// it.
+priv fn Play.raising_held(p: Play, now_ms: u64, see: See) -> bool {
+    let own = see.field(see.me(), fields.PLAYER_SELF_RES_SPELL)
+    if own != 0 && see.spell(own) is .Some(s) && s.attributes(7) & 0x0800_0000 != 0 { return false }
+    let held = false
+    p.auras.each(see.me(), now_ms, { a =>
+        if see.spell(a.spell) is .Some(s) { for i in 0u64..3u64 { if s.effect(i) is .Some(e) && e.aura() == 314 { held = true } } }
+    })
+    held
+}
+
+/// Asks where our corpse is. The answer goes to `Death.corpse`.
+pub fn ask_corpse(mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.MSG_CORPSE_QUERY.to_u32()) }
+
+/// Takes our body back. An offer to raise us is declined, as the client does.
+pub fn Play.reclaim(mut p: Play, map: u32, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    if !see.is_ghost(see.me()) { return .Some(.NotGhost) }
+    let .Some(c) = p.death.corpse else { return .Some(.NoCorpse) }
+    let at = world.Pose { x: c.x, y: c.y, z: c.z, facing: 0.0 }
+    if c.map != map.to_i32() || apart(p.stand.pose(), at) > CORPSE_REACH { return .Some(.TooFar) }
+    if now_ms < p.death.reclaim_at { return .Some(.TooSoon { ms: p.death.reclaim_at - now_ms }) }
+    let _ = p.answer_offer(false, mut tx)
+    let start = begin(mut tx, wire.CMSG_RECLAIM_CORPSE)
+    proto.death.put_guid(mut tx, see.my_corpse())
+    end(mut tx, start)
+    .None
+}
+
+/// Our body, if it is in view, else 0. What is left after we came back are bones, and don't count.
+pub fn See.my_corpse(s: See) -> u64 {
+    let found = 0u64
+    s.objects.each(.Corpse, { guid => if s.guid(guid, fields.CORPSE_OWNER) == s.me() && s.field(guid, fields.CORPSE_FLAGS) & 1 == 0 { found = guid } })
+    found
+}
+
+/// Accepts or declines to be raised.
+pub fn Play.answer_offer(mut p: Play, yes: bool, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    let .Some(o) = p.death.offer else { return .Some(.NoOffer) }
+    p.death.offer = .None
+    let at = begin(mut tx, wire.CMSG_RESURRECT_RESPONSE)
+    proto.death.put_answer(mut tx, o.by, yes)
+    end(mut tx, at)
+    .None
+}
+
+/// Lets a spirit healer raise us, with its sickness and the wear on our gear.
+pub fn Play.take_healer(p: Play, npc: u64, see: See, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    if !see.is_ghost(see.me()) { return .Some(.NotGhost) }
+    let .Some(at) = see.objects.position(npc) else { return .Some(.TooFar) }
+    if apart(p.stand.pose(), at) > reach_of(npc, see) + 4.0 { return .Some(.TooFar) }
+    let start = begin(mut tx, wire.CMSG_SPIRIT_HEALER_ACTIVATE)
+    proto.death.put_guid(mut tx, npc)
+    end(mut tx, start)
+    .None
+}
+
+/// Raises ourselves: with a soulstone's spell or a shaman's ankh, if we have one.
+pub fn Play.raise_self(p: Play, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    let me = see.me()
+    if !see.is_dead(me) { return .Some(.NotDead) }
+    if see.field(me, fields.PLAYER_SELF_RES_SPELL) == 0 { return .Some(.NoMeans) }
+    if p.raising_held(now_ms, see) { return .Some(.Held) }
+    send_empty(mut tx, wire.CMSG_SELF_RES)
+    .None
+}
+
+pub fn Play.answer_summon(mut p: Play, yes: bool, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<DeathRefusal> {
+    let .Some(s) = p.death.summon else { return .Some(.NoOffer) }
+    p.death.summon = .None
+    if now_ms >= s.until { return .Some(.NoOffer) }
+    let at = begin(mut tx, wire.CMSG_SUMMON_RESPONSE)
+    proto.death.put_answer(mut tx, s.by, yes)
+    end(mut tx, at)
+    .None
+}
+
+/// Whether the client would release the spirit by itself now. Nothing here has a tick, so whoever
+/// runs the session asks.
+pub fn Death.release_due(d: Death, now_ms: u64) -> bool { d.life == .Dead && d.release_at != 0 && now_ms >= d.release_at }
+
+pub fn Death.packet(mut d: Death, op: u16, body: [u8], now_ms: u64, mut notes: Notes) -> bool {
+    match op {
+        wire.MSG_CORPSE_QUERY => {
+            let .Some(c) = proto.death.read_corpse(body) else { return notes.spoiled() }
+            d.corpse = if c.found { .Some(CorpseAt { map: c.map, x: c.at[0], y: c.at[1], z: c.at[2], real_map: c.corpse_map }) } else { .None }
+            notes.add(.Death(.Corpse { found: c.found }))
+        },
+        wire.SMSG_CORPSE_RECLAIM_DELAY => {
+            let .Some(ms) = proto.death.read_reclaim_delay(body) else { return notes.spoiled() }
+            d.reclaim_at = later(now_ms, ms.to_u64())
+            notes.add(.Death(.Reclaim { at_ms: d.reclaim_at }))
+        },
+        wire.SMSG_DEATH_RELEASE_LOC => {
+            let .Some(g) = proto.death.read_graveyard(body) else { return notes.spoiled() }
+            // Map -1 takes the mark off the map again.
+            d.graveyard = if g.map < 0 { .None } else { .Some(CorpseAt { map: g.map, x: g.at[0], y: g.at[1], z: g.at[2], real_map: g.map.to_u32() }) }
+        },
+        wire.SMSG_RESURRECT_REQUEST => {
+            let .Some(o) = proto.death.read_offer(body) else { return notes.spoiled() }
+            d.offer = .Some(Raising { by: o.caster, sickness: o.sickness, waits: o.waits })
+            notes.add(.Death(.Offer { by: o.caster }))
+        },
+        wire.SMSG_SPIRIT_HEALER_CONFIRM => {
+            let .Some(npc) = proto.death.read_healer(body) else { return notes.spoiled() }
+            d.healer = npc
+            notes.add(.Death(.Healer { npc }))
+        },
+        wire.SMSG_DURABILITY_DAMAGE_DEATH => {
+            if proto.death.read_gear_worn(body) is .None { return notes.spoiled() }
+            notes.add(.Death(.GearWorn))
+        },
+        wire.SMSG_SUMMON_REQUEST => {
+            let .Some(s) = proto.death.read_summon(body) else { return notes.spoiled() }
+            d.summon = .Some(Summoned { by: s.summoner, zone: s.zone, until: later(now_ms, s.ms.to_u64()) })
+            notes.add(.Death(.Summon { by: s.summoner, zone: s.zone }))
+        },
+        wire.SMSG_SUMMON_CANCEL => { d.summon = .None },
+        wire.SMSG_PRE_RESURRECT => { if proto.death.read_ghost(body) is .None { return notes.spoiled() } },
+        _ => { return false },
+    }
+    true
+}
+
+/// After objects changed: tells when we died, became a ghost or came back.
+pub fn Play.settle_life(mut p: Play, now_ms: u64, see: See, mut notes: Notes) {
+    let me = see.me()
+    if me == 0 || !see.known(me) || see.field(me, fields.UNIT_MAX_HEALTH) == 0 { return }
+    let life: Life = if see.is_ghost(me) { .Ghost } else if see.is_dead(me) { .Dead } else { .Alive }
+    let was = p.death.life
+    if life == was { return }
+    p.death.life = life
+    if life == .Dead {
+        // The server says with two bits whether the spirit leaves now, in six minutes or never.
+        let bits = see.field(me, fields.PLAYER_FIELD_BYTES)
+        let waits = bits & 0x08 != 0 && see.field(me, fields.PLAYER_FLAGS) & 0x4000 == 0
+        p.death.release_at = if bits & 0x10 != 0 { now_ms } else if waits { later(now_ms, RELEASE_MS) } else { 0 }
+        // Our own dying ends whatever we were doing.
+        p.casting.end_mine()
+        p.combat.engage(0, mut notes)
+        notes.add(.Death(.Died))
+    }
+    if life == .Ghost {
+        p.death.release_at = 0
+        ask_corpse(mut notes.tx)
+        notes.add(.Death(.Released))
+    }
+    if life == .Alive {
+        p.death.release_at = 0
+        p.death.offer = .None
+        p.death.healer = 0
+        if was == .Ghost { ask_corpse(mut notes.tx) }
+        if was == .Dead || was == .Ghost { notes.add(.Death(.Back)) }
+    }
+}

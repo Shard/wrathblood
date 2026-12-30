@@ -1,0 +1,361 @@
+/// Faults that a second reader found, each with the case that showed it. Where WrathPlus has the
+/// rule, its file is named.
+namespace play
+
+priv fn page_7() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(7)
+    b.push_bytes(b"Once\0")
+    b.push_u32_le(8)
+    b.view_of().to_vec()
+}
+
+priv fn wonders(mut s: Shared, who: u32, now_ms: u64) -> u64 {
+    let tx = std.bytes.Bytes.new()
+    let _ = s.ask(.Page, 7, 0, who, now_ms, mut tx)
+    sent(tx).len()
+}
+
+test "sessions that leave one after another still hand the question on" {
+    let s = Shared.new()
+    for who in 1u32..5u32 { let _ = wonders(mut s, who, 50_000) }
+    // The heir of the first is gone before it could ask.
+    s.leave(1)
+    s.leave(2)
+    let heirs: Vec<u32> = []
+    while s.errand() is .Some(e) { heirs.push(e.who) }
+    assert heirs == [3u32]
+    assert wonders(mut s, 3, 50_100) == 1 && wonders(mut s, 4, 50_100) == 0
+    // One that was told to ask, and leaves without having done it, is followed too.
+    s.leave(3)
+    assert s.errand() == .Some(Errand { who: 4, what: .Page, key: 7, known: .None }) && s.errand() is .None
+    s.leave(4)
+    assert s.errand() is .None && s.count() == 0
+}
+
+test "an heir's question goes out at once, also when its clock has just begun" {
+    let s = Shared.new()
+    assert wonders(mut s, 1, 40) == 1 && wonders(mut s, 2, 60) == 0
+    s.leave(1)
+    assert s.errand() is .Some(e) && e.who == 2 && wonders(mut s, 2, 80) == 1
+    // And no second time.
+    assert wonders(mut s, 2, 90) == 0
+}
+
+test "a name that goes stale while it is awaited stays awaited" {
+    let s = Shared.new()
+    let n = Notes.new()
+    let tx = std.bytes.Bytes.new()
+    assert !s.ask(.Player, PAL, 0, 1, 0, mut tx) && !s.ask(.Player, PAL, 0, 2, 0, mut tx)
+    assert s.packet(wire.SMSG_INVALIDATE_PLAYER, words([PAL.to_u32(), 0]), 3, mut n)
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, PAL)
+    b.push_bytes(b"\0Friend\0\0\x01\x00\x04\x00")
+    assert s.packet(wire.SMSG_NAME_QUERY_RESPONSE, b.view_of(), 1, mut n) && n.bad == 0
+    assert n.list == [Note.Answered { what: .Player, key: PAL, known: true }] && s.errand() is .Some(e) && e.who == 2
+}
+
+priv fn let_go_of(guid: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(guid)
+    b.push_byte(1u8)
+    b.view_of().to_vec()
+}
+
+priv fn bend(mut r: Rig, guid: u64) -> Option<LootRefusal> {
+    r.tx.clear()
+    r.p.open_loot(guid, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+}
+
+test "a server that lets go of a corpse it never opened frees us for the next" {
+    let assert .Some(r) = rig(1, [])
+    for i in 0u64..2u64 {
+        put_foe(mut r.o, FOE + i, 3.0)
+        change(mut r.o, FOE + i, [(fields.UNIT_HEALTH, 0u32), (fields.UNIT_DYNAMIC_FLAGS, 1u32)])
+    }
+    assert bend(mut r, FOE) is .None && bend(mut r, FOE + 1) == .Some(.Busy)
+    // This is how it says that we stand too far away by its own reckoning.
+    assert r.got(wire.SMSG_LOOT_RELEASE_RESPONSE, let_go_of(FOE)) && r.notes.list == [Note.Loot(.Closed { from: FOE })]
+    assert bend(mut r, FOE + 1) is .None
+    // Some it doesn't answer at all.
+    r.now += 4_999
+    assert bend(mut r, FOE) == .Some(.Busy)
+    r.now += 1
+    assert bend(mut r, FOE) is .None
+}
+
+/// wrathplus-app-world/src/inventory.rs, count_of: item -2 stands for a free slot.
+test "a spell that makes something wants room for it" {
+    let assert .Some(r) = rig(9, [(6201u32, [(52u64, 6265u32), (53u64, 0xffff_fffeu32), (60u64, 1u32), (61u64, 1u32), (71u64, 24u32)])])
+    r.item(0x4000_0000_0000_0001, 6265, 23u8, 1)
+    assert r.cast(6201, .Selected) == .Sent
+    for i in 24u8..39u8 { r.item(0x4000_0000_0000_0000 + i.to_u64(), 25, i, 1) }
+    r.now += 10_000
+    assert r.cast(6201, .Selected) == .Refused { reason: REAGENTS, more: 0xffff_fffe }
+}
+
+priv fn chant(caster: u64, spell: u32, ms: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, caster)
+    b.push_u32_le(spell)
+    b.push_u32_le(ms)
+    b.view_of().to_vec()
+}
+
+priv fn broke(caster: u64, spell: u32, reason: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, caster)
+    b.push_byte(1u8)
+    b.push_u32_le(spell)
+    b.push_byte(reason)
+    b.view_of().to_vec()
+}
+
+/// wrathplus-app-world/src/spell/unit_cast.rs: casts and channels are kept apart, a channel without
+/// time is none, and news about a bar nobody shows says nothing.
+test "a channel has its own bar, and unknown bars move nobody" {
+    let assert .Some(r) = rig(8, [])
+    put_foe(mut r.o, FOE, 5.0)
+    assert r.got(wire.MSG_CHANNEL_START, chant(FOE, 5143, 5000))
+    // Something it casts besides goes off and fails.
+    assert r.got(wire.SMSG_SPELL_FAILURE, broke(FOE, 5143, 40u8))
+    assert r.p.casting.bar(FOE, r.now) is .Some(b) && b.channel && b.spell == 5143
+    assert r.got(wire.MSG_CHANNEL_START, chant(FOE + 1, 5143, 0)) && r.notes.list.is_empty()
+    let quiet = std.bytes.Bytes.new()
+    wire.put_packed(mut quiet, FOE + 9)
+    quiet.push_u32_le(500)
+    assert r.got(wire.MSG_CHANNEL_UPDATE, quiet.view_of()) && r.notes.list.is_empty()
+    assert r.got(wire.SMSG_SPELL_DELAYED, quiet.view_of()) && r.notes.list.is_empty()
+}
+
+/// The same file: whoever leaves the view takes the bars along, and says so.
+test "a caster that leaves the view ends its bars" {
+    let assert .Some(r) = rig(8, [])
+    put_foe(mut r.o, FOE, 5.0)
+    assert r.got(wire.MSG_CHANNEL_START, chant(FOE, 5143, 60_000))
+    r.look()
+    assert r.notes.list.is_empty()
+    r.o.remove(FOE)
+    assert r.got(wire.SMSG_UPDATE_OBJECT, b"\x01\x00\x00\x00\x04\x00\x00\x00\x00")
+    assert r.notes.list == [Note.Casting(.ChannelEnd { unit: FOE })] && r.p.casting.bar(FOE, r.now) is .None
+}
+
+/// The same file, `0x807560(1)`: without ammunition the shot that repeats stops.
+test "no more arrows ends the shot that repeats" {
+    let assert .Some(r) = rig(4, [])
+    for reason in [0x34u8, 0x35u8, 0x36u8, 0x37u8] {
+        r.p.casting.repeat = 75
+        assert r.got(wire.SMSG_SPELL_FAILURE, broke(ME, 75, reason))
+        assert (r.p.casting.repeat == 0) == (reason != 0x37) && sent(r.notes.tx).contains(wire.CMSG_CANCEL_AUTO_REPEAT_SPELL) == (reason != 0x37)
+    }
+}
+
+/// wrathplus-app-world/src/spell/net.rs, cooldown_cheat.
+test "a game master's wipe ends every cooldown of ours" {
+    let assert .Some(r) = rig(1, [])
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(ME)
+    b.push_byte(0u8)
+    b.push_u32_le(100)
+    b.push_u32_le(15_000)
+    assert r.got(wire.SMSG_SPELL_COOLDOWN, b.view_of()) && r.p.cooldowns.of(100, 0, 0, r.now, r.see()).left_ms > 0
+    assert r.got(wire.SMSG_COOLDOWN_CHEAT, words([PAL.to_u32(), 0])) && r.p.cooldowns.of(100, 0, 0, r.now, r.see()).left_ms > 0
+    assert r.got(wire.SMSG_COOLDOWN_CHEAT, words([ME.to_u32(), 0])) && r.p.cooldowns.of(100, 0, 0, r.now, r.see()).left_ms == 0
+}
+
+/// WrathPlus's ui_session.rs closes the windows of an NPC that is gone.
+test "a window goes with its owner, and with the map" {
+    let d = Desk.new()
+    d.put(SMITH, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_VENDOR)])
+    assert d.got(wire.SMSG_LIST_INVENTORY, stock(SMITH, [(1u32, 25u32, 1u32)])) && d.play.shop.vendor == SMITH
+    // Somebody else leaves.
+    d.put(FOE, 3, 9.0, [])
+    d.gone(FOE)
+    assert d.play.shop.vendor == SMITH
+    d.gone(SMITH)
+    assert d.play.shop.vendor == 0 && d.play.dealing_with() == 0
+    d.put(SMITH, 3, 2.0, [(fields.UNIT_NPC_FLAGS, NPC_VENDOR)])
+    assert d.got(wire.SMSG_LIST_INVENTORY, stock(SMITH, [(1u32, 25u32, 1u32)])) && d.play.shop.vendor == SMITH
+    assert d.got(wire.SMSG_NEW_WORLD, words([1, 0, 0, 0, 0])) || true
+    assert d.play.shop.vendor == 0 && !d.notes.list.is_empty()
+}
+
+/// WrathPlus always knows its own name, app_core/group.rs. Here the realm's store has it.
+test "a group makes us ask for our own name, so that we know when we lead" {
+    let d = Desk.new()
+    let b = Ink.new()
+    for x in [0u8, 0u8, 0u8, 0u8] { b.byte(x) }
+    b.guid(0x1f50_0000_0000_0002)
+    b.words([1, 1])
+    b.text(b"Alice")
+    b.guid(PAL)
+    for x in [1u8, 0u8, 0u8, 0u8] { b.byte(x) }
+    b.guid(PAL)
+    b.byte(3)
+    b.guid(0)
+    for x in [2u8, 0u8, 0u8, 0u8] { b.byte(x) }
+    assert d.got(wire.SMSG_GROUP_LIST, b.b) && d.notes.bad == 0
+    let asked: Vec<u64> = []
+    each_sent(d.notes.tx.view_of(), { op, body => if op == wire.CMSG_NAME_QUERY { let r = std.bytes.Reader.new(body); if r.u64_le() is .Some(g) { asked.push(g) } } })
+    assert asked.contains(ME) && asked.contains(PAL)
+}
+
+priv fn lit(mut r: Rig, spell: u32) {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, ME)
+    aura_row(mut b, 0, spell, proto.auras.HELPFUL | proto.auras.SELF_CAST, 0, 0)
+    assert r.got(wire.SMSG_AURA_UPDATE, b.view_of())
+}
+
+/// wrathplus-app-world/src/spell/secure_toggle.rs and wrathplus-app-ui/src/ui_action/toggle.rs.
+test "a double press doesn't take off what the first put on, and a stance stays" {
+    let assert .Some(r) = rig(4, [(13163u32, [(46u64, 1u32), (71u64, 6u32), (95u64, 4u32), (134u64, 122u32)]), (2457u32, [(46u64, 1u32), (71u64, 6u32), (95u64, 36u32), (110u64, 17u32)])])
+    assert r.cast(13163, .Selected) == .Sent
+    lit(mut r, 13163)
+    r.now += 1_499
+    assert r.cast(13163, .Selected) == .Ignored && sent(r.tx).is_empty()
+    r.now += 1
+    assert r.cast(13163, .Selected) == .Stopped && sent(r.tx) == [wire.CMSG_CANCEL_AURA]
+    // Charmed, nothing happens either.
+    r.now += 10_000
+    change(mut r.o, ME, [(fields.UNIT_CHARMEDBY, 77u32)])
+    assert r.cast(13163, .Selected) == .Ignored
+    change(mut r.o, ME, [(fields.UNIT_CHARMEDBY, 0u32), (fields.UNIT_BYTES2, 17u32 << 24)])
+    let _ = r.t.load(.Forms, dbc(35, [(17u32, [(19u64, 3u32)])]))?
+    assert r.cast(2457, .Selected) == .Ignored && sent(r.tx).is_empty()
+}
+
+/// wrathplus-app-ui/src/ui_action/drain.rs, attack_target: the checks come before the toggle.
+test "the attack button says what forbids it, also when it would stop" {
+    let assert .Some(r) = rig(1, [])
+    put_foe(mut r.o, FOE, 3.0)
+    assert r.p.actions.set(0, .Some(Button { kind: BUTTON_SPELL, id: 6603 }), mut r.notes, mut r.tx)
+    assert r.pick(FOE)
+    r.engaged(FOE)
+    change(mut r.o, ME, [(fields.UNIT_FLAGS, 0x0004_0008u32)])
+    r.tx.clear()
+    assert r.p.press(0, .Selected, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.notes, mut r.tx) == .Attack(.Some(.Stunned)) && sent(r.tx).is_empty()
+    change(mut r.o, ME, [(fields.UNIT_FLAGS, 8u32)])
+    assert r.p.press(0, .Selected, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.notes, mut r.tx) == .AttackStopped && sent(r.tx) == [wire.CMSG_ATTACKSTOP]
+}
+
+/// A potion drunk in combat waits for the end of the fight. The word that it may start can be lost.
+test "cooldowns that never start don't pile up" {
+    let assert .Some(r) = rig(4, [(1784u32, [(4u64, 0x0200_0000u32), (29u64, 10_000u32), (46u64, 1u32), (205u64, 133u32), (206u64, 1000u32)])])
+    for _ in 0u32..600u32 {
+        r.now += 2_000
+        r.p.cooldowns.told(1784, 0, r.now, See { who: 1, objects: r.o, tables: r.t })
+    }
+    assert r.p.cooldowns.count() == 1
+    r.p.cooldowns.told(100, 9_000, r.now, See { who: 1, objects: r.o, tables: r.t })
+    assert r.p.cooldowns.of(100, 0, 0, r.now, r.see()).left_ms == 9_000
+}
+
+/// Everybody who asks hears the answer or that there is none, whoever leaves in the meantime. Time
+/// stands still, so that asking again after ten seconds hides nothing.
+test "nobody who waits is forgotten, whoever leaves" (seed: u64) {
+    let s = Shared.new()
+    let n = Notes.new()
+    let x = seed | 1u64
+    // Who is here, who waits for which page, and whose questions are on their way to the server.
+    let here: Vec<bool> = Vec.filled<bool>(12, true)
+    let waits: Vec<(u32, u64)> = []
+    let out: Vec<(u32, u64)> = []
+    for step in 0u32..400u32 {
+        x = roll(x)
+        let who = ((x >> 8) % 12).to_u32()
+        let page = 1 + (x >> 16) % 3
+        let act = if step < 300 { x % 8 } else { 4 + x % 4 }
+        if act < 4 {
+            if !here[who.to_u64()] { here[who.to_u64()] = true }
+            want_page(mut s, who, page, mut waits, mut out)
+        } else if act == 4 && step < 300 {
+            here[who.to_u64()] = false
+            s.leave(who)
+            waits.retain({ w => w.0 != who })
+            out.retain({ o => o.0 != who })
+        } else if act == 5 && !out.is_empty() {
+            let (to, about) = out[(x >> 24) % out.len()]
+            out.retain({ o => o != (to, about) })
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(about.to_u32())
+            b.push_bytes(b"Once\0")
+            b.push_u32_le(0)
+            n.clear()
+            assert s.packet(wire.SMSG_PAGE_TEXT_QUERY_RESPONSE, b.view_of(), to, mut n)
+            if !n.list.is_empty() { waits.retain({ w => w != (to, about) }) }
+        } else if act >= 6 && s.errand() is .Some(e) {
+            assert here[e.who.to_u64()]
+            if e.known is .Some(_) { waits.retain({ w => w != (e.who, e.key) }) } else { want_page(mut s, e.who, e.key, mut waits, mut out) }
+        }
+    }
+    while s.errand() is .Some(e) {
+        if e.known is .Some(_) { waits.retain({ w => w != (e.who, e.key) }) } else { want_page(mut s, e.who, e.key, mut waits, mut out) }
+    }
+    // For whatever is still awaited a question is on its way.
+    for w in waits { assert out.find_index({ o => o.1 == w.1 }) is .Some(_) }
+}
+
+priv fn want_page(mut s: Shared, who: u32, page: u64, mut waits: Vec<(u32, u64)>, mut out: Vec<(u32, u64)>) {
+    let tx = std.bytes.Bytes.new()
+    waits.retain({ w => w != (who, page) })
+    if s.ask(.Page, page, 0, who, 50_000, mut tx) { return }
+    waits.push((who, page))
+    if tx.len() > 0 { out.push((who, page)) }
+}
+
+test "a thousand sessions that leave at once are soon gone" {
+    let s = Shared.new()
+    let n = Notes.new()
+    let tx = std.bytes.Bytes.new()
+    for key in 1u32..20_001u32 {
+        let _ = s.ask(.Creature, key.to_u64(), 0, 1, 0, mut tx)
+        n.clear()
+        let _ = s.packet(wire.SMSG_CREATURE_QUERY_RESPONSE, words([key | 0x8000_0000]), 1, mut n)
+        tx.clear()
+    }
+    for who in 1u32..1001u32 { let _ = s.ask(.Page, 7, 0, who, 0, mut tx) }
+    for who in 1u32..1001u32 { s.leave(who) }
+    assert s.count() == 20_000 && s.errand() is .None
+}
+
+test "what we wear and carry is asked for without being told to" {
+    let d = Desk.new()
+    let (hand, backpack) = (fields.PLAYER_INV_SLOT_HEAD + 30, fields.PLAYER_INV_SLOT_HEAD + 46)
+    d.put(0x4000_0000_0000_0031, 1, 0.0, [(fields.OBJECT_ENTRY, 2488u32)])
+    d.put(0x4000_0000_0000_0032, 1, 0.0, [(fields.OBJECT_ENTRY, 929u32)])
+    d.set(ME, guid_words(hand, 0x4000_0000_0000_0031))
+    let _ = d.tend()
+    assert questions(d.notes.tx.view_of()) == [2488]
+    // Nothing moved, nothing is asked. A new thing in the backpack is.
+    let _ = d.tend()
+    assert questions(d.notes.tx.view_of()).is_empty()
+    d.set(ME, guid_words(backpack, 0x4000_0000_0000_0032))
+    let _ = d.tend()
+    assert questions(d.notes.tx.view_of()) == [929]
+    // A slot may be told before the thing in it.
+    d.set(ME, guid_words(backpack + 2, 0x4000_0000_0000_0033))
+    let _ = d.tend()
+    assert questions(d.notes.tx.view_of()).is_empty()
+    d.put(0x4000_0000_0000_0033, 1, 0.0, [(fields.OBJECT_ENTRY, 35u32)])
+    let _ = d.tend()
+    assert questions(d.notes.tx.view_of()) == [35]
+    // Something that went straight into a bag is only in the message about it.
+    let _ = d.tend_after(.Bags(.Got { item: 1201, count: 1, total: 1, made: false, shown: true }))
+    assert questions(d.notes.tx.view_of()) == [1201]
+}
+
+/// The items that these packets ask about.
+priv fn questions(tx: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    each_sent(tx, { op, body => if op == wire.CMSG_ITEM_QUERY_SINGLE { out.push(std.bytes.load_u32_le(body, 0)) } })
+    out
+}
+
+/// wrathplus-app-world/src/spell/resolve.rs, power_cost_at: the product is kept in 32 bits, which
+/// makes 31.4999999 a half, and halves go to the even number.
+test "ten in a hundred off is rounded as the game rounds it" {
+    let assert .Some(r) = rig(8, [(9001u32, [(42u64, 35u32), (225u64, 4u32)]), (9002u32, [(42u64, 45u32), (225u64, 4u32)])])
+    change(mut r.o, ME, [(fields.UNIT_POWER_COST_MULTIPLIER + 2, bits(-0.1))])
+    for (id, cost) in [(9001u32, 32u32), (9002u32, 40u32)] { assert r.see().spell(id) is .Some(s) && r.p.cost(s, r.see()) == cost }
+}

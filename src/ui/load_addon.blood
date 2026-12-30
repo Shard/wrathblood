@@ -1,0 +1,371 @@
+/// Addons, and what is loaded in which order when somebody logs in or reloads.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/{addon,addon_gate,addon_enable,keybind}.rs and
+/// crates/wrathplus-app-ui/src/ui_script/{manifest,lifecycle,addons,addons_blizzard}.rs. Left out:
+/// the log `FrameXML.log`, and `BANNED`, `CORRUPT` and signatures, which WrathPlus hasn't either.
+///
+/// Different from WrathPlus: `Blizzard_TokenUI`, the one of the game's own addons that comes at login,
+/// is an addon like the others and stands in their list. Two addons that need each other are loaded at
+/// login too, as `LoadAddOn` does it in both. An addon's Bindings.xml is always read.
+///
+/// ```blood
+/// // once for the process: the library, see load_library
+/// // for a session, before and at PLAYER_LOGIN
+/// u.start(stock, ui.Known { hidden: .Some(from_server), rows: ui.addon_rows(text_of_addons_txt), saved: move files })
+/// let _ = vm.run(.Event, "", budget, natives)      // everything up to VARIABLES_LOADED
+/// // the host's own: chat windows, bindings of the player
+/// let _ = vm.run(.Event, "PLAYER_LOGIN", budget, natives)
+/// let _ = vm.run(.Event, "PLAYER_ENTERING_WORLD", budget, natives)
+/// // at the end, and for ReloadUI(), which then begins again with a new Vm and a new Ui
+/// let _ = vm.run(.Event, "PLAYER_LEAVING_WORLD", budget, natives)
+/// let _ = vm.run(.Event, "PLAYER_LOGOUT", budget, natives)
+/// for f in u.saved(stock, vm) { .. write f.bytes .. }
+/// if u.addon_file() is .Some(text) { .. write AddOns.txt .. }
+/// ```
+namespace ui
+
+/// What the host knows before the interface of a session is loaded.
+pub struct Known {
+    /// The addons that `SMSG_ADDON_INFO` hides from Lua, most servers all of the game's own. `.None`
+    /// when it hasn't come: then Lua sees no addon at all in its list.
+    pub hidden: Option<Vec<str>> = .None,
+    /// `AddOns.txt` of the character: see `addon_rows`.
+    pub rows: Vec<(str, bool)> = [],
+    /// Those of the realm's other characters, one after the other. They count for an addon that this
+    /// one's says nothing about, when they agree.
+    pub others: Vec<(str, bool)> = [],
+    /// The CVar `checkAddonVersion`: an addon that was made for another version is out of date.
+    pub check: bool = true,
+    /// The files with saved variables that there are.
+    pub saved: Vec<Saved> = [],
+}
+
+/// A file of saved variables: of an addon by its folder, or "" for the game's own.
+pub struct Saved { pub folder: str, pub character: bool, pub bytes: std.bytes.Bytes }
+
+/// What a session knows about its addons. Empty until `Ui.start`.
+pub struct Addons {
+    /// `ENABLED` and so on, for each in `Library.addons`.
+    state: Vec<u8> = [],
+    /// The list Lua counts in, sorted by title.
+    index: Vec<u32> = [],
+    /// `AddOns.txt`, how it was, and whether it's different now.
+    rows: Vec<(str, bool)> = [],
+    old_rows: Vec<(str, bool)> = [],
+    changed: bool = false,
+    check: bool = true,
+    /// The private table of each that has run a file, by its place among Lua's kept values.
+    tables: Vec<(u32, u32)> = [],
+    saved: Vec<Saved> = [],
+    /// Files that didn't run: what the player wrote there stays.
+    broken: Vec<(str, bool)> = [],
+    /// What `RegisterForSave` and `RegisterForSavePerCharacter` have named.
+    names: Vec<Word> = [],
+    own_names: Vec<Word> = [],
+    debug: i64 = 0,
+}
+
+const ENABLED: u8 = 1
+/// It was enabled when it was read: `ResetDisabledAddOns`.
+const WAS_ENABLED: u8 = 2
+/// Its files run or have run.
+const LOADED: u8 = 4
+/// They have, and `ADDON_LOADED` is told.
+const FINISHED: u8 = 8
+
+@derive(Copy)
+pub enum AddonStep {
+    /// One that comes at login, if it may.
+    Walk(u32)
+    Load(u32)
+    /// The key bindings of an addon, or of the game for `UNMADE`.
+    Binds(u32)
+    /// Runs a file of saved variables. `UNMADE`: the game's own.
+    Saved { addon: u32, character: bool }
+    /// Whether it ran is on top of the stack.
+    Ran { addon: u32, character: bool }
+    Loaded(u32)
+    Ready
+}
+
+/// Write down to load the whole interface: the files of FrameXML, its key bindings, the addons that
+/// come at login, each with its saved variables and `ADDON_LOADED`, and then `VARIABLES_LOADED`.
+pub fn Ui.start(mut u: Ui, stock: Stock, move k: Known) {
+    let l = stock.library
+    let a = Addons { rows: k.rows.clone(), old_rows: k.rows.clone(), check: k.check }
+    for x in l.addons {
+        let on = said_about(k.rows, x.folder) ?? agreed(k.others, x.folder) ?? !same_letters("disabled", x.toc.said("DefaultState") ?? "")
+        a.state.push(if on { ENABLED | WAS_ENABLED } else { 0 })
+    }
+    if k.hidden is .Some(hide) {
+        let names: Vec<(str, u32)> = []
+        for i in 0u64..l.addons.len() {
+            let x = l.addons.view_of()[i]
+            let hidden = !x.found
+            for h in hide { if same_letters(h, x.folder) { hidden = true } }
+            if !hidden { names.push((in_small(x.toc.said("Title") ?? x.folder), i.to_u32())) }
+        }
+        names.sort_by({ (p: (str, u32), q: (str, u32)) -> Ordering => match p.0.cmp(q.0) { .Equal => p.1.cmp(q.1), o => o } })
+        for n in names { a.index.push(n.1) }
+    }
+    a.saved = move k.saved
+    u.loading.addons = move a
+    if l.core.is_empty() { u.trouble("Couldn't open Interface\\FrameXML\\FrameXML.toc") }
+    for f in l.core { u.load(f) }
+    u.then(.Load(.Addon(.Binds(UNMADE))))
+    for i in 0u64..l.addons.len() { if l.addons[i].found && !l.addons[i].toc.on_demand() { u.then(.Load(.Addon(.Walk(i.to_u32())))) } }
+    for character in [false, true] { u.then(.Load(.Addon(.Saved { addon: UNMADE, character }))) }
+    u.then(.Load(.Addon(.Ready)))
+}
+
+fn Ui.addon_step(mut u: Ui, stock: Stock, vm: luavm.Vm, s: AddonStep) -> i32 needs { luavm.Lua } {
+    let l = stock.library
+    match s {
+        .Walk(i) => {
+            let why = u.refusal(stock, i)
+            // That it's switched off or old is for the list of addons to show.
+            if why.starts_with("DEP_") { u.trouble("${l.addons[i.to_u64()].folder}: an addon that it needs is missing or not loaded: $why") }
+            if why == "" { u.then(.Load(.Addon(.Load(i)))) }
+        }
+        .Load(i) => {
+            if u.addon_is(i, LOADED) || u.refusal(stock, i) != "" { return 0 }
+            // From here on it counts as loaded, which ends a ring of addons that need each other.
+            u.addon_set(i, LOADED, true)
+            let toc = l.addons.view_of()[i.to_u64()].toc
+            for list in [toc.wants_first(), toc.needs_first()] { for d in list { if l.addon_called(d) is .Some(n) { u.then(.Load(.Addon(.Load(n)))) } } }
+            for file in l.addons[i.to_u64()].files { u.then(.Load(.File { file, addon: i })) }
+            u.then(.Load(.Addon(.Binds(i))))
+            for character in [false, true] { if !toc.saves(character).is_empty() { u.then(.Load(.Addon(.Saved { addon: i, character }))) } }
+            u.then(.Load(.Addon(.Loaded(i))))
+        }
+        .Binds(i) => u.add_binds(stock, i),
+        .Saved { addon, character } => return u.run_saved(stock, vm, addon, character),
+        .Ran { addon, character } => {
+            if vm.kind(vm.count()) != .Num {
+                u.loading.addons.broken.push((l.folder(addon), character))
+                u.trouble("the saved variables of ${if addon == UNMADE { "the game" } else { l.folder(addon) }} did not load, their file stays as it is")
+            }
+        }
+        .Loaded(i) => {
+            u.addon_set(i, FINISHED, true)
+            vm.push_text(l.folder(i))
+            vm.raise("ADDON_LOADED", 1)
+        }
+        .Ready => vm.raise("VARIABLES_LOADED"),
+    }
+    0
+}
+
+/// The folder of an addon, "" for `UNMADE`.
+fn Library.folder(l: Library, addon: u32) -> str { if addon == UNMADE { "" } else { l.addons[addon.to_u64()].folder.clone() } }
+
+/// The addon in a folder of this name, whatever the case.
+fn Library.addon_called(l: Library, name: [u8]) -> Option<u32> {
+    let n = l.folders.lookup(in_small(name))?
+    if l.addons[n.to_u64()].found { .Some(n) } else { .None }
+}
+
+fn Ui.addon_is(u: Ui, i: u32, what: u8) -> bool { i.to_u64() < u.loading.addons.state.len() && u.loading.addons.state[i.to_u64()] & what != 0 }
+fn Ui.addon_set(mut u: Ui, i: u32, what: u8, on: bool) {
+    let n = i.to_u64()
+    if n >= u.loading.addons.state.len() { return }
+    let was = u.loading.addons.state[n]
+    u.loading.addons.state[n] = if on { was | what } else { was & (what ^ 0xffu8) }
+}
+
+/// The addon's own table, the second thing each of its files gets.
+fn Ui.addon_table(mut u: Ui, vm: luavm.Vm, addon: u32) -> u32 needs { luavm.Lua } {
+    for (a, t) in u.loading.addons.tables { if a == addon { return t } }
+    vm.push_table()
+    let t = vm.keep(-1)
+    vm.pop()
+    u.loading.addons.tables.push((addon, t))
+    t
+}
+
+// ---- may it be loaded? ----
+
+const CLIENT: u32 = 30300
+
+/// Why an addon can't be loaded, as `ADDON_..` in GlobalStrings has it. "": it can.
+fn Ui.refusal(u: Ui, stock: Stock, i: u32) -> str {
+    if u.addon_is(i, FINISHED) { return "" }
+    let seen: Vec<u32> = []
+    u.refused(stock, i, mut seen, 0)
+}
+
+/// `seen` are those that this has asked about already: they are good, or it would be over. So a ring
+/// is good too.
+priv fn Ui.refused(u: Ui, stock: Stock, i: u32, mut seen: Vec<u32>, deep: u32) -> str {
+    if seen.contains(i) || deep > 200 { return "" }
+    if !u.addon_is(i, ENABLED) { return "DISABLED" }
+    let toc = stock.library.addons.view_of()[i.to_u64()].toc
+    if toc.version() < 20000 { return "INCOMPATIBLE" }
+    if toc.version() != CLIENT && u.loading.addons.check { return "INTERFACE_VERSION" }
+    seen.push(i)
+    for d in toc.needs_first() {
+        let why = match stock.library.addon_called(d) {
+            .None => "MISSING",
+            .Some(n) => if u.addon_is(n, LOADED) { "" } else { u.refused(stock, n, mut seen, deep + 1) },
+        }
+        if why != "" { return if why.starts_with("DEP_") { why } else { "DEP_$why" } }
+    }
+    ""
+}
+
+// ---- AddOns.txt ----
+
+/// Reads `AddOns.txt`: `Name: enabled` in each line.
+pub fn addon_rows(text: [u8]) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for line in std.text.from_utf8_lossy(decoded(text)).lines() {
+        let .Ok(k) = (try line.find(":")) else { continue }
+        let name = line[..k].trim().clone()
+        if name.is_empty() { continue }
+        put_row(mut out, name, !same_letters("disabled", line[k + 1..].trim()))
+    }
+    out
+}
+
+/// What to write into it when the session is over. `.None` when nobody has changed anything.
+pub fn Ui.addon_file(u: Ui) -> Option<str> {
+    if !u.loading.addons.changed { return .None }
+    let out = ""
+    for (name, on) in u.loading.addons.rows { out = "$out$name: ${if on { "enabled" } else { "disabled" }}\n" }
+    .Some(out)
+}
+
+priv fn put_row(mut rows: Vec<(str, bool)>, name: str, on: bool) {
+    for i in 0u64..rows.len() { if same_letters(rows[i].0, name) { rows[i] = (rows[i].0.clone(), on); return } }
+    rows.push((name.clone(), on))
+}
+
+priv fn said_about(rows: [(str, bool)], name: str) -> Option<bool> {
+    for (n, on) in rows { if same_letters(n, name) { return .Some(on) } }
+    .None
+}
+
+priv fn agreed(rows: [(str, bool)], name: str) -> Option<bool> {
+    let out: Option<bool> = .None
+    for (n, on) in rows { if same_letters(n, name) { if out is .Some(was) && was != on { return .None }; out = .Some(on) } }
+    out
+}
+
+priv fn Ui.enable(mut u: Ui, stock: Stock, i: u32, on: bool) {
+    u.addon_set(i, ENABLED, on)
+    let name = stock.library.folder(i)
+    if said_about(u.loading.addons.rows, name) != .Some(on) { put_row(mut u.loading.addons.rows, name, on); u.loading.addons.changed = true }
+}
+
+// ---- key bindings ----
+
+/// The session has a file's bindings from now on. What counts of two with one name, and which header
+/// they stand under, is for bind.blood.
+priv fn Ui.add_binds(mut u: Ui, stock: Stock, addon: u32) {
+    let l = stock.library
+    let file = if addon == UNMADE { l.core_bind_file } else { l.addons[addon.to_u64()].bind_file }
+    if file != UNMADE && l.files[file.to_u64()].state is .Broken(why) { u.trouble("Error loading ${l.files[file.to_u64()].path}: ${l.show(why)}") }
+    let part = if addon == UNMADE { l.core_binds } else { l.addons[addon.to_u64()].binds }
+    for i in part.from..part.to { u.loading.binds.push(i) }
+}
+
+/// Pushes the code of a binding as a function, for `vm.call_how(luavm.CALL_PLAIN)`. False when it
+/// doesn't compile, and then what is pushed is nil.
+pub fn Ui.push_bind(mut u: Ui, stock: Stock, vm: luavm.Vm, bind: u32) -> bool needs { luavm.Lua } {
+    let c = stock.library.chunks.view_of()[stock.library.binds[bind.to_u64()].chunk.to_u64()]
+    if c.at == UNMADE { u.trouble("${c.name}: ${c.wrong}"); vm.push_nil(); return false }
+    vm.push_code(c.at)
+}
+
+// ---- the functions ----
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum AddonFn {
+    GetNumAddOns, GetAddOnInfo, IsAddOnLoaded, IsAddOnLoadOnDemand, GetAddOnDependencies, GetAddOnMetadata, EnableAddOn, DisableAddOn,
+    EnableAllAddOns, DisableAllAddOns, ResetDisabledAddOns, LoadAddOn, GetAddOnMemoryUsage, UpdateAddOnMemoryUsage, GetAddOnCPUUsage,
+    UpdateAddOnCPUUsage, RegisterForSave, RegisterForSavePerCharacter, FrameXML_Debug,
+}
+
+fn AddonFn.call(f: AddonFn, mut u: Ui, stock: Stock, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let l = stock.library
+    let i = UNMADE
+    if f is .GetAddOnInfo | .IsAddOnLoaded | .IsAddOnLoadOnDemand | .GetAddOnDependencies | .GetAddOnMetadata | .EnableAddOn | .DisableAddOn | .LoadAddOn | .GetAddOnCPUUsage {
+        // An index into Lua's list, also as a text, or a name, which may be of nothing.
+        if vm.num(1) is .Some(n) {
+            let at = whole(n, -0x8000_0000, 0x7fff_ffff)
+            if at < 1 || at > u.loading.addons.index.len().to_i64() { return vm.fail("AddOn index must be in the range of 1 to ${u.loading.addons.index.len()}") }
+            i = u.loading.addons.index[at.to_u64() - 1]
+        } else if vm.kind(1) == .Text {
+            if vm.bytes(1) is .Some(name) && l.addon_called(name) is .Some(n) { i = n }
+        } else { return vm.fail("Usage: ${method_name(f)}(index or \"name\"${if f == .GetAddOnMetadata { ", \"variable\"" } else { "" }})") }
+    }
+    let known = i != UNMADE
+    match f {
+        .GetNumAddOns => answer(vm, u.loading.addons.index.len().to_f64()),
+        .GetAddOnInfo => {
+            if !known {
+                vm.push_copy(1)
+                for _ in 0u32..4 { vm.push_nil() }
+                vm.push_text("MISSING")
+                vm.push_text("INSECURE")
+                return 7
+            }
+            let toc = l.addons.view_of()[i.to_u64()].toc
+            vm.push_text(l.folder(i))
+            for key in ["Title", "Notes"] { if toc.said(key) is .Some(t) { vm.push_text(t) } else { vm.push_nil() } }
+            let why = u.refusal(stock, i)
+            let _ = flag(vm, u.addon_is(i, ENABLED))
+            let _ = flag(vm, why == "")
+            if why == "" { vm.push_nil() } else { vm.push_text(why) }
+            vm.push_text(if toc.said("Secure") is .Some(s) && s == "1" { "SECURE" } else { "INSECURE" })
+            7
+        }
+        .IsAddOnLoaded => { let _ = flag(vm, known && u.addon_is(i, LOADED)); let _ = flag(vm, known && u.addon_is(i, FINISHED)); 2 }
+        .IsAddOnLoadOnDemand => flag(vm, known && l.addons[i.to_u64()].toc.on_demand()),
+        .GetAddOnDependencies => {
+            if !known { return 0 }
+            let n: i32 = 0
+            // As many as Lua's stack has room for.
+            for d in l.addons[i.to_u64()].toc.needs_first() { if n < 15 { vm.push_text(d); n += 1 } }
+            n
+        }
+        .GetAddOnMetadata => {
+            let .Some(key) = vm.text(2) else { return vm.fail("Usage: GetAddOnMetadata(index or \"name\", \"variable\")") }
+            if known && l.addons[i.to_u64()].toc.first_said(key) is .Some(t) { vm.push_text(t) } else { vm.push_nil() }
+            1
+        }
+        .EnableAddOn | .DisableAddOn => { if known { u.enable(stock, i, f == .EnableAddOn) }; 0 }
+        .EnableAllAddOns | .DisableAllAddOns => { for n in u.loading.addons.index.clone() { u.enable(stock, n, f == .EnableAllAddOns) }; 0 }
+        .ResetDisabledAddOns => {
+            for n in 0u32..u.loading.addons.state.len().to_u32() { let on = u.addon_is(n, WAS_ENABLED); u.addon_set(n, ENABLED, on) }
+            u.loading.addons.rows = u.loading.addons.old_rows.clone()
+            u.loading.addons.changed = false
+            0
+        }
+        .LoadAddOn => {
+            let why = if !known { "MISSING" } else if u.addon_is(i, LOADED) { "" } else { u.refusal(stock, i) }
+            if why != "" { vm.push_nil(); vm.push_text(why); return 2 }
+            // It runs when this has returned and before Lua goes on, so Lua finds it loaded.
+            u.then(.Load(.Addon(.Load(i))))
+            vm.push(1.0)
+            vm.push_nil()
+            2
+        }
+        // A number to set and ask for. The traces it switched on aren't written here.
+        .FrameXML_Debug => {
+            if vm.num(1) is .Some(n) { u.loading.addons.debug = whole(n, -0x8000_0000, 0x7fff_ffff) }
+            answer(vm, u.loading.addons.debug.to_f64())
+        }
+        // Nobody counts what an addon uses.
+        .GetAddOnMemoryUsage | .GetAddOnCPUUsage => answer(vm, 0.0),
+        .UpdateAddOnMemoryUsage | .UpdateAddOnCPUUsage => 0,
+        .RegisterForSave | .RegisterForSavePerCharacter => {
+            if vm.bytes(1) is .None { return vm.fail("Usage: ${method_name(f)}(\"variable\")") }
+            let w = u.keep_word(vm, 1)
+            if w == NO_WORD { return 0 }
+            if f == .RegisterForSave { if !u.loading.addons.names.contains(w) { u.loading.addons.names.push(w) } }
+            else if !u.loading.addons.own_names.contains(w) { u.loading.addons.own_names.push(w) }
+            0
+        }
+    }
+}

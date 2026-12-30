@@ -1,0 +1,233 @@
+/// All games of one shard: the listener of its sessions, and who lends a game to those who play it.
+///
+/// A host does this, over and over:
+///
+///     shard.step_for(limit, wait_ns, mut crew)?
+///     for (who, what) in crew.take_news() { .. }        // events; run Lua, which may give orders
+///     for w in crew.take_wishes() { .. }                // to the thread with the maps
+///     crew.answer(who, ticket, answer)                  // when that thread has replied
+///     shard.act(who, { mut s, now, mut out => crew.lend(who, mut s, now, mut out, { mut c => c.go([x, y, z], false) }) })
+///     shard.sent(who, limit, mut crew)
+namespace game
+
+pub struct Crew { pub tables: view play.Tables, pub mates: Mates }
+
+/// The part of a crew that changes. It is a struct of its own because of Blood: what holds a view
+/// can't lend out two of its fields to change.
+pub struct Mates {
+    pub kit: Kit,
+    /// By the number of the session: its game, or nothing while it isn't in a world. A list of one,
+    /// since only that can be lent and taken out without moving the game.
+    games: Vec<Vec<Game>>,
+    /// Always empty.
+    none: Vec<Game>,
+    /// Who wants a turn because of something that happened elsewhere.
+    stirred: Vec<u64>,
+}
+
+pub fn Crew.new(tables: play.Tables) -> Crew { Crew { tables, mates: Mates { kit: Kit.new(), games: [], none: [], stirred: [] } } }
+
+/// The game of a session, to look at: one while it is in a world, and else none.
+pub fn Mates.game(m: Mates, who: u64) -> [Game] from { m } { if who < m.games.len() { m.games[who].view_of() } else { m.none.view_of() } }
+
+/// What happened since the last call, in order, and to whom.
+pub fn Crew.take_news(mut c: Crew) -> Vec<(u32, News)> { std.mem.take(mut c.mates.kit.news) }
+
+/// The questions for the host. Each wants an `answer`.
+pub fn Crew.take_wishes(mut c: Crew) -> Vec<Wish> { std.mem.take(mut c.mates.kit.wishes) }
+
+/// The host's answer to a wish. The next step of the shard acts on it. A game that is gone by now
+/// doesn't mind.
+pub fn Crew.answer(mut c: Crew, who: u32, ticket: u32, move a: Answer) { c.mates.answer(who.to_u64(), ticket, move a) }
+
+fn Mates.answer(mut m: Mates, who: u64, ticket: u32, move a: Answer) {
+    let .Some(b) = m.out(who) else { return }
+    b[0].answers.push((ticket, move a))
+    m.back(who, move b)
+    m.stir(who)
+}
+
+priv fn Mates.stir(mut m: Mates, who: u64) { if !m.stirred.contains(who) { m.stirred.push(who) } }
+
+/// Takes a game out of its place. Put it `back`.
+priv fn Mates.out(mut m: Mates, who: u64) -> Option<Vec<Game>> {
+    if who >= m.games.len() || m.games[who].is_empty() { return .None }
+    .Some(std.mem.take(mut m.games[who]))
+}
+
+priv fn Mates.back(mut m: Mates, who: u64, move b: Vec<Game>) { m.games[who] = move b }
+
+/// The game of a session that is in a world, new if this is the first we hear of it.
+priv fn Mates.out_or_new(mut m: Mates, who: u64) -> Vec<Game> {
+    while m.games.len() <= who { m.games.push([]) }
+    if m.out(who) is .Some(b) { return b }
+    let b: Vec<Game> = Vec.with_capacity(1)
+    b.push(Game.new(who.to_u32()))
+    b
+}
+
+/// Brings answers to the other sessions that waited for them.
+priv fn Mates.spread(mut m: Mates) {
+    while m.kit.errands.try_pop() is .Some(e) {
+        let who = e.who.to_u64()
+        let .Some(b) = m.out(who) else { continue }
+        b[0].inbox.push(e)
+        m.back(who, move b)
+        m.stir(who)
+    }
+}
+
+impl session.Ear for Crew {
+    fn hear(mut e: Self, who: u64, op: u16, body: [u8], mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+        let b = e.mates.out_or_new(who)
+        let ok = b[0].hear(op, body, mut w, e.tables, mut e.mates.kit, now_ms, mut tx)
+        e.mates.back(who, move b)
+        e.mates.spread()
+        ok
+    }
+
+    fn turn(mut e: Self, who: u64, mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) {
+        let b = e.mates.out_or_new(who)
+        b[0].turn(mut w, e.tables, mut e.mates.kit, now_ms, mut tx)
+        e.mates.back(who, move b)
+        e.mates.spread()
+    }
+
+    fn due(e: Self, who: u64) -> Option<u64> {
+        let g = e.mates.game(who)
+        if g.is_empty() { .None } else { g[0].due() }
+    }
+
+    fn left(mut e: Self, who: u64) {
+        if e.mates.out(who) is .None { return }
+        e.mates.kit.shared.leave(who.to_u32())
+        // What it left half done belongs to nobody.
+        e.mates.kit.notes.clear()
+        e.mates.kit.passed = 0
+        e.mates.kit.tx.clear()
+        e.mates.kit.news.push((who.to_u32(), .Left))
+        while e.mates.kit.shared.errand() is .Some(x) { e.mates.kit.errands.push(x) }
+        e.mates.spread()
+    }
+
+    fn stirred(mut e: Self) -> Option<u64> { e.mates.stirred.try_pop() }
+}
+
+// --- Lending ------------------------------------------------------------------------------------
+
+/// A game on loan, with everything that orders need. Orders of `play` are called on its parts:
+///
+///     c.game.play.cast(133, .Target, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+///
+/// Write `c.see` and not a copy of it, since a copy would hold `c`. What the orders write goes out
+/// when the loan ends, in the order they wrote it.
+pub struct Call {
+    pub game: Game,
+    pub kit: Kit,
+    pub now: u64,
+    pub see: play.See,
+    /// The character screen: see `session.Session.roster`, `verdict` and `stage`.
+    pub session: view session.Session,
+    /// What the session is to do once the loan ends: enter, create, log out.
+    pub wants: Vec<session.Wish>,
+}
+
+/// Lends a game out for one call, between two steps of the shard. For a session outside of any world
+/// `c.game.is_here()` is false, and only `c.session` and `c.wants` are of use.
+pub fn Crew.lend<R>(mut e: Crew, who: u64, mut s: session.Session, now_ms: u64, mut out: session.Out, on: |mut Call| -> R) -> R {
+    let there = s.stage() is .Entering | .InWorld | .Transfer | .LoggingOut
+    if there { e.ready(who, mut s.world, now_ms) }
+    let (r, wants) = e.hand_out(who, s.world, s, there, now_ms, mut out.orders, on)
+    s.seal_orders(mut out)
+    for w in wants { let _ = s.obey(w, now_ms, mut out) }
+    r
+}
+
+/// `lend` for tests and tools that have a world without a connection. Give the same `w` to `hear` and
+/// `turn` of `session.Ear`. `tx` gets what would go to the server.
+pub fn Crew.lend_beside<R>(mut e: Crew, who: u64, mut w: world.World, s: session.Session, now_ms: u64, mut tx: std.bytes.Bytes, on: |mut Call| -> R) -> R {
+    e.ready(who, mut w, now_ms)
+    let (r, _) = e.hand_out(who, w, s, true, now_ms, mut tx, on)
+    r
+}
+
+/// Brings a game and its world up to this moment.
+priv fn Crew.ready(mut e: Crew, who: u64, mut w: world.World, now_ms: u64) {
+    w.objects.clock(now_ms)
+    let b = e.mates.out_or_new(who)
+    b[0].place(mut w, now_ms)
+    e.mates.back(who, move b)
+}
+
+priv fn Crew.hand_out<R>(mut e: Crew, who: u64, w: world.World, s: session.Session, there: bool, now_ms: u64, mut tx: std.bytes.Bytes, on: |mut Call| -> R) -> (R, Vec<session.Wish>) {
+    let b = e.mates.out_or_new(who)
+    let kit = std.mem.replace(mut e.mates.kit, Kit.new())
+    let game = b.try_pop() ?? Game.new(who.to_u32())
+    let (r, back, wants) = on_loan(move game, move kit, w, s, e.tables, who, now_ms, on)
+    let (game2, kit2) = move back
+    if there { game2.pass_on(play.See { who: who.to_u32(), objects: w.objects, tables: e.tables }, mut kit2, now_ms, mut tx) } else {
+        kit2.tx.clear()
+        kit2.notes.tx.clear()
+    }
+    kit2.notes.clear()
+    kit2.passed = 0
+    let soon = game2.wake is .Some(_)
+    b.push(move game2)
+    e.mates.kit = move kit2
+    // Outside of a world nothing of it is kept.
+    if there { e.mates.back(who, move b) }
+    if soon && there { e.mates.stir(who) }
+    e.mates.spread()
+    (move r, move wants)
+}
+
+priv fn on_loan<R>(move game: Game, move kit: Kit, w: world.World, s: session.Session, t: play.Tables, who: u64, now: u64, on: |mut Call| -> R) -> (R, (Game, Kit), Vec<session.Wish>) {
+    let c = Call { game: move game, kit: move kit, now, see: play.See { who: who.to_u32(), objects: w.objects, tables: t }, session: s, wants: [] }
+    let r = on(mut c)
+    let Call { game: g, kit: k, wants, .. } = move c
+    (move r, (move g, move k), move wants)
+}
+
+/// Walks to a place over the navigation mesh. With `any_height` its z is a guess. `News.WalkDone`
+/// says how it ended.
+pub fn Call.go(mut c: Call, to: [f32; 3], any_height: bool) -> Option<MoveRefusal> { c.game.go(to, any_height, c.now, c.see) }
+/// Walks to someone.
+pub fn Call.go_to(mut c: Call, whom: u64) -> Option<MoveRefusal> { c.game.go_to(whom, false, c.now, c.see) }
+pub fn Call.follow(mut c: Call, whom: u64) -> Option<MoveRefusal> { c.game.follow(whom, c.now, c.see) }
+pub fn Call.stop(mut c: Call) { c.game.stop(c.now) }
+/// Turns to face someone.
+pub fn Call.face(mut c: Call, whom: u64) -> Option<MoveRefusal> { c.game.face(whom, c.now, c.see) }
+pub fn Call.turn_to(mut c: Call, facing: f32) { c.game.turn_to(facing, c.now) }
+pub fn Call.jump(mut c: Call) -> Option<MoveRefusal> { c.game.jump(c.now, c.see) }
+/// Goes there if it is too far away, and does what a right click does.
+pub fn Call.interact(mut c: Call, guid: u64) -> Option<ClickRefusal> { c.game.interact(guid, c.now, c.see, mut c.kit) }
+/// Does what a right click does, from here.
+pub fn Call.click(mut c: Call, guid: u64) -> Option<ClickRefusal> { c.game.click(guid, c.now, c.see, mut c.kit) }
+
+/// Asks for a route without walking it. `News.Route` brings the same ticket when it is there.
+pub fn Call.ask_route(mut c: Call, to: [f32; 3], any_height: bool) -> u32 {
+    let ticket = c.kit.ticket()
+    let i = c.game.body.at(c.now)
+    c.kit.wishes.push(Wish { who: c.game.who, ticket, ask: .Route(nav.Query { map: c.game.map, from: spot(i), to, any_height, avoid: c.game.avoid.clone() }) })
+    ticket
+}
+
+/// Takes the answer to `ask_route`: a route, or why there is none.
+pub fn Call.take_route(mut c: Call, ticket: u32) -> Option<Answer> {
+    let i = c.game.routes.find_index({ x => x.0 == ticket })?
+    let .Ok((_, a)) = move try { c.game.routes.remove(i)? } else { return .None }
+    .Some(move a)
+}
+
+/// Whether a name or a template is there. If not, the question goes out, and `News.Play` brings a note
+/// `Answered` when `c.kit.shared` has it. `seen` is something in view of that entry, or 0.
+pub fn Call.ask(mut c: Call, what: play.What, key: u64, seen: u64) -> bool { c.kit.shared.ask(what, key, seen, c.game.who, c.now, mut c.kit.notes.tx) }
+
+/// Any packet at all, for what has no function of its own.
+pub fn Call.send(mut c: Call, op: u32, body: [u8]) {
+    let at = play.begin(mut c.kit.tx, op)
+    c.kit.tx.push_bytes(body)
+    play.end(mut c.kit.tx, at)
+}
+
+pub fn Call.tell(mut c: Call, what: News) { c.kit.news.push((c.game.who, what)) }

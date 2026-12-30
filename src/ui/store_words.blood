@@ -1,0 +1,138 @@
+/// Texts that come up again and again, each kept once for the session: names of widgets, events and
+/// the paths of pictures. A `Word` is one of them, by number.
+///
+/// A name also says here which widget it stands for. Lua's `_G` learns of a widget only when somebody
+/// reads its name, since most of the stock interface's 20,000 names are never read.
+namespace ui
+
+/// Two are equal when their texts are.
+@derive(Copy, Eq, Show)
+pub struct Word { pub raw: u32 }
+
+/// No text: a widget without a name, a texture without a picture.
+pub const NO_WORD: Word = Word { raw: 0 }
+pub fn Word.is_none(w: Word) -> bool { w.raw == 0 }
+
+/// The texts lie in blocks of this size, a longer one in a block of its own. A word is its block and
+/// where it starts there, counted in fours.
+const TEXTS: u64 = 8192
+/// Before each text: how long it is, the widget of that name, and the first who hears that event.
+const HEAD: u64 = 12
+
+pub struct Words {
+    blocks: Vec<Vec<u8>>,
+    /// Open addressing by hash. At most 3/4 full.
+    index: Vec<u32>,
+    count: u64,
+    bytes: u64,
+    seed: u64,
+    /// Where a walk over all names has got to.
+    walk: u64,
+}
+
+/// All texts of a session together. Past it a text is no word any more.
+pub const MAX_WORD_BYTES: u64 = 64_000_000
+
+pub fn Words.new(seed: u64) -> Words {
+    // The first four bytes stay empty: word 0 is none.
+    let first: Vec<u8> = Vec.with_capacity(TEXTS)
+    first.push_u32_le(0)
+    Words { blocks: move [move first], index: Vec.filled<u32>(256, 0u32), count: 0, bytes: 0, seed, walk: 0 }
+}
+
+priv fn Words.at(w: Words, at: Word) -> (u64, u64) { (at.raw.to_u64() / (TEXTS / 4), at.raw.to_u64() % (TEXTS / 4) * 4) }
+
+/// Its bytes, as they came: names from files need not be UTF-8.
+pub fn Words.bytes(w: Words, at: Word) -> [u8] from { w } {
+    if at.raw == 0 { return w.blocks[0].view_of()[0..0] }
+    let (b, k) = w.at(at)
+    let n = std.bytes.load_u32_le(w.blocks[b], k).to_u64()
+    w.blocks[b].view_of()[k + HEAD..k + HEAD + n]
+}
+
+/// The same as text, broken UTF-8 replaced.
+pub fn Words.text(w: Words, at: Word) -> str { if at.raw == 0 { "" } else { std.text.from_utf8_lossy(w.bytes(at)) } }
+
+/// The word for a text, `NO_WORD` when nobody has kept it.
+pub fn Words.find(w: Words, text: [u8]) -> Word {
+    if text.len() == 0 { return NO_WORD }
+    let mask = w.index.len() - 1
+    let i = std.hash.xxh64(text, w.seed) & mask
+    while w.index[i] != 0 {
+        if same(w.bytes(Word { raw: w.index[i] }), text) { return Word { raw: w.index[i] } }
+        i = (i + 1) & mask
+    }
+    NO_WORD
+}
+
+/// The word for a text, which is kept from now on. `NO_WORD` for an empty one.
+pub fn Words.keep(mut w: Words, text: [u8]) -> Word {
+    let old = w.find(text)
+    let size = (HEAD + text.len() + 3) / 4 * 4
+    if old != NO_WORD || text.len() == 0 || w.bytes + size > MAX_WORD_BYTES { return old }
+    if w.blocks[w.blocks.len() - 1].len() + size > TEXTS {
+        w.blocks.push(Vec.with_capacity(std.num.max(size, TEXTS)))
+    }
+    let b = w.blocks.len() - 1
+    let k = w.blocks[b].len()
+    w.blocks[b].push_u32_le(text.len().to_u32())
+    for _ in 0u64..8 { w.blocks[b].push(0u8) }
+    w.blocks[b].push_bytes(text)
+    while w.blocks[b].len() % 4 != 0 { w.blocks[b].push(0u8) }
+    w.bytes += size
+    w.count += 1
+    if w.count * 4 > w.index.len() * 3 { w.grow() }
+    let fresh = (b * (TEXTS / 4) + k / 4).to_u32()
+    w.enter(fresh)
+    Word { raw: fresh }
+}
+
+priv fn Words.enter(mut w: Words, raw: u32) {
+    let mask = w.index.len() - 1
+    let i = std.hash.xxh64(w.bytes(Word { raw }), w.seed) & mask
+    while w.index[i] != 0 { i = (i + 1) & mask }
+    w.index[i] = raw
+}
+
+priv fn Words.grow(mut w: Words) {
+    let old = std.mem.replace(mut w.index, move Vec.filled<u32>(w.index.len() * 2, 0u32))
+    for raw in old { if raw != 0 { w.enter(raw) } }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn Words.get(w: Words, at: Word, field: u64) -> u32 {
+    if at.raw == 0 { return 0 }
+    let (b, k) = w.at(at)
+    std.bytes.load_u32_le(w.blocks[b], k + field)
+}
+
+priv fn Words.put(mut w: Words, at: Word, field: u64, v: u32) {
+    if at.raw == 0 { return }
+    let (b, k) = w.at(at)
+    for i in 0u64..4 { w.blocks[b][k + field + i] = (v >> (i * 8).to_u32()).to_u8() }
+}
+
+/// The widget that `_G` still has to learn of under this name.
+fn Words.waiting(w: Words, at: Word) -> Id { Id { raw: w.get(at, 4) } }
+fn Words.wait(mut w: Words, at: Word, it: Id) { w.put(at, 4, it.raw) }
+
+/// The first who hears the event of this name, a place in `Hears.all`.
+fn Words.ears(w: Words, at: Word) -> u32 { w.get(at, 8) }
+fn Words.set_ears(mut w: Words, at: Word, first: u32) { w.put(at, 8, first) }
+
+/// The next name with a widget that `_G` hasn't learnt of. `NO_WORD` at the end, and then it starts
+/// over.
+fn Words.next_waiting(mut w: Words) -> Word {
+    while w.walk < w.index.len() {
+        let at = Word { raw: w.index[w.walk] }
+        w.walk += 1
+        if w.waiting(at) != NONE { return at }
+    }
+    w.walk = 0
+    NO_WORD
+}

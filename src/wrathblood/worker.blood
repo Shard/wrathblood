@@ -1,0 +1,186 @@
+/// `wrathblood worker`: one of a host's processes, with some hundred sessions.
+///
+/// Only a host starts it. It has all that `play` has, for many sessions: a port for each, and one for all
+/// of them with `/s/<name>/`, through which the host passes on what comes to its own port.
+namespace wrathblood
+
+@derive(cli.Command)
+struct WorkerArgs {
+    @cli.Command(value_name: "N", help: "Dials in flight at once.")
+    dials: u32 = 8,
+    @cli.Command(value_name: "MB", help: "The most memory for one session's Lua.")
+    lua_mb: u64 = 16,
+    @cli.Command(value_name: "MB", help: "Memory for the maps that routes are found on.")
+    nav_mb: u64 = 256,
+    @cli.Command(value_name: "KB", help: "The most memory for one session's event log.")
+    log_kb: u64 = 128,
+    @cli.Command(value_name: "M", help: "Millions of instructions one POST /lua may use.")
+    chunk: u64 = 20,
+}
+
+/// Where the host waits for its workers, and the word that proves it is one.
+const BOSS_VAR: str = "WRATHBLOOD_BOSS"
+const KEY_VAR: str = "WRATHBLOOD_KEY"
+
+/// How long sessions may take to log out when the worker ends. A server that lets them wait takes 20.
+const LEAVE_NS: u64 = 25_000_000_000
+
+/// How long after the last session has gone its memory goes back to the system. One look over the heap
+/// serves for all that left together.
+const TRIM_NS: u64 = 1_000_000_000
+
+fn worker(a: WorkerArgs) -> u8 needs { std.sys.Host, std.tasks.Tasks, luavm.Lua, nav.Detour } fails { std.sys.IoError, Refused } {
+    let boss: Option<u64> = try std.num.parse_u64(std.sys.Env.var(BOSS_VAR) ?? "")
+    let key = std.sys.Env.var(KEY_VAR) ?? ""
+    if boss is .None || key.is_empty() { fail Refused { why: "a worker is started by wrathblood host, not by hand" } }
+    let names = agentapi.Names.new()
+    let tables = load_tables(std.sys.Env.var("WOW_DATA") ?? "", std.sys.Env.var_non_empty("WOW_LOCALE") ?? "enUS", mut names.goods)?
+    let limits = Limits { lua_bytes: a.lua_mb << 20, chunk: a.chunk * 1_000_000, log_bytes: a.log_kb << 10 }
+    let gear = Gear.new(move names, limits, std.sys.Env.var("WOW_NAV_MMAPS") ?? "")?
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let asked = std.sync.Channel.unbounded<game.Wish>()
+    defer std.sync.Channel.release(move asked)
+    let flown = std.sync.Channel.unbounded<Flown>()
+    defer std.sync.Channel.release(move flown)
+    let limit = shard.Limiter.new(a.dials)
+    let s = shard.Shard.open(.{ reach: .Anywhere })?
+    defer shard.Shard.close(move s, limit)
+    let up = s.waker()?
+    defer std.sys.Waker.release(move up)
+    let line = std.sys.Net.connect(std.sys.SocketAddr.localhost(((boss ?? 0) & 0xffff).to_u16()), .None)?
+    defer std.sys.Net.close_quiet(move line)
+    scope {
+        let ways = fork { fly(gear.mmaps, a.nav_mb << 20, asked, flown, up) }
+        defer std.tasks.Task.join_ok(move ways)
+        defer std.sync.Channel.close(asked)
+        let w = Turning { gear, limit, asked, flown }
+        obey_host(mut s, tables, w, line, key, stop)?
+    }
+}
+
+/// What a worker knows about its host's sessions, by their numbers here: the host's number for each, and
+/// what it was last told.
+priv struct Known { ids: Map<u64, u64>, at: Map<u64, u64> }
+
+priv fn obey_host(mut s: shard.Shard, tables: play.Tables, w: Turning, line: std.os.Fd, key: str, stop: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Host, luavm.Lua } fails { std.sys.IoError, Refused } {
+    let crew = game.Crew.new(tables)
+    let seats = Seats.new(std.bytes.load_u64_le(fresh_seed()?, 0))
+    let desk = Desk.new(std.sys.Env.var("WOW_AGENT_TOKEN") ?? "")?
+    defer desk.close()
+    let (_, door) = desk.doors.open(mut s, port.FLEET, 0)?
+    std.sys.Net.set_nonblocking(line, true)?
+    s.watch_guest(line, LINK)?
+    let say = std.bytes.Bytes.new()
+    say.push_str(Told { what: "hello", key: key.clone(), port: door.to_u32() }.line())
+    let known = Known { ids: Map.new(), at: Map.new() }
+    let lines = Lines.new()
+    let buf = std.bytes.Bytes.new()
+    // When it stops waiting for sessions that log out. `MAX` while it isn't ending.
+    let end = std.u64.MAX
+    // When to give free memory back to the system. `MAX` when nobody has left since the last time.
+    let trim = std.u64.MAX
+    // Whether anybody still listens to us.
+    let linked = true
+    while true {
+        if linked && !say.is_empty() { linked = speak(mut s, line, mut say) }
+        let before = known.at.len()
+        for i in turn(mut s, mut crew, mut seats, mut desk, w, NAP_NS)? { report(i, mut s, mut crew, mut seats, mut desk, w, mut known, mut say) }
+        if known.at.len() < before { trim = std.sys.Clock.now() + TRIM_NS }
+        if std.sys.Clock.now() >= trim {
+            let _ = std.mem.trim_heap()
+            trim = std.u64.MAX
+        }
+        if linked && std.mem.take(mut desk.doors.called) {
+            buf.clear()
+            match try std.sys.Net.recv_upto(line, mut buf, 65_536) {
+                .Ok(0) => linked = false,
+                .Ok(_) => linked = lines.add(buf),
+                .Err(e) => linked = e.kind is .WouldBlock,
+            }
+        }
+        let quit = !linked || (std.sys.Signals.try_recv(stop) ?? .None) is .Some(_)
+        while lines.next() is .Some(l) {
+            let .Some(b) = read_bid(l) else { continue() }
+            match b.what {
+                "add" => if end == std.u64.MAX { add(b, mut s, mut seats, mut desk, w, mut known, mut say) },
+                "end" => if known.at.lookup(b.id) is .Some(i) { retire(i, mut s, mut crew, mut seats, mut desk, w, mut known, mut say) },
+                "quit" => quit = true,
+                _ => (),
+            }
+        }
+        if quit && end == std.u64.MAX {
+            end = std.sys.Clock.now() + LEAVE_NS
+            for i in 0u64..seats.list.len() { if seats.has(i) { retire(i, mut s, mut crew, mut seats, mut desk, w, mut known, mut say) } }
+        }
+        if end != std.u64.MAX && (known.at.len() == 0 || std.sys.Clock.now() >= end) {
+            if linked { let _ = speak(mut s, line, mut say) }
+            s.drop_guest(line)
+            return 0
+        }
+    }
+    0
+}
+
+/// Sends what the socket takes now. The rest goes later. False when the host is gone.
+priv fn speak(mut s: shard.Shard, line: std.os.Fd, mut say: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match try std.sys.Net.send_from(line, say, 0) {
+        .Ok(n) => {
+            say.consume(n)
+            let _ = try s.guest_sends(line, LINK, !say.is_empty())
+            true
+        },
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn add(b: Bid, mut s: shard.Shard, mut seats: Seats, mut desk: Desk, w: Turning, mut known: Known, mut say: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let seed: Option<[u8; 32]> = try fresh_seed()
+    let n = Newcomer {
+        name: b.name.clone(), token: b.token.clone(), port: b.port.to_u16(), folder: b.folder.clone(), contract: port.Contract.parse(b.contract), character: b.character.clone(),
+        login: session.Login {
+            account: b.account.clone(), password: b.password.clone(), realm: b.realm.clone(), character: b.character.clone(), choose: true,
+            seed: seed ?? [0u8; 32], logon: if b.server.is_empty() { "127.0.0.1" } else { b.server.clone() }, unattended: true,
+        },
+    }
+    let made: Result<u64, Refused> = if seed is .None { .Err(Refused { why: "no random bytes" }) } else { try admit(move n, mut s, mut seats, mut desk, w.gear) }
+    match made {
+        .Ok(i) => {
+            known.ids.insert(i, b.id)
+            known.at.insert(b.id, i)
+            say.push_str(Told { what: "open", id: b.id, port: seats.at(i).port.to_u32() }.line())
+        },
+        .Err(e) => say.push_str(Told { what: "gone", id: b.id, why: e.why.clone() }.line()),
+    }
+}
+
+/// Ends a session: nobody finds it any more, and it logs out. It is forgotten when it is `.Closed`.
+priv fn retire(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning, mut known: Known, mut say: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    if !seats.has(i) || seats.at(i).leaving { return }
+    seats.list[i][0].leaving = true
+    if seats.at(i).door is .Some(door) { desk.doors.close_door(mut s, door) }
+    seats.list[i][0].door = .None
+    let _ = desk.hub.drop(seats.at(i).room, now_ms(), mut desk.out)
+    // One that was over before doesn't come to another stage any more.
+    if s.session(i).stage() is .Closed { report(i, mut s, mut crew, mut seats, mut desk, w, mut known, mut say) } else { s.logout(i, w.limit) }
+}
+
+/// Tells the host that a session has come to another stage.
+priv fn report(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning, mut known: Known, mut say: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    let .Some(id) = known.ids.lookup(i) else { return }
+    if !seats.has(i) { return }
+    let stage = s.session(i).stage()
+    if stage is .Closed && seats.at(i).leaving {
+        dismiss(i, mut s, mut crew, mut seats, mut desk, w)
+        let _ = known.ids.remove(i)
+        let _ = known.at.remove(id)
+        say.push_str(Told { what: "gone", id }.line())
+        return
+    }
+    let why = if stage is .Closed | .Waiting && s.session(i).why() is .Some(_) { trouble(s, i) } else { "" }
+    say.push_str(Told { what: "state", id, state: screen_of(stage).name().clone(), why }.line())
+}

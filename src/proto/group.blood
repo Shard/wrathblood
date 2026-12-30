@@ -1,0 +1,465 @@
+/// Parties and raids: invitations, who is in, how they are, and what the leader decides.
+///
+/// From wrathplus-protocol/src/wrath_group.rs, wrath_group/, wrath_party.rs and types/group.rs. Left
+/// out: rolls for loot, which are the loot family's, instance locks and difficulty.
+///
+/// Read by the shared helpers of `proto.npc`:
+/// - `only_text`: SMSG_GROUP_DECLINE (who said no), SMSG_GROUP_SET_LEADER (the new leader)
+/// - `only_guid`: MSG_RAID_READY_CHECK (who asks)
+/// - no body: SMSG_GROUP_UNINVITE, SMSG_GROUP_DESTROYED, MSG_RAID_READY_CHECK_FINISHED
+///
+/// These requests are one value, or nothing:
+/// - u32 0: CMSG_GROUP_ACCEPT
+/// - whole GUID: CMSG_GROUP_SET_LEADER, CMSG_REQUEST_PARTY_MEMBER_STATS
+/// - a name, `wire.put_text(mut b, name)`: CMSG_GROUP_UNINVITE
+/// - u8: MSG_RAID_READY_CHECK (1 is ready), CMSG_SET_ALLOW_LOW_LEVEL_RAID1 and 2
+/// - nothing: CMSG_GROUP_DECLINE, CMSG_GROUP_DISBAND (we leave), CMSG_GROUP_RAID_CONVERT,
+///   MSG_RAID_READY_CHECK (to start one), MSG_RAID_READY_CHECK_FINISHED
+namespace proto.group
+
+/// An invitation. `free` is false when we are in a group already and can only be told of it.
+@derive(Copy)
+pub struct Invitation { pub free: bool, pub from: [u8] }
+
+/// Reads SMSG_GROUP_INVITE.
+pub fn invitation(d: [u8]) -> Option<Invitation> {
+    let r = std.bytes.Reader.new(d)
+    let free = r.u8()?
+    if free > 1u8 { return .None }
+    let from = proto.npc.text(d, mut r)?
+    r.skip(4)?
+    // A count of rows that no known server sends, so what is in them isn't known either.
+    if r.u8()? != 0u8 { return .None }
+    r.skip(4)?
+    if !r.is_empty() { return .None }
+    .Some(Invitation { free: free == 1u8, from })
+}
+
+// What `Outcome.asked` was.
+pub const ASKED_INVITE: u32 = 0
+pub const ASKED_UNINVITE: u32 = 1
+pub const ASKED_LEAVE: u32 = 2
+pub const ASKED_SWAP: u32 = 4
+
+// How it went.
+pub const RESULT_OK: u32 = 0
+pub const RESULT_BAD_NAME: u32 = 1
+pub const RESULT_NOT_IN_GROUP: u32 = 2
+pub const RESULT_NOT_IN_INSTANCE: u32 = 3
+pub const RESULT_FULL: u32 = 4
+pub const RESULT_ALREADY_GROUPED: u32 = 5
+pub const RESULT_WE_ARE_NOT: u32 = 6
+pub const RESULT_NOT_LEADER: u32 = 7
+pub const RESULT_WRONG_FACTION: u32 = 8
+pub const RESULT_IGNORES_US: u32 = 9
+
+/// The answer to something we asked of a group, or about `who`. `value` belongs to a few results.
+@derive(Copy)
+pub struct Outcome { pub asked: u32, pub who: [u8], pub result: u32, pub value: u32 }
+
+/// Reads SMSG_PARTY_COMMAND_RESULT.
+pub fn outcome(d: [u8]) -> Option<Outcome> {
+    let r = std.bytes.Reader.new(d)
+    let o = Outcome { asked: r.u32_le()?, who: proto.npc.text(d, mut r)?, result: r.u32_le()?, value: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(o)
+}
+
+// Bits of `Roster.kind`. A party has none of them.
+pub const KIND_BATTLEGROUND: u8 = 0x01
+pub const KIND_RAID: u8 = 0x02
+/// Made by the dungeon finder.
+pub const KIND_LFG: u8 = 0x08
+/// We are in no group any more.
+pub const KIND_GONE: u8 = 0x10
+
+// Bits of `Member.flags`, and of ours.
+pub const IS_ASSISTANT: u8 = 0x01
+pub const IS_MAIN_TANK: u8 = 0x02
+pub const IS_MAIN_ASSIST: u8 = 0x04
+
+// Bits of `Member.status`. 0 is offline.
+pub const IS_ONLINE: u8 = 0x01
+pub const IS_PVP: u8 = 0x02
+pub const IS_DEAD: u8 = 0x04
+pub const IS_GHOST: u8 = 0x08
+pub const IS_FREE_FOR_ALL: u8 = 0x10
+pub const IS_AFK: u8 = 0x40
+pub const IS_DND: u8 = 0x80
+
+// How loot is shared.
+pub const LOOT_FREE: u8 = 0
+pub const LOOT_ROUND_ROBIN: u8 = 1
+pub const LOOT_MASTER: u8 = 2
+pub const LOOT_GROUP: u8 = 3
+pub const LOOT_NEED: u8 = 4
+
+/// The most members a list can have: a raid without us.
+pub const OTHERS_MAX: u32 = 39
+
+/// Our group. The members don't include us.
+@derive(Copy)
+pub struct Roster {
+    pub kind: u8,
+    /// Our own.
+    pub subgroup: u8,
+    pub flags: u8,
+    pub roles: u8,
+    /// Only with `KIND_LFG`.
+    pub lfg_state: u8,
+    pub lfg_dungeon: u32,
+    pub group: u64,
+    /// One more with each list.
+    pub counter: u32,
+    pub members: proto.npc.Rows<Member>,
+    pub leader: u64,
+    /// How loot is shared. All 0 when there are no members.
+    pub loot: Loot,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Loot {
+    /// One of `LOOT_*`.
+    pub method: u8,
+    pub master: u64,
+    /// The lowest quality that is shared this way.
+    pub threshold: u8,
+    pub dungeon_difficulty: u8,
+    pub raid_difficulty: u8,
+    /// Whether the raid may switch between normal and heroic inside.
+    pub dynamic: u8,
+}
+
+@derive(Copy)
+pub struct Member { pub name: [u8], pub who: u64, pub status: u8, pub subgroup: u8, pub flags: u8, pub roles: u8 }
+
+impl proto.npc.Row for Member {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Member {
+            name: proto.npc.text(d, mut r)?, who: r.u64_le()?, status: r.u8()?, subgroup: r.u8()?, flags: r.u8()?,
+            roles: r.u8()?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_GROUP_LIST. A list without members means we are alone again.
+pub fn roster(d: [u8]) -> Option<Roster> {
+    let r = std.bytes.Reader.new(d)
+    let g = Roster {
+        kind: r.u8()?, subgroup: r.u8()?, flags: r.u8()?, roles: r.u8()?, lfg_state: 0, lfg_dungeon: 0, group: 0,
+        counter: 0, members: proto.npc.none<Member>(d), leader: 0,
+        loot: Loot { method: 0, master: 0, threshold: 0, dungeon_difficulty: 0, raid_difficulty: 0, dynamic: 0 },
+    }
+    if (g.kind & KIND_LFG) != 0u8 {
+        g.lfg_state = r.u8()?
+        g.lfg_dungeon = r.u32_le()?
+    }
+    g.group = r.u64_le()?
+    g.counter = r.u32_le()?
+    let count = r.u32_le()?
+    if count > OTHERS_MAX { return .None }
+    let at = r.pos()
+    g.members = proto.npc.rows<Member>(d, mut at, count)?
+    r.seek(at)?
+    g.leader = r.u64_le()?
+    if count > 0u32 {
+        g.loot = Loot {
+            method: r.u8()?, master: r.u64_le()?, threshold: r.u8()?, dungeon_difficulty: r.u8()?,
+            raid_difficulty: r.u8()?, dynamic: r.u8()?,
+        }
+    }
+    if !r.is_empty() { return .None }
+    .Some(g)
+}
+
+// Bits of `Stats.has`: which fields the packet carried.
+pub const HAS_STATUS: u32 = 0x0000_0001
+pub const HAS_HEALTH: u32 = 0x0000_0002
+pub const HAS_MAX_HEALTH: u32 = 0x0000_0004
+pub const HAS_POWER_KIND: u32 = 0x0000_0008
+pub const HAS_POWER: u32 = 0x0000_0010
+pub const HAS_MAX_POWER: u32 = 0x0000_0020
+pub const HAS_LEVEL: u32 = 0x0000_0040
+pub const HAS_ZONE: u32 = 0x0000_0080
+pub const HAS_POSITION: u32 = 0x0000_0100
+pub const HAS_AURAS: u32 = 0x0000_0200
+pub const HAS_PET: u32 = 0x0000_0400
+pub const HAS_PET_NAME: u32 = 0x0000_0800
+pub const HAS_PET_DISPLAY: u32 = 0x0000_1000
+pub const HAS_PET_HEALTH: u32 = 0x0000_2000
+pub const HAS_PET_MAX_HEALTH: u32 = 0x0000_4000
+pub const HAS_PET_POWER_KIND: u32 = 0x0000_8000
+pub const HAS_PET_POWER: u32 = 0x0001_0000
+pub const HAS_PET_MAX_POWER: u32 = 0x0002_0000
+pub const HAS_PET_AURAS: u32 = 0x0004_0000
+pub const HAS_SEAT: u32 = 0x0008_0000
+priv const HAS_ALL: u32 = 0x000f_ffff
+
+/// How a member is whom we can't see. Without `HAS_*` in `has`, a field is 0 and says nothing: keep
+/// what was known.
+@derive(Copy)
+pub struct Stats {
+    pub who: u64,
+    pub has: u32,
+    /// Bits as in `Member.status`.
+    pub status: u16,
+    pub health: u32,
+    pub max_health: u32,
+    pub power_kind: u8,
+    pub power: u16,
+    pub max_power: u16,
+    pub level: u16,
+    pub zone: u16,
+    /// World x and y, in whole yards.
+    pub x: i16,
+    pub y: i16,
+    pub auras: Auras,
+    pub pet: Pet,
+    /// A row of VehicleSeat.
+    pub seat: u32,
+}
+
+@derive(Copy)
+pub struct Pet {
+    pub who: u64,
+    pub name: [u8],
+    pub display: u16,
+    pub health: u32,
+    pub max_health: u32,
+    pub power_kind: u8,
+    pub power: u16,
+    pub max_power: u16,
+    pub auras: Auras,
+}
+
+/// Aura slots that changed. The others stay as they were.
+@derive(Copy)
+pub struct Auras { priv d: [u8], priv at: u64, priv slots: u64 }
+
+/// `spell` 0 empties the slot.
+@derive(Copy, Eq, Show)
+pub struct Aura { pub slot: u8, pub spell: u32, pub flags: u8 }
+
+/// The next slot that changed, lowest first. `.None` after the last one.
+pub fn Auras.next(mut a: Auras) -> Option<Aura> {
+    if a.slots == 0 { return .None }
+    let slot = a.slots.trailing_zeros().to_u8()
+    a.slots = a.slots & (a.slots - 1)
+    let r = proto.npc.from(a.d, a.at)?
+    a.at = a.at + 5
+    .Some(Aura { slot, spell: r.u32_le()?, flags: r.u8()? })
+}
+
+priv fn auras(d: [u8], mut r: std.bytes.Reader) -> Option<Auras> {
+    let slots = r.u64_le()?
+    let at = r.pos()
+    r.skip(slots.popcount() * 5)?
+    .Some(Auras { d, at, slots })
+}
+
+/// Reads SMSG_PARTY_MEMBER_STATS, or SMSG_PARTY_MEMBER_STATS_FULL with `full`.
+pub fn stats(d: [u8], full: bool) -> Option<Stats> {
+    let r = std.bytes.Reader.new(d)
+    // Always 0.
+    if full { r.skip(1)? }
+    let no = Auras { d, at: 0, slots: 0 }
+    let s = Stats {
+        who: wire.packed(mut r)?, has: r.u32_le()?, status: 0, health: 0, max_health: 0, power_kind: 0, power: 0,
+        max_power: 0, level: 0, zone: 0, x: 0, y: 0, auras: no,
+        pet: Pet { who: 0, name: d[0..0], display: 0, health: 0, max_health: 0, power_kind: 0, power: 0, max_power: 0, auras: no },
+        seat: 0,
+    }
+    if (s.has & ~HAS_ALL) != 0u32 { return .None }
+    if (s.has & HAS_STATUS) != 0u32 { s.status = r.u16_le()? }
+    if (s.has & HAS_HEALTH) != 0u32 { s.health = r.u32_le()? }
+    if (s.has & HAS_MAX_HEALTH) != 0u32 { s.max_health = r.u32_le()? }
+    if (s.has & HAS_POWER_KIND) != 0u32 { s.power_kind = r.u8()? }
+    if (s.has & HAS_POWER) != 0u32 { s.power = r.u16_le()? }
+    if (s.has & HAS_MAX_POWER) != 0u32 { s.max_power = r.u16_le()? }
+    if (s.has & HAS_LEVEL) != 0u32 { s.level = r.u16_le()? }
+    if (s.has & HAS_ZONE) != 0u32 { s.zone = r.u16_le()? }
+    if (s.has & HAS_POSITION) != 0u32 {
+        s.x = r.i16_le()?
+        s.y = r.i16_le()?
+    }
+    if (s.has & HAS_AURAS) != 0u32 { s.auras = auras(d, mut r)? }
+    if (s.has & HAS_PET) != 0u32 { s.pet.who = r.u64_le()? }
+    if (s.has & HAS_PET_NAME) != 0u32 { s.pet.name = proto.npc.text(d, mut r)? }
+    if (s.has & HAS_PET_DISPLAY) != 0u32 { s.pet.display = r.u16_le()? }
+    if (s.has & HAS_PET_HEALTH) != 0u32 { s.pet.health = r.u32_le()? }
+    if (s.has & HAS_PET_MAX_HEALTH) != 0u32 { s.pet.max_health = r.u32_le()? }
+    if (s.has & HAS_PET_POWER_KIND) != 0u32 { s.pet.power_kind = r.u8()? }
+    if (s.has & HAS_PET_POWER) != 0u32 { s.pet.power = r.u16_le()? }
+    if (s.has & HAS_PET_MAX_POWER) != 0u32 { s.pet.max_power = r.u16_le()? }
+    if (s.has & HAS_PET_AURAS) != 0u32 { s.pet.auras = auras(d, mut r)? }
+    if (s.has & HAS_SEAT) != 0u32 { s.seat = r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(s)
+}
+
+/// Raid icons, 0 for the star to 7 for the skull.
+@derive(Copy)
+pub struct Icons {
+    /// These are all icons in use. Otherwise it is one that `setter` has just changed.
+    pub all: bool,
+    pub setter: u64,
+    pub icons: proto.npc.Rows<Icon>,
+}
+
+/// `on` is 0 when the icon was taken away.
+@derive(Copy, Eq, Show)
+pub struct Icon { pub icon: u8, pub on: u64 }
+
+impl proto.npc.Row for Icon {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Icon { icon: r.u8()?, on: r.u64_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads MSG_RAID_TARGET_UPDATE.
+pub fn icons(d: [u8]) -> Option<Icons> {
+    let r = std.bytes.Reader.new(d)
+    match r.u8()? {
+        0 => {
+            let setter = r.u64_le()?
+            let at = r.pos()
+            let one = proto.npc.rows<Icon>(d, mut at, 1u32)?
+            if at != d.len() { return .None }
+            .Some(Icons { all: false, setter, icons: one })
+        },
+        1 => {
+            let at: u64 = 1
+            .Some(Icons { all: true, setter: 0, icons: proto.npc.rest<Icon>(d, mut at)? })
+        },
+        _ => .None,
+    }
+}
+
+/// A member's answer to a ready check.
+@derive(Copy, Eq, Show)
+pub struct Ready { pub who: u64, pub ready: bool }
+
+/// Reads MSG_RAID_READY_CHECK_CONFIRM.
+pub fn ready(d: [u8]) -> Option<Ready> {
+    let r = std.bytes.Reader.new(d)
+    let a = Ready { who: r.u64_le()?, ready: r.u8()? != 0u8 }
+    if !r.is_empty() { return .None }
+    .Some(a)
+}
+
+/// A member's ping on the minimap, in world yards.
+@derive(Copy)
+pub struct Ping { pub who: u64, pub x: f32, pub y: f32 }
+
+/// Reads MSG_MINIMAP_PING.
+pub fn ping(d: [u8]) -> Option<Ping> {
+    let r = std.bytes.Reader.new(d)
+    let p = Ping { who: r.u64_le()?, x: proto.npc.float(mut r)?, y: proto.npc.float(mut r)? }
+    if !r.is_empty() { return .None }
+    .Some(p)
+}
+
+/// A "/roll".
+@derive(Copy, Eq, Show)
+pub struct Roll { pub low: u32, pub high: u32, pub rolled: u32, pub who: u64 }
+
+/// Reads MSG_RANDOM_ROLL.
+pub fn roll(d: [u8]) -> Option<Roll> {
+    let r = std.bytes.Reader.new(d)
+    let x = Roll { low: r.u32_le()?, high: r.u32_le()?, rolled: r.u32_le()?, who: r.u64_le()? }
+    if !r.is_empty() { return .None }
+    .Some(x)
+}
+
+/// We are in a raid instance without a raid, and will be sent home in `ms`. 0 calls it off.
+@derive(Copy, Eq, Show)
+pub struct Eviction { pub ms: u32, pub reason: u32 }
+
+/// Reads SMSG_RAID_GROUP_ONLY.
+pub fn eviction(d: [u8]) -> Option<Eviction> {
+    let r = std.bytes.Reader.new(d)
+    let e = Eviction { ms: r.u32_le()?, reason: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(e)
+}
+
+/// Writes CMSG_GROUP_INVITE.
+pub fn put_invite(mut b: std.bytes.Bytes, name: [u8]) {
+    wire.put_text(mut b, name)
+    b.push_u32_le(0)
+}
+
+/// Writes CMSG_GROUP_UNINVITE_GUID. The reason is shown only in a dungeon finder's vote.
+pub fn put_uninvite(mut b: std.bytes.Bytes, who: u64, reason: [u8]) {
+    b.push_u64_le(who)
+    wire.put_text(mut b, reason)
+}
+
+/// Writes CMSG_LOOT_METHOD. `master` matters only for `LOOT_MASTER`.
+pub fn put_loot(mut b: std.bytes.Bytes, method: u8, master: u64, threshold: u8) {
+    b.push_u32_le(method.to_u32())
+    b.push_u64_le(master)
+    b.push_u32_le(threshold.to_u32())
+}
+
+/// Writes MSG_RAID_TARGET_UPDATE: puts an icon on somebody, or takes it away with 0.
+pub fn put_icon(mut b: std.bytes.Bytes, icon: u8, on: u64) {
+    b.push_byte(icon)
+    b.push_u64_le(on)
+}
+
+/// Writes MSG_RAID_TARGET_UPDATE: asks for all icons.
+pub fn put_icons_query(mut b: std.bytes.Bytes) { b.push_byte(0xffu8) }
+
+/// Writes CMSG_GROUP_CHANGE_SUB_GROUP. Subgroups count from 0.
+pub fn put_move(mut b: std.bytes.Bytes, name: [u8], subgroup: u8) {
+    wire.put_text(mut b, name)
+    b.push_byte(subgroup)
+}
+
+/// Writes CMSG_GROUP_SWAP_SUB_GROUP.
+pub fn put_swap(mut b: std.bytes.Bytes, one: [u8], other: [u8]) {
+    wire.put_text(mut b, one)
+    wire.put_text(mut b, other)
+}
+
+/// Writes CMSG_GROUP_ASSISTANT_LEADER.
+pub fn put_assistant(mut b: std.bytes.Bytes, who: u64, on: bool) {
+    b.push_u64_le(who)
+    b.push_byte(if on { 1u8 } else { 0u8 })
+}
+
+// What MSG_PARTY_ASSIGNMENT gives.
+pub const ASSIGN_MAIN_TANK: u8 = 0
+pub const ASSIGN_MAIN_ASSIST: u8 = 1
+
+/// Writes MSG_PARTY_ASSIGNMENT. `who` 0 takes it from whoever has it.
+pub fn put_assignment(mut b: std.bytes.Bytes, what: u8, on: bool, who: u64) {
+    b.push_byte(what)
+    b.push_byte(if on { 1u8 } else { 0u8 })
+    b.push_u64_le(who)
+}
+
+/// Writes MSG_MINIMAP_PING.
+pub fn put_ping(mut b: std.bytes.Bytes, x: f32, y: f32) {
+    b.push_u32_le(x.to_bits())
+    b.push_u32_le(y.to_bits())
+}
+
+/// Writes MSG_RANDOM_ROLL.
+pub fn put_roll(mut b: std.bytes.Bytes, low: u32, high: u32) {
+    b.push_u32_le(low)
+    b.push_u32_le(high)
+}
+
+/// Writes CMSG_PARTY_SILENCE or CMSG_PARTY_UNSILENCE.
+pub fn put_silence(mut b: std.bytes.Bytes, who: u64, battleground: bool) {
+    b.push_u64_le(who)
+    b.push_byte(if battleground { 1u8 } else { 0u8 })
+}

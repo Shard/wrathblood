@@ -1,0 +1,1060 @@
+/// Fits the outline of a glyph to the pixels of a size, with the little programs that a TrueType
+/// face brings along for that. Without it small letters are blurred; it is what makes the game's
+/// text crisp.
+///
+/// Ported from skrifa 0.40 (src/outline/glyf/hint, MIT or Apache-2.0, see THIRD-PARTY-NOTICES.md),
+/// which is what WrathPlus's letters come out of. Only the way it is used there: letters are fitted
+/// up and down and never sideways, so that how far a letter moves the pen doesn't depend on it.
+/// Left out: fonts with variations, black and white letters, and skrifa's own guesses for a face
+/// that has no programs. Such a face, or one whose programs are broken, is drawn as it is.
+///
+/// A program comes from a file, so it can't be trusted: every place it names is checked, sums wrap,
+/// and a run ends after so many steps.
+namespace ui
+
+/// What a face's own programs made of a size: made once for each face and size.
+pub struct Grid {
+    /// Pixels in 1/64 for a unit of the face, times 65536.
+    scale: i32,
+    ppem: i32,
+    /// Off when the face has no programs, they are broken, or they say so for this size.
+    on: bool,
+    codes: Vec<Vec<u8>>,
+    // As the size's program left them, for each glyph to begin with.
+    kept: Keep,
+    kept_cvt: Vec<i32>,
+    kept_store: Vec<i32>,
+    kept_far: Zone,
+    // And as they are now.
+    keep: Keep,
+    cvt: Vec<i32>,
+    store: Vec<i32>,
+    defs: Vec<Def>,
+    own_ops: Vec<Def>,
+    /// Points that aren't in the glyph, and those that are.
+    zones: Vec<Zone>,
+    stack: Vec<i32>,
+    most: u64,
+    calls: Vec<Call>,
+    pv: [i32; 2],
+    dv: [i32; 2],
+    fv: [i32; 2],
+    fdotp: i32,
+    rp: [u64; 3],
+    zp: [u64; 3],
+    loops: u32,
+    round: Rounding,
+    composite: bool,
+    /// Nothing moves sideways, nor at all once both axes are done.
+    soft: bool,
+    did: [bool; 2],
+    /// The program that began, the one it is in now, and where.
+    first: u64,
+    prog: u64,
+    pc: u64,
+    bad: bool,
+    jumps: u64,
+    limit: u64,
+}
+
+@derive(Copy)
+priv struct Keep { flip: bool, cut: i32, base: i32, shift: i32, control: i32, least: i32, near: i32, single: i32 }
+
+const FRESH: Keep = Keep { flip: true, cut: 68, base: 9, shift: 3, control: 0, least: 64, near: 0, single: 0 }
+
+@derive(Copy)
+priv struct Def { prog: u64, start: u64, live: bool, key: i32 }
+
+@derive(Copy)
+priv struct Call { prog: u64, pc: u64, left: u32, start: u64 }
+
+@derive(Copy, Eq)
+priv enum Mode { Half, Grid, Double, Down, Up, Off, Super, Super45 }
+
+@derive(Copy)
+priv struct Rounding { mode: Mode, threshold: i32, phase: i32, period: i32 }
+
+/// Points as the face has them, as they were when scaled, and as they are now. `touched` has 1 for
+/// sideways, 2 for up and down, 4 for a point on the line.
+priv struct Zone { raw: Vec<[i32; 2]>, org: Vec<[i32; 2]>, now: Vec<[i32; 2]>, touched: Vec<u8>, ends: Vec<u64> }
+
+priv fn Zone.new(n: u64) -> Zone { Zone { raw: Vec.filled(n, [0i32, 0]), org: Vec.filled(n, [0i32, 0]), now: Vec.filled(n, [0i32, 0]), touched: Vec.filled(n, 0u8), ends: [] } }
+
+const ONE14: i32 = 0x4000
+const FAR: u64 = 0xffff_ffff
+
+// ---- sums, all of them wrapping ----
+
+@overflow(wrap)
+priv fn mul(a: i32, b: i32) -> i32 { let ab = a.to_i64() * b.to_i64(); ((ab + 0x8000 - (if ab < 0 { 1 } else { 0 })) >> 16).to_i32() }
+
+@overflow(wrap)
+priv fn size_of(a: i32) -> u64 { let n = a.to_i64(); (if n < 0 { -n } else { n }).to_u64() }
+
+@overflow(wrap)
+priv fn div(a: i32, b: i32) -> i32 {
+    let q = (if b == 0 { 0x7fff_ffff } else { ((size_of(a) << 16) + (size_of(b) >> 1)) / size_of(b) }).to_i32()
+    if (a < 0) != (b < 0) { -q } else { q }
+}
+
+/// a b / c.
+@overflow(wrap)
+priv fn part(a: i32, b: i32, c: i32) -> i32 {
+    let q = (if c == 0 { 0x7fff_ffff } else { (size_of(a) * size_of(b) + (size_of(c) >> 1)) / size_of(c) }).to_i32()
+    if ((a < 0) != (b < 0)) != (c < 0) { -q } else { q }
+}
+
+@overflow(wrap)
+priv fn part_down(a: i32, b: i32, c: i32) -> i32 {
+    let q = (if c == 0 { 0x7fff_ffff } else { size_of(a) * size_of(b) / size_of(c) }).to_i32()
+    if ((a < 0) != (b < 0)) != (c < 0) { -q } else { q }
+}
+
+@overflow(wrap)
+priv fn along(v: [i32; 2], w: [i32; 2]) -> i32 {
+    if w[0] == ONE14 { return v[0] }
+    if w[1] == ONE14 { return v[1] }
+    let n = v[0].to_i64() * w[0].to_i64() + v[1].to_i64() * w[1].to_i64()
+    ((n + 0x2000 + (n >> 63)) >> 14).to_i32()
+}
+
+@overflow(wrap)
+priv fn mul14(a: i32, b: i32) -> i32 { let n = a.to_i64() * b.to_i64(); ((n + 0x2000 + (n >> 63)) >> 14).to_i32() }
+
+@overflow(wrap)
+priv fn plus(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+priv fn less(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+priv fn away(a: [i32; 2], b: [i32; 2]) -> [i32; 2] { [a[0] - b[0], a[1] - b[1]] }
+@overflow(wrap)
+priv fn both(a: [i32; 2], b: [i32; 2]) -> [i32; 2] { [a[0] + b[0], a[1] + b[1]] }
+@overflow(wrap)
+priv fn minus(a: i32) -> i32 { 0 - a }
+@overflow(wrap)
+priv fn floor64(a: i32) -> i32 { a & -64 }
+@overflow(wrap)
+priv fn round64(a: i32) -> i32 { (a + 32) & -64 }
+
+/// The way of (x, y), 0x4000 long.
+@overflow(wrap)
+priv fn unit(x: i32, y: i32) -> [i32; 2] {
+    let ux = size_of(x).to_u32()
+    let uy = size_of(y).to_u32()
+    let sx: i32 = if x < 0 { -1 } else { 1 }
+    let sy: i32 = if y < 0 { -1 } else { 1 }
+    if ux == 0 { return [0, if uy > 0 { sy * ONE14 } else { 0 }] }
+    if uy == 0 { return [sx * ONE14, 0] }
+    let len = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    let zeros: u32 = 0
+    while zeros < 32 && (len >> (31 - zeros)) & 1 == 0 { zeros += 1 }
+    let shift = zeros.to_i32() - 15 - (if len >= (0xaaaa_aaaau32 >> std.num.min(zeros, 31)) { 1 } else { 0 })
+    if shift > 0 {
+        ux = ux << shift.to_u32()
+        uy = uy << shift.to_u32()
+        len = if ux > uy { ux + (uy >> 1) } else { uy + (ux >> 1) }
+    } else {
+        let s = (-shift).to_u32()
+        ux = ux >> s
+        uy = uy >> s
+        len = len >> s
+    }
+    let b: i32 = 0x10000 - len.to_i32()
+    let px = ux.to_i32()
+    let py = uy.to_i32()
+    let u: u32 = 0
+    let v: u32 = 0
+    for _ in 0..16 {
+        u = (px + ((px * b) >> 16)).to_u32()
+        v = (py + ((py * b) >> 16)).to_u32()
+        let z = (0 - (u * u + v * v).to_i32()) / 0x200
+        z = z * ((0x10000 + b) >> 8) / 0x10000
+        b += z
+        if z <= 0 { break }
+    }
+    [u.to_i32() * sx / 4, v.to_i32() * sy / 4]
+}
+
+@overflow(wrap)
+priv fn Rounding.of(r: Rounding, d: i32) -> i32 {
+    if r.mode == .Off { return d }
+    let back = d < 0
+    let n = if back { -d } else { d }
+    let out = match r.mode {
+        .Half => floor64(n) + 32,
+        .Grid => round64(n),
+        .Double => (n + 16) & -32,
+        .Down => floor64(n),
+        .Up => (n + 63) & -64,
+        .Super => { let v = ((n + (r.threshold - r.phase)) & (0 - r.period)) + r.phase; if v < 0 { r.phase } else { v } },
+        _ => { let v = if r.period == 0 { r.phase } else { (n + (r.threshold - r.phase)) / r.period * r.period + r.phase }; if v < 0 { r.phase } else { v } },
+    }
+    let out = if r.mode != .Super && r.mode != .Super45 { std.num.max(out, 0) } else { out }
+    if back { -out } else { out }
+}
+
+// ---- a size ----
+
+/// Gets a face ready for a size: runs its own program and the one for sizes.
+pub fn Grid.open(f: Face, ppem_: u32) -> Grid {
+    // As large as places in 1/64 can be told at all.
+    let ppem = std.num.min(ppem_, 4096)
+    let b = f.bytes.view_of()
+    let fpgm = table(b, 0x6670_676d) ?? (0u64, 0u64)
+    let prep = table(b, 0x7072_6570) ?? (0u64, 0u64)
+    let cvt = table(b, 0x6376_7420) ?? (0u64, 0u64)
+    let maxp = table(b, 0x6d61_7870) ?? (0u64, 0u64)
+    let whole = half(b, maxp.0) == 1
+    let most = if whole { half(b, maxp.0 + 24).to_u64() + 32 } else { 32 }
+    let far = if whole { half(b, maxp.0 + 16).to_u64() + 4 } else { 4 }
+    let scale = div((ppem * 64).to_i32(), f.em.to_i32())
+    let g = Grid {
+        scale, ppem: ppem.to_i32(), on: fpgm.1 > 0 || prep.1 > 0,
+        codes: [b[fpgm.0..fpgm.0 + fpgm.1].to_vec(), b[prep.0..prep.0 + prep.1].to_vec(), []],
+        kept: FRESH, kept_cvt: [], kept_store: [], kept_far: Zone.new(far), keep: FRESH, cvt: [], store: Vec.filled(if whole { half(b, maxp.0 + 18).to_u64() } else { 0 }, 0i32),
+        defs: Vec.filled(if whole { half(b, maxp.0 + 20).to_u64() } else { 0 }, Def { prog: 0, start: 0, live: false, key: 0 }),
+        own_ops: Vec.filled(if whole { half(b, maxp.0 + 22).to_u64() } else { 0 }, Def { prog: 0, start: 0, live: false, key: 0 }),
+        zones: [Zone.new(far), Zone.new(0)], stack: [], most, calls: [], pv: [ONE14, 0], dv: [ONE14, 0], fv: [ONE14, 0], fdotp: ONE14, rp: [0, 0, 0], zp: [1, 1, 1], loops: 1,
+        round: Rounding { mode: .Grid, threshold: 0, phase: 0, period: 64 }, composite: false, soft: true, did: [false, false], first: 0, prog: 0, pc: 0, bad: false, jumps: 0, limit: 0,
+    }
+    for i in 0u64..cvt.1 / 2 { g.cvt.push(mul(signed(b, cvt.0 + i * 2) * 64, scale >> 6)) }
+    if g.on {
+        g.limit = 300 + 22 * g.cvt.len()
+        g.run(0)
+        if !g.bad { g.run(1) }
+        g.on = !g.bad && g.keep.control & 1 == 0
+    }
+    g.kept = g.keep
+    g.kept_cvt = g.cvt.clone()
+    g.kept_store = g.store.clone()
+    g.kept_far = Zone { raw: [], org: g.zones[0].org.clone(), now: g.zones[0].now.clone(), touched: g.zones[0].touched.clone(), ends: [] }
+    g
+}
+
+/// The outline of a glyph, in pixels, up is more.
+pub fn Grid.outline(mut g: Grid, f: Face, glyph: u16, mut out: Vec<Curve>) {
+    let all = Shape { at: [], flags: [], ends: [], feet: [[0i32, 0], [0, 0], [0, 0], [0, 0]], parts: 0 }
+    g.load(f, glyph.to_u32(), 0, mut all)
+    let first = 0u64
+    let straight = Lie { a: 1.0 / 64.0, b: 0.0, c: 0.0, d: 1.0 / 64.0, e: 0.0, f: 0.0 }
+    for end in all.ends {
+        if end > all.at.len() || end < first { return }
+        if end - first > 1 && out.len() + (end - first) * 2 <= MAX_CURVES {
+            let xs = [p[0].to_f32() for p in all.at[first..end]]
+            let ys = [p[1].to_f32() for p in all.at[first..end]]
+            trace_ring(xs, ys, all.flags[first..end], straight, mut out)
+        }
+        first = end
+    }
+}
+
+/// What has been put together of a glyph, in 1/64 pixels. `feet` are the four points beside the
+/// outline that stand for its place and width.
+priv struct Shape { at: Vec<[i32; 2]>, flags: Vec<u8>, ends: Vec<u64>, feet: [[i32; 2]; 4], parts: u32 }
+
+@overflow(wrap)
+priv fn Grid.load(mut g: Grid, f: Face, glyph: u32, deep: u32, mut all: Shape) {
+    all.parts += 1
+    if deep > 6 || all.parts > MAX_PARTS || glyph >= f.glyphs || f.loca == 0 || f.glyf == 0 { return }
+    let b = f.bytes.view_of()
+    let n = glyph.to_u64()
+    let (from, to) = if f.wide { (word(b, f.loca + n * 4).to_u64(), word(b, f.loca + n * 4 + 4).to_u64()) }
+        else { (half(b, f.loca + n * 2).to_u64() * 2, half(b, f.loca + n * 2 + 2).to_u64() * 2) }
+    let wide = f.advance(glyph.to_u16()).to_i32()
+    if to <= from || to > f.glyf_len || to - from < 10 {
+        all.feet = [[0, 0], [mul(wide, g.scale), 0], [0, 0], [0, 0]]
+        return
+    }
+    let d = b[f.glyf + from..f.glyf + to]
+    let side = if f.wides == 0 { 0 } else if n < f.wides.to_u64() { signed(b, f.hmtx + n * 4 + 2) } else { signed(b, f.hmtx + f.wides.to_u64() * 4 + (n - f.wides.to_u64()) * 2) }
+    let left = signed(d, 2) - side
+    let feet: [[i32; 2]; 4] = [[left, 0], [left + wide, 0], [0, 0], [0, 0]]
+    let rings = signed(d, 0)
+    if rings >= 0 { g.load_simple(d, rings.to_u64(), feet, mut all); return }
+    let base = all.at.len()
+    let ring_base = all.ends.len()
+    for i in 0u64..4 { feet[i] = [mul(feet[i][0], g.scale), mul(feet[i][1], g.scale)] }
+    let at = 10u64
+    let flags: u32 = 0x20
+    while flags & 0x20 != 0 && at + 4 <= d.len() {
+        flags = half(d, at)
+        let which = half(d, at + 2)
+        at += 4
+        let x: i32 = 0
+        let y: i32 = 0
+        if flags & 1 != 0 { x = signed(d, at); y = signed(d, at + 2); at += 4 }
+        else { x = tiny(d, at).to_i32(); y = tiny(d, at + 1).to_i32(); at += 2 }
+        let m: [i32; 4] = [0x10000, 0, 0, 0x10000]
+        let bent = flags & 0xc8 != 0
+        if flags & 0x08 != 0 { m[0] = signed(d, at) * 4; m[3] = m[0]; at += 2 }
+        else if flags & 0x40 != 0 { m[0] = signed(d, at) * 4; m[3] = signed(d, at + 2) * 4; at += 4 }
+        else if flags & 0x80 != 0 { for i in 0u64..4 { m[i] = signed(d, at + i * 2) * 4 }; at += 8 }
+        let start = all.at.len()
+        g.load(f, which, deep + 1, mut all)
+        if flags & 0x200 != 0 { for i in 0u64..4 { feet[i] = all.feet[i] } }
+        if bent { for i in start..all.at.len() { let p = all.at[i]; all.at[i] = [mul(p[0], m[0]) + mul(p[1], m[2]), mul(p[0], m[1]) + mul(p[1], m[3])] } }
+        let by: [i32; 2] = [0, 0]
+        if flags & 2 != 0 {
+            if bent && flags & 0x1800 == 0x800 { x = mul(x, long(m[0], m[2])); y = mul(y, long(m[3], m[1])) }
+            by = [mul(x, g.scale), mul(y, g.scale)]
+            if g.on && flags & 4 != 0 { by[1] = round64(by[1]) }
+        } else {
+            // Two points that are to meet.
+            let one = base + (if flags & 1 != 0 { x & 0xffff } else { x & 0xff }).to_u64()
+            let two = start + (if flags & 1 != 0 { y & 0xffff } else { y & 0xff }).to_u64()
+            if one < all.at.len() && two < all.at.len() { by = away(all.at[one], all.at[two]) }
+        }
+        for i in start..all.at.len() { all.at[i] = both(all.at[i], by) }
+    }
+    all.feet = feet
+    if !g.on || flags & 0x100 == 0 { return }
+    let size = half(d, at).to_u64()
+    if size == 0 || at + 2 + size > d.len() { return }
+    let n = all.at.len() - base
+    let z = Zone { raw: [], org: [], now: [], touched: [], ends: [] }
+    for i in 0u64..n + 4 {
+        let p = if i < n { all.at[base + i] } else { feet[i - n] }
+        z.raw.push(p)
+        z.org.push(p)
+        z.now.push(if i < n { p } else { [round64(p[0]), round64(p[1])] })
+        z.touched.push(if i < n { all.flags[base + i] << 2 } else { 0 })
+    }
+    for e in all.ends[ring_base..] { z.ends.push(e - 1 - base) }
+    g.fit(move z, d[at + 2..at + 2 + size], true)
+    for i in 0u64..n { all.at[base + i] = g.zones[1].now[i]; all.flags[base + i] = g.zones[1].touched[i] >> 2 }
+}
+
+@overflow(wrap)
+priv fn long(a: i32, b: i32) -> i32 { let a = size_of(a).to_i32(); let b = size_of(b).to_i32(); if a > b { a + ((3 * b) >> 3) } else { b + ((3 * a) >> 3) } }
+
+@overflow(wrap)
+priv fn Grid.load_simple(mut g: Grid, d: [u8], rings: u64, feet: [[i32; 2]; 4], mut all: Shape) {
+    if rings == 0 || 10 + rings * 2 + 2 > d.len() { return }
+    let points = half(d, 10 + rings * 2 - 2).to_u64() + 1
+    let size = half(d, 10 + rings * 2).to_u64()
+    let code = 12 + rings * 2
+    if points > MAX_CURVES || code + size > d.len() { return }
+    let flags: Vec<u8> = Vec.with_capacity(points)
+    let (xs, ys) = read_points(d, code + size, points, mut flags)
+    if xs.len() < points || ys.len() < points { return }
+    let base = all.at.len()
+    let z = Zone { raw: [], org: [], now: [], touched: [], ends: [] }
+    for i in 0u64..points + 4 {
+        let raw: [i32; 2] = if i < points { [xs[i].to_i32(), ys[i].to_i32()] } else { feet[i - points] }
+        let p = [mul(raw[0], g.scale), mul(raw[1], g.scale)]
+        z.raw.push(raw)
+        z.org.push(p)
+        z.now.push(if i < points { p } else { [round64(p[0]), round64(p[1])] })
+        z.touched.push(if i < points { (flags[i] & 1) << 2 } else { 0 })
+        if i >= points { all.feet[i - points] = p }
+    }
+    let last = 0u64
+    for r in 0u64..rings {
+        let e = half(d, 10 + r * 2).to_u64()
+        if e < last || e >= points { return }
+        last = e
+        z.ends.push(e)
+        all.ends.push(base + e + 1)
+    }
+    if g.on && size > 0 { g.fit(move z, d[code..code + size], false) } else { g.zones[1] = move z }
+    for i in 0u64..points { all.at.push(g.zones[1].now[i]); all.flags.push(g.zones[1].touched[i] >> 2) }
+}
+
+/// Runs a glyph's own program on its points. When it is broken, they stay as far as it came.
+priv fn Grid.fit(mut g: Grid, move z: Zone, code: [u8], composite: bool) {
+    g.keep = g.kept
+    g.cvt.clear()
+    for v in g.kept_cvt { g.cvt.push(v) }
+    g.store.clear()
+    for v in g.kept_store { g.store.push(v) }
+    for i in 0u64..g.kept_far.now.len() { g.zones[0].org[i] = g.kept_far.org[i]; g.zones[0].now[i] = g.kept_far.now[i]; g.zones[0].touched[i] = g.kept_far.touched[i] }
+    g.limit = std.num.max(z.now.len() * 10, 50) + std.num.max(g.cvt.len() / 10, 50)
+    g.zones[1] = move z
+    g.codes[2] = code.to_vec()
+    g.composite = composite
+    g.run(2)
+}
+
+// ---- the machine ----
+
+const MOST_STEPS: u32 = 1_000_000
+
+priv fn Grid.run(mut g: Grid, prog: u64) {
+    g.first = prog
+    g.prog = prog
+    g.pc = 0
+    g.bad = false
+    g.jumps = 0
+    g.stack.clear()
+    g.calls.clear()
+    g.pv = [ONE14, 0]
+    g.dv = [ONE14, 0]
+    g.fv = [ONE14, 0]
+    g.fdotp = ONE14
+    g.rp = [0, 0, 0]
+    g.zp = [1, 1, 1]
+    g.loops = 1
+    g.round = Rounding { mode: .Grid, threshold: 0, phase: 0, period: 64 }
+    g.did = [false, false]
+    g.soft = prog != 1
+    if prog == 2 && g.keep.control & 2 != 0 { g.keep = FRESH }
+    let steps: u32 = 0
+    while !g.bad && g.pc < g.codes[g.prog].len() {
+        g.step_once()
+        steps += 1
+        if steps > MOST_STEPS { g.bad = true }
+    }
+}
+
+priv fn Grid.pop(mut g: Grid) -> i32 { g.stack.pop() ?? 0 }
+/// A number that names a place. None that is below 0.
+priv fn Grid.pop_at(mut g: Grid) -> u64 { let n = g.pop(); if n < 0 { FAR } else { n.to_u64() } }
+priv fn Grid.push(mut g: Grid, n: i32) { if g.stack.len() >= g.most { g.bad = true } else { g.stack.push(n) } }
+priv fn Grid.push_if(mut g: Grid, yes: bool) { g.push(if yes { 1 } else { 0 }) }
+
+/// Is there such a point? If not, the program is broken.
+priv fn Grid.has(mut g: Grid, z: u64, p: u64) -> bool { if p < g.zones[z].now.len() { true } else { g.bad = true; false } }
+
+/// The next operation, with `pc` moved past it and the numbers that belong to it.
+priv fn Grid.fetch(mut g: Grid) -> u8 {
+    let c = g.codes[g.prog].view_of()
+    let op = c[g.pc]
+    let long = op_length(c, g.pc)
+    if long == 0 { g.bad = true; return op }
+    g.pc += long
+    op
+}
+
+/// 0 when it goes past the end.
+priv fn op_length(c: [u8], pc: u64) -> u64 {
+    let op = c[pc]
+    let n = if op == 0x40 || op == 0x41 {
+        if pc + 1 >= c.len() { return 0 }
+        2 + c[pc + 1].to_u64() * (if op == 0x41 { 2 } else { 1 })
+    } else if op >= 0xb0 && op <= 0xb7 { (op - 0xb0).to_u64() + 2 } else if op >= 0xb8 && op <= 0xbf { (op - 0xb8).to_u64() * 2 + 3 } else { 1 }
+    if pc + n > c.len() { 0 } else { n }
+}
+
+@overflow(wrap)
+priv fn Grid.step_once(mut g: Grid) {
+    let at = g.pc
+    let op = g.fetch()
+    if g.bad { return }
+    if op >= 0xe0 { g.mirp(op); return }
+    if op >= 0xc0 { g.mdrp(op); return }
+    if op >= 0xb0 || op == 0x40 || op == 0x41 { g.push_numbers(op, at); return }
+    match op {
+        0 | 1 | 2 | 3 | 4 | 5 => {
+            let x: i32 = if op & 1 != 0 { ONE14 } else { 0 }
+            let v = [x, x ^ ONE14]
+            if op < 4 { g.pv = v; g.dv = v }
+            if op & 2 == 0 { g.fv = v }
+            g.turned()
+        },
+        6 | 7 | 8 | 9 => {
+            let a = g.pop_at()
+            let b = g.pop_at()
+            if !g.has(g.zp[1], b) || !g.has(g.zp[2], a) { return }
+            let v = line(g.zones[g.zp[1]].now[b], g.zones[g.zp[2]].now[a], op & 1 == 0)
+            if op < 8 { g.pv = v; g.dv = v } else { g.fv = v }
+            g.turned()
+        },
+        0x0a | 0x0b => {
+            let y = g.pop().to_i16().to_i32()
+            let x = g.pop().to_i16().to_i32()
+            let old = if op == 0x0a { g.pv } else { g.fv }
+            let v = if x == 0 && y == 0 { old } else { unit(x, y) }
+            if op == 0x0a { g.pv = v; g.dv = v } else { g.fv = v }
+            g.turned()
+        },
+        0x0c => { let v = g.pv; g.push(v[0]); g.push(v[1]) },
+        0x0d => { let v = g.fv; g.push(v[0]); g.push(v[1]) },
+        0x0e => { g.fv = g.pv; g.turned() },
+        0x0f => g.isect(),
+        0x10 | 0x11 | 0x12 => { let p = g.pop_at(); g.rp[(op - 0x10).to_u64()] = p },
+        0x13 | 0x14 | 0x15 | 0x16 => {
+            let z = g.pop_at()
+            if z > 1 { g.bad = true; return }
+            if op == 0x16 { g.zp = [z, z, z] } else { g.zp[(op - 0x13).to_u64()] = z }
+        },
+        0x17 => { let n = g.pop(); if n < 0 { g.bad = true } else { g.loops = std.num.min(n, 0xffff).to_u32() } },
+        0x18 => g.round.mode = .Grid,
+        0x19 => g.round.mode = .Half,
+        0x1a => g.keep.least = g.pop(),
+        0x1b => g.skip(false),
+        0x1c => g.jump(true),
+        0x1d => g.keep.cut = g.pop(),
+        0x1e => g.keep.near = g.pop(),
+        0x1f => g.keep.single = mul(g.pop(), g.scale),
+        0x20 => { let n = g.pop(); g.push(n); g.push(n) },
+        0x21 | 0x4f | 0x7e => { let _ = g.pop() },
+        0x22 => g.stack.clear(),
+        0x23 => { let a = g.pop(); let b = g.pop(); g.push(a); g.push(b) },
+        0x24 => g.push(g.stack.len().to_i32()),
+        0x25 | 0x26 => {
+            let k = g.pop_at()
+            let n = g.stack.len()
+            if k == 0 && op == 0x25 { g.push(0); return }
+            if k == 0 || k > n { g.bad = true; return }
+            let v = g.stack[n - k]
+            if op == 0x26 { for i in n - k..n - 1 { g.stack[i] = g.stack[i + 1] }; g.stack.truncate(n - 1) }
+            g.push(v)
+        },
+        0x27 => {
+            let b = g.pop_at()
+            let a = g.pop_at()
+            if !g.has(g.zp[0], b) || !g.has(g.zp[1], a) { return }
+            let d = along(away(g.zones[g.zp[0]].now[b], g.zones[g.zp[1]].now[a]), g.pv) / 2
+            g.move_point(g.zp[1], a, d)
+            g.move_point(g.zp[0], b, 0 - d)
+        },
+        0x29 => {
+            let p = g.pop_at()
+            let z = g.zp[0]
+            if !g.has(z, p) { return }
+            let t = g.zones[z].touched[p]
+            if g.fv[0] != 0 { t = t & 0xfe }
+            if g.fv[1] != 0 { t = t & 0xfd }
+            g.zones[z].touched[p] = t
+        },
+        0x2a => {
+            let f = g.pop()
+            let n = g.pop()
+            if n > 0 { g.count(n.to_u64()); g.call(false, f, n.to_u32()) }
+        },
+        0x2b => { let f = g.pop(); g.call(false, f, 1) },
+        0x2c => { let f = g.pop(); g.define(false, f) },
+        0x2d => g.leave(),
+        0x2e | 0x2f => {
+            let p = g.pop_at()
+            let z = g.zp[0]
+            g.rp[0] = p
+            g.rp[1] = p
+            if p > g.zones[z].now.len() || !g.has(z, p) { return }
+            let d = if op & 1 != 0 { let now = along(g.zones[z].now[p], g.pv); g.round.of(now) - now } else { 0 }
+            g.move_point(z, p, d)
+        },
+        0x30 | 0x31 => {
+            let axis = if op & 1 != 0 { 0u64 } else { 1u64 }
+            let run = !(g.soft && g.did[0] && g.did[1])
+            if g.soft { g.did[axis] = true }
+            if run { g.smooth(axis) }
+        },
+        0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x37 => g.shift(op),
+        0x38 => {
+            let far = g.zp[0] == 0 || g.zp[1] == 0 || g.zp[2] == 0
+            let n = g.pop()
+            let by = [mul14(n, g.fv[0]), mul14(n, g.fv[1])]
+            let did = g.did[0] && g.did[1]
+            for _ in 0u32..g.take_loops() {
+                let p = g.pop_at()
+                if !g.has(g.zp[2], p) { return }
+                if !g.soft || far || (!did && ((g.composite && g.fv[1] != 0) || g.zones[g.zp[2]].touched[p] & 2 != 0)) { g.move_by(p, by, true) }
+            }
+        },
+        0x39 => g.between(),
+        0x3a | 0x3b => {
+            let d = g.pop()
+            let p = g.pop_at()
+            let zero = g.zp[0]
+            let one = g.zp[1]
+            let r = g.rp[0]
+            if !g.has(one, p) || !g.has(zero, r) { return }
+            if one == 0 {
+                g.zones[0].org[p] = g.zones[zero].org[r]
+                g.move_org(0, p, d)
+                g.zones[0].now[p] = g.zones[0].org[p]
+            }
+            let now = along(away(g.zones[one].now[p], g.zones[zero].now[r]), g.pv)
+            g.move_point(one, p, d - now)
+            g.rp[1] = r
+            g.rp[2] = p
+            if op & 1 != 0 { g.rp[0] = p }
+        },
+        0x3c => for _ in 0u32..g.take_loops() {
+            let p = g.pop_at()
+            if !g.has(g.zp[1], p) || !g.has(g.zp[0], g.rp[0]) { return }
+            let d = along(away(g.zones[g.zp[1]].now[p], g.zones[g.zp[0]].now[g.rp[0]]), g.pv)
+            g.move_point(g.zp[1], p, 0 - d)
+        },
+        0x3d => g.round.mode = .Double,
+        0x3e | 0x3f => {
+            let c = g.pop_at()
+            let p = g.pop_at()
+            let z = g.zp[0]
+            if c >= g.cvt.len() { g.bad = true; return }
+            if !g.has(z, p) { return }
+            let d = g.cvt[c]
+            if z == 0 {
+                g.zones[0].org[p] = [mul14(d, g.fv[0]), mul14(d, g.fv[1])]
+                g.zones[0].now[p] = g.zones[0].org[p]
+            }
+            let was = along(g.zones[z].now[p], g.pv)
+            if op & 1 != 0 {
+                if size_of(d - was).to_i32() > g.keep.cut { d = was }
+                d = g.round.of(d)
+            }
+            g.move_point(z, p, d - was)
+            g.rp[0] = p
+            g.rp[1] = p
+        },
+        0x42 => { let v = g.pop(); let i = g.pop_at(); if i < g.store.len() { g.store[i] = v } },
+        0x43 => { let i = g.pop_at(); g.push(if i < g.store.len() { g.store[i] } else { 0 }) },
+        0x44 | 0x70 => { let v = g.pop(); let i = g.pop_at(); if i < g.cvt.len() { g.cvt[i] = if op == 0x44 { v } else { mul(v, g.scale) } } },
+        0x45 => { let i = g.pop_at(); g.push(if i < g.cvt.len() { g.cvt[i] } else { 0 }) },
+        0x46 | 0x47 => {
+            let p = g.pop_at()
+            let z = g.zp[2]
+            if p >= g.zones[z].now.len() { g.push(0); return }
+            g.push(if op & 1 != 0 { along(g.zones[z].org[p], g.dv) } else { along(g.zones[z].now[p], g.pv) })
+        },
+        0x48 => {
+            let v = g.pop()
+            let p = g.pop_at()
+            let z = g.zp[2]
+            if !g.has(z, p) { return }
+            let now = along(g.zones[z].now[p], g.pv)
+            g.move_point(z, p, v - now)
+            if z == 0 { g.zones[0].org[p] = g.zones[0].now[p] }
+        },
+        0x49 | 0x4a => {
+            let a = g.pop_at()
+            let b = g.pop_at()
+            let zero = g.zp[0]
+            let one = g.zp[1]
+            if b >= g.zones[zero].now.len() || a >= g.zones[one].now.len() { g.push(0); return }
+            let d = if op & 1 != 0 { along(away(g.zones[zero].now[b], g.zones[one].now[a]), g.pv) }
+                else if zero == 0 || one == 0 { along(away(g.zones[zero].org[b], g.zones[one].org[a]), g.dv) }
+                else { mul(along(away(g.zones[1].raw[b], g.zones[1].raw[a]), g.dv), g.unit_scale()) }
+            g.push(d)
+        },
+        0x4b => g.push(g.ppem),
+        0x4c => g.push(g.ppem * 64),
+        0x4d => g.keep.flip = true,
+        0x4e => g.keep.flip = false,
+        0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x5a | 0x5b | 0x60 | 0x61 | 0x62 | 0x63 | 0x8b | 0x8c => {
+            let b = g.pop()
+            let a = g.pop()
+            if op == 0x62 && b == 0 { g.bad = true; return }
+            g.push(match op {
+                0x50 => bit(a < b), 0x51 => bit(a <= b), 0x52 => bit(a > b), 0x53 => bit(a >= b), 0x54 => bit(a == b), 0x55 => bit(a != b),
+                0x5a => bit(a != 0 && b != 0), 0x5b => bit(a != 0 || b != 0), 0x60 => a + b, 0x61 => a - b, 0x62 => part_down(a, 64, b), 0x63 => part(a, b, 64),
+                0x8b => std.num.max(a, b), _ => std.num.min(a, b),
+            })
+        },
+        0x56 | 0x57 => { let n = g.round.of(g.pop()) & 127; g.push(bit(n == (if op == 0x56 { 64 } else { 0 }))) },
+        0x58 => if g.pop() == 0 { g.skip(true) },
+        0x59 => {},
+        0x5c => { let a = g.pop(); g.push(bit(a == 0)) },
+        0x5d | 0x71 | 0x72 => g.delta_points(op),
+        0x5e => g.keep.base = g.pop() & 0xffff,
+        0x5f => { let n = g.pop(); if n < 0 || n > 6 { g.bad = true } else { g.keep.shift = n } },
+        0x64 => { let a = g.pop(); g.push(if a < 0 { 0 - a } else { a }) },
+        0x65 => { let a = g.pop(); g.push(0 - a) },
+        0x66 => { let a = g.pop(); g.push(floor64(a)) },
+        0x67 => { let a = g.pop(); g.push((a + 63) & -64) },
+        0x68 | 0x69 | 0x6a | 0x6b => { let a = g.pop(); g.push(g.round.of(a)) },
+        0x6c | 0x6d | 0x6e | 0x6f | 0x7f => {},
+        0x73 | 0x74 | 0x75 => g.delta_cvt(op),
+        0x76 | 0x77 => {
+            let n = g.pop()
+            let whole: i32 = if op == 0x76 { 0x4000 } else { 0x2d41 }
+            let period = match n & 0xc0 { 0 => whole / 2, 0x80 => whole * 2, _ => whole }
+            let phase = match n & 0x30 { 0 => 0i32, 0x10 => period / 4, 0x20 => period / 2, _ => period * 3 / 4 }
+            let threshold = if n & 15 == 0 { period - 1 } else { ((n & 15) - 4) * period / 8 }
+            g.round = Rounding { mode: if op == 0x76 { .Super } else { .Super45 }, threshold: threshold >> 8, phase: phase >> 8, period: period >> 8 }
+        },
+        0x78 => { let e = g.pop(); g.jump(e != 0) },
+        0x79 => { let e = g.pop(); g.jump(e == 0) },
+        0x7a => g.round.mode = .Off,
+        0x7c => g.round.mode = .Up,
+        0x7d => g.round.mode = .Down,
+        0x80 => {
+            let skip = g.soft && g.did[0] && g.did[1]
+            for _ in 0u32..g.take_loops() {
+                let p = g.pop_at()
+                if skip { continue }
+                if !g.has(1, p) { return }
+                g.zones[1].touched[p] = g.zones[1].touched[p] ^ 4
+            }
+        },
+        0x81 | 0x82 => {
+            let hi = g.pop_at()
+            let lo = g.pop_at()
+            if g.soft && g.did[0] && g.did[1] { return }
+            if !g.has(1, hi) || lo > hi { g.bad = true; return }
+            for p in lo..hi + 1 { g.zones[1].touched[p] = if op == 0x81 { g.zones[1].touched[p] | 4 } else { g.zones[1].touched[p] & 0xfb } }
+        },
+        0x85 | 0x8d => { let _ = g.pop() },
+        0x86 | 0x87 => {
+            let a = g.pop_at()
+            let b = g.pop_at()
+            if !g.has(g.zp[1], b) || !g.has(g.zp[2], a) { return }
+            g.dv = line(g.zones[g.zp[1]].org[b], g.zones[g.zp[2]].org[a], op & 1 == 0)
+            g.pv = line(g.zones[g.zp[1]].now[b], g.zones[g.zp[2]].now[a], op & 1 == 0)
+            g.turned()
+        },
+        0x88 => {
+            let n = g.pop()
+            // Version 40, and yes to each question about soft letters but the one for upright screens.
+            let out: i32 = if n & 1 != 0 { 40 } else { 0 }
+            if n & 0x40 != 0 { out = out | 0x2000 }
+            if n & 0x400 != 0 { out = out | 0x2_0000 }
+            if n & 0x800 != 0 { out = out | 0x4_0000 }
+            g.push(out)
+        },
+        0x89 => { let o = g.pop(); g.define(true, o) },
+        0x8a => { let a = g.pop(); let b = g.pop(); let c = g.pop(); g.push(b); g.push(a); g.push(c) },
+        0x8e => {
+            let which = g.pop()
+            let v = g.pop()
+            if which < 1 || which > 3 { return }
+            let flag: i32 = 1i32 << (which - 1)
+            if (v != 0 && v != flag) || which == 3 { return }
+            if g.first == 1 { g.keep.control = (g.keep.control & (0 - flag - 1)) | v }
+        },
+        _ => g.call(true, op.to_i32(), 1),
+    }
+}
+
+@inline
+priv fn bit(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+@overflow(wrap)
+priv fn line(a: [i32; 2], b: [i32; 2], along: bool) -> [i32; 2] {
+    let x = a[0] - b[0]
+    let y = a[1] - b[1]
+    if x == 0 && y == 0 { return unit(ONE14, 0) }
+    if along { unit(x, y) } else { unit(0 - y, x) }
+}
+
+priv fn Grid.push_numbers(mut g: Grid, op: u8, at: u64) {
+    let wide = op == 0x41 || op >= 0xb8
+    let from = at + (if op < 0xb0 { 2 } else { 1 })
+    let n = (g.pc - from) / (if wide { 2 } else { 1 })
+    if g.stack.len() + n > g.most { g.bad = true; return }
+    for i in 0u64..n {
+        let c = g.codes[g.prog].view_of()
+        let v = if wide { signed(c, from + i * 2) } else { c[from + i].to_i32() }
+        g.stack.push(v)
+    }
+}
+
+priv fn Grid.take_loops(mut g: Grid) -> u32 { let n = g.loops; g.loops = 1; n }
+
+priv fn Grid.unit_scale(g: Grid) -> i32 { if g.composite { 0x10000 } else { g.scale } }
+
+@overflow(wrap)
+priv fn Grid.turned(mut g: Grid) {
+    let n = if g.fv[0] == ONE14 { g.pv[0] } else if g.fv[1] == ONE14 { g.pv[1] } else { (g.pv[0] * g.fv[0] + g.pv[1] * g.fv[1]) >> 14 }
+    g.fdotp = if n > -0x400 && n < 0x400 { ONE14 } else { n }
+}
+
+/// How far a point goes on an axis when it is moved so far as measured.
+@overflow(wrap)
+priv fn Grid.share_of(g: Grid, d: i32, axis: u64) -> i32 {
+    if g.fv[axis] == ONE14 && g.fdotp == ONE14 { return d }
+    if g.fv[axis] == 0 { 0 } else { part(d, g.fv[axis], g.fdotp) }
+}
+
+@overflow(wrap)
+priv fn Grid.move_org(mut g: Grid, z: u64, p: u64, d: i32) {
+    let v = g.zones[z].org[p]
+    g.zones[z].org[p] = [v[0] + g.share_of(d, 0), v[1] + g.share_of(d, 1)]
+}
+
+@overflow(wrap)
+priv fn Grid.move_point(mut g: Grid, z: u64, p: u64, d: i32) {
+    if !g.has(z, p) { return }
+    let v = g.zones[z].now[p]
+    let t = g.zones[z].touched[p]
+    if g.fv[0] != 0 { if !g.soft { v[0] = v[0] + g.share_of(d, 0) }; t = t | 1 }
+    if g.fv[1] != 0 { if !(g.soft && g.did[0] && g.did[1]) { v[1] = v[1] + g.share_of(d, 1) }; t = t | 2 }
+    g.zones[z].now[p] = v
+    g.zones[z].touched[p] = t
+}
+
+@overflow(wrap)
+priv fn Grid.move_by(mut g: Grid, p: u64, by: [i32; 2], touch: bool) {
+    let z = g.zp[2]
+    if !g.has(z, p) { return }
+    let v = g.zones[z].now[p]
+    let t = g.zones[z].touched[p]
+    if g.fv[0] != 0 { if !g.soft { v[0] = v[0] + by[0] }; if touch { t = t | 1 } }
+    if g.fv[1] != 0 { if !(g.soft && g.did[0] && g.did[1]) { v[1] = v[1] + by[1] }; if touch { t = t | 2 } }
+    g.zones[z].now[p] = v
+    g.zones[z].touched[p] = t
+}
+
+/// SHP, SHC and SHZ: moves points as far as the reference point has been moved.
+priv fn Grid.shift(mut g: Grid, op: u8) {
+    let ring = if op >= 0x34 { g.pop_at() } else { 0 }
+    if op >= 0x34 && op < 0x36 && ring >= g.zones[g.zp[2]].ends.len() { return }
+    if op >= 0x36 && ring > 1 { g.bad = true; return }
+    let (z, r) = if op & 1 != 0 { (g.zp[0], g.rp[1]) } else { (g.zp[1], g.rp[2]) }
+    if !g.has(z, r) { return }
+    let d = along(away(g.zones[z].now[r], g.zones[z].org[r]), g.pv)
+    let by = [part(d, g.fv[0], g.fdotp), part(d, g.fv[1], g.fdotp)]
+    if op < 0x34 {
+        for _ in 0u32..g.take_loops() { let p = g.pop_at(); g.move_by(p, by, true); if g.bad { return } }
+        return
+    }
+    let to = g.zp[2]
+    let ends = g.zones[to].ends.len()
+    let from = if op < 0x36 && ring > 0 { g.zones[to].ends[ring - 1] + 1 } else { 0 }
+    let end = if to == 0 { g.zones[0].now.len() } else if op < 0x36 { g.zones[to].ends[ring] + 1 } else if ends > 0 { g.zones[to].ends[ends - 1] + 1 } else { 0 }
+    for p in from..std.num.max(from, end) { if z != to || p != r { g.move_by(p, by, op < 0x36) } }
+}
+
+@overflow(wrap)
+priv fn Grid.isect(mut g: Grid) {
+    let b1 = g.pop_at()
+    let b0 = g.pop_at()
+    let a1 = g.pop_at()
+    let a0 = g.pop_at()
+    let p = g.pop_at()
+    if !g.has(g.zp[1], a0) || !g.has(g.zp[1], a1) || !g.has(g.zp[0], b0) || !g.has(g.zp[0], b1) || !g.has(g.zp[2], p) { return }
+    let pa0 = g.zones[g.zp[1]].now[a0]
+    let pa1 = g.zones[g.zp[1]].now[a1]
+    let pb0 = g.zones[g.zp[0]].now[b0]
+    let pb1 = g.zones[g.zp[0]].now[b1]
+    let db = away(pb1, pb0)
+    let da = away(pa1, pa0)
+    let d = away(pb0, pa0)
+    let cross = part(da[0], 0 - db[1], 64) + part(da[1], db[0], 64)
+    let dot = part(da[0], db[0], 64) + part(da[1], db[1], 64)
+    let z = g.zp[2]
+    if (if cross < 0 { 0 - cross } else { cross }) * 19 > (if dot < 0 { 0 - dot } else { dot }) {
+        let v = part(d[0], 0 - db[1], 64) + part(d[1], db[0], 64)
+        g.zones[z].now[p] = [pa0[0] + part(v, da[0], cross), pa0[1] + part(v, da[1], cross)]
+    } else { g.zones[z].now[p] = [(pa0[0] + pa1[0] + pb0[0] + pb1[0]) / 4, (pa0[1] + pa1[1] + pb0[1] + pb1[1]) / 4] }
+    g.zones[z].touched[p] = g.zones[z].touched[p] | 3
+}
+
+@overflow(wrap)
+priv fn Grid.mdrp(mut g: Grid, op: u8) {
+    let p = g.pop_at()
+    let zero = g.zp[0]
+    let one = g.zp[1]
+    let r = g.rp[0]
+    g.rp[1] = r
+    g.rp[2] = p
+    if op & 16 != 0 { g.rp[0] = p }
+    if p > g.zones[one].now.len() || r > g.zones[zero].now.len() || !g.has(one, p) || !g.has(zero, r) { return }
+    let was = if zero == 0 || one == 0 { along(away(g.zones[one].org[p], g.zones[zero].org[r]), g.dv) }
+        else { mul(along(away(g.zones[1].raw[p], g.zones[1].raw[r]), g.dv), g.unit_scale()) }
+    let k = g.keep
+    if k.near > 0 && was < k.single + k.near && was > k.single - k.near { was = if was >= 0 { k.single } else { 0 - k.single } }
+    let d = if op & 4 != 0 { g.round.of(was) } else { was }
+    if op & 8 != 0 { d = if was >= 0 { std.num.max(d, k.least) } else { std.num.min(d, 0 - k.least) } }
+    let now = along(away(g.zones[one].now[p], g.zones[zero].now[r]), g.pv)
+    g.move_point(one, p, d - now)
+}
+
+@overflow(wrap)
+priv fn Grid.mirp(mut g: Grid, op: u8) {
+    let n = g.pop()
+    let p = g.pop_at()
+    let zero = g.zp[0]
+    let one = g.zp[1]
+    let r = g.rp[0]
+    g.rp[1] = r
+    g.rp[2] = p
+    if op & 16 != 0 { g.rp[0] = p }
+    if n < -1 || (n >= 0 && n.to_u64() >= g.cvt.len()) || p > g.zones[one].now.len() || r > g.zones[zero].now.len() { return }
+    if !g.has(one, p) || !g.has(zero, r) { return }
+    let c = if n < 0 { 0 } else { g.cvt[n.to_u64()] }
+    let k = g.keep
+    if size_of(c - k.single).to_i32() < k.near { c = if c >= 0 { k.single } else { 0 - k.single } }
+    if one == 0 {
+        let q = g.zones[zero].org[r]
+        // As skrifa has it, with a shift of 16 where the others have 14.
+        g.zones[0].org[p] = [q[0] + mul(c, g.fv[0]), q[1] + mul(c, g.fv[1])]
+        g.zones[0].now[p] = g.zones[0].org[p]
+    }
+    let was = along(away(g.zones[one].org[p], g.zones[zero].org[r]), g.dv)
+    let now = along(away(g.zones[one].now[p], g.zones[zero].now[r]), g.pv)
+    if k.flip && (was ^ c) < 0 { c = 0 - c }
+    let d = c
+    if op & 4 != 0 {
+        if zero == one && size_of(c - was).to_i32() > k.cut { d = was }
+        d = g.round.of(d)
+    }
+    if op & 8 != 0 { d = if was >= 0 { std.num.max(d, k.least) } else { std.num.min(d, 0 - k.least) } }
+    g.move_point(one, p, d - now)
+}
+
+/// IP: points between two that were moved keep their share of the way.
+@overflow(wrap)
+priv fn Grid.between(mut g: Grid) {
+    let n = g.take_loops()
+    let (zero, one, two) = (g.zp[0], g.zp[1], g.zp[2])
+    let a = g.rp[1]
+    let b = g.rp[2]
+    if a > g.zones[zero].now.len() || b > g.zones[one].now.len() || !g.has(zero, a) || !g.has(one, b) { return }
+    let far = zero == 0 || one == 0 || two == 0
+    let from = if far { g.zones[zero].org[a] } else { g.zones[1].raw[a] }
+    let now = g.zones[zero].now[a]
+    let was_long = along(away(if far { g.zones[one].org[b] } else { g.zones[1].raw[b] }, from), g.dv)
+    let is_long = along(away(g.zones[one].now[b], now), g.pv)
+    for _ in 0u32..n {
+        let p = g.pop_at()
+        if p > g.zones[two].now.len() { continue }
+        if !g.has(two, p) { return }
+        let was = along(away(if far { g.zones[two].org[p] } else { g.zones[1].raw[p] }, from), g.dv)
+        let is = along(away(g.zones[two].now[p], now), g.pv)
+        let to = if was != 0 && was_long != 0 { part(was, is_long, was_long) } else { was }
+        g.move_point(two, p, to - is)
+    }
+}
+
+/// IUP: points that weren't touched follow their neighbours that were.
+priv fn Grid.smooth(mut g: Grid, axis: u64) {
+    let mark: u8 = if axis == 0 { 1 } else { 2 }
+    let from = 0u64
+    let n = g.zones[1].now.len()
+    for r in 0u64..g.zones[1].ends.len() {
+        let end = std.num.min(g.zones[1].ends[r] + 1, n)
+        let first: Option<u64> = .None
+        let last = 0u64
+        for p in from..std.num.max(from, end) {
+            if g.zones[1].touched[p] & mark == 0 { continue }
+            if first is .None { first = .Some(p) } else { g.stretch(axis, last + 1, p, last, p) }
+            last = p
+        }
+        if first is .Some(f) {
+            if f == last {
+                let by = less(g.zones[1].now[f][axis], g.zones[1].org[f][axis])
+                if by != 0 { for p in from..end { if p != f { let v = g.zones[1].now[p]; v[axis] = plus(v[axis], by); g.zones[1].now[p] = v } } }
+            } else {
+                g.stretch(axis, last + 1, end, last, f)
+                g.stretch(axis, from, f, last, f)
+            }
+        }
+        from = std.num.max(from, end)
+    }
+}
+
+@overflow(wrap)
+priv fn Grid.stretch(mut g: Grid, axis: u64, from: u64, end: u64, a: u64, b: u64) {
+    if from >= end { return }
+    let (a, b) = if g.zones[1].raw[a][axis] > g.zones[1].raw[b][axis] { (b, a) } else { (a, b) }
+    let raw = g.zones[1].raw[a][axis]
+    let raw_end = g.zones[1].raw[b][axis]
+    let was = g.zones[1].org[a][axis]
+    let was_end = g.zones[1].org[b][axis]
+    let is = g.zones[1].now[a][axis]
+    let is_end = g.zones[1].now[b][axis]
+    let flat = is == is_end || raw == raw_end
+    let by = if flat { 0 } else { div(is_end - is, raw_end - raw) }
+    for p in from..end {
+        let o = g.zones[1].org[p][axis]
+        let v = g.zones[1].now[p]
+        v[axis] = if o <= was { o + (is - was) } else if o >= was_end { o + (is_end - was_end) } else if flat { is } else { is + mul(g.zones[1].raw[p][axis] - raw, by) }
+        g.zones[1].now[p] = v
+    }
+}
+
+@overflow(wrap)
+priv fn Grid.delta(g: Grid, arg: i32, more: i32) -> i32 {
+    if g.ppem != ((arg >> 4) & 15) + more + g.keep.base { return 0 }
+    let b = (arg & 15) - 8
+    (if b >= 0 { b + 1 } else { b }) * (1i32 << (6 - g.keep.shift))
+}
+
+priv fn Grid.delta_points(mut g: Grid, op: u8) {
+    let more: i32 = if op == 0x71 { 16 } else if op == 0x72 { 32 } else { 0 }
+    let n = std.num.min(std.num.max(g.pop(), 0).to_u64(), g.stack.len() / 2)
+    let z = g.zp[0]
+    let did = g.did[0] && g.did[1]
+    for _ in 0u64..n {
+        let p = g.pop_at()
+        let d = g.delta(g.pop(), more)
+        if d == 0 || p >= g.zones[z].now.len() { continue }
+        if !g.soft || (!did && ((g.composite && g.fv[1] != 0) || g.zones[z].touched[p] & 2 != 0)) { g.move_point(z, p, d) }
+    }
+}
+
+priv fn Grid.delta_cvt(mut g: Grid, op: u8) {
+    let more: i32 = if op == 0x74 { 16 } else if op == 0x75 { 32 } else { 0 }
+    let n = std.num.min(std.num.max(g.pop(), 0).to_u64(), g.stack.len() / 2)
+    for _ in 0u64..n {
+        let c = g.pop_at()
+        let d = g.delta(g.pop(), more)
+        if d == 0 { continue }
+        if c >= g.cvt.len() { g.bad = true; return }
+        g.cvt[c] = plus(g.cvt[c], d)
+    }
+}
+
+// ---- its flow ----
+
+/// Past the ELSE or EIF that belongs here.
+priv fn Grid.skip(mut g: Grid, to_else: bool) {
+    let deep: u32 = 1
+    while g.pc < g.codes[g.prog].len() {
+        let op = g.fetch()
+        if g.bad { return }
+        if op == 0x58 { deep += 1 }
+        if op == 0x59 { deep -= 1 }
+        if deep == 0 || (to_else && op == 0x1b && deep == 1) { return }
+    }
+    g.bad = true
+}
+
+priv fn Grid.count(mut g: Grid, n: u64) { g.jumps += n; if g.jumps > g.limit * 2 { g.bad = true } }
+
+priv fn Grid.jump(mut g: Grid, yes: bool) {
+    let by = g.pop().to_i64() - 1
+    if !yes { return }
+    if by == -1 { g.bad = true; return }
+    if by < 0 { g.count(1) }
+    let to = g.pc.to_i64() + by
+    if to < 0 { g.bad = true } else { g.pc = to.to_u64() }
+}
+
+priv fn Grid.define(mut g: Grid, op: bool, key: i32) {
+    if g.first == 2 { g.bad = true; return }
+    let start = g.pc
+    let prog = g.prog
+    let done = false
+    while !done {
+        if g.pc >= g.codes[prog].len() { g.bad = true; return }
+        let o = g.fetch()
+        if g.bad || o == 0x2c || o == 0x89 { g.bad = true; return }
+        done = o == 0x2d
+    }
+    let d = Def { prog, start, live: true, key }
+    if op { put_def(mut g.own_ops, d, mut g.bad) } else { put_def(mut g.defs, d, mut g.bad) }
+}
+
+priv fn put_def(mut all: Vec<Def>, d: Def, mut bad: bool) {
+    let at: Option<u64> = .None
+    for i in 0u64..all.len() { if all[i].live && all[i].key == d.key { at = .Some(i) } }
+    if at is .None && d.key >= 0 && d.key.to_u64() < all.len() && !all[d.key.to_u64()].live { at = .Some(d.key.to_u64()) }
+    if at is .None { for i in 0u64..all.len() { if !all[i].live { at = .Some(i) } } }
+    if at is .Some(i) { all[i] = d } else { bad = true }
+}
+
+priv fn Grid.call(mut g: Grid, op: bool, key: i32, times: u32) {
+    if g.bad { return }
+    let d: Option<Def> = .None
+    let n = if op { g.own_ops.len() } else { g.defs.len() }
+    if key >= 0 && key.to_u64() < n {
+        let x = if op { g.own_ops[key.to_u64()] } else { g.defs[key.to_u64()] }
+        if x.live && x.key == key { d = .Some(x) }
+    }
+    if d is .None { for i in 0u64..n { let x = if op { g.own_ops[i] } else { g.defs[i] }; if x.live && x.key == key { d = .Some(x) } } }
+    let .Some(x) = d else { g.bad = true; return }
+    if g.calls.len() >= 32 { g.bad = true; return }
+    g.calls.push(Call { prog: g.prog, pc: g.pc, left: times, start: x.start })
+    g.prog = x.prog
+    g.pc = x.start
+}
+
+priv fn Grid.leave(mut g: Grid) {
+    if g.calls.is_empty() { g.bad = true; return }
+    let c = g.calls[g.calls.len() - 1]
+    g.calls.truncate(g.calls.len() - 1)
+    if c.left > 1 { g.pc = c.start; g.calls.push(Call { left: c.left - 1, ..c }) } else { g.prog = c.prog; g.pc = c.pc }
+}

@@ -1,0 +1,386 @@
+/// The card itself. Without one these tests say so and pass: a build machine may have none.
+namespace gfx
+
+/// A device, or `None` after saying that the test is skipped.
+priv fn card(what: str) -> Option<Device> needs { Gpu, std.sys.Stdio } {
+    try { .Some(Device.open(.{})?) } catch { Failed { call, label: _, why } => { std.sys.Stdio.eprintln("skipped, $call: $why: $what"); .None } }
+}
+
+priv fn told(f: Failed, call: str, label: str, why: str) -> bool { f.call == call && f.label == label && f.why.contains(why) }
+
+/// Runs `make` and hands over what it fails with.
+priv const NOTHING: Failed = Failed { call: "", label: "", why: "" }
+
+test "card: opens, says what it is, and closes" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("opens and closes") else { return }
+        let i = d.info()
+        std.sys.Stdio.eprintln("${i.name}, ${i.backend}, bc ${i.bc}, ${i.max_layers} layers, storage ${i.max_storage}")
+        assert i.name != ""
+        assert i.max_side >= 8192 && i.max_layers >= 256
+        assert d.lost() is .None
+        assert d.live() == 0
+        d.close()
+    }
+}
+
+test "card: every kind of mistake is told, names its call, and ends nothing" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("mistakes") else { return }
+        defer d.close()
+        let said: Vec<Failed> = []
+        try { let _ = d.buffer("empty", 0, VERTICES)? } catch { e => said.push(e) }
+        try { let _ = d.buffer("huge", 1u64 << 60, VERTICES)? } catch { e => said.push(e) }
+        try { let _ = d.texture(TextureDesc { label: "wide", w: 1_000_000, h: 4, format: .Rgba8, usage: SAMPLED })? } catch { e => said.push(e) }
+        try { let _ = d.texture(TextureDesc { label: "nothing", w: 0, h: 4, format: .Rgba8, usage: SAMPLED })? } catch { e => said.push(e) }
+        let b = d.buffer("small", 16, VERTICES)?
+        try { d.write(b, 8, Vec.filled(12, 0u8))? } catch { e => said.push(e) }
+        try { d.write(b, std.u64.MAX - 3, Vec.filled(8, 0u8))? } catch { e => said.push(e) }
+        try { d.write(b, 2, Vec.filled(4, 0u8))? } catch { e => said.push(e) }
+        d.release_buffer(b)
+        try { d.write(b, 0, Vec.filled(4, 0u8))? } catch { e => said.push(e) }
+        // Twice is no harm.
+        d.release_buffer(b)
+        let t = d.texture(TextureDesc { label: "t", w: 8, h: 8, format: .Rgba8, usage: SAMPLED | COPY_IN, mips: 2 })?
+        try { d.upload(t, Region { mip: 1 }, Vec.filled(63, 0u8))? } catch { e => said.push(e) }
+        try { d.upload(t, Region { mip: 2 }, Vec.filled(640, 0u8))? } catch { e => said.push(e) }
+        try { d.upload(t, Region { x: 4, w: 5, h: 1 }, Vec.filled(640, 0u8))? } catch { e => said.push(e) }
+        try { let _ = d.view(t, ViewDesc { layer: 3 })? } catch { e => said.push(e) }
+        try { let _ = d.sampler("s", SamplerDesc { anisotropy: 4, mip_linear: false })? } catch { e => said.push(e) }
+        assert told(said[0], "buffer", "empty", "no size")
+        assert told(said[1], "buffer", "huge", "more than this card's")
+        assert told(said[2], "texture", "wide", "1000000")
+        assert told(said[3], "texture", "nothing", "")
+        assert told(said[4], "write", "", "12 bytes at 8 go past the end of a buffer of 16")
+        assert told(said[5], "write", "", "go past the end")
+        assert told(said[6], "write", "", "multiples of 4")
+        assert told(said[7], "write", "", "was released")
+        assert told(said[8], "upload", "", "need 64 bytes, not 63")
+        assert told(said[9], "upload", "", "the texture has 2 mips")
+        assert told(said[10], "upload", "", "outside of mip 0")
+        assert told(said[11], "view", "", "")
+        assert told(said[12], "sampler", "s", "")
+        assert said.len() == 13
+        assert d.live() == 1
+        // It still works.
+        assert drawn(d, [0.0, 1.0, 0.0, 1.0])? == [0u8, 255, 0, 255]
+    }
+}
+
+// Clears a small picture to one colour and reads a pixel of it.
+priv fn drawn(d: Device, colour: [f64; 4]) -> [u8; 4] needs { Gpu } fails { Failed } {
+    let t = d.texture(TextureDesc { label: "small", w: 5, h: 3, format: .Rgba8, usage: TARGET | COPY_OUT })?
+    defer d.release_texture(t)
+    let f = d.frame("small")?
+    f.pass("clear", [Colour { to: t.whole(), clear: .Some(colour) }], .None)?.end()
+    f.submit()?
+    let p = d.read(t, 5, 3, .Rgba8)?
+    [p[56], p[57], p[58], p[59]]
+}
+
+priv const DOT: str = "@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }\n@group(0) @binding(0) var<uniform> colour: vec4<f32>;\n@fragment fn fragment() -> @location(0) vec4<f32> { return colour; }\n"
+
+test "card: a shader's mistake is told with its line" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("a shader's mistake") else { return }
+        defer d.close()
+        let wrong = "fn a() {}\n\n@fragment fn fragment() -> @location(0) vec4<f32> { return vec3<f32>(1.0); }\n"
+        let said = try { let _ = d.program("wrong", prepare([("wrong", wrong)], "", [])?, [])?; NOTHING } catch { e => e }
+        assert said.call == "shader" && said.label == "wrong"
+        assert said.why.contains("3")
+        // A pipeline that asks for a function the shader doesn't have.
+        let p = d.program("dot", prepare([("dot", DOT)], "", [])?, [])?
+        let missing = try { let _ = d.pipeline(p, PipelineDesc { label: "dotted", fragment: "nowhere", targets: [Target { format: .Rgba8 }] })?; NOTHING } catch { e => e }
+        assert told(missing, "pipeline", "dotted", "nowhere")
+        d.release_program(move p)
+        assert d.live() == 0
+    }
+}
+
+test "card: a frame tells the first thing that was wrong and draws nothing" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("wrong frames") else { return }
+        defer d.close()
+        let p = d.program("dot", prepare([("dot", DOT)], "", [])?, [])?
+        let pipe = d.pipeline(p, PipelineDesc { label: "dot", targets: [Target { format: .Rgba8 }] })?
+        let b = d.buffer_of_floats("red", [1.0, 0.0, 0.0, 1.0], UNIFORM)?
+        let g = d.group("red", p.layouts[0], [(0, .Buffer(b))])?
+        let t = d.texture(TextureDesc { label: "to", w: 4, h: 4, format: .Rgba8, usage: TARGET | COPY_OUT })?
+        let to = [Colour { to: t.whole(), clear: .Some([0.0, 0.0, 1.0, 1.0]) }]
+
+        // As it should be.
+        let good = d.frame("good")?
+        let a = good.pass("world", to, .None)?
+        a.pipeline(pipe)
+        a.bind(0, g)
+        a.draw(0, 3)
+        a.end()
+        good.submit()?
+        assert d.read(t, 4, 4, .Rgba8)?.view_of()[0..4] == b"\xff\x00\x00\xff"
+
+        let said: Vec<Failed> = []
+        // Drawing without a group is found when the frame ends.
+        let one = d.frame("one")?
+        let x = one.pass("world", to, .None)?
+        x.pipeline(pipe)
+        x.draw(0, 3)
+        x.end()
+        try { one.submit()? } catch { e => said.push(e) }
+        // A group that was released.
+        let old = d.group("old", p.layouts[0], [(0, .Buffer(b))])?
+        d.release_group(old)
+        let two = d.frame("two")?
+        let y = two.pass("things", to, .None)?
+        y.pipeline(pipe)
+        y.bind(0, old)
+        y.draw(0, 3)
+        y.end()
+        try { two.submit()? } catch { e => said.push(e) }
+        // A pass nobody ended.
+        let three = d.frame("three")?
+        let z = three.pass("open", to, .None)?
+        z.pipeline(pipe)
+        try { three.submit()? } catch { e => said.push(e) }
+        // A frame that is over.
+        try { three.submit()? } catch { e => said.push(e) }
+        z.draw(0, 3)
+        z.end()
+        // Two passes at once.
+        let four = d.frame("four")?
+        let _ = four.pass("first", to, .None)?
+        four.pass("second", to, .None)?.end()
+        try { four.submit()? } catch { e => said.push(e) }
+        // Outside of the target.
+        let five = d.frame("five")?
+        let w = five.pass("clip", to, .None)?
+        w.scissor(2, 2, 100, 100)
+        w.end()
+        try { five.submit()? } catch { e => said.push(e) }
+        // More vertices than an index buffer has, from a buffer that isn't for indices.
+        let six = d.frame("six")?
+        let v = six.pass("indexed", to, .None)?
+        v.pipeline(pipe)
+        v.bind(0, g)
+        v.indices(b, true, 0)
+        v.draw_indexed(Indexed { count: 300 })
+        v.end()
+        try { six.submit()? } catch { e => said.push(e) }
+        // A pipeline for another kind of target.
+        let deep = d.pipeline(p, PipelineDesc { label: "deep", targets: [Target { format: .Rgba16Float }] })?
+        let seven = d.frame("seven")?
+        let u = seven.pass("world", to, .None)?
+        u.pipeline(deep)
+        u.bind(0, g)
+        u.draw(0, 3)
+        u.end()
+        try { seven.submit()? } catch { e => said.push(e) }
+
+        for s in said { std.sys.Stdio.eprintln("  ${s.text().replace("\n", " ")}") }
+        assert told(said[0], "submit", "one", "world")
+        assert told(said[1], "submit", "two", "bind in pass 'things': it was released")
+        assert told(said[2], "submit", "three", "end in pass 'open': it was never called")
+        assert told(said[3], "submit", "", "submitted already")
+        assert told(said[4], "submit", "four", "the pass before it was not ended")
+        assert told(said[5], "submit", "five", "clip")
+        assert told(said[6], "submit", "six", "indexed")
+        assert told(said[7], "submit", "seven", "deep")
+        assert said.len() == 8
+        // Nothing of all that reached the picture, and the card still draws.
+        assert d.read(t, 4, 4, .Rgba8)?.view_of()[0..4] == b"\xff\x00\x00\xff"
+        assert drawn(d, [1.0, 1.0, 1.0, 1.0])? == [255u8, 255, 255, 255]
+        d.release_texture(t)
+        d.release_buffer(b)
+        d.release_group(g)
+        d.release_pipeline(pipe)
+        d.release_pipeline(deep)
+        d.release_program(move p)
+        assert d.live() == 0
+    }
+}
+
+test "card: a frame given up with an open pass leaves nothing behind" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("a frame given up") else { return }
+        defer d.close()
+        let t = d.texture(TextureDesc { label: "to", w: 4, h: 4, format: .Rgba8, usage: TARGET })?
+        let f = d.frame("given up")?
+        let p = f.pass("open", [Colour { to: t.whole() }], .None)?
+        f.drop()
+        p.draw(0, 3)
+        p.end()
+        d.release_texture(t)
+        assert d.live() == 0
+        // And closing with everything still alive is fine too.
+        let g = d.frame("left")?
+        let _ = g.pass("open", [], .None)?
+        let _ = d.buffer("left", 64, STORAGE)?
+        assert d.live() == 3
+    }
+}
+
+test "card: several pictures on their way at once, asked for without waiting" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("several pictures") else { return }
+        defer d.close()
+        let sizes: [(u32, u32); 3] = [(3, 5), (64, 2), (100, 41)]
+        let ts: Vec<Texture> = []
+        let rs: Vec<Readback> = []
+        let i = 0u64
+        for (w, h) in sizes {
+            let t = d.texture(TextureDesc { label: "p", w, h, format: .Rgba8, usage: TARGET | COPY_OUT })?
+            let r = d.readback("p", w, h, .Rgba8)?
+            let f = d.frame("p")?
+            f.pass("p", [Colour { to: t.whole(), clear: .Some([i.to_f64() / 255.0, 0.0, 0.0, 1.0]) }], .None)?.end()
+            f.copy_out(t, 0, 0, r)
+            f.submit()?
+            ts.push(t)
+            rs.push(r)
+            i = i + 1
+        }
+        // One that was released before it came back must not hurt.
+        let gone = d.readback("gone", 3, 5, .Rgba8)?
+        let f = d.frame("gone")?
+        f.copy_out(ts[0], 0, 0, gone)
+        f.submit()?
+        gone.release()
+        for k in 0u64..3 {
+            let n = 0u64
+            while !rs[k].ready()? { n = n + 1; assert n < 100_000_000 }
+            let p = rs[k].take()?
+            let (w, h) = sizes[k]
+            assert p.len() == w.to_u64() * h.to_u64() * 4
+            for j in 0..p.len() / 4 { assert p[j * 4] == k.to_u8() && p[j * 4 + 3] == 255 }
+            // Taken once, there is nothing more in it.
+            let again = try { let _ = rs[k].take()?; NOTHING } catch { e => e }
+            assert told(again, "ready", "", "nothing was copied")
+        }
+    }
+}
+
+test "card: block-compressed mips down to one texel" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("block compression") else { return }
+        defer d.close()
+        if !d.info().bc { std.sys.Stdio.eprintln("skipped, this card has no BC: mips"); return }
+        // 8x4, 4x2, 2x1, 1x1: two blocks, then one each.
+        let t = d.texture(TextureDesc { label: "bc1", w: 8, h: 4, format: .Bc1, usage: SAMPLED | COPY_IN, mips: 4 })?
+        // Solid colours in 565: red, green, blue, white.
+        let solid: [[u8; 8]; 4] = [[0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0], [0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0], [0x1f, 0x00, 0x1f, 0x00, 0, 0, 0, 0], [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]]
+        let two: Vec<u8> = []
+        two.push_bytes(solid[0])
+        two.push_bytes(solid[0])
+        assert Format.bytes(.Bc1, 8, 4) == 16 && Format.bytes(.Bc1, 1, 1) == 8 && Format.bytes(.Bc3, 5, 5) == 64
+        d.upload(t, .{}, two)?
+        for m in 1u32..4 { d.upload(t, Region { mip: m }, solid[m.to_u64()])? }
+        let look = "@group(0) @binding(0) var t: texture_2d<f32>;\n@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }\n@fragment fn fragment(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0), i32(p.x)); }\n"
+        let p = d.program("look", prepare([("look", look)], "", [])?, [])?
+        let pipe = d.pipeline(p, PipelineDesc { label: "look", targets: [Target { format: .Rgba8 }] })?
+        let g = d.group("look", p.layouts[0], [(0, .Texture(t))])?
+        let to = d.texture(TextureDesc { label: "to", w: 4, h: 1, format: .Rgba8, usage: TARGET | COPY_OUT })?
+        let f = d.frame("look")?
+        let s = f.pass("look", [Colour { to: to.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+        s.pipeline(pipe)
+        s.bind(0, g)
+        s.draw(0, 3)
+        s.end()
+        f.submit()?
+        assert d.read(to, 4, 1, .Rgba8)? == b"\xff\x00\x00\xff\x00\xff\x00\xff\x00\x00\xff\xff\xff\xff\xff\xff".to_vec()
+    }
+}
+
+test "card: moving offsets, short indices, instances, single layers, copies and depth" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("the other calls") else { return }
+        defer d.close()
+        // Each instance is a column of the picture, a quarter wide, at a depth and in a colour of its own.
+        let src = "struct Look { colour: vec4<f32>, z: vec4<f32> }\n@group(0) @binding(0) var<uniform> look: Look;\nstruct Out { @builtin(position) p: vec4<f32>, @location(0) shade: f32 }\n@vertex fn vertex(@location(0) at: vec2<f32>, @builtin(instance_index) i: u32) -> Out { return Out(vec4<f32>((at.x + f32(i)) * 0.5 - 1.0, at.y * 2.0 - 1.0, look.z.x, 1.0), look.z.y); }\n@fragment fn fragment(o: Out) -> @location(0) vec4<f32> { return look.colour; }\n"
+        let p = d.program("columns", prepare([("columns", src)], "", [])?, ["look"])?
+        let x = d.pipeline(p, PipelineDesc {
+            label: "columns", vertices: [Vertices { stride: 8, attrs: [Attr { location: 0, format: .F32x2, offset: 0 }] }],
+            targets: [Target { format: .Rgba8 }], depth: .Some(.{}),
+        })?
+        // Red near, green far, blue between; each look 256 bytes after the last.
+        let looks = Vec.filled(3 * 64, 0.0f32)
+        for i in 0u64..3 { looks[i * 64 + i] = 1.0; looks[i * 64 + 3] = 1.0; looks[i * 64 + 4] = [0.9f32, 0.1, 0.5][i] }
+        let all = d.buffer_of_floats("looks", looks, UNIFORM)?
+        let g = d.group("looks", p.layouts[0], [(0, .Part { buffer: all, offset: 0, size: 32 })])?
+        let corners = d.buffer_of_floats("corners", [9.0, 9.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], VERTICES)?
+        // Indices of 16 bits, behind one that is not used, and counted from the second corner.
+        let order = d.buffer_of("order", [7u8, 0, 0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 3, 0, 0, 0], INDICES)?
+        let t = d.texture(TextureDesc { label: "layers", w: 4, h: 2, layers: 3, format: .Rgba8, usage: TARGET | COPY_OUT | COPY_IN })?
+        let one = d.view(t, ViewDesc { layer: 1 })?
+        let z = d.texture(TextureDesc { label: "z", w: 4, h: 2, format: .Depth32, usage: TARGET })?
+        let twin = d.texture(TextureDesc { label: "twin", w: 4, h: 2, layers: 3, format: .Rgba8, usage: COPY_IN | COPY_OUT })?
+        let r = d.readback("r", 4, 2, .Rgba8)?
+        let f = d.frame("columns")?
+        let s = f.pass("columns", [Colour { to: one, clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .Some(DepthTo { to: z.whole() }))?
+        s.pipeline(x)
+        s.vertices(0, corners, 0)
+        s.indices(order, false, 2)
+        // Red on columns 0 and 1, then green on 1 and 2, which is behind red, then blue on 2 and 3, before green.
+        for (i, from) in [(0u32, 0u32), (1, 1), (2, 2)] {
+            s.bind_at(0, g, [i * 256])
+            s.draw_indexed(Indexed { count: 6, base: 1, instance: from, instances: 2 })
+        }
+        s.end()
+        f.copy_texture(t, twin)
+        f.copy_out(twin, 1, 0, r)
+        f.submit()?
+        let got = r.take()?
+        for y in 0u64..2 {
+            assert got.view_of()[y * 16..y * 16 + 16] == b"\xff\x00\x00\xff\xff\x00\x00\xff\x00\x00\xff\xff\x00\x00\xff\xff"
+        }
+        // An offset past the end, or none where one is due, is told.
+        for wrong in [[1024u32], [100u32]] {
+            let b = d.frame("offsets")?
+            let q = b.pass("offsets", [Colour { to: one }], .Some(DepthTo { to: z.whole() }))?
+            q.pipeline(x)
+            q.bind_at(0, g, wrong)
+            q.end()
+            let said = try { b.submit()?; NOTHING } catch { e => e }
+            assert told(said, "submit", "offsets", "ffset")
+        }
+        // Sizes that don't fit each other can't be copied.
+        let c = d.frame("copy")?
+        c.copy_texture(t, z)
+        let said = try { c.submit()?; NOTHING } catch { e => e }
+        assert said.call == "submit" && said.why != ""
+    }
+}
+
+test "card: WrathPlus's blends give the bytes its factors say" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("the blends") else { return }
+        defer d.close()
+        let all = variants()
+        let .Some(panel) = all[all.len() - 2].blend else { assert false; return }
+        assert all[all.len() - 2].name == "ui_add"
+        let p = d.program("dot", prepare([("dot", DOT)], "", [])?, [])?
+        let b = d.buffer_of_floats("drawn", [200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 128.0 / 255.0], UNIFORM)?
+        let g = d.group("drawn", p.layouts[0], [(0, .Buffer(b))])?
+        let t = d.texture(TextureDesc { label: "to", w: 1, h: 1, format: .Rgba8, usage: TARGET | COPY_OUT })?
+        // 200, 100, 50, 128 over 100, 150, 200, 60, worked out by hand from the factors.
+        let cases: [(Blend, [i64; 4]); 7] = [
+            (ALPHA, [150, 125, 125, 158]),
+            (PREMULTIPLIED, [250, 175, 150, 158]),
+            (ADD, [255, 250, 250, 60]),
+            (MOD, [78, 59, 39, 60]),
+            (MOD2X, [157, 118, 78, 60]),
+            (MULTIPLY, [128, 134, 139, 158]),
+            (panel, [200, 200, 225, 60]),
+        ]
+        for (blend, want) in cases {
+            let x = d.pipeline(p, PipelineDesc { label: "blend", targets: [Target { format: .Rgba8, blend: .Some(blend) }] })?
+            let f = d.frame("blend")?
+            let s = f.pass("blend", [Colour { to: t.whole(), clear: .Some([100.0 / 255.0, 150.0 / 255.0, 200.0 / 255.0, 60.0 / 255.0]) }], .None)?
+            s.pipeline(x)
+            s.bind(0, g)
+            s.draw(0, 3)
+            s.end()
+            f.submit()?
+            let got = d.read(t, 1, 1, .Rgba8)?
+            // The card may round the other way.
+            for i in 0u64..4 { assert (got[i].to_i64() - want[i]).abs() <= 1 }
+        }
+    }
+}

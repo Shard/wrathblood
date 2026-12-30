@@ -1,0 +1,144 @@
+/// Tables built here, so no test needs a game file.
+namespace gamedata
+
+priv fn wdbc(rows: [Vec<u32>], text: [u8]) -> Vec<u8> {
+    let fields: u64 = if rows.is_empty() { 0 } else { rows[0].len() }
+    raw_wdbc(rows.len(), fields, fields * 4, rows, text)
+}
+
+priv fn raw_wdbc(count: u64, fields: u64, row_bytes: u64, rows: [Vec<u32>], text: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = b"WDBC".to_vec()
+    for w in [count, fields, row_bytes, text.len()] { b.push_u32_le(w.to_u32()) }
+    for r in rows { for w in r { b.push_u32_le(w) } }
+    b.push_bytes(text)
+    b
+}
+
+priv fn refusal(b: [u8], fields: u32) -> Option<TableError> {
+    try { let _ = Index.of(b, fields)?; .None } catch { e => .Some(e) }
+}
+
+// crates/wrathplus-dbc/src/lib.rs, parses_minimal_synthetic_wdbc.
+test "a small table reads" {
+    let b = wdbc([[1, 0], [2, 6]], b"Alice\0Bob\0")
+    let ix = Index.of(b, 2)?
+    let t = Table.of(b, ix, 0)
+    assert t.len() == 2
+    let assert .Some(alice) = t.find(1)
+    let assert .Some(bob) = t.find(2)
+    assert alice.id() == 1
+    assert std.bytes.eq(alice.text(1), b"Alice")
+    assert std.bytes.eq(bob.text(1), b"Bob")
+    assert t.find(0) is .None
+    assert t.find(3) is .None
+    assert t.find(0xFFFF_FFFF) is .None
+    let assert .Some(second) = t.at(1)
+    assert second.id() == 2
+    assert t.at(2) is .None
+}
+
+test "a wrong column or text offset reads as nothing" {
+    let b = wdbc([[7, 4, 5, 900, 0x3FC0_0000, 0xFFFF_FFFF]], b"\0abcd")
+    let ix = Index.of(b, 6)?
+    let assert .Some(r) = Table.of(b, ix, 0).find(7)
+    // The last string has no closing zero; it ends with the file.
+    assert std.bytes.eq(r.text(1), b"d")
+    assert r.text(2).is_empty()
+    assert r.text(3).is_empty()
+    assert r.text(6).is_empty()
+    assert r.f32(4) == 1.5
+    assert r.i32(5) == -1
+    assert r.u32(6) == 0
+    assert r.u32(0xFFFF_FFFF_FFFF_FFFF) == 0
+}
+
+test "a localized column reads the chosen language" {
+    let row: Vec<u32> = Vec.filled<u32>(19, 0)
+    row[0] = 5
+    row[1] = 1
+    row[4] = 9
+    let b = wdbc([move row], b"\0english\0deutsch\0")
+    let ix = Index.of(b, 19)?
+    for (lang, want) in [(0u64, "english"), (3u64, "deutsch"), (1u64, "")] {
+        let assert .Some(r) = Table.of(b, ix, lang).find(5)
+        assert std.bytes.eq(r.local(1), std.bytes.of_str(want))
+    }
+}
+
+test "headers that do not fit are refused" {
+    let rows: [Vec<u32>; 1] = [[1, 0]]
+    assert refusal(b"", 2) is .Some(.NotWdbc)
+    assert refusal(b"WDBC", 2) is .Some(.NotWdbc)
+    assert refusal(b"XDBC................", 2) is .Some(.NotWdbc)
+    assert refusal(wdbc(rows, b""), 3) is .Some(.WrongShape { fields: 2, row_bytes: 8 })
+    // Rows claimed at no size, and columns that are not four bytes wide.
+    assert refusal(raw_wdbc(9, 2, 0, rows, b""), 2) is .Some(.WrongShape { fields: 2, row_bytes: 0 })
+    assert refusal(raw_wdbc(4, 2, 2, rows, b""), 2) is .Some(.WrongShape { fields: 2, row_bytes: 2 })
+    assert refusal(raw_wdbc(0, 0, 0, [], b""), 0) is .Some(.WrongShape { fields: 0, row_bytes: 0 })
+    // lib.rs, truncated_body_errors_cleanly: two rows claimed, one there.
+    assert refusal(raw_wdbc(2, 2, 8, rows, b""), 2) is .Some(.Truncated)
+    assert refusal(raw_wdbc(0xFFFF_FFFF, 2, 8, rows, b""), 2) is .Some(.Truncated)
+    assert refusal(raw_wdbc(1, 0xFFFF_FFFF, 0xFFFF_FFFC, rows, b""), 0xFFFF_FFFF) is .Some(.WrongShape { fields: 0xFFFF_FFFF, row_bytes: 0xFFFF_FFFC })
+}
+
+test "ids far apart, equal or falling on one place" {
+    let sparse = wdbc([[356_944, 1], [3, 2], [0xFFFF_FFFF, 3], [3, 4]], b"")
+    let ix = Index.of(sparse, 2)?
+    let t = Table.of(sparse, ix, 0)
+    for (id, want) in [(356_944u32, 1u32), (0xFFFF_FFFFu32, 3u32), (3u32, 4u32)] {
+        let assert .Some(r) = t.find(id)
+        assert r.u32(1) == want
+    }
+    // A hundred ids picked so that every search for one starts at the same slot.
+    let bad: Vec<Vec<u32>> = []
+    let id = 0u32
+    while bad.len() < 100 {
+        if start(id, 256) == 3 { bad.push([id]) }
+        id += 1
+    }
+    assert refusal(wdbc(bad, b""), 1) is .Some(.BadIds)
+}
+
+// FactionTemplate.dbc is like this: 841 rows, ids up to 2,236. Taking an id's low bits for its
+// slot folded the second run onto the first, and searches grew past the limit.
+test "two runs of ids do not pile up" {
+    let rows: Vec<Vec<u32>> = []
+    for i in 1u32..420 { rows.push([i]) }
+    for i in 1600u32..2300 { rows.push([i]) }
+    let b = wdbc(rows, b"")
+    let ix = Index.of(b, 1)?
+    let t = Table.of(b, ix, 0)
+    for i in 0u32..3000 { assert t.find(i).is_some() == ((i >= 1 && i < 420) || (i >= 1600 && i < 2300)) }
+}
+
+test "an index over other bytes finds nothing" {
+    let b = wdbc([[1, 0], [2, 6]], b"Alice\0Bob\0")
+    let ix = Index.of(b, 2)?
+    assert Table.of(b"", ix, 0).find(1) is .None
+    assert Table.of(b.view_of()[0..30], ix, 0).len() == 0
+}
+
+test "a damaged or cut table never traps" {
+    let good = wdbc([[1, 0, 7], [2, 6, 8], [900, 3, 9]], b"Alice\0Bob\0")
+    for n in 0u64..good.len() { assert refusal(good.view_of()[0..n], 3) is .Some(_) }
+    let x = 88_172_645_463_325_252u64
+    let found = 0u64
+    for _ in 0u64..20_000 {
+        let v = good.clone()
+        for _ in 0u64..2 {
+            // xorshift
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            v[(x >> 8) % v.len()] = (x & 0xFF).to_u8()
+        }
+        let r: Result<Index, TableError> = try Index.of(v, 3)
+        if r is .Ok(ix) {
+            let t = Table.of(v, ix, x % 20)
+            for id in [1u32, 2, 900, word(v, 20)] {
+                if t.find(id) is .Some(row) { found += row.local(1).len() + row.text(2).len() + 1 }
+            }
+        }
+    }
+    assert found > 0
+}

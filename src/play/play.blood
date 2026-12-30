@@ -1,0 +1,219 @@
+/// What a character has and does: bags, spells, quests, groups, talk.
+///
+/// `world` holds what is in view and its fields. Here is what belongs to the character and is in no
+/// field, and the rules for acting. Each part has a file of its own.
+///
+/// A shard hands every packet first to `world` and then to `Play.packet`, so a part always sees the
+/// fields as the packet left them. Orders are functions: they check what the game checks, in the
+/// same order, and either write packets or say why not. Time is an argument everywhere, and nothing
+/// here needs a tick.
+namespace play
+
+/// What a part may look at. It is borrowed for one call.
+@derive(Copy)
+pub struct See {
+    /// The number of this session, by which `Shared` knows it.
+    pub who: u32,
+    pub objects: view world.Objects,
+    pub tables: view Tables,
+}
+
+/// The GUID of our own character, or 0.
+pub fn See.me(s: See) -> u64 { s.objects.me() }
+
+pub struct Play {
+    /// Where we are. Whoever moves us keeps it right: ranges and moving casts are judged by it.
+    pub stand: Stand,
+    pub spells: Spells,
+    pub casting: Casting,
+    pub cooldowns: Cooldowns,
+    pub auras: Auras,
+    pub bags: Bags,
+    pub loot: Loot,
+    pub combat: Combat,
+    pub death: Death,
+    pub targets: Targets,
+    pub progress: Progress,
+    pub actions: Actions,
+    // Whoever obeys us or carries us, and what the server says of our body.
+    pub pets: Pets,
+    pub stable: Stable,
+    pub totems: Totems,
+    pub vehicles: Vehicles,
+    pub condition: Condition,
+    pub outfits: Outfits,
+    // The parts about dealings with others.
+    pub talk: Talk,
+    pub quests: Quests,
+    pub questlog: QuestLog,
+    pub shop: Shop,
+    pub training: Training,
+    pub flights: Flights,
+    pub chat: Chat,
+    pub friends: Friends,
+    pub party: Party,
+    pub trading: Trading,
+    pub letters: Letters,
+    pub places: Places,
+    pub calendar: Calendar,
+    pub guild: Guild,
+    pub bank: GuildBank,
+    pub charters: Charters,
+    pub teams: ArenaTeams,
+    // The parts that few use at any moment: see rare.blood.
+    pub achievements: Achievements,
+    pub scores: ScoreLines,
+    pub inspecting: Inspecting,
+    pub auctions: Auctions,
+    pub battles: Battles,
+    pub finder: Finder,
+    pub instances: Instances,
+}
+
+pub fn Play.new() -> Play {
+    Play {
+        stand: Stand {}, spells: Spells.new(), casting: Casting.new(), cooldowns: Cooldowns.new(), auras: Auras.new(), bags: Bags.new(),
+        loot: Loot.new(), combat: Combat.new(), death: Death.new(), targets: Targets.new(), progress: Progress.new(),
+        actions: Actions.new(),
+        pets: Pets.new(), stable: Stable.new(), totems: Totems.new(), vehicles: Vehicles.new(), condition: Condition.new(), outfits: Outfits.new(),
+        talk: Talk.new(), quests: Quests.new(), questlog: QuestLog.new(), shop: Shop.new(), training: Training.new(),
+        flights: Flights.new(), chat: Chat.new(), friends: Friends.new(), party: Party.new(), trading: Trading.new(),
+        letters: Letters.new(), places: Places.new(), calendar: Calendar.new(), guild: Guild.new(), bank: GuildBank.new(), charters: Charters.new(), teams: ArenaTeams.new(),
+        achievements: Achievements.new(), scores: ScoreLines.new(), inspecting: Inspecting.new(), auctions: Auctions.new(),
+        battles: Battles.new(), finder: Finder.new(), instances: Instances.new(),
+    }
+}
+
+/// Applies one packet that `world` has already seen. False when nobody here reads its kind.
+pub fn Play.packet(mut p: Play, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        // Half of all packets are other people's steps.
+        wire.SMSG_MONSTER_MOVE | wire.MSG_MOVE_HEARTBEAT | wire.SMSG_COMPRESSED_MOVES | wire.SMSG_TIME_SYNC_REQ => { return false },
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT | wire.SMSG_DESTROY_OBJECT => {
+            p.settle(op, body, now_ms, mut notes, see)
+            p.settle_companions(op, body, now_ms, mut notes, see, mut shared)
+            let _ = p.offer(op, body, now_ms, mut notes, see, mut shared)
+            return true
+        },
+        // Another map: nothing we saw is there any more.
+        wire.SMSG_NEW_WORLD => {
+            p.left_map(mut notes)
+            p.rare_entered(body, now_ms, mut notes, see)
+        },
+        wire.SMSG_LOGIN_VERIFY_WORLD => { p.rare_entered(body, now_ms, mut notes, see) },
+        // Two parts read these.
+        wire.SMSG_CRITERIA_UPDATE => { p.achievements.feat(body) },
+        wire.SMSG_GROUP_LIST => {
+            let ours = p.offer(op, body, now_ms, mut notes, see, mut shared)
+            p.instances.grouped(p.party)
+            return ours
+        },
+        _ => {},
+    }
+    shared.packet(op, body, see.who, mut notes)
+        || p.companion_packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.spells.packet(op, body, now_ms, mut notes, see, mut p.cooldowns)
+        || p.auras.packet(op, body, now_ms, mut notes)
+        || p.cooldowns.packet(op, body, now_ms, mut notes, see)
+        || p.combat_packet(op, body, now_ms, see, mut shared, mut notes)
+        || p.cast_packet(op, body, now_ms, see, mut shared, mut notes)
+        || p.bag_packet(op, body, now_ms, mut notes, see)
+        || p.loot_packet(op, body, now_ms, see, mut shared, mut notes)
+        || p.target_packet(op, body, now_ms, see, mut notes)
+        || p.progress.packet(op, body, mut notes)
+        || p.death.packet(op, body, now_ms, mut notes)
+        || p.actions.packet(op, body, mut notes)
+        || p.offer(op, body, now_ms, mut notes, see, mut shared)
+        || p.rare_packet(op, body, now_ms, mut notes, see, mut shared)
+}
+
+/// A refused item may be a row of the loot window that found no room.
+priv fn Play.bag_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See) -> bool {
+    if op == wire.SMSG_INVENTORY_CHANGE_FAILURE { p.loot.refused() }
+    p.bags.packet(op, body, now_ms, mut notes, see)
+}
+
+/// Offers a packet to the parts about dealings with others, until one says it was theirs.
+priv fn Play.offer(mut p: Play, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    p.talk.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.quests.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.questlog.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.shop.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.training.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.flights.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.chat.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.friends.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.party.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.trading.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.letters.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.places.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.calendar.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.guild.packet(op, body, now_ms, mut notes, see, mut shared, p.friends)
+        || p.bank.packet(op, body, now_ms, mut notes, see, mut shared)
+        || p.charters.packet(op, body, now_ms, mut notes, see, mut shared, p.friends)
+        || p.teams.packet(op, body, now_ms, mut notes, see, shared)
+}
+
+/// Objects changed. `world` tells nobody what, so each part looks at the few objects it cares for.
+priv fn Play.settle(mut p: Play, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See) {
+    if op == wire.SMSG_DESTROY_OBJECT {
+        let r = std.bytes.Reader.new(body)
+        if r.u64_le() is .Some(guid) { p.auras.leave(guid) }
+        p.casting.sweep(see, mut notes)
+        p.forsaken(see, mut notes)
+    } else if op == wire.SMSG_COMPRESSED_UPDATE_OBJECT || (body.len() > 4 && body[4] == LEAVES) {
+        // The server puts those that leave the view first.
+        p.auras.sweep(see)
+        p.casting.sweep(see, mut notes)
+        p.forsaken(see, mut notes)
+    }
+    p.settle_life(now_ms, see, mut notes)
+    p.settle_target(now_ms, see, mut notes)
+    p.settle_loot(see, mut notes)
+    p.combat.settle(see, mut notes)
+    p.bags.settle(see, mut notes)
+    p.rare_settle(see, mut notes)
+}
+
+/// The kind of an update block that lists who left the view.
+const LEAVES: u8 = 4
+
+/// We go to another map. The spell book, the bags and the rest stay with us.
+pub fn Play.left_map(mut p: Play, mut notes: Notes) {
+    // We carry a quest's letter with us, and nobody else.
+    p.close_far({ who => !(wire.kind_of(who) is .Some(k) && k == .Item) }, mut notes)
+    p.rare_left_map(mut notes)
+    p.auras.clear()
+    p.combat = Combat.new()
+    p.targets = Targets.new()
+    p.vehicles.left_map(mut notes)
+    p.casting.end_mine()
+    p.casting.units = []
+    let rolls: Vec<Rolling> = []
+    std.mem.swap(mut rolls, mut p.loot.rolls)
+    p.loot = Loot.new()
+    p.loot.rolls = move rolls
+}
+
+/// The character left the world: everything goes, and its memory with it.
+pub fn Play.clear(mut p: Play) { p = Play.new() }
+
+/// What a session's `Play` holds beside its own `size_of`, by part, the largest reason to look here
+/// being a thousand sessions.
+pub fn Play.heaps(p: Play) -> [(str, u64); 35] {
+    [
+        ("spells", p.spells.heap()), ("casting", p.casting.heap()), ("cooldowns", p.cooldowns.heap()), ("auras", p.auras.heap()), ("bags", p.bags.heap()),
+        ("loot", p.loot.heap()), ("combat", p.combat.heap()), ("targets", p.targets.heap()), ("progress", p.progress.heap()), ("actions", p.actions.heap()), ("companions", p.companion_heap()),
+        ("talk", p.talk.heap()), ("quests", p.quests.heap()), ("questlog", p.questlog.heap()), ("shop", p.shop.heap()), ("training", p.training.heap()),
+        ("flights", p.flights.heap()), ("chat", p.chat.heap()), ("friends", p.friends.heap()), ("party", p.party.heap()), ("trading", p.trading.heap()),
+        ("letters", p.letters.heap()), ("places", p.places.heap()), ("calendar", p.calendar.heap()), ("guild", p.guild.heap()), ("bank", p.bank.heap()), ("charters", p.charters.heap()), ("teams", p.teams.heap()),
+        ("achievements", p.achievements.heap()), ("scores", p.scores.heap()), ("inspecting", p.inspecting.heap()), ("auctions", p.auctions.heap()),
+        ("battles", p.battles.heap()), ("finder", p.finder.heap()), ("instances", p.instances.heap()),
+    ]
+}
+
+pub fn Play.heap(p: Play) -> u64 {
+    let n = 0u64
+    for (_, bytes) in p.heaps() { n += bytes }
+    n
+}

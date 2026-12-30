@@ -1,0 +1,960 @@
+/// The calendar: events we made or are invited to, their guests, raids we are saved to, and holidays.
+///
+/// From WrathPlus's wrathplus-app-ui/src/ui_calendar.rs with ui_calendar/{errors,invite_bits,pending}.rs,
+/// and what script/wrath_calendar/{mod.rs,bindings/{sends,context,setters}.rs} check before they send.
+/// Differences:
+/// - Nothing is asked for before `Calendar.ask`: the answer is 10 KB, and the game itself asks at every
+///   login. Invitations come by themselves, and can be answered without the whole.
+/// - Of the holidays only those that go on or come next are kept, by their id. WrathPlus keeps the
+///   realm's 26 dates of each, and one row for each day.
+/// - What WrathPlus calls a draft is a `CalendarPlan` that whoever plans holds, and `CalendarBook.picks`,
+///   the guests to be. We ourselves are always sent as one of them, confirmed and as the maker. WrathPlus
+///   leaves us out. From both the realm makes the same event.
+/// - An order waits for the answer to the one before, as in the game, but for 10 seconds at most.
+/// - A new event of the guild is told to each member with its maker's invitation. WrathPlus takes that for
+///   our own, and so us for its maker. Here we can sign up for it.
+/// - Whoever signed up is marked so at once, not only when the event is opened again, and our own place
+///   in the list follows when we sign up or are taken off a guild's event.
+/// - Answers of guests are told also when the event isn't open.
+/// Left out: the alarm a quarter of an hour before, since nothing here runs by the clock, the weekly
+/// resets of raids, of which the realm sends none, the order of guests in a window, and their notes,
+/// which nobody can write.
+///
+/// Times are by the realm's clock, and packed as `proto.calendar.Moment` reads them. Texts of others are
+/// made UTF-8 here.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum CalendarNote {
+    /// CALENDAR_UPDATE_ERROR. `words` is the number of its words for `Calendar.words`, or 0.
+    Says { line: GuildSay, words: u32 },
+    /// CALENDAR_UPDATE_EVENT_LIST: `CalendarBook.events` or `lockouts` changed.
+    Listed,
+    /// CALENDAR_UPDATE_PENDING_INVITES, when the server counted.
+    Unanswered { count: u32 },
+    /// Somebody invites us. The event is in the list.
+    Invited { event: u64, from: u64 },
+    /// Somebody made an event of the guild, or an announcement. It is in the list.
+    Announced { event: u64, from: u64 },
+    /// CALENDAR_NEW_EVENT: we made it.
+    Added { event: u64, copy: bool },
+    /// CALENDAR_OPEN_EVENT. See `Calendar.opened`.
+    Opened { event: u64 },
+    /// CALENDAR_UPDATE_EVENT: the one that is open is another now.
+    Changed { event: u64 },
+    /// CALENDAR_UPDATE_INVITE_LIST: the guests of the open event.
+    Guests { event: u64 },
+    /// CALENDAR_CLOSE_EVENT
+    Closed { event: u64 },
+    /// Somebody answered or signed up: `proto.calendar.ACCEPTED` and its like.
+    Answered { event: u64, who: u64, status: u8 },
+    /// `CalendarBook.picks` changed.
+    Picked,
+    /// CALENDAR_ACTION_PENDING: the next order may go.
+    Ready,
+}
+
+pub struct Calendar { book: Vec<CalendarBook> }
+
+pub struct CalendarBook {
+    /// Whether the whole calendar came. Otherwise `events` has only what we heard of since.
+    pub whole: bool,
+    /// By their time.
+    pub events: Vec<CalendarEvent>,
+    pub lockouts: Vec<CalendarLockout>,
+    pub holidays: Vec<CalendarHoliday>,
+    /// Who shall be invited to the event we plan, besides us.
+    pub picks: Vec<CalendarGuest>,
+    open: Vec<OpenEvent>,
+    /// The event we asked for and wait for.
+    asked: u64,
+    /// As the server counts them.
+    unanswered: u32,
+    /// The realm's clock in seconds since 2000, and when it stood so. 0 before the first calendar.
+    clock_s: u64,
+    clock_ms: u64,
+    waits_until_ms: u64,
+    ask_at_ms: u64,
+    add_at_ms: u64,
+    invite_at_ms: u64,
+    said: Sayings,
+}
+
+/// An event as the list has it. `kind` and `dungeon` are as in `proto.calendar.Listed`.
+pub struct CalendarEvent {
+    pub event: u64,
+    pub creator: u64,
+    /// Our invitation, 0 for none. An announcement has none, and a guild's event none until we sign up.
+    pub invite: u64,
+    pub title: str,
+    pub time: u32,
+    pub flags: u32,
+    pub dungeon: i32,
+    pub kind: u8,
+    /// Of our invitation.
+    pub status: u8,
+    pub rank: u8,
+    pub signed_up: bool,
+}
+
+/// `opens` is when the raid lets us in anew.
+@derive(Copy, Eq, Show)
+pub struct CalendarLockout { pub instance: u64, pub map: u32, pub difficulty: u32, pub opens: proto.calendar.Moment }
+
+/// Goes on, or is the next time: `id` in Holidays.dbc, when it begins, and for how many hours.
+@derive(Copy, Eq, Show)
+pub struct CalendarHoliday { pub id: u32, pub begins: u32, pub hours: u32 }
+
+/// `answered` is a packed time, 0 or the beginning of 2000 for never. `level` is 0 when nobody said.
+@derive(Copy, Eq, Show)
+pub struct CalendarGuest { pub who: u64, pub invite: u64, pub answered: u32, pub level: u8, pub status: u8, pub rank: u8, pub signed_up: bool }
+
+/// The event that is open. The fields are as in `proto.calendar.Event`.
+pub struct OpenEvent {
+    pub event: u64,
+    pub creator: u64,
+    pub guild: u32,
+    pub title: str,
+    pub text: str,
+    pub time: u32,
+    pub locks: u32,
+    pub flags: u32,
+    pub most: u32,
+    pub dungeon: i32,
+    pub kind: u8,
+    pub repeats: u8,
+    pub guests: Vec<CalendarGuest>,
+}
+
+/// What we are to an event, as the game marks it.
+@derive(Copy, Eq, Show)
+pub struct CalendarPart {
+    /// Invited, not answered yet, and it is still ahead and not locked.
+    pub unanswered: bool,
+    pub moderator: bool,
+    pub creator: bool,
+    /// We signed up for it or can, rather than being invited.
+    pub signs_up: bool,
+}
+
+/// An event to be made, or as it shall be. Start from `CalendarPlan.new`.
+@derive(Copy)
+pub struct CalendarPlan {
+    /// At most 31 characters, and `text` 255.
+    pub title: [u8],
+    pub text: [u8],
+    /// 0 a raid, 1 a dungeon, 2 fighting players, 3 a meeting, 4 another.
+    pub kind: u8,
+    /// 0 never, 1 weekly, 2 every two weeks, 3 monthly.
+    pub repeats: u8,
+    pub most: u32,
+    /// A row of LFGDungeons.dbc, or -1.
+    pub dungeon: i32,
+    pub at: proto.calendar.Moment,
+    /// Until when guests may answer.
+    pub locks: proto.calendar.Moment,
+    /// `proto.calendar.BY_PLAYER`, `OF_GUILD` or `ANNOUNCEMENT`, with `LOCKED` and `AUTO_APPROVE`.
+    pub flags: u32,
+}
+
+/// As the game begins one.
+pub fn CalendarPlan.new(title: [u8], at: proto.calendar.Moment) -> CalendarPlan {
+    CalendarPlan { title, text: [], kind: 4, repeats: 0, most: MOST_GUESTS.to_u32(), dungeon: -1, at, locks: at, flags: proto.calendar.BY_PLAYER }
+}
+
+pub const MOST_GUESTS: u64 = 100
+const TITLE_MAX: u64 = 31
+const TEXT_MAX: u64 = 255
+const WHOSE: u32 = 0x441
+/// More than any server lets somebody have. What comes past it isn't kept.
+const EVENTS_KEPT: u64 = 1000
+const CALENDAR_WAIT_MS: u64 = 10_000
+const CALENDAR_ASK_MS: u64 = 10_000
+const ADD_MS: u64 = 5000
+const INVITE_MS: u64 = 2000
+
+pub fn Calendar.new() -> Calendar { Calendar { book: [] } }
+
+priv fn Calendar.start(mut c: Calendar) {
+    if !c.book.is_empty() { return }
+    c.book = Vec.with_capacity(1)
+    c.book.push(CalendarBook {
+        whole: false, events: [], lockouts: [], holidays: [], picks: [], open: [], asked: 0, unanswered: 0, clock_s: 0, clock_ms: 0,
+        waits_until_ms: 0, ask_at_ms: 0, add_at_ms: 0, invite_at_ms: 0, said: Sayings.new(),
+    })
+}
+
+/// Everything we know, or `.None` before anything was asked for or came.
+pub fn Calendar.page(c: Calendar) -> Option<view CalendarBook> { if c.book.is_empty() { .None } else { .Some(c.book[0]) } }
+
+pub fn Calendar.words(c: Calendar, number: u32) -> Option<view Saying> { if c.book.is_empty() { .None } else { c.book[0].said.of(number) } }
+
+/// The event that is open.
+pub fn Calendar.opened(c: Calendar) -> Option<view OpenEvent> { if c.book.is_empty() || c.book[0].open.is_empty() { .None } else { .Some(c.book[0].open[0]) } }
+
+pub fn Calendar.event(c: Calendar, event: u64) -> Option<view CalendarEvent> {
+    let i = c.place(event)?
+    .Some(c.book[0].events[i])
+}
+
+priv fn Calendar.place(c: Calendar, event: u64) -> Option<u64> { if c.book.is_empty() { .None } else { c.book[0].events.find_index({ e => e.event == event }) } }
+
+/// What the realm's clock shows. `.None` before the first calendar.
+pub fn Calendar.now(c: Calendar, now_ms: u64) -> Option<proto.calendar.Moment> {
+    if c.book.is_empty() || c.book[0].clock_s == 0 { return .None }
+    .Some(proto.calendar.Moment.from_seconds(c.seconds(now_ms)))
+}
+
+priv fn Calendar.seconds(c: Calendar, now_ms: u64) -> u64 { c.book[0].clock_s.saturating_add(now_ms.saturating_sub(c.book[0].clock_ms) / 1000) }
+
+/// What we are to an event. Without a clock every event is still ahead.
+pub fn CalendarEvent.part(e: CalendarEvent, me: u64, now: Option<proto.calendar.Moment>) -> CalendarPart {
+    let ours = me != 0 && e.creator == me
+    if e.flags & proto.calendar.ANNOUNCEMENT != 0u32 { return CalendarPart { unanswered: false, moderator: false, creator: ours, signs_up: false } }
+    if e.invite == 0 { return CalendarPart { unanswered: false, moderator: false, creator: ours, signs_up: true } }
+    let ahead = if now is .Some(n) { e.time > n.packed() } else { e.time != 0u32 }
+    CalendarPart {
+        unanswered: e.status == proto.calendar.INVITED && ahead && e.flags & proto.calendar.LOCKED == 0u32,
+        moderator: e.rank != proto.calendar.PLAYER, creator: ours || e.rank == proto.calendar.CREATOR, signs_up: e.signed_up,
+    }
+}
+
+/// How many invitations wait for an answer: as many as the list has, or as the server counts if that
+/// is more.
+pub fn Calendar.unanswered(c: Calendar, me: u64, now_ms: u64) -> u64 {
+    if c.book.is_empty() { return 0 }
+    let now = c.now(now_ms)
+    let n: u64 = 0
+    for e in c.book[0].events { if e.creator != 0 && e.part(me, now).unanswered { n += 1 } }
+    std.num.max(n, c.book[0].unanswered.to_u64())
+}
+
+/// Whether an order still waits for its answer.
+pub fn Calendar.is_waiting(c: Calendar, now_ms: u64) -> bool { !c.book.is_empty() && now_ms < c.book[0].waits_until_ms }
+
+pub fn Calendar.packet(mut c: Calendar, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    let done = true
+    match op {
+        wire.SMSG_CALENDAR_SEND_CALENDAR => {
+            let .Some(all) = proto.calendar.calendar(body) else { return notes.spoiled() }
+            c.start()
+            c.take_all(all, now_ms)
+            for e in c.book[0].events { if e.creator != 0 { let _ = shared.ask(.Player, e.creator, 0, see.who, now_ms, mut notes.tx) } }
+            notes.add(.Calendar(.Listed))
+        },
+        wire.SMSG_CALENDAR_SEND_EVENT => {
+            let .Some(e) = proto.calendar.event(body) else { return notes.spoiled() }
+            c.start()
+            c.take_event(e, now_ms, mut notes, see, mut shared)
+        },
+        wire.SMSG_CALENDAR_FILTER_GUILD | wire.SMSG_CALENDAR_ARENA_TEAM => {
+            let .Some(all) = proto.calendar.found(body) else { return notes.spoiled() }
+            c.start()
+            while all.next() is .Some(f) {
+                if f.who == see.me() || c.book[0].picks.len() + 1 >= MOST_GUESTS || c.book[0].picks.any({ p => p.who == f.who }) { continue }
+                c.book[0].picks.push(CalendarGuest { who: f.who, invite: 0, answered: 0, level: 0, status: proto.calendar.INVITED, rank: proto.calendar.PLAYER, signed_up: false })
+                let _ = shared.ask(.Player, f.who, 0, see.who, now_ms, mut notes.tx)
+            }
+            notes.add(.Calendar(.Picked))
+        },
+        wire.SMSG_CALENDAR_EVENT_INVITE => {
+            let .Some(i) = proto.calendar.invited(body) else { return notes.spoiled() }
+            done = i.done
+            if !c.book.is_empty() {
+                let g = CalendarGuest { who: i.who, invite: i.invite, answered: i.answered, level: i.level, status: i.status, rank: proto.calendar.PLAYER, signed_up: !i.done }
+                if i.event == 0 {
+                    g.signed_up = false
+                    if i.who != see.me() { let _ = put_guest(mut c.book[0].picks, g, MOST_GUESTS - 1) }
+                    notes.add(.Calendar(.Picked))
+                } else if c.is_open(i.event) {
+                    let _ = put_guest(mut c.book[0].open[0].guests, g, EVENTS_KEPT)
+                    notes.add(.Calendar(.Guests { event: i.event }))
+                }
+                if i.who == see.me() && c.place(i.event) is .Some(n) {
+                    c.book[0].events[n].invite = i.invite
+                    c.book[0].events[n].status = i.status
+                    c.book[0].events[n].signed_up = !i.done
+                    notes.add(.Calendar(.Listed))
+                }
+                if i.event != 0 && !i.done { notes.add(.Calendar(.Answered { event: i.event, who: i.who, status: i.status })) }
+                let _ = shared.ask(.Player, i.who, 0, see.who, now_ms, mut notes.tx)
+            }
+        },
+        wire.SMSG_CALENDAR_EVENT_INVITE_REMOVED => {
+            let .Some(u) = proto.calendar.uninvited(body) else { return notes.spoiled() }
+            done = u.done
+            if c.is_open(u.event) {
+                c.book[0].open[0].guests.retain({ g => g.who != u.who })
+                notes.add(.Calendar(.Guests { event: u.event }))
+            }
+            // The guild's events stay in the list without us. Of others an alert tells.
+            if u.who == see.me() && c.place(u.event) is .Some(n) && is_open_to_guild(c.book[0].events[n].flags) {
+                c.book[0].events[n].invite = 0
+                c.book[0].events[n].status = proto.calendar.INVITED
+                c.book[0].events[n].rank = proto.calendar.PLAYER
+                c.book[0].events[n].signed_up = false
+                notes.add(.Calendar(.Listed))
+            }
+        },
+        wire.SMSG_CALENDAR_EVENT_STATUS => {
+            let .Some(a) = proto.calendar.answered(body) else { return notes.spoiled() }
+            // The game takes the byte that we name the rank for its sign that an order is done.
+            done = a.rank != 0u8
+            c.start()
+            if c.is_open(a.event) {
+                let at = c.book[0].open[0].guests.find_index({ g => g.who == a.who })
+                if at is .Some(i) {
+                    c.book[0].open[0].guests[i].status = a.status
+                    c.book[0].open[0].guests[i].rank = a.rank
+                    c.book[0].open[0].guests[i].answered = a.answered
+                }
+                notes.add(.Calendar(.Guests { event: a.event }))
+            }
+            if a.who == see.me() && c.place(a.event) is .Some(i) {
+                c.book[0].events[i].status = a.status
+                c.book[0].events[i].rank = a.rank
+                notes.add(.Calendar(.Listed))
+            }
+            notes.add(.Calendar(.Answered { event: a.event, who: a.who, status: a.status }))
+        },
+        wire.SMSG_CALENDAR_COMMAND_RESULT => {
+            let .Some(o) = proto.calendar.outcome(body) else { return notes.spoiled() }
+            c.start()
+            done = c.say_outcome(o, mut notes)
+        },
+        wire.SMSG_CALENDAR_RAID_LOCKOUT_ADDED => {
+            let .Some((_, l)) = proto.calendar.saved(body) else { return notes.spoiled() }
+            // The whole calendar will have it.
+            if c.now(now_ms) is .Some(_) {
+                let s = c.seconds(now_ms)
+                c.book[0].lockouts.retain({ x => x.instance != l.instance })
+                if c.book[0].lockouts.len() < EVENTS_KEPT { c.book[0].lockouts.push(lockout_from(l, s)) }
+                notes.add(.Calendar(.Listed))
+            }
+        },
+        wire.SMSG_CALENDAR_RAID_LOCKOUT_REMOVED => {
+            let .Some(l) = proto.calendar.unsaved(body) else { return notes.spoiled() }
+            if !c.book.is_empty() {
+                c.book[0].lockouts.retain({ x => x.instance != l.instance || x.map != l.map || x.difficulty != l.difficulty })
+                notes.add(.Calendar(.Listed))
+            }
+        },
+        wire.SMSG_CALENDAR_RAID_LOCKOUT_UPDATED => {
+            let .Some(x) = proto.calendar.extended(body) else { return notes.spoiled() }
+            if c.now(now_ms) is .Some(_) {
+                let opens = proto.calendar.Moment.from_seconds(c.seconds(now_ms).saturating_add(x.seconds.to_u64()))
+                for i in 0u64..c.book[0].lockouts.len() { if c.book[0].lockouts[i].map == x.map && c.book[0].lockouts[i].difficulty == x.difficulty { c.book[0].lockouts[i].opens = opens } }
+                notes.add(.Calendar(.Listed))
+            }
+        },
+        wire.SMSG_CALENDAR_EVENT_INVITE_ALERT => {
+            let .Some(a) = proto.calendar.alert(body) else { return notes.spoiled() }
+            done = false
+            c.start()
+            // Of an event of the guild every member hears, with the invitation of whoever made it.
+            let theirs = is_open_to_guild(a.listed.flags) && a.listed.creator != see.me() && (a.invite == 0 || a.rank == proto.calendar.CREATOR)
+            c.list(if theirs { event_from(a.listed, 0, 0, 0, false) } else { event_from(a.listed, a.invite, a.status, a.rank, false) })
+            for who in [a.from, a.listed.creator] { if who != 0 { let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx) } }
+            notes.add(.Calendar(.Listed))
+            if theirs { notes.add(.Calendar(.Announced { event: a.listed.event, from: a.from })) } else if a.listed.creator != see.me() { notes.add(.Calendar(.Invited { event: a.listed.event, from: a.from })) }
+        },
+        wire.SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT => {
+            let .Some(event) = proto.calendar.no_longer_invited(body) else { return notes.spoiled() }
+            done = false
+            c.drop_event(event, mut notes)
+        },
+        wire.SMSG_CALENDAR_EVENT_REMOVED_ALERT => {
+            let .Some((ours, event)) = proto.calendar.removed(body) else { return notes.spoiled() }
+            done = ours
+            c.drop_event(event, mut notes)
+        },
+        wire.SMSG_CALENDAR_EVENT_UPDATED_ALERT => {
+            let .Some(u) = proto.calendar.updated(body) else { return notes.spoiled() }
+            done = u.done
+            c.change_event(u, mut notes)
+        },
+        wire.SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT => {
+            let .Some(r) = proto.calendar.ranked(body) else { return notes.spoiled() }
+            done = r.done
+            if c.is_open(r.event) {
+                let at = c.book[0].open[0].guests.find_index({ g => g.who == r.who })
+                if at is .Some(i) { c.book[0].open[0].guests[i].rank = r.rank }
+                notes.add(.Calendar(.Guests { event: r.event }))
+            }
+            if r.who == see.me() && c.place(r.event) is .Some(i) {
+                c.book[0].events[i].rank = r.rank
+                notes.add(.Calendar(.Listed))
+            }
+        },
+        wire.SMSG_CALENDAR_SEND_NUM_PENDING => {
+            let .Some(count) = proto.npc.only_u32(body) else { return notes.spoiled() }
+            let was = if c.book.is_empty() { 0u32 } else { c.book[0].unanswered }
+            if count != was {
+                c.start()
+                c.book[0].unanswered = count
+                notes.add(.Calendar(.Unanswered { count }))
+            }
+        },
+        wire.SMSG_CALENDAR_CLEAR_PENDING_ACTION => { if !body.is_empty() { return notes.spoiled() } },
+        _ => return false,
+    }
+    if done && !c.book.is_empty() && c.book[0].waits_until_ms != 0 {
+        c.book[0].waits_until_ms = 0
+        notes.add(.Calendar(.Ready))
+    }
+    true
+}
+
+/// Puts a guest in the list, or in the place where they already are. Says whether there was room for
+/// one more than `most`.
+priv fn put_guest(mut all: Vec<CalendarGuest>, g: CalendarGuest, most: u64) -> bool {
+    if all.find_index({ x => x.who == g.who }) is .Some(i) {
+        all[i] = g
+        return true
+    }
+    if all.len() >= most { return false }
+    all.push(g)
+    true
+}
+
+priv fn event_from(l: proto.calendar.Listed, invite: u64, status: u8, rank: u8, signed_up: bool) -> CalendarEvent {
+    CalendarEvent {
+        event: l.event, creator: l.creator, invite, title: kept(l.title, NAME_KEPT), time: l.time, flags: l.flags, dungeon: l.dungeon,
+        kind: std.num.min(l.kind, 255).to_u8(), status, rank, signed_up,
+    }
+}
+
+priv fn lockout_from(l: proto.calendar.Lockout, now_s: u64) -> CalendarLockout {
+    CalendarLockout { instance: l.instance, map: l.map, difficulty: l.difficulty, opens: proto.calendar.Moment.from_seconds(now_s.saturating_add(l.seconds.to_u64())) }
+}
+
+/// When a holiday goes on or comes next. `.None` when all its days are over.
+priv fn holiday_from(h: proto.calendar.Holiday, now_s: u64) -> Option<CalendarHoliday> {
+    let hours = if h.hours[0] == 0u32 { 24u32 } else { h.hours[0] }
+    let best: Option<(u64, u32)> = .None
+    for d in h.dates {
+        let .Some(m) = proto.calendar.Moment.of(d) else { continue }
+        let begins = m.seconds()
+        if begins.saturating_add(hours.to_u64() * 3600) <= now_s { continue }
+        if best is .Some((b, _)) && b <= begins { continue }
+        best = .Some((begins, m.packed()))
+    }
+    .Some(CalendarHoliday { id: h.id, begins: best?.1, hours })
+}
+
+priv fn Calendar.is_open(c: Calendar, event: u64) -> bool { c.opened() is .Some(o) && o.event == event }
+
+priv fn Calendar.take_all(mut c: Calendar, all: proto.calendar.Calendar, now_ms: u64) {
+    let invites: Vec<proto.calendar.Invite> = Vec.with_capacity(std.num.min(all.invites.len(), EVENTS_KEPT))
+    let rows = all.invites
+    while invites.len() < EVENTS_KEPT && rows.next() is .Some(i) { invites.push(i) }
+    let events: Vec<CalendarEvent> = []
+    let listed = all.events
+    while events.len() < EVENTS_KEPT && listed.next() is .Some(l) {
+        if invites.find_index({ i => i.event == l.event }) is .Some(n) {
+            let i = invites[n]
+            events.push(event_from(l, i.invite, i.status, i.rank, i.signed_up))
+        } else if is_open_to_guild(l.flags) { events.push(event_from(l, 0, 0, 0, false)) }
+    }
+    events.sort_by({ a, b => a.time.cmp(b.time) })
+    c.book[0].events = move events
+    if proto.calendar.Moment.of(all.now) is .Some(m) {
+        c.book[0].clock_s = m.seconds() + (all.unix % 60u32).to_u64()
+        c.book[0].clock_ms = now_ms
+    }
+    let now_s = c.seconds(now_ms)
+    let lockouts: Vec<CalendarLockout> = []
+    let raids = all.lockouts
+    while lockouts.len() < EVENTS_KEPT && raids.next() is .Some(l) { lockouts.push(lockout_from(l, now_s)) }
+    c.book[0].lockouts = move lockouts
+    let holidays: Vec<CalendarHoliday> = []
+    let days = all.holidays
+    while holidays.len() < EVENTS_KEPT && days.next() is .Some(h) { if holiday_from(h, now_s) is .Some(x) { holidays.push(x) } }
+    c.book[0].holidays = move holidays
+    c.book[0].whole = true
+}
+
+/// An event that we see without being invited.
+priv fn is_open_to_guild(flags: u32) -> bool { flags & (proto.calendar.ANNOUNCEMENT | proto.calendar.OF_GUILD) != 0u32 }
+
+/// Puts an event in the list, in the place of what we knew of it.
+priv fn Calendar.list(mut c: Calendar, move e: CalendarEvent) {
+    let event = e.event
+    c.book[0].events.retain({ x => x.event != event })
+    if c.book[0].events.len() >= EVENTS_KEPT { return }
+    c.book[0].events.push(move e)
+    c.book[0].events.sort_by({ a, b => a.time.cmp(b.time) })
+}
+
+priv fn Calendar.take_event(mut c: Calendar, e: proto.calendar.Event, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    if e.why == proto.calendar.ADDED || e.why == proto.calendar.COPIED {
+        let own: Option<proto.calendar.Guest> = .None
+        let rows = e.guests
+        while rows.next() is .Some(g) { if g.who == see.me() { own = .Some(g) } }
+        let l = proto.calendar.Listed { event: e.event, title: e.title, kind: e.kind.to_u32(), time: e.time, flags: e.flags, dungeon: e.dungeon, creator: e.creator }
+        if own is .Some(g) { c.list(event_from(l, g.invite, g.status, g.rank, g.signed_up)) } else if is_open_to_guild(e.flags) { c.list(event_from(l, 0, 0, 0, false)) }
+        let copy = e.why == proto.calendar.COPIED
+        if !copy { c.book[0].picks = [] }
+        notes.add(.Calendar(.Added { event: e.event, copy }))
+        notes.add(.Calendar(.Listed))
+        return
+    }
+    let asked = e.event != 0 && c.book[0].asked == e.event
+    if !asked && !c.is_open(e.event) { return }
+    let o = OpenEvent {
+        event: e.event, creator: e.creator, guild: e.guild, title: kept(e.title, NAME_KEPT), text: kept(e.text, TEXT_KEPT), time: e.time, locks: e.locks, flags: e.flags,
+        most: e.most, dungeon: e.dungeon, kind: e.kind, repeats: e.repeats, guests: Vec.with_capacity(std.num.min(e.guests.len(), EVENTS_KEPT)),
+    }
+    let rows = e.guests
+    while o.guests.len() < EVENTS_KEPT && rows.next() is .Some(g) {
+        o.guests.push(CalendarGuest { who: g.who, invite: g.invite, answered: g.answered, level: g.level, status: g.status, rank: g.rank, signed_up: g.signed_up })
+        let _ = shared.ask(.Player, g.who, 0, see.who, now_ms, mut notes.tx)
+    }
+    if e.creator != 0 { let _ = shared.ask(.Player, e.creator, 0, see.who, now_ms, mut notes.tx) }
+    if c.book[0].open.cap() == 0 { c.book[0].open = Vec.with_capacity(1) }
+    c.book[0].open.clear()
+    c.book[0].open.push(move o)
+    if asked {
+        c.book[0].asked = 0
+        notes.add(.Calendar(.Opened { event: e.event }))
+    } else {
+        notes.add(.Calendar(.Changed { event: e.event }))
+        notes.add(.Calendar(.Guests { event: e.event }))
+    }
+}
+
+priv fn Calendar.drop_event(mut c: Calendar, event: u64, mut notes: Notes) {
+    if c.book.is_empty() { return }
+    c.book[0].events.retain({ e => e.event != event })
+    if c.is_open(event) {
+        c.book[0].open.clear()
+        notes.add(.Calendar(.Closed { event }))
+    }
+    notes.add(.Calendar(.Listed))
+}
+
+priv fn Calendar.change_event(mut c: Calendar, u: proto.calendar.Updated, mut notes: Notes) {
+    if c.book.is_empty() { return }
+    if c.place(u.event) is .Some(i) {
+        c.book[0].events[i].title = kept(u.title, NAME_KEPT)
+        c.book[0].events[i].flags = u.flags
+        c.book[0].events[i].time = u.time
+        c.book[0].events[i].kind = u.kind
+        c.book[0].events[i].dungeon = u.dungeon
+        c.book[0].events.sort_by({ a, b => a.time.cmp(b.time) })
+    }
+    if c.is_open(u.event) {
+        c.book[0].open[0].title = kept(u.title, NAME_KEPT)
+        c.book[0].open[0].text = kept(u.text, TEXT_KEPT)
+        c.book[0].open[0].flags = u.flags
+        c.book[0].open[0].kind = u.kind
+        c.book[0].open[0].dungeon = u.dungeon
+        c.book[0].open[0].repeats = u.repeats
+        c.book[0].open[0].most = u.most
+        if u.time != 0u32 { c.book[0].open[0].time = u.time }
+        notes.add(.Calendar(.Changed { event: u.event }))
+    }
+    notes.add(.Calendar(.Listed))
+}
+
+/// Says whether the game has a line for it. It takes only such an error for an answer.
+priv fn Calendar.say_outcome(mut c: Calendar, o: proto.calendar.Outcome, mut notes: Notes) -> bool {
+    let (line, word): (GuildSay, [u8]) = match o.error {
+        1 => (.TooManyGuildEvents, b"100"),
+        2 => (.TooManyEvents, b"30"),
+        3 => (.TooManyOwnInvites, b""),
+        4 => (.TooManyTheirInvites, o.name),
+        5 => (.EventNotAllowed, b""),
+        6 => (.EventGone, b""),
+        7 => (.NotInvited, b""),
+        8 => (.EventInternal, b""),
+        9 => (.WeHaveNone, b""),
+        10 => (.AlreadyInvited, o.name),
+        11 => (.NoSuchGuest, b""),
+        12 => (.GuestWrongFaction, b""),
+        13 => (.GuestIgnoresUs, o.name),
+        14 => (.TooManyGuests, b"100"),
+        16 => (.EventBadDate, b""),
+        17 => (.EventBadTime, b""),
+        19 => (.EventNoTitle, b""),
+        20 => (.EventPassed, b""),
+        21 => (.EventLocked, b""),
+        22 => (.CreatorStays, b""),
+        24 => (.SystemOff, b""),
+        25 => (.TrialAccount, b""),
+        26 => (.TooManyTeamEvents, b""),
+        27 => (.TooLowForEvents, b""),
+        28 => (.WeAreSilenced, b""),
+        29 => (.NoInvite, b""),
+        36 => (.EventElsewhere, b""),
+        37 => (.InviteElsewhere, b""),
+        38 => (.GuildSignsUp, b""),
+        39 => (.CantSignUp, b""),
+        40 => (.NoModerator, b""),
+        _ => return false,
+    }
+    let words = if word.is_empty() { 0u32 } else { c.book[0].said.keep([word]) }
+    notes.add(.Calendar(.Says { line, words }))
+    true
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks for the whole calendar. The server tells of all changes after it, so once is enough.
+pub fn Calendar.ask(mut c: Calendar, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    c.start()
+    if now_ms < c.book[0].ask_at_ms { return .Some(.TooSoon) }
+    c.book[0].ask_at_ms = later(now_ms, CALENDAR_ASK_MS)
+    send_empty(mut tx, wire.CMSG_CALENDAR_GET_CALENDAR)
+    .None
+}
+
+/// Asks only how many invitations wait for an answer.
+pub fn Calendar.ask_unanswered(_c: Calendar, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_CALENDAR_GET_NUM_PENDING) }
+
+priv fn Calendar.sent(mut c: Calendar, now_ms: u64) { c.book[0].waits_until_ms = later(now_ms, CALENDAR_WAIT_MS) }
+
+/// Opens an event of the list: its text and guests come, and changes of them from then on.
+pub fn Calendar.open(mut c: Calendar, event: u64, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if c.place(event) is .None { return .Some(.NoSuch) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    c.book[0].asked = event
+    send_guid(mut tx, wire.CMSG_CALENDAR_GET_EVENT, event)
+    c.sent(now_ms)
+    .None
+}
+
+/// Forgets the event that is open.
+pub fn Calendar.close(mut c: Calendar, mut notes: Notes) {
+    let .Some(o) = c.opened() else { return }
+    let event = o.event
+    c.book[0].open = []
+    notes.add(.Calendar(.Closed { event }))
+}
+
+/// What the game refuses about a plan's own fields.
+priv fn CalendarPlan.trouble(p: CalendarPlan, flags: u32) -> Option<GuildRefusal> {
+    if p.title.is_empty() { return .Some(.Says(.EventNoTitle)) }
+    if !fits(p.title, TITLE_MAX) || !fits(p.text, TEXT_MAX) { return .Some(.BadText) }
+    if !p.at.exists() || !p.locks.exists() { return .Some(.Says(.EventBadDate)) }
+    let whose = flags & WHOSE
+    if p.kind > 4 || p.repeats > 3 || (whose != proto.calendar.BY_PLAYER && whose != proto.calendar.OF_GUILD && whose != proto.calendar.ANNOUNCEMENT) { return .Some(.BadValue) }
+    if whose != proto.calendar.BY_PLAYER { return .None }
+    if p.most == 0u32 { .Some(.BadValue) } else if p.most.to_u64() > MOST_GUESTS { .Some(.Says(.TooManyGuests)) } else { .None }
+}
+
+priv fn CalendarPlan.wire(p: CalendarPlan, flags: u32) -> proto.calendar.Plan {
+    proto.calendar.Plan { title: p.title, text: p.text, kind: p.kind, repeats: p.repeats, most: p.most, dungeon: p.dungeon, time: p.at.packed(), locks: p.locks.packed(), flags }
+}
+
+/// Events may be made for today and until the end of this month next year.
+fn is_creatable(day: proto.calendar.Moment, now: proto.calendar.Moment) -> bool {
+    let from = proto.calendar.Moment { year: now.year, month: now.month, day: now.day, hour: 0, minute: 0 }
+    let until = proto.calendar.Moment { year: now.year + 1, month: now.month, day: proto.calendar.days_in(now.year + 1, now.month), hour: 23, minute: 59 }
+    from <= day && day <= until && day.year <= 2030
+}
+
+/// Makes an event, and invites those in `CalendarBook.picks`. An announcement has no guests, and to a
+/// guild's event members sign up themselves. The realm's clock must be known: ask for the calendar first.
+pub fn Calendar.add(mut c: Calendar, plan: CalendarPlan, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(now) = c.now(now_ms) else { return .Some(.NotOpen) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if now_ms < c.book[0].add_at_ms { return .Some(.Says(.EventTooSoon)) }
+    if plan.trouble(plan.flags) is .Some(why) { return .Some(why) }
+    if is_open_to_guild(plan.flags) {
+        if guild.id == 0u32 { return .Some(.Says(.WeHaveNone)) }
+        if !guild.may(proto.guild.MAY_MAKE_EVENTS) { return .Some(.NotAllowed) }
+    }
+    if !is_creatable(plan.at, now) { return .Some(.Says(.EventBadDate)) }
+    if plan.at <= now { return .Some(.Says(.EventTimePassed)) }
+    let at = begin(mut tx, wire.CMSG_CALENDAR_ADD_EVENT)
+    proto.calendar.put_add(mut tx, plan.wire(plan.flags))
+    if plan.flags & proto.calendar.ANNOUNCEMENT == 0u32 {
+        tx.push_u32_le(c.book[0].picks.len().to_u32() + 1u32)
+        proto.calendar.put_guest(mut tx, see.me(), proto.calendar.CONFIRMED, proto.calendar.CREATOR)
+        for p in c.book[0].picks { proto.calendar.put_guest(mut tx, p.who, p.status, p.rank) }
+    }
+    end(mut tx, at)
+    c.book[0].add_at_ms = later(now_ms, ADD_MS)
+    c.sent(now_ms)
+    .None
+}
+
+/// The open event as a plan, to be changed and handed to `Calendar.update`. `.None` when nothing is
+/// open, or it has a time that doesn't exist.
+pub fn OpenEvent.plan(o: OpenEvent) -> Option<CalendarPlan> from { o } {
+    let at = proto.calendar.Moment.of(o.time)?
+    .Some(CalendarPlan {
+        title: o.title, text: o.text, kind: o.kind, repeats: o.repeats, most: o.most, dungeon: o.dungeon, at,
+        locks: proto.calendar.Moment.of(o.locks) ?? at, flags: o.flags,
+    })
+}
+
+/// Whether we may change the open event: we made it or moderate it, or our rank lets us make
+/// announcements and it is one.
+pub fn Calendar.may_edit(c: Calendar, guild: Guild, see: See) -> bool {
+    let .Some(o) = c.opened() else { return false }
+    if o.flags & proto.calendar.ANNOUNCEMENT != 0u32 { return guild.may(proto.guild.MAY_MAKE_EVENTS) }
+    o.creator == see.me() || (c.own_guest(see) is .Some(g) && g.rank != proto.calendar.PLAYER)
+}
+
+priv fn Calendar.own_guest(c: Calendar, see: See) -> Option<CalendarGuest> { c.guest(see.me()) }
+
+/// Somebody at the open event.
+pub fn Calendar.guest(c: Calendar, who: u64) -> Option<CalendarGuest> {
+    let o = c.opened()?
+    .Some(o.guests[o.guests.find_index({ g => g.who == who })?])
+}
+
+/// Our invitation to the open event, or 0.
+priv fn Calendar.own_invite(c: Calendar, see: See) -> u64 {
+    if c.own_guest(see) is .Some(g) { return g.invite }
+    if c.opened() is .Some(o) && c.event(o.event) is .Some(e) { e.invite } else { 0 }
+}
+
+/// Changes the open event. Whose it is stays: that is taken from the event, not from the plan.
+pub fn Calendar.update(mut c: Calendar, plan: CalendarPlan, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(o) = c.opened() else { return .Some(.NotOpen) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !c.may_edit(guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    let flags = (plan.flags & ~WHOSE) | (o.flags & WHOSE)
+    if plan.trouble(flags) is .Some(why) { return .Some(why) }
+    if c.now(now_ms) is .Some(now) && plan.at <= now { return .Some(.Says(.EventPassed)) }
+    let same = plan.title == std.bytes.of_str(o.title) && plan.text == std.bytes.of_str(o.text) && plan.kind == o.kind && plan.repeats == o.repeats
+        && plan.most == o.most && plan.dungeon == o.dungeon && flags == o.flags && plan.at.packed() == o.time
+    if same { return .Some(.Same) }
+    let (event, own) = (o.event, c.own_invite(see))
+    let at = begin(mut tx, wire.CMSG_CALENDAR_UPDATE_EVENT)
+    proto.calendar.put_update(mut tx, event, own, plan.wire(flags))
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+/// Whether we may copy or remove an event of the list.
+pub fn Calendar.may_remove(c: Calendar, event: u64, guild: Guild, see: See) -> bool {
+    let .Some(e) = c.event(event) else { return false }
+    if is_open_to_guild(e.flags) { return guild.may(proto.guild.MAY_MAKE_EVENTS) }
+    let p = e.part(see.me(), .None)
+    p.moderator || p.creator
+}
+
+priv fn send_about(op: u32, event: u64, invite: u64, x: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, op)
+    proto.calendar.put_about(mut tx, event, invite, x)
+    end(mut tx, at)
+}
+
+/// Removes an event for everybody. To leave one, see `Calendar.leave`.
+pub fn Calendar.remove(mut c: Calendar, event: u64, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !c.may_remove(event, guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    send_about(wire.CMSG_CALENDAR_REMOVE_EVENT, event, e.invite, e.flags, mut tx)
+    c.sent(now_ms)
+    .None
+}
+
+/// Makes the same event for another time, with the same guests.
+pub fn Calendar.add_copy(mut c: Calendar, event: u64, at: proto.calendar.Moment, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    let .Some(now) = c.now(now_ms) else { return .Some(.NotOpen) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !c.may_remove(event, guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    if now_ms < c.book[0].add_at_ms { return .Some(.Says(.EventTooSoon)) }
+    if !at.exists() || !is_creatable(at, now) { return .Some(.Says(.EventBadDate)) }
+    send_about(wire.CMSG_CALENDAR_COPY_EVENT, event, e.invite, at.packed(), mut tx)
+    c.book[0].add_at_ms = later(now_ms, ADD_MS)
+    c.sent(now_ms)
+    .None
+}
+
+/// Answers an invitation with `proto.calendar.ACCEPTED`, `DECLINED` or `TENTATIVE`.
+pub fn Calendar.answer(mut c: Calendar, event: u64, status: u8, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    if status != proto.calendar.ACCEPTED && status != proto.calendar.DECLINED && status != proto.calendar.TENTATIVE { return .Some(.BadValue) }
+    if e.flags & proto.calendar.OF_GUILD != 0u32 && e.part(see.me(), .None).signs_up { return .Some(.NotAllowed) }
+    if e.invite == 0 { return .Some(.Says(.NotInvited)) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    send_about(wire.CMSG_CALENDAR_EVENT_RSVP, event, e.invite, status.to_u32(), mut tx)
+    c.sent(now_ms)
+    .None
+}
+
+/// Signs up for an event of our guild.
+pub fn Calendar.sign_up(mut c: Calendar, event: u64, tentative: bool, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    if e.flags & proto.calendar.OF_GUILD == 0u32 { return .Some(.NotAllowed) }
+    if e.invite != 0 { return .Some(.Same) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    let at = begin(mut tx, wire.CMSG_CALENDAR_EVENT_SIGNUP)
+    proto.calendar.put_sign_up(mut tx, event, tentative)
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+/// Takes ourselves off an event's list of guests, and the event off ours.
+pub fn Calendar.leave(mut c: Calendar, event: u64, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    if e.flags & (proto.calendar.BY_PLAYER | proto.calendar.OF_GUILD) == 0u32 { return .Some(.NotAllowed) }
+    if e.invite == 0 { return .Some(.Says(.NotInvited)) }
+    if e.rank == proto.calendar.CREATOR { return .Some(.Says(.CreatorStays)) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    let at = begin(mut tx, wire.CMSG_CALENDAR_EVENT_REMOVE_INVITE)
+    proto.calendar.put_uninvite(mut tx, see.me(), e.invite, e.invite, event)
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+/// Tells the server that whoever made this event shouldn't have.
+pub fn Calendar.complain(mut c: Calendar, event: u64, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(e) = c.event(event) else { return .Some(.NoSuch) }
+    if is_open_to_guild(e.flags) || e.creator == see.me() { return .Some(.NotAllowed) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    let at = begin(mut tx, wire.CMSG_CALENDAR_COMPLAIN)
+    proto.calendar.put_complain(mut tx, event, e.creator)
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+/// Whether one more may be invited by name, to `guests`.
+priv fn Calendar.may_invite(c: Calendar, guests: [CalendarGuest], name: [u8], now_ms: u64, shared: Shared) -> Option<GuildRefusal> {
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !names_somebody(name) { return .Some(.BadText) }
+    if now_ms < c.book[0].invite_at_ms { return .Some(.Says(.InviteTooSoon)) }
+    if guests.len() >= MOST_GUESTS { return .Some(.Says(.TooManyGuests)) }
+    for g in guests { if shared.player(g.who) is .Some(p) && same_name(p.name, name) { return .Some(.Says(.AlreadyInvited)) } }
+    .None
+}
+
+priv fn Calendar.send_invite(mut c: Calendar, event: u64, invite: u64, name: [u8], of_guild: bool, now_ms: u64, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_CALENDAR_EVENT_INVITE)
+    proto.calendar.put_invite(mut tx, event, invite, name, event == 0, of_guild)
+    end(mut tx, at)
+    c.book[0].invite_at_ms = later(now_ms, INVITE_MS)
+    c.sent(now_ms)
+}
+
+/// Invites somebody to the open event.
+pub fn Calendar.invite(mut c: Calendar, name: [u8], guild: Guild, see: See, now_ms: u64, shared: Shared, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(o) = c.opened() else { return .Some(.NotOpen) }
+    if o.flags & proto.calendar.ANNOUNCEMENT != 0u32 { return .Some(.Says(.NoInvites)) }
+    if !c.may_edit(guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    if c.may_invite(o.guests, name, now_ms, shared) is .Some(why) { return .Some(why) }
+    c.send_invite(o.event, c.own_invite(see), name, o.flags & proto.calendar.OF_GUILD != 0u32, now_ms, mut tx)
+    .None
+}
+
+/// Asks whether somebody can be invited to the event we plan. They are then in `CalendarBook.picks`.
+/// `of_guild` when it will be the guild's.
+pub fn Calendar.pick(mut c: Calendar, name: [u8], of_guild: bool, see: See, now_ms: u64, shared: Shared, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    c.start()
+    if c.book[0].picks.len() + 1 >= MOST_GUESTS { return .Some(.Says(.TooManyGuests)) }
+    if shared.player(see.me()) is .Some(p) && same_name(p.name, name) { return .Some(.Says(.AlreadyInvited)) }
+    if c.may_invite(c.book[0].picks, name, now_ms, shared) is .Some(why) { return .Some(why) }
+    c.send_invite(0, 0, name, of_guild, now_ms, mut tx)
+    .None
+}
+
+/// Picks members of our guild between two levels, down to this rank.
+pub fn Calendar.pick_guild(mut c: Calendar, least: u32, most: u32, rank: u32, guild: Guild, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if guild.id == 0u32 { return .Some(.Says(.WeHaveNone)) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if least > most { return .Some(.BadValue) }
+    c.start()
+    let at = begin(mut tx, wire.CMSG_CALENDAR_GUILD_FILTER)
+    proto.calendar.put_filter(mut tx, least, most, rank)
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+/// Picks the members of one of our arena teams, by its slot.
+pub fn Calendar.pick_team(mut c: Calendar, slot: u8, teams: ArenaTeams, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if teams.team(slot) == 0u32 { return .Some(.NoGuild) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    c.start()
+    send_u32(mut tx, wire.CMSG_CALENDAR_ARENA_TEAM, teams.team(slot))
+    c.sent(now_ms)
+    .None
+}
+
+/// Makes one of the picks a moderator, or a guest like the others.
+pub fn Calendar.rank_pick(mut c: Calendar, who: u64, moderator: bool, mut notes: Notes) -> Option<GuildRefusal> {
+    if c.book.is_empty() { return .Some(.NoSuch) }
+    let .Some(i) = c.book[0].picks.find_index({ p => p.who == who }) else { return .Some(.NoSuch) }
+    c.book[0].picks[i].rank = if moderator { proto.calendar.MODERATOR } else { proto.calendar.PLAYER }
+    notes.add(.Calendar(.Picked))
+    .None
+}
+
+/// Takes one of the picks back, or all of them.
+pub fn Calendar.unpick(mut c: Calendar, who: Option<u64>, mut notes: Notes) {
+    if c.book.is_empty() || c.book[0].picks.is_empty() { return }
+    if who is .Some(w) { c.book[0].picks.retain({ p => p.who != w }) } else { c.book[0].picks = [] }
+    notes.add(.Calendar(.Picked))
+}
+
+/// Takes a guest off the open event. Everybody may do so with themselves.
+pub fn Calendar.uninvite(mut c: Calendar, who: u64, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(o) = c.opened() else { return .Some(.NotOpen) }
+    let .Some(g) = c.guest(who) else { return .Some(.NoSuch) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if g.rank == proto.calendar.CREATOR { return .Some(.Says(.CreatorStays)) }
+    if who != see.me() && !c.may_edit(guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    let at = begin(mut tx, wire.CMSG_CALENDAR_EVENT_REMOVE_INVITE)
+    proto.calendar.put_uninvite(mut tx, who, g.invite, c.own_invite(see), o.event)
+    end(mut tx, at)
+    c.sent(now_ms)
+    .None
+}
+
+priv fn Calendar.change_guest(c: Calendar, op: u32, g: CalendarGuest, x: u8, see: See, mut tx: std.bytes.Bytes) {
+    let .Some(o) = c.opened() else { return }
+    let at = begin(mut tx, op)
+    proto.calendar.put_change(mut tx, g.who, o.event, g.invite, c.own_invite(see), x)
+    end(mut tx, at)
+}
+
+/// Gives a guest of the open event another status: `proto.calendar.CONFIRMED`, `OUT`, `STANDBY` or
+/// `TENTATIVE`, and `ACCEPTED` or `DECLINED` unless it is the guild's.
+pub fn Calendar.set_status(c: Calendar, who: u64, status: u8, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(o) = c.opened() else { return .Some(.NotOpen) }
+    let .Some(g) = c.guest(who) else { return .Some(.NoSuch) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !c.may_edit(guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    if status == 0u8 || status == proto.calendar.SIGNED_UP || status == proto.calendar.NOT_SIGNED_UP || status > proto.calendar.TENTATIVE { return .Some(.BadValue) }
+    if o.flags & proto.calendar.OF_GUILD != 0u32 && (status == proto.calendar.ACCEPTED || status == proto.calendar.DECLINED) { return .Some(.BadValue) }
+    if g.status == status { return .Some(.Same) }
+    c.change_guest(wire.CMSG_CALENDAR_EVENT_STATUS, g, status, see, mut tx)
+    .None
+}
+
+/// Lets a guest change the open event too, or no longer.
+pub fn Calendar.set_moderator(c: Calendar, who: u64, moderator: bool, guild: Guild, see: See, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let .Some(o) = c.opened() else { return .Some(.NotOpen) }
+    let .Some(g) = c.guest(who) else { return .Some(.NoSuch) }
+    if c.is_waiting(now_ms) { return .Some(.Waiting) }
+    if !c.may_edit(guild, see) { return .Some(.Says(.EventNotAllowed)) }
+    if g.rank == proto.calendar.CREATOR { return .Some(.NotAllowed) }
+    if o.flags & proto.calendar.OF_GUILD != 0u32 && !g.signed_up { return .Some(.Says(.NoModerator)) }
+    let rank = if moderator { proto.calendar.MODERATOR } else { proto.calendar.PLAYER }
+    if g.rank == rank { return .Some(.Same) }
+    c.change_guest(wire.CMSG_CALENDAR_EVENT_MODERATOR_STATUS, g, rank, see, mut tx)
+    .None
+}
+
+/// Bytes on the heap.
+pub fn Calendar.heap(c: Calendar) -> u64 {
+    let n = c.book.cap() * std.mem.size_of<CalendarBook>()
+    for b in c.book {
+        n += b.events.cap() * std.mem.size_of<CalendarEvent>() + b.lockouts.cap() * std.mem.size_of<CalendarLockout>() + b.holidays.cap() * std.mem.size_of<CalendarHoliday>()
+        n += b.picks.cap() * std.mem.size_of<CalendarGuest>() + b.open.cap() * std.mem.size_of<OpenEvent>() + b.said.heap()
+        for e in b.events { n += e.title.len() }
+        for o in b.open { n += o.title.len() + o.text.len() + o.guests.cap() * std.mem.size_of<CalendarGuest>() }
+    }
+    n
+}

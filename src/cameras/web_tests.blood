@@ -1,0 +1,108 @@
+/// Tests of the HTTP side: what is a request, who may ask, and what becomes of those who take their time.
+namespace cameras
+
+priv const KEY: str = "abcdef0123456789"
+priv const ASK: str = "POST /cameras?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nauthorization: Bearer abcdef0123456789\r\nContent-Length: 16\r\n\r\n{\"look\":\"alice\"}"
+
+priv fn status(text: [u8]) -> u16 { match read_request(text, KEY) { .Later => 0, .No { status, .. } => status, .Whole { .. } => 200 } }
+
+test "a request is read once all of it is there" {
+    let all = std.bytes.of_str(ASK)
+    for n in 0u64..all.len() { assert status(all[0..n]) == 0 }
+    let assert .Whole { method, path, query, body } = read_request(all, KEY)
+    assert method == "POST" && path == "/cameras" && query == "x=1" && std.bytes.of_str("{\"look\":\"alice\"}") == body
+    // What comes after it is nobody's.
+    assert status(std.bytes.of_str("$ASK and more")) == 200
+}
+
+test "who doesn't know the token learns nothing" {
+    for text in ["GET /cameras HTTP/1.1\r\n\r\n", "GET /cameras HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n", "GET /cameras HTTP/1.1\r\nAuthorization: Bearer abcdef0123456780\r\n\r\n",
+        "GET /cameras HTTP/1.1\r\nAuthorization: abcdef0123456789\r\n\r\n", "GET /cameras?token=abcdef0123456789 HTTP/1.1\r\nX-Authorization: Bearer abcdef0123456789\r\n\r\n"] { assert status(std.bytes.of_str(text)) == 401 }
+    let r = read_request(std.bytes.of_str("GET / HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n"), "")
+    assert r is .No { status: 401, .. }
+}
+
+test "what is no request is refused" {
+    let auth = "Authorization: Bearer $KEY\r\n"
+    for (text, want) in [
+        ("GET\r\n\r\n", 400u16), (" / HTTP/1.1\r\n\r\n", 400), ("GET / FTP/1.1\r\n\r\n", 400), ("\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\n${auth}Content-Length: many\r\n\r\n", 400), ("GET / HTTP/1.1\r\n${auth}Content-Length: 99999999999999999999999\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\n${auth}Content-Length: 262145\r\n\r\n", 413), ("GET / HTTP/1.1\r\n${auth}Transfer-Encoding: chunked\r\n\r\n", 400),
+    ] { assert status(std.bytes.of_str(text)) == want }
+    assert status(Vec.filled(HEAD_MOST + 1, 97u8)) == 400
+}
+
+test "junk is no request, and no trap" {
+    let rng = std.rand.Rng { state: 5 }
+    let all = std.bytes.of_str(ASK)
+    let odd: Vec<u8> = [' ', '\r', '\n', ':', '?', 0, 255, 'z']
+    for round in 0u32..4000 {
+        let b: Vec<u8> = if round % 4 == 0 { [rng.below(256).to_u8() for _ in 0u64..rng.below(200)] } else { [c for c in all] }
+        if round % 4 != 0 { for _ in 0u64..1 + rng.below(4) { b[rng.below(b.len())] = odd[rng.below(8)] } }
+        let _ = read_request(b, KEY)
+    }
+}
+
+priv fn turn(mut w: Web, mut p: std.sys.Poller, now_ms: u64) -> Vec<Request> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let out: Vec<Request> = []
+    let _ = std.sys.Poll.wait(mut p, mut events, .Some(20_000_000))?
+    for e in events { assert w.event(mut p, e, now_ms, mut out) }
+    out
+}
+
+priv fn open_callers(w: Web) -> u64 { let n = 0u64; for i in 0u64..w.callers.len_linear() { if w.callers[i].fd is .Some(_) { n += 1 } }; n }
+
+test "callers get their own answers, and who dawdles is hung up on" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let w = Web.open(0, KEY, mut p)?
+        defer w.close()
+        let to = std.sys.SocketAddr.localhost(w.port)
+        let a = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move b)
+        let slow = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move slow)
+        // In two pieces, with the other between them.
+        std.sys.Net.send(a, std.bytes.of_str(ASK)[0..60])?
+        std.sys.Net.send(slow, "GET /")?
+        std.sys.Net.send(b, "GET /two HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n")?
+        let all: Vec<Request> = []
+        for _ in 0u32..20 { for q in turn(mut w, mut p, 1000)? { all.push(q.clone()) }; if all.len() == 1 { break } }
+        assert all.len() == 1 && all[0].path == "/two"
+        std.sys.Net.send(a, std.bytes.of_str(ASK)[60..ASK.len()])?
+        for _ in 0u32..20 { for q in turn(mut w, mut p, 1000)? { all.push(q.clone()) }; if all.len() == 2 { break } }
+        assert all.len() == 2 && all[1].path == "/cameras"
+        // Larger than a socket takes at once.
+        let large = Vec.filled(3_000_000, 120u8)
+        w.answer(mut p, all[0].from, 200, "image/png", "X-Two: 2\r\n", large)
+        w.refuse(mut p, all[1].from, 409, "no \"a\"")
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(a, mut got, 65536)? > 0 {}
+        let text = std.text.from_utf8_lossy(got)
+        assert text.starts_with("HTTP/1.1 409 Conflict\r\n") && text.ends_with("\r\n\r\n{\"error\":\"no \\\"a\\\"\"}")
+        // The answer goes out while he reads.
+        std.sys.Net.set_nonblocking(b, true)?
+        let got = std.bytes.Bytes.new()
+        for _ in 0u32..5000 {
+            let r = try std.sys.Net.recv_upto(b, mut got, 1_000_000)
+            if r is .Ok(0) { break }
+            let _ = turn(mut w, mut p, 1000)?
+        }
+        let from = std.bytes.find(got, 0, got.len(), b"\r\n\r\n") + 4
+        assert got.len() - from == 3_000_000 && std.bytes.find(got, 0, from, b"X-Two: 2\r\n") < from
+        // An answer for somebody who has gone reaches nobody, and not whoever has his place now.
+        let next = std.sys.Net.connect(to, .None)?
+        defer std.sys.Net.close_quiet(move next)
+        let _ = turn(mut w, mut p, 1000)?
+        for q in all { w.refuse(mut p, q.from, 404, "late") }
+        std.sys.Net.set_nonblocking(next, true)?
+        let got = std.bytes.Bytes.new()
+        assert (try std.sys.Net.recv_upto(next, mut got, 1000)) is .Err(_) && open_callers(w) == 2
+                w.tend(mut p, 1000 + PATIENCE_MS + 1)
+        assert open_callers(w) == 0
+    }
+}

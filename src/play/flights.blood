@@ -1,0 +1,202 @@
+/// Flight masters and flights.
+///
+/// From WrathPlus's ui_taxi/{mod,net,routing}.rs. `Ways` holds the client's flight tables once for
+/// all sessions, and one search finds the routes to every place instead of one search for each.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum FlightNote {
+    Says(Say),
+    /// TAXIMAP_OPENED and TAXIMAP_CLOSED.
+    Opened, Closed,
+    /// Whether we know this flight master's place, which shows as a mark over the head.
+    Master { master: u64, known: bool },
+}
+
+pub struct Flights {
+    /// The open map: whose, where we are, and what we know. `shown` is false when none is open.
+    pub map: proto.taxi_menu.Places,
+    /// Flight masters in view, and whether we know their place.
+    pub masters: Vec<(u64, bool)>,
+}
+
+pub fn Flights.new() -> Flights { Flights { map: no_map(), masters: [] } }
+
+priv fn no_map() -> proto.taxi_menu.Places { proto.taxi_menu.Places { shown: false, master: 0, here: 0, known: [0u32; 14] } }
+
+pub fn Flights.packet(mut f: Flights, op: u16, body: [u8], _now_ms: u64, mut notes: Notes, see: See, mut _shared: Shared) -> bool {
+    match op {
+        wire.SMSG_SHOWTAXINODES => {
+            let .Some(m) = proto.taxi_menu.places(body) else { return notes.spoiled() }
+            if !m.shown { return true }
+            if f.map.shown { notes.add(.Flights(.Closed)) }
+            f.map = m
+            notes.add(.Flights(.Opened))
+        },
+        wire.SMSG_TAXINODE_STATUS => {
+            let .Some(k) = proto.taxi_menu.known(body) else { return notes.spoiled() }
+            // Those that went out of view are of no use any more.
+            f.masters.retain({ m => m.0 != k.master && see.known(m.0) })
+            if see.known(k.master) { f.masters.push((k.master, k.known)) }
+            notes.add(.Flights(.Master { master: k.master, known: k.known }))
+        },
+        wire.SMSG_ACTIVATETAXIREPLY => {
+            let .Some(why) = proto.npc.only_u32(body) else { return notes.spoiled() }
+            if why == proto.taxi_menu.REPLY_OK { f.close(mut notes) } else if taxi_line(why) is .Some(say) { notes.add(.Flights(.Says(say))) }
+        },
+        wire.SMSG_NEW_TAXI_PATH => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Flights(.Says(.NewTaxiPath)))
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn taxi_line(why: u32) -> Option<Say> {
+    match why {
+        proto.taxi_menu.REPLY_ERROR => .Some(.TaxiServer),
+        proto.taxi_menu.REPLY_NO_PATH => .Some(.TaxiNoPath),
+        proto.taxi_menu.REPLY_NO_MONEY => .Some(.TaxiNoMoney),
+        proto.taxi_menu.REPLY_TOO_FAR => .Some(.TaxiTooFar),
+        proto.taxi_menu.REPLY_NO_MASTER => .Some(.TaxiNoVendor),
+        proto.taxi_menu.REPLY_NOT_VISITED => .Some(.TaxiNotVisited),
+        proto.taxi_menu.REPLY_BUSY => .Some(.TaxiBusy),
+        proto.taxi_menu.REPLY_MOUNTED => .Some(.TaxiMounted),
+        proto.taxi_menu.REPLY_SHAPESHIFTED => .Some(.TaxiShapeshifted),
+        proto.taxi_menu.REPLY_MOVING => .Some(.TaxiMoving),
+        proto.taxi_menu.REPLY_SAME_PLACE => .Some(.TaxiSameNode),
+        proto.taxi_menu.REPLY_NOT_STANDING => .Some(.TaxiNotStanding),
+        _ => .None,
+    }
+}
+
+/// Closing sends nothing.
+pub fn Flights.close(mut f: Flights, mut notes: Notes) {
+    if !f.map.shown { return }
+    f.map = no_map()
+    notes.add(.Flights(.Closed))
+}
+
+/// Whether we know a flight master's place. `.None` before the server said.
+pub fn Flights.knows(f: Flights, master: u64) -> Option<bool> {
+    for m in f.masters { if m.0 == master { return .Some(m.1) } }
+    .None
+}
+
+/// Whether we are on a flight now.
+pub fn in_flight(see: See) -> bool { (see.unit_flags(see.me()) & 0x0010_0000u32) != 0u32 }
+
+// --- Where to -----------------------------------------------------------------------------------
+
+/// The flight tables: TaxiNodes (24 columns) and TaxiPath (4 columns).
+@derive(Copy)
+pub struct Ways { pub nodes: gamedata.Table, pub paths: gamedata.Table }
+
+/// A place on the open map.
+pub struct Stop {
+    /// A row of TaxiNodes: map at column 1, x, y, z from 2, the name at 5.
+    pub node: u32,
+    /// The sum of the fares on the way. `fare_shown` is what the window says.
+    pub fare: u32,
+    /// Every place on the way, from where we are. Only that one for where we are.
+    pub route: Vec<u32>,
+}
+
+/// More than any row of TaxiNodes has: the server's list of known places has a bit for each.
+const NODES: u64 = 449
+
+/// The places on the open map that we can fly to, in the order of their ids, with where we are
+/// among them. The way is the shortest, and of two as short the one with fewer stops.
+pub fn Flights.stops(f: Flights, w: Ways) -> Vec<Stop> {
+    let none: Vec<Stop> = []
+    let here = f.map.here
+    if !f.map.shown || here == 0u32 || here.to_u64() >= NODES { return none }
+    let .Some(start) = w.nodes.find(here) else { return none }
+    let far = 0xffff_ffffu32
+    let length: Vec<f32> = Vec.filled<f32>(NODES, 0.0f32)
+    let hops: Vec<u32> = Vec.filled<u32>(NODES, far)
+    let fares: Vec<u32> = Vec.filled<u32>(NODES, 0u32)
+    let from: Vec<u32> = Vec.filled<u32>(NODES, 0u32)
+    let done: Vec<bool> = Vec.filled<bool>(NODES, false)
+    hops[here.to_u64()] = 0
+    // Only paths between places that we know, once, and not for every place again.
+    let edges: Vec<(u32, u32, u32, f32)> = []
+    for i in 0u64..w.paths.len() {
+        let .Some(e) = w.paths.at(i) else { break }
+        let (a, b) = (e.u32(1), e.u32(2))
+        if (a != here && !f.map.knows(a)) || !f.map.knows(b) || a.to_u64() >= NODES || b.to_u64() >= NODES { continue }
+        edges.push((a, b, e.u32(3), leg(w, a, b)))
+    }
+    for _ in 0u64..NODES {
+        let at: u64 = 0
+        for i in 1u64..NODES {
+            if hops[i] == far || done[i] { continue }
+            if at == 0 || length[i] < length[at] || (length[i] == length[at] && hops[i] < hops[at]) { at = i }
+        }
+        if at == 0 { break }
+        done[at] = true
+        for e in edges {
+            if e.0.to_u64() != at { continue }
+            let to = e.1.to_u64()
+            let (long, steps) = (length[at] + e.3, hops[at] + 1u32)
+            if done[to] || (hops[to] != far && (long > length[to] || (long == length[to] && steps >= hops[to]))) { continue }
+            length[to] = long
+            hops[to] = steps
+            fares[to] = fares[at].saturating_add(e.2)
+            from[to] = at.to_u32()
+        }
+    }
+    let all: Vec<Stop> = []
+    for i in 1u64..NODES {
+        let id = i.to_u32()
+        if hops[i] == far || (id != here && !f.map.knows(id)) { continue }
+        let .Some(n) = w.nodes.find(id) else { continue }
+        if n.u32(1) != start.u32(1) { continue }
+        let route: Vec<u32> = Vec.with_capacity(hops[i].to_u64() + 1)
+        let at = id
+        for _ in 0u32..hops[i] + 1u32 {
+            route.push(at)
+            at = from[at.to_u64()]
+        }
+        route.reverse()
+        all.push(Stop { node: id, fare: fares[i], route: move route })
+    }
+    all
+}
+
+/// How far two places are apart. One that the tables don't have is never on the way.
+priv fn leg(w: Ways, a: u32, b: u32) -> f32 {
+    let (.Some(a), .Some(b)) = (w.nodes.find(a), w.nodes.find(b)) else { return 1.0e30f32 }
+    let (x, y, z) = (a.f32(2) - b.f32(2), a.f32(3) - b.f32(3), a.f32(4) - b.f32(4))
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// The fare as the window shows it. `discount` is `Play.discount` of the flight master.
+pub fn fare_shown(fare: u32, discount: f64) -> u32 { to_even((fare.to_f64() * (1.0 - discount)).to_f32()) }
+
+/// Flies to a place of the open map. Nothing is sent for where we are.
+pub fn Flights.fly(f: Flights, node: u32, w: Ways, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if !f.map.shown { return .Some(.NotOpen) }
+    if node == f.map.here { return .Some(.NoSuch) }
+    for s in f.stops(w) {
+        if s.node != node { continue }
+        // A path from here to there is taken even when the way with stops is shorter.
+        for i in 0u64..w.paths.len() {
+            if w.paths.at(i) is .Some(e) && e.u32(1) == f.map.here && e.u32(2) == node {
+                let at = begin(mut tx, wire.CMSG_ACTIVATETAXI)
+                proto.taxi_menu.put_fly(mut tx, f.map.master, f.map.here, node)
+                end(mut tx, at)
+                return .None
+            }
+        }
+        let at = begin(mut tx, wire.CMSG_ACTIVATETAXIEXPRESS)
+        proto.taxi_menu.put_fly_through(mut tx, f.map.master, s.route)
+        end(mut tx, at)
+        return .None
+    }
+    .Some(.NoSuch)
+}
+
+/// Bytes on the heap.
+pub fn Flights.heap(f: Flights) -> u64 { f.masters.cap() * std.mem.size_of<(u64, bool)>() }

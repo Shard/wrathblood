@@ -1,0 +1,128 @@
+/// Movement as functions of time. Ask where a mover is at a moment and get the answer; nothing has
+/// to run in between.
+///
+/// `motion` itself is a mover under its own power: keys, speeds, turning and falling. `motion.fall`
+/// is the arithmetic of falls, `motion.medium` water and air, `motion.path` paths the server lays
+/// out, `motion.deck` ships and lifts, and `motion.report` what our client says about all this.
+///
+/// From wrathplus-app-net/src/net.rs (current_speed) and, in wrathplus-app-world/src, player/mover.rs,
+/// player/gait.rs and motion/remote.rs. They add up steps, one for each frame. Here one formula covers
+/// any span, so turning while walking goes along a true circle. Left out: collision, which the caller
+/// has from the navigation mesh, and everything that only smooths what is drawn.
+///
+/// Positions are in yards, z up. Facing 0 looks along x, and grows to the left.
+namespace motion
+
+/// The nine speeds in the order of `proto.speeds.Kind`, before a server says otherwise.
+pub const SPEEDS: [f32; 9] = [2.5, 7.0, 4.5, 4.722222, 2.5, 7.0, 4.5, 3.1415927, 3.1415927]
+
+/// The height of a player's body, and how far above the ground a hovering one floats.
+pub const HEIGHT: f32 = 2.0277777
+pub const HOVER_HEIGHT: f32 = 1.0
+/// The highest step a mover climbs without a jump.
+pub const STEP: f32 = 1.0
+
+/// How fast a mover with these flags goes, in yards a second. Turning alone is no speed.
+pub fn speed(flags: u32, speeds: [f32; 9]) -> f32 {
+    if (flags & (proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.VERTICAL)) == 0u32 { return 0.0 }
+    let back = (flags & proto.movement.BACKWARD) != 0u32
+    // Going backwards is never the faster way. Walking backwards is a walk.
+    if (flags & proto.movement.FLYING) != 0u32 { return if back { speeds[5].min(speeds[6]) } else { speeds[5] } }
+    if (flags & proto.movement.SWIMMING) != 0u32 { return if back { speeds[3].min(speeds[4]) } else { speeds[3] } }
+    if (flags & proto.movement.WALKING) != 0u32 { return speeds[0].min(speeds[1]) }
+    if back { speeds[1].min(speeds[2]) } else { speeds[1] }
+}
+
+/// How fast our own character turns with a key held. It is slower while it moves or falls. Others
+/// are watched at their full rate.
+pub fn own_turn(flags: u32, rate: f32) -> f32 {
+    if (flags & (proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.FALLING)) != 0u32 { rate * 0.75 } else { rate }
+}
+
+/// A facing between 0 and a full turn. A server drops movement with a facing far outside.
+pub fn facing(a: f32) -> f32 {
+    let f = a.rem_euclid(std.f32.TAU)
+    // A tiny negative angle rounds up to the full turn.
+    if f >= std.f32.TAU { 0.0 } else { f }
+}
+
+/// The facing from one place towards another, or `.None` when one is on top of the other.
+pub fn bearing(from: [f32; 3], to: [f32; 3]) -> Option<f32> {
+    let dx = to[0] - from[0]
+    let dy = to[1] - from[1]
+    if dx * dx + dy * dy > 0.000001 { .Some(facing(dy.atan2(dx))) } else { .None }
+}
+
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 { (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]) }
+
+/// The same movement `ms` later: the place, the facing, and how long it has been falling. Everything
+/// else stays, `time` too. It holds until a key, a speed, the ground or the water changes something,
+/// and the caller starts again from there.
+///
+/// On a transport this is about the place in the world; `motion.deck` has the place on board.
+pub fn glide(i: proto.movement.Info, speeds: [f32; 9], ms: u64) -> proto.movement.Info {
+    let n = i
+    let t = ms.to_f32() / 1000.0
+    // Turning works in the air too, though WrathPlus doesn't show it on others.
+    let turn = (held(i, proto.movement.TURN_LEFT) - held(i, proto.movement.TURN_RIGHT)) * speeds[7]
+    if turn != 0.0 { n.facing = facing(i.facing + turn * t) }
+    if i.has(proto.movement.FALLING) {
+        // The other keys do nothing. The arc keeps the direction it began with.
+        let feather = i.has(proto.movement.FEATHER_FALL)
+        n.x = i.x + i.arc.cos * i.arc.speed * t
+        n.y = i.y + i.arc.sin * i.arc.speed * t
+        n.z = i.z + motion.fall.rise(motion.fall.velocity(i.arc.up, i.fall_ms.to_u64(), feather), ms, feather)
+        n.fall_ms = if ms >= (std.u32.MAX - i.fall_ms).to_u64() { std.u32.MAX } else { i.fall_ms + ms.to_u32() }
+        return n
+    }
+    if i.has(proto.movement.ROOT) { return n }
+    let afloat = i.has(proto.movement.AFLOAT)
+    let ahead = held(i, proto.movement.FORWARD) - held(i, proto.movement.BACKWARD)
+    // Forward follows the pitch in water and air. Sideways is always level, and the vertical keys
+    // go straight up and down.
+    let (sp, cp) = if afloat { i.pitch.sin_cos() } else { (0.0f32, 1.0f32) }
+    let level = ahead * cp
+    let left = held(i, proto.movement.STRAFE_LEFT) - held(i, proto.movement.STRAFE_RIGHT)
+    let up = ahead * sp + (if afloat { held(i, proto.movement.ASCENDING) - held(i, proto.movement.DESCENDING) } else { 0.0 })
+    let all = level.hypot(left).hypot(up)
+    if all <= 0.0001 { return n }
+    let v = speed(i.flags, speeds) / all
+    // How far one would get going ahead: straight, or along a circle.
+    let (s0, c0) = i.facing.sin_cos()
+    let (s1, c1) = (i.facing + turn * t).sin_cos()
+    let (east, north) = if turn == 0.0 { (c0 * t, s0 * t) } else { ((s1 - s0) / turn, (c0 - c1) / turn) }
+    n.x = i.x + v * (level * east - left * north)
+    n.y = i.y + v * (level * north + left * east)
+    n.z = i.z + v * up * t
+    n
+}
+
+priv fn held(i: proto.movement.Info, flag: u32) -> f32 { if i.has(flag) { 1.0 } else { 0.0 } }
+
+/// A straight stretch from one place to another at one speed.
+@derive(Copy, Eq, Show)
+pub struct Leg { pub from: [f32; 3], pub to: [f32; 3], pub speed: f32, pub start_ms: u64 }
+
+/// How long the leg takes, rounded up. A leg without speed never ends.
+pub fn Leg.takes(l: Leg) -> u64 {
+    let d = distance(l.from, l.to)
+    if d == 0.0 { return 0 }
+    if !(l.speed > 0.0) { return std.u64.MAX }
+    (d / l.speed * 1000.0).ceil().to_u64()
+}
+
+/// When the leg ends.
+pub fn Leg.ends(l: Leg) -> u64 {
+    let takes = l.takes()
+    if takes > std.u64.MAX - l.start_ms { std.u64.MAX } else { l.start_ms + takes }
+}
+
+/// Where the mover is. Before the start it is at `from`, after the end at `to` exactly.
+pub fn Leg.at(l: Leg, now_ms: u64) -> [f32; 3] {
+    if now_ms >= l.ends() { return l.to }
+    if now_ms <= l.start_ms { return l.from }
+    let part = l.speed * ((now_ms - l.start_ms).to_f32() / 1000.0) / distance(l.from, l.to)
+    lerp(l.from, l.to, part.min(1.0))
+}
+
+fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }

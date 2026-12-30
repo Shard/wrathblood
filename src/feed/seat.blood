@@ -1,0 +1,204 @@
+/// One watcher, and the newest picture of a camera with what was made from it.
+namespace feed
+
+@derive(Copy, Eq)
+enum Doing {
+    /// Its request is still coming.
+    Asking,
+    Watching,
+    /// It gets its last bytes.
+    Leaving,
+}
+
+/// How a read or a write ended.
+@derive(Copy, Eq)
+enum Went { Done, Later, Lost }
+
+/// A place for a watcher. `sit` makes it new for each.
+linear struct Seat {
+    /// A free seat has none.
+    fd: Option<std.os.Fd> = .None,
+    way: Way = .Socket,
+    /// What the poller waits for on its behalf.
+    interest: Option<std.sys.InterestFlag> = .None,
+    doing: Doing = .Asking,
+    camera: u64 = 0,
+    opened_ms: u64 = 0,
+    ask: Ask = Ask { fps: 30.0, scale: 1.0, quality: 75 },
+    /// Set for plain frames.
+    plain: Option<Plain> = .None,
+    /// Its request, as far as it has come. Later, what goes out before `sheet`.
+    note: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Shared by all who send the same.
+    sheet: Option<std.sync.Shared<Vec<u8>>> = .None,
+    /// How much of `note` and `sheet` is out.
+    at: u64 = 0,
+    /// Some of them isn't.
+    busy: bool = false,
+    /// A new picture waits for it.
+    fresh: bool = false,
+    /// Its camera is gone.
+    ending: bool = false,
+    /// The board knows that it can't take anything.
+    held: bool = false,
+    /// When it connected, or last began or finished sending something. Plain frames: or last could.
+    since: u64 = 0,
+    /// When to try once more to send a plain frame that is stuck.
+    again: u64 = 0,
+    /// When its last new picture came. For bare frames, when the first did.
+    newest: u64 = 0,
+    /// Frames sent, repeated ones as well.
+    sent: u64 = 0,
+    /// The size of its first picture.
+    size: [u32; 2] = [0, 0],
+}
+
+fn Seat.close(move s: Seat) needs { std.sys.Net } {
+    let Seat { fd, sheet, .. } = move s
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    if move sheet is .Some(b) { std.sync.Shared.release(move b) }
+}
+
+/// A bare stream's clock counts frames, so it needs all of them.
+fn Seat.is_bare(s: Seat) -> bool { if s.plain is .Some(p) { p.bare } else { false } }
+
+/// When it next needs attention, if nothing happens before.
+fn Seat.due(s: Seat, t: Timing) -> u64 {
+    if s.fd is .None { return std.u64.MAX }
+    match s.doing {
+        .Asking => return s.since + t.head,
+        .Leaving => return s.since + t.part,
+        .Watching => {},
+    }
+    if s.busy {
+        return if s.plain is .None { s.since + t.part } else { s.again }
+    }
+    if s.ending || s.fresh { return 0 }
+    let .Some(p) = s.plain else { return s.since + t.resend }
+    if !p.bare || s.sent == 0 { return std.u64.MAX }
+    // Half an interval late: a new picture that is only a little late still gets its turn.
+    let each = interval(p.fps)
+    s.newest + s.sent * each + each / 2
+}
+
+/// Reads some of the request. `.Done` when it is whole.
+fn Seat.read(mut s: Seat) -> Went needs { std.sys.Net } {
+    let had = s.note.len()
+    let got = if s.fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut s.note, HEAD_MAX + 1 - had) } else { return .Lost }
+    match got {
+        .Ok(0) => .Lost,
+        .Ok(_) => {
+            let n = s.note.len()
+            let end = std.bytes.find(s.note, had.saturating_sub(3), n, b"\r\n\r\n")
+            if n > HEAD_MAX { return .Lost }
+            if end == n { return .Later }
+            // It is read as text.
+            if (try std.bytes.to_str(s.note)) is .Err(_) { .Lost } else { .Done }
+        },
+        .Err(e) => if e.kind is .WouldBlock { .Later } else { .Lost },
+    }
+}
+
+/// Sends what it can of `note` and `sheet`.
+fn Seat.send(mut s: Seat) -> Went needs { std.sys.Net, std.os.Libc } {
+    let .Some(fd) = s.fd else { return .Lost }
+    // A pipe takes 64 KiB at a time. After a megabyte it is the others' turn.
+    for _ in 0u32..16u32 {
+        let head = s.note.view_of()[std.num.min(s.at, s.note.len())..]
+        let skip = s.at.saturating_sub(s.note.len())
+        let left: u64 = 0
+        let went: Result<u64, bool> = if s.sheet is .Some(b) {
+            std.sync.Shared.with(b, { b =>
+                left = head.len() + b.len() - skip
+                put(fd, s.way, head, b[skip..])
+            })
+        } else {
+            left = head.len()
+            put(fd, s.way, head, [])
+        }
+        match went {
+            .Ok(n) => {
+                s.at = s.at + n
+                if n >= left { return .Done }
+                if s.way == .Socket { return .Later }
+            },
+            .Err(later) => return if later { .Later } else { .Lost },
+        }
+    }
+    .Later
+}
+
+/// One write. The error says whether it may work later.
+priv fn put(fd: std.os.Fd, way: Way, a: [u8], b: [u8]) -> Result<u64, bool> needs { std.sys.Net, std.os.Libc } {
+    if a.is_empty() && b.is_empty() { return .Ok(0) }
+    if way == .Socket {
+        return match try std.sys.Net.send_vectored2(fd, a, b) { .Ok(n) => .Ok(n), .Err(e) => .Err(e.kind is .WouldBlock) }
+    }
+    match try std.os.Libc.write(fd.borrow().raw_fd(), if a.is_empty() { b } else { a }) {
+        .Ok(n) => .Ok(std.num.max(n, 0).to_u64()),
+        .Err(e) => .Err(e.code == std.os.EAGAIN || e.code == std.os.EINTR),
+    }
+}
+
+/// What goes out next: `note`, which the caller fills, and then `b`.
+fn Seat.serve(mut s: Seat, move b: Option<std.sync.Shared<Vec<u8>>>) {
+    s.note.clear()
+    if std.mem.replace(mut s.sheet, move b) is .Some(old) { std.sync.Shared.release(move old) }
+}
+
+/// The newest picture of a camera that somebody watches.
+linear struct Shot {
+    camera: u64,
+    number: u64,
+    at_ms: u64,
+    w: u32,
+    h: u32,
+    bgra: bool,
+    pixels: std.sync.Shared<Vec<u8>>,
+    made: Vec<Made>,
+}
+
+/// It in one of the forms that somebody asked for.
+linear struct Made { scale: f32, form: Form, bytes: std.sync.Shared<Vec<u8>> }
+
+@derive(Copy, Eq)
+enum Form { Plain, Jpeg { quality: u8 } }
+
+fn Shot.new(camera: u64, number: u64, move p: Picture) -> Shot {
+    let Picture { w, h, bgra, pixels, at_ms } = move p
+    Shot { camera, number, at_ms, w, h, bgra, pixels: std.sync.Shared.new(move pixels), made: Vec.new_linear() }
+}
+
+fn Shot.release(move s: Shot) {
+    let Shot { pixels, made, .. } = move s
+    std.sync.Shared.release(move pixels)
+    Vec.drain_with(move made) { move m =>
+        let Made { bytes, .. } = move m
+        std.sync.Shared.release(move bytes)
+    }
+}
+
+/// Where the picture is in this form. The first to ask has it made. JPEGs end with an empty line, as
+/// they do in the stream. `.None` when it can't be made.
+fn Shot.make(mut s: Shot, scale: f32, form: Form, mut room: Vec<u8>) -> Option<u64> {
+    for k in 0u64..s.made.len_linear() { if s.made[k].scale == scale && s.made[k].form == form { return .Some(k) } }
+    if form == .Plain && scale >= 1.0 {
+        s.made.push_linear(Made { scale, form, bytes: s.pixels.share() })
+        return .Some(s.made.len_linear() - 1)
+    }
+    let bytes: Option<Vec<u8>> = std.sync.Shared.with(s.pixels, { px =>
+        match form {
+            .Plain => match try shrink(px, s.w, s.h, scale, false, []) { .Ok(small) => .Some(pixels_of(move small)), .Err(_) => .None },
+            .Jpeg { quality } => match try jpeg(px, s.w, s.h, s.bgra, scale, quality, std.mem.take(mut room)) {
+                .Ok((out, again)) => {
+                    room = move again
+                    out.push_bytes(b"\r\n")
+                    .Some(move out)
+                },
+                .Err(_) => .None,
+            },
+        }
+    })
+    s.made.push_linear(Made { scale, form, bytes: std.sync.Shared.new(bytes?) })
+    .Some(s.made.len_linear() - 1)
+}

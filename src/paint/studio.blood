@@ -1,0 +1,333 @@
+/// Portraits and the panes with a whole figure in them, drawn by `scene` into pictures of their own
+/// and lent to a page.
+///
+/// From wrathplus-app-world/src/portrait/{mod,framing,light}.rs. The figure stands before the camera
+/// that its own model has for this: the first for a portrait, the second for a pane. WrathPlus adds
+/// the glow of the zone to portraits, although it says itself that the game doesn't; here they have
+/// none. Left out: a drawn face in the place of one that
+/// isn't there yet, and the screens before the world. `scene` draws units and objects, so a pane with
+/// a model by its file (`SetModel`) stays empty: nobody has a way to draw a lone file yet.
+///
+/// A portrait is a still, as in the game, and is made again when the unit looks different. A pane
+/// moves, 30 times a second at most, and only while it's open.
+///
+/// ```blood
+/// let studio = paint.Studio.open(dev, samples)?      // once for each card, as many samples as the world's `Painter`
+/// studio.turn(mut kit, mut page, u, mut costumes, chain, seconds) { slot =>
+///     if slot.name == "face player" { .Some(paint.Sitter { unit: me }) } else { .None }
+/// }?                                                  // for each picture, before `page.turn`
+/// ```
+namespace paint
+
+/// How a figure of a pane comes without a background: `scene` draws it twice, before black and before white.
+/// What is different between the two is how much one sees through it.
+const CUT_WGSL: str = r#"
+@group(0) @binding(0) var dark: texture_2d<f32>;
+@group(0) @binding(1) var pale: texture_2d<f32>;
+// Where the part that is wanted begins, and whether its ground is black.
+@group(0) @binding(2) var<uniform> begin: vec4<f32>;
+
+@vertex
+fn vertex(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(n / 2u) * 4.0 - 1.0, 1.0 - f32(n % 2u) * 4.0, 0.0, 1.0);
+}
+
+fn to_bytes(c: vec3<f32>) -> vec3<f32> {
+    let higher = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(higher, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+@fragment
+fn fragment(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    // Two by two of theirs make one of ours.
+    var c = vec3<f32>(0.0);
+    var clear = 0.0;
+    for (var i = 0; i < 4; i += 1) {
+        let p = vec2<i32>(begin.xy) + vec2<i32>(at.xy) * 2 + vec2<i32>(i & 1, i >> 1);
+        let a = to_bytes(textureLoad(dark, p, 0).rgb);
+        let b = to_bytes(textureLoad(pale, p, 0).rgb);
+        c += a;
+        clear += dot(clamp(b - a, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 3.0));
+    }
+    let k = select(1.0 - clear * 0.25, 1.0, begin.z > 0.5);
+    return vec4<f32>(min(c * 0.25, vec3<f32>(k)), k);
+}
+"#
+
+@derive(Copy, Eq, Show)
+pub enum Shot {
+    /// The head, for `Look.Face`.
+    Face
+    /// The figure, for `Look.Pane`.
+    Whole
+}
+
+/// Who sits for a picture.
+@derive(Copy)
+pub struct Sitter {
+    /// As for the world. Where it stands doesn't matter, and for a face nor what it does. For a pane
+    /// `facing` is what `Pane.facing` says.
+    pub unit: scene.Unit
+    pub shot: Shot = .Face
+    /// Of a pane: `Pane.position` and `Pane.scale`.
+    pub position: [f32; 3] = [0.0, 0.0, 0.0]
+    pub scale: f32 = 1.0
+}
+
+/// Where the cameras are for a model, and what stands in for one it hasn't got.
+@derive(Copy)
+struct Posts { face: Option<Post>, whole: Option<Post>, head: Option<[f32; 3]>, neck: f32, mid: [f32; 3], round: f32 }
+/// `fov` is over the diagonal of the picture.
+@derive(Copy)
+struct Post { at: [f32; 3], to: [f32; 3], fov: f32 }
+
+priv struct Easel {
+    page: u64
+    name: str
+    tex: gfx.Texture
+    w: u32
+    h: u32
+    /// Of whom the picture is, and whether it is finished.
+    of: Option<Sitter>
+    whole: bool
+    lent: bool
+    /// Only panes have a cast of their own, which knows how far along everything is.
+    cast: scene.Cast
+    since: f64
+    seen: u64
+}
+
+pub struct Studio {
+    dev: gfx.Device
+    samples: u32
+    /// One, which comes with the first who sits.
+    painters: Vec<scene.Painter>
+    pale: Option<gfx.Texture>
+    cut: gfx.Program
+    pipe: gfx.Pipeline
+    from: gfx.Buffer
+    easels: Vec<Easel>
+    posts: Map<str, Option<Posts>>
+    turns: u64
+    /// Seconds between two pictures of a pane.
+    pub every: f64
+    /// Figures drawn so far.
+    pub drawn: u64
+}
+
+/// `samples` is that of the painter of the world, whose `Costumes` both use.
+pub fn Studio.open(dev: gfx.Device, samples: u32) -> Studio needs { gfx.Gpu } fails { gfx.Failed } {
+    let cut = dev.program("cut", gfx.prepare([("cut", CUT_WGSL)], "", [])?, [])?
+    let pipe = dev.pipeline(cut, gfx.PipelineDesc { label: "cut", targets: [gfx.Target { format: LAYER }] })?
+    Studio { dev, samples, painters: [], pale: .None, cut: move cut, pipe, from: dev.buffer("cut", 16, gfx.UNIFORM)?, easels: [], posts: Map.new(), turns: 0, every: 1.0 / 30.0, drawn: 0 }
+}
+
+/// Before the pages and the device. What its painter has stays until the device closes.
+pub fn Studio.close(move s: Studio) needs { gfx.Gpu } {
+    let d = s.dev
+    for e in mut s.easels { e.cast.close(d); d.release_texture(e.tex) }
+    if s.pale is .Some(t) { d.release_texture(t) }
+    d.release_buffer(s.from)
+}
+
+/// A page is about to be closed: what it showed goes.
+pub fn Studio.leave(mut s: Studio, mut k: Kit, mut p: Page) needs { gfx.Gpu } { s.sweep(mut k, mut p, true) }
+
+priv fn Studio.sweep(mut s: Studio, mut k: Kit, mut p: Page, all: bool) needs { gfx.Gpu } {
+    let i: u64 = 0
+    while i < s.easels.len() {
+        if s.easels[i].page != p.id || (s.easels[i].seen == s.turns && !all) { i += 1; continue }
+        if s.easels[i].lent { p.unlend(mut k, s.easels[i].name) }
+        let d = s.dev
+        s.easels[i].cast.close(d)
+        d.release_texture(s.easels[i].tex)
+        let last = s.easels.len() - 1
+        s.easels.swap(i, last)
+        s.easels.truncate(last)
+    }
+}
+
+/// Draws the faces and figures that the page shows, where they are new or move. `who` says who is in
+/// each place, `.None` for what nobody knows. True when one was drawn.
+///
+/// Files come over several pictures: until all of someone's are there, the place keeps what it had.
+pub fn Studio.turn(mut s: Studio, mut k: Kit, mut p: Page, u: ui.Ui, mut c: scene.Costumes, chain: archive.Chain, seconds: f64, who: Slot -> Option<Sitter>) -> bool needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let slots = p.slots(u)
+    if slots.is_empty() && s.easels.is_empty() { return false }
+    s.turns += 1
+    let any = false
+    for slot in slots {
+        if slot.name == MAP { continue }
+        let .Some(it) = who(slot) else { continue }
+        let (w, h) = (std.num.clamp(std.f32.ceil(slot.wide).to_u32(), 8, 2048), std.num.clamp(std.f32.ceil(slot.tall).to_u32(), 8, 2048))
+        let i = s.easel(mut k, mut p, slot.name, w, h)?
+        s.easels[i].seen = s.turns
+        let e = s.easels[i]
+        let same = e.whole && e.of is .Some(old) && alike(old, it)
+        // A still is done, and a pane has its time.
+        if same && (it.shot is .Face || seconds - e.since < s.every && seconds >= e.since) { continue }
+        if s.sit(mut c, chain, i, it, seconds, p.w.to_f32() / p.h.to_f32())? {
+            any = true
+            let (tex, w, h) = (s.easels[i].tex, s.easels[i].w, s.easels[i].h)
+            if s.easels[i].lent { p.stir(k, slot.name) } else { p.lend(mut k, slot.name, tex, w, h, true, true)?; s.easels[i].lent = true }
+        }
+    }
+    s.sweep(mut k, mut p, false)
+    any
+}
+
+/// The place where a picture is made, new or of another size.
+priv fn Studio.easel(mut s: Studio, mut k: Kit, mut p: Page, name: str, w: u32, h: u32) -> u64 needs { gfx.Gpu } fails { gfx.Failed } {
+    for i in 0u64..s.easels.len() {
+        if s.easels[i].page != p.id || s.easels[i].name != name { continue }
+        if s.easels[i].w != w || s.easels[i].h != h {
+            let tex = easel_of(s.dev, w, h)?
+            if s.easels[i].lent { p.unlend(mut k, name) }
+            s.dev.release_texture(s.easels[i].tex)
+            s.easels[i].tex = tex
+            s.easels[i].w = w
+            s.easels[i].h = h
+            s.easels[i].whole = false
+            s.easels[i].lent = false
+        }
+        return i
+    }
+    s.easels.push(Easel { page: p.id, name: name.clone(), tex: easel_of(s.dev, w, h)?, w, h, of: .None, whole: false, lent: false, cast: scene.Cast.new(), since: 0.0, seen: 0 })
+    s.easels.len() - 1
+}
+
+priv fn easel_of(dev: gfx.Device, w: u32, h: u32) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    dev.texture(gfx.TextureDesc { label: "portrait", w, h, format: LAYER, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })?
+}
+
+/// Whether two descriptions give the same still. What a pane does besides changes with the time.
+priv fn alike(a: Sitter, b: Sitter) -> bool {
+    let (x, y) = (a.unit, b.unit)
+    let dressed = x.kind == y.kind && x.display == y.display && x.own == y.own && x.visible == y.visible && x.hides_helmet == y.hides_helmet && x.hides_cloak == y.hides_cloak && x.crest == y.crest
+    a.shot == b.shot && dressed && (a.shot is .Face || (x.weapons == y.weapons && x.enchants == y.enchants && x.facing == y.facing && a.position == b.position && a.scale == b.scale))
+}
+
+/// Draws one. False while files are missing, or when there is no such unit.
+priv fn Studio.sit(mut s: Studio, mut c: scene.Costumes, chain: archive.Chain, i: u64, it: Sitter, seconds: f64, screen: f32) -> bool needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let clothes = c.wardrobe.clothes(it.unit.visible)
+    let known = if it.unit.kind is .Object { Option<scene.Guise>.None } else { c.wardrobe.guise(it.unit.display, if it.unit.kind is .Player { .Some(it.unit.own) } else { .None }, clothes, it.unit.crest) }
+    let .Some(g) = known else { return false }
+    let .Some(at) = s.post(chain, g.model) else { return false }
+    let (w, h) = (s.easels[i].w, s.easels[i].h)
+    // Twice as fine as the picture. Its size only grows, by doubling.
+    let side: u32 = 128
+    while side < std.num.max(w, h) * 2 { side *= 2 }
+    let dev = s.dev
+    if s.painters.is_empty() { s.painters.push(scene.Painter.open(dev, scene.PainterDesc { w: side, h: side, samples: s.samples })?) }
+    if side > s.painters[0].w {
+        s.painters[0].resize(side, side)?
+        if s.pale is .Some(t) { dev.release_texture(t); s.pale = .None }
+    }
+    side = s.painters[0].w
+    let pale = match s.pale { .Some(t) => t, .None => dev.texture(gfx.TextureDesc { label: "pale", w: side, h: side, format: .Bgra8Srgb, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })? }
+    s.pale = .Some(pale)
+
+    let still = it.shot is .Face
+    let pose = shot_of(at, it.shot, w.to_f32() / h.to_f32(), screen)
+    // The camera is in the model, and the model is as large as the tables have it.
+    let (big, k) = (g.scale, pose.scale)
+    let fovy = 2.0 * std.f32.atan(std.f32.tan(pose.fovy * 0.5) * side.to_f32() / (h * 2).to_f32())
+    let eye = scene.Eye { at: [pose.at[0] * big, pose.at[1] * big, pose.at[2] * big], yaw: pose.yaw, pitch: pose.pitch, fovy, w: side, h: side }
+    let unit = scene.Unit {
+        guid: 1, at: if still { [0.0, 0.0, 0.0] } else { it.position }, facing: if still { 0.0 } else { it.unit.facing }, size: if still { 1.0 } else { k * it.scale },
+        pitch: 0.0, mount: 0, ground: .None, water: .None, room: .None, room_fog: false, is_marked: false, alpha: 1.0, tint: 0, shade: 0.0, ..it.unit
+    }
+    if still { unit.doing = .{}; unit.emote = 0; unit.weapons = [0; 3]; unit.enchants = [0; 3]; unit.deeds = [scene.Deed {}; 4] }
+    if still { s.easels[i].cast.clear() }
+    s.easels[i].cast.fades = false
+    // A cast's clock must be past the time that things take to appear.
+    s.painters[0].begin(eye, if still { 10.0 } else { seconds + 10.0 })
+    s.easels[i].cast.add(mut c, mut s.painters[0], chain, [unit])?
+    s.easels[i].of = .Some(it)
+    s.easels[i].since = seconds
+    if s.easels[i].cast.is_waiting() || s.easels[i].cast.stats.shown == 0 { s.easels[i].whole = false; return false }
+    s.painters[0].after = scene.After { glow: 0.0 }
+    let light = if still { FACE_LIGHT } else { PANE_LIGHT }
+    s.painters[0].light = scene.Light { ambient: light.0, sun: light.1, sun_way: light.2, foggy: false, fog: [0.0, 0.0, 0.0], ..s.painters[0].light }
+    s.painters[0].finish()?
+    // A portrait has a black ground, as the game's has.
+    if !still {
+        s.painters[0].light.fog = [1.0, 1.0, 1.0]
+        s.painters[0].finish_in(pale)?
+    }
+
+    dev.write_floats(s.from, 0, [((side - w * 2) / 2).to_f32(), ((side - h * 2) / 2).to_f32(), if still { 1.0 } else { 0.0 }, 0.0])?
+    let group = dev.group("cut", s.cut.layouts[0], [(0, .Texture(s.painters[0].picture)), (1, .Texture(pale)), (2, .Buffer(s.from))])?
+    defer dev.release_group(group)
+    let f = dev.frame("cut")?
+    let pass = f.pass("cut", [gfx.Colour { to: s.easels[i].tex.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+    pass.pipeline(s.pipe)
+    pass.bind(0, group)
+    pass.draw(0, 3)
+    pass.end()
+    f.submit()?
+    s.easels[i].whole = true
+    s.drawn += 1
+    true
+}
+
+// ---- light and cameras ----
+
+/// Ambient, sun, and which way it shines: from beside the camera, so that the face is lit. A look of
+/// WrathPlus's own.
+const FACE_LIGHT: ([f32; 3], [f32; 3], [f32; 3]) = ([0.58, 0.56, 0.54], [0.85, 0.82, 0.78], [-0.8554, -0.2516, -0.4529])
+/// The game's own for its windows: across the figure from its right to its left.
+const PANE_LIGHT: ([f32; 3], [f32; 3], [f32; 3]) = ([0.7, 0.7, 0.7], [0.8, 0.8, 0.64], [0.0, 1.0, 0.0])
+
+@derive(Copy)
+struct Stance { at: [f32; 3], yaw: f32, pitch: f32, fovy: f32, scale: f32 }
+
+/// The angle of a file is over the diagonal of the picture.
+fn upright_angle(diagonal: f32, aspect: f32) -> f32 { diagonal / std.f32.sqrt(aspect * aspect + 1.0) }
+
+fn looks_at(at: [f32; 3], to: [f32; 3], fovy: f32, scale: f32) -> Stance {
+    let d = [to[0] - at[0], to[1] - at[1], to[2] - at[2]]
+    Stance { at, yaw: std.f32.atan2(d[1], d[0]), pitch: std.f32.atan2(d[2], std.f32.sqrt(d[0] * d[0] + d[1] * d[1])), fovy, scale }
+}
+
+/// Where the camera stands, in the model's own places. `aspect` is the picture's and `screen` the whole
+/// window's, width by height.
+fn shot_of(p: Posts, shot: Shot, aspect: f32, screen: f32) -> Stance {
+    if shot is .Face {
+        if p.face is .Some(c) { return looks_at(c.at, c.to, upright_angle(c.fov, 1.0), 1.0) }
+        // The head from the front and a little from its left, as large as its neck is high.
+        let neck = if p.neck > 0.01 { p.neck } else { 1.8f32 }
+        let to: [f32; 3] = if p.head is .Some(h) { h } else { [0.0, 0.0, 1.05 * neck] }
+        let window = std.f32.min(std.f32.max(std.f32.max(0.34 * neck, 0.9 * p.round), 0.55), 1.1)
+        let away = window * 0.5 / std.f32.tan(0.25)
+        return looks_at([to[0] + away * std.f32.cos(0.42), to[1] + away * std.f32.sin(0.42), to[2]], to, 0.5, 1.0)
+    }
+    if p.whole is .Some(c) { return looks_at(c.at, c.to, upright_angle(c.fov, aspect), 1.0) }
+    // A fixed place, whatever the size of the model, which is a little smaller on wide screens.
+    let scale = std.f32.sqrt((16.0 / 9.0 + 1.0) / (screen * screen + 1.0))
+    looks_at([200.0 / 36.0, 0.0, 87.0 / 36.0], p.mid, upright_angle(0.5, aspect), scale)
+}
+
+priv fn xyz(v: models.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+priv fn post_of(c: models.Camera) -> Post { Post { at: xyz(c.at), to: xyz(c.target), fov: c.fov } }
+
+/// A model's file is read once more for this, and never again, not even a broken one.
+priv fn Studio.post(mut s: Studio, chain: archive.Chain, model: str) -> Option<Posts> {
+    if s.posts.get_cloned(model) is .Some(p) { return p }
+    let z = archive.Unpacker.new()
+    let file: Vec<u8> = []
+    let there: Result<(), archive.Error> = try chain.read(model, mut z, mut file)
+    let read: Result<models.Model, models.Fault> = try models.Model.read(file)
+    let .Ok(m) = move read else { let _ = s.posts.insert(model.clone(), .None); return .None }
+    if there is .Err(_) { return .None }
+    let (low, high) = (m.bounds.low, m.bounds.high)
+    let head: Option<[f32; 3]> = if m.attachment(11) is .Some(a) { .Some(xyz(a.at)) } else { .None }
+    let p = Posts {
+        face: if m.camera_of.len() > 0 && m.camera_of[0].to_u64() < m.cameras.len() { .Some(post_of(m.cameras[m.camera_of[0].to_u64()])) } else { .None },
+        whole: if m.cameras.len() > 1 { .Some(post_of(m.cameras[1])) } else { .None },
+        head, neck: m.bounds.pivot ?? high.z, mid: [(low.x + high.x) * 0.5, (low.y + high.y) * 0.5, (low.z + high.z) * 0.5],
+        round: std.f32.max(std.f32.max(std.f32.abs(low.x), std.f32.abs(high.x)), std.f32.max(std.f32.abs(low.y), std.f32.abs(high.y))),
+    }
+    let _ = s.posts.insert(model.clone(), .Some(p))
+    .Some(p)
+}

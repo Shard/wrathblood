@@ -1,0 +1,485 @@
+/// The fleet port of a host with many processes: one address in front of all their hubs.
+///
+/// New: a WrathPlus client is a process of its own, and an agent knows its port. Here `wrathblood host`
+/// spreads its sessions over workers, each with a `Hub`. The relay reads the head of each request, finds
+/// the worker that has the session of `/s/<name>/`, hands the request on byte for byte, and brings the
+/// answer back the same way. The worker's hub checks the token. `/sessions` is the host's own.
+///
+/// It is as pure as the hub, and works like it: after every call do what is in `RelayOut`, then clear
+/// it. A client's connection is a line here. It has one connection to a worker at a time, which stays
+/// open for its next request.
+namespace port
+
+/// What the relay wants done, in this order.
+@derive(Copy)
+pub enum Move {
+    /// `tx[from..to]` for a client. With `close` its connection ends behind them, and the relay has
+    /// forgotten it.
+    Reply { line: u64, from: u64, to: u64, close: bool },
+    /// `tx[from..to]` for worker `lane`, over the line's own connection. Dial it if there is none.
+    Pass { line: u64, lane: u32, from: u64, to: u64 },
+    /// End the line's connection to a worker.
+    Drop { line: u64 },
+}
+
+/// What only the host can do. Give the answer to `Relay.answer`.
+pub struct Order { pub line: u64, pub what: Bidding }
+
+pub enum Bidding {
+    /// All sessions, as JSON.
+    List,
+    Start { login: NewSession },
+    Stop { name: str },
+}
+
+pub struct RelayOut { pub tx: std.bytes.Bytes, pub moves: Vec<Move>, pub orders: std.VecDeque<Order> }
+
+pub fn RelayOut.new() -> RelayOut { RelayOut { tx: std.bytes.Bytes.new(), moves: [], orders: std.VecDeque.new() } }
+
+pub fn RelayOut.clear(mut o: RelayOut) {
+    if o.tx.len() > BODY_MAX { o.tx = std.bytes.Bytes.new() } else { o.tx.clear() }
+    o.moves.clear()
+    o.orders.clear()
+}
+
+/// Where the request of a line is.
+@derive(Copy, Eq)
+priv enum Way {
+    /// Between requests, or in a head.
+    Head,
+    /// Its body goes to a worker.
+    Passing,
+    /// All of it is with a worker.
+    Waiting,
+    /// The body of a new session is coming in.
+    Taking,
+    /// The host has it.
+    Ordered,
+}
+
+/// Where a worker's answer is.
+@derive(Copy, Eq)
+priv enum Reading { Head, Body, Done }
+
+priv struct Line {
+    gen: u32,
+    live: bool,
+    way: Way,
+    /// Bytes that aren't used yet, and how far they were searched.
+    inbox: Vec<u8>,
+    search: Search,
+    body: Framing,
+    held: Vec<u8>,
+    /// The worker its other connection goes to.
+    lane: Option<u32>,
+    reading: Reading,
+    /// The start of an answer's head, and how many bytes of its body are still to come.
+    early: Vec<u8>,
+    left: u64,
+    /// Some of the answer has gone out.
+    begun: bool,
+    /// HEAD wants no body.
+    mute: bool,
+    /// The connection ends with this answer.
+    last: bool,
+}
+
+pub struct Relay {
+    operator: str,
+    lanes: Map<str, u32>,
+    lines: Vec<Line>,
+    free: Vec<u32>,
+    timers: std.sys.TimerHeap,
+}
+
+/// Longer than any deadline of a hub, so its own answer comes first.
+const PASS: u64 = 100_000
+
+/// What is said for a worker that isn't there. WrathPlus's port says the same when its game stops.
+const NO_WORKER: str = "game loop stopped: the session's process is starting again"
+
+/// `operator` is the fleet's token. Workers' hubs must have the same one.
+pub fn Relay.new(operator: str) -> Result<Relay, str> {
+    if !valid_token(operator) { return .Err(BAD_TOKEN) }
+    .Ok(Relay { operator: operator.clone(), lanes: Map.new(), lines: [], free: [], timers: std.sys.TimerHeap.new() })
+}
+
+/// Which worker has a session from now on. `.None` for a session that is there and has none just now.
+pub fn Relay.place(mut r: Relay, name: str, lane: Option<u32>) { r.lanes.insert(name.clone(), lane ?? NO_LANE) }
+/// Forgets a session.
+pub fn Relay.forget(mut r: Relay, name: str) { let _ = r.lanes.remove(name) }
+
+priv const NO_LANE: u32 = 0xffff_ffff
+
+priv fn Relay.line(r: Relay, id: u64) -> Option<u64> {
+    let i = id & 0xffff_ffff
+    if i < r.lines.len() && r.lines[i].live && r.lines[i].gen.to_u64() == id >> 32 { .Some(i) } else { .None }
+}
+
+priv fn Relay.id(r: Relay, i: u64) -> u64 { (r.lines[i].gen.to_u64() << 32) | i }
+
+priv fn fresh(gen: u32) -> Line {
+    Line {
+        gen, live: true, way: .Head, inbox: [], search: Search.new(), body: Framing.length(0), held: [], lane: .None,
+        reading: .Done, early: [], left: 0, begun: false, mute: false, last: false,
+    }
+}
+
+/// A client has connected. `.None` when there are too many.
+pub fn Relay.open(mut r: Relay, now_ms: u64) -> Option<u64> {
+    let i = r.lines.len()
+    if r.free.try_pop() is .Some(old) {
+        i = old.to_u64()
+        r.lines[i] = fresh(r.lines[i].gen.wrapping_add(1))
+    } else {
+        if i >= FLEET_CONNS.to_u64() { return .None }
+        r.lines.push(fresh(1))
+    }
+    r.arm(i, now_ms, IDLE)
+    .Some(r.id(i))
+}
+
+priv fn Relay.arm(mut r: Relay, i: u64, now_ms: u64, wait: u64) { r.timers.set(i, .Some(std.u64.saturating_add(now_ms, wait))) }
+
+/// The client has gone.
+pub fn Relay.lost(mut r: Relay, line: u64, mut out: RelayOut) { if r.line(line) is .Some(i) { r.end(i, mut out) } }
+
+priv fn Relay.end(mut r: Relay, i: u64, mut out: RelayOut) {
+    if r.lines[i].lane is .Some(_) { out.moves.push(.Drop { line: r.id(i) }) }
+    let gen = r.lines[i].gen
+    r.lines[i] = fresh(gen)
+    r.lines[i].live = false
+    r.timers.set(i, .None)
+    r.free.push(i.to_u32())
+}
+
+pub fn Relay.due(r: Relay) -> Option<u64> { r.timers.next() }
+
+pub fn Relay.timer(mut r: Relay, now_ms: u64, mut out: RelayOut) {
+    while r.timers.pop_due(now_ms) is .Some(i) {
+        if !r.lines[i].live { continue() }
+        if (r.lines[i].way is .Head && r.lines[i].inbox.is_empty()) || r.lines[i].begun {
+            r.shut(i, mut out)
+        } else if r.lines[i].way is .Head | .Taking | .Passing {
+            r.lines[i].last = true
+            r.fail(i, 408, "the request took longer than 30 seconds", now_ms, mut out)
+        } else {
+            r.lines[i].last = true
+            r.fail(i, 504, "the game did not answer in time", now_ms, mut out)
+        }
+    }
+}
+
+/// Closes a client's connection without a word.
+priv fn Relay.shut(mut r: Relay, i: u64, mut out: RelayOut) {
+    let at = out.tx.len()
+    out.moves.push(.Reply { line: r.id(i), from: at, to: at, close: true })
+    r.end(i, mut out)
+}
+
+/// Bytes from a client, split anywhere.
+pub fn Relay.bytes(mut r: Relay, line: u64, data: [u8], now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    let d = std.mem.take(mut r.lines[i].inbox)
+    d.push_bytes(data)
+    r.go_on(i, line, move d, now_ms, mut out)
+}
+
+priv fn Relay.go_on(mut r: Relay, i: u64, line: u64, move d: Vec<u8>, now_ms: u64, mut out: RelayOut) {
+    let at: u64 = 0
+    while r.line(line) is .Some(_) && r.step(i, d, mut at, now_ms, mut out) {}
+    if r.line(line) is .None { return }
+    if at > 0 { d = d[at..].to_vec() }
+    // A head has its own limit, and nobody needs to send more than this ahead.
+    if d.len() > AHEAD_MAX { return r.shut(i, mut out) }
+    r.lines[i].inbox = move d
+}
+
+/// Goes one step further with what a client sent. False when it needs more, or has to wait.
+priv fn Relay.step(mut r: Relay, i: u64, d: [u8], mut at: u64, now_ms: u64, mut out: RelayOut) -> bool {
+    match r.lines[i].way {
+        .Waiting | .Ordered => false,
+        .Passing => {
+            let from = at
+            let end = r.lines[i].body.next(d, mut at)
+            while end is .Data { .. } { end = r.lines[i].body.next(d, mut at) }
+            if end is .Bad {
+                r.broken(i, .Chunk, now_ms, mut out)
+                return false
+            }
+            r.pass(i, d[from..at], mut out)
+            if !(end is .Done) { return false }
+            r.lines[i].way = .Waiting
+            r.arm(i, now_ms, PASS)
+            r.settle(i, now_ms, mut out)
+            true
+        },
+        .Taking => {
+            while true {
+                match r.lines[i].body.next(d, mut at) {
+                    .More => return false,
+                    .Bad => {
+                        r.broken(i, .Chunk, now_ms, mut out)
+                        return false
+                    },
+                    .Data { from, to } => {
+                        r.lines[i].held.push_bytes(d[from..to])
+                        if r.lines[i].held.len() > LOGIN_MAX {
+                            r.lines[i].last = true
+                            r.fail(i, 413, "session larger than 64 KiB", now_ms, mut out)
+                            return false
+                        }
+                    },
+                    .Done => break,
+                }
+            }
+            let held = std.mem.take(mut r.lines[i].held)
+            match read_new(held) {
+                .Ok(login) => if r.lanes.contains(login.name) {
+                    r.fail(i, 409, "a session named ${login.name} is there already", now_ms, mut out)
+                } else {
+                    r.order(i, .Start { login }, now_ms, mut out)
+                },
+                .Err(why) => r.fail(i, 400, why, now_ms, mut out),
+            }
+            true
+        },
+        .Head => {
+            // What is left of a body that nobody wanted.
+            while r.lines[i].body.next(d, mut at) is .Data { .. } {}
+            if !r.lines[i].body.done() { return false }
+            match r.lines[i].search.run(d[at..]) {
+                .More => {
+                    if at < d.len() { r.arm(i, now_ms, WHOLE) }
+                    false
+                },
+                .Bad { why } => {
+                    r.broken(i, why, now_ms, mut out)
+                    false
+                },
+                .Here { from, to, next } => {
+                    let start = at
+                    at = at + next
+                    r.lines[i].search = Search.new()
+                    match parse_head(d[start + from..start + to]) {
+                        .Ok(h) => r.request(i, h, d[start + from..start + next], now_ms, mut out),
+                        .Err(why) => r.broken(i, why, now_ms, mut out),
+                    }
+                    true
+                },
+            }
+        },
+    }
+}
+
+/// `raw` is the head with the empty line after it.
+priv fn Relay.request(mut r: Relay, i: u64, h: Head, raw: [u8], now_ms: u64, mut out: RelayOut) {
+    r.lines[i].body = h.body
+    r.lines[i].last = h.close
+    r.lines[i].mute = h.method == .Head
+    r.lines[i].begun = false
+    let path = h.path.of(raw)
+    let operator = bearer(h.auth.of(raw), r.operator)
+    if path.starts_with(b"/s/") {
+        let end = std.bytes.find_byte(path, 3, path.len(), '/')
+        let name = std.text.from_utf8_lossy(path[3..end])
+        let .Some(lane) = r.lanes.lookup(name) else {
+            // Only the operator learns which sessions there are.
+            if operator { r.fail(i, 404, "no session $name", now_ms, mut out) } else { r.fail(i, 401, NO_TOKEN, now_ms, mut out) }
+            return
+        }
+        if lane == NO_LANE {
+            r.fail(i, 503, NO_WORKER, now_ms, mut out)
+            return
+        }
+        if r.lines[i].lane is .Some(old) && old != lane { out.moves.push(.Drop { line: r.id(i) }) }
+        r.lines[i].lane = .Some(lane)
+        r.lines[i].reading = .Head
+        r.lines[i].early = []
+        r.lines[i].way = .Passing
+        r.arm(i, now_ms, PASS)
+        r.pass(i, raw, mut out)
+        return
+    }
+    if !operator {
+        r.fail(i, 401, NO_TOKEN, now_ms, mut out)
+    } else if path == b"/sessions" {
+        if h.method == .Get {
+            r.order(i, .List, now_ms, mut out)
+        } else if h.method != .Post {
+            r.fail(i, 405, "GET lists sessions, POST starts one", now_ms, mut out)
+        } else if (h.body.announced() ?? 0) > LOGIN_MAX {
+            r.fail(i, 413, "session larger than 64 KiB", now_ms, mut out)
+        } else {
+            r.lines[i].way = .Taking
+            r.arm(i, now_ms, WHOLE)
+            if h.expect && !h.body.done() { r.say(i, b"HTTP/1.1 100 Continue\r\n\r\n", mut out) }
+        }
+    } else if path.starts_with(b"/sessions/") {
+        let name = std.text.from_utf8_lossy(path[10..])
+        if h.method != .Delete {
+            r.fail(i, 405, "DELETE ends a session", now_ms, mut out)
+        } else if r.lanes.contains(name) {
+            r.order(i, .Stop { name }, now_ms, mut out)
+        } else {
+            r.fail(i, 404, "no session $name", now_ms, mut out)
+        }
+    } else {
+        let to = std.bytes.Bytes.new()
+        to.push_str(FLEET_ROUTES)
+        r.reply(i, 404, to, now_ms, mut out)
+    }
+}
+
+priv fn Relay.order(mut r: Relay, i: u64, move what: Bidding, now_ms: u64, mut out: RelayOut) {
+    r.lines[i].way = .Ordered
+    r.arm(i, now_ms, ANSWER)
+    out.orders.push_back(Order { line: r.id(i), what })
+}
+
+/// The host's answer to an `Order`, as JSON. One that comes too late is dropped.
+pub fn Relay.answer(mut r: Relay, line: u64, status: u16, body: [u8], now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    if !(r.lines[i].way is .Ordered) { return }
+    r.reply(i, status, body, now_ms, mut out)
+    r.resume(line, now_ms, mut out)
+}
+
+/// Goes on with what the client had sent ahead.
+priv fn Relay.resume(mut r: Relay, line: u64, now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    let d = std.mem.take(mut r.lines[i].inbox)
+    if !d.is_empty() { r.go_on(i, line, move d, now_ms, mut out) }
+}
+
+priv fn Relay.say(mut r: Relay, i: u64, what: [u8], mut out: RelayOut) {
+    let from = out.tx.len()
+    out.tx.push_bytes(what)
+    out.moves.push(.Reply { line: r.id(i), from, to: out.tx.len(), close: false })
+}
+
+priv fn Relay.pass(mut r: Relay, i: u64, what: [u8], mut out: RelayOut) {
+    let .Some(lane) = r.lines[i].lane else { return }
+    if what.is_empty() { return }
+    let from = out.tx.len()
+    out.tx.push_bytes(what)
+    out.moves.push(.Pass { line: r.id(i), lane, from, to: out.tx.len() })
+}
+
+priv fn Relay.fail(mut r: Relay, i: u64, status: u16, why: str, now_ms: u64, mut out: RelayOut) {
+    let to = std.bytes.Bytes.new()
+    put_error(mut to, why)
+    r.reply(i, status, to, now_ms, mut out)
+}
+
+/// Answers a request here, and makes the line ready for the next one.
+priv fn Relay.reply(mut r: Relay, i: u64, status: u16, body: [u8], now_ms: u64, mut out: RelayOut) {
+    let last = r.lines[i].last || (r.lines[i].body.announced() ?? std.u64.MAX) > SKIP_MAX
+    let from = out.tx.len()
+    put_head(mut out.tx, status, JSON_TEXT, body.len(), last, false)
+    if !r.lines[i].mute { out.tx.push_bytes(body) }
+    out.moves.push(.Reply { line: r.id(i), from, to: out.tx.len(), close: last })
+    if last { return r.end(i, mut out) }
+    r.lines[i].way = .Head
+    r.lines[i].held = []
+    r.arm(i, now_ms, IDLE)
+}
+
+priv fn Relay.broken(mut r: Relay, i: u64, why: Broken, now_ms: u64, mut out: RelayOut) {
+    r.lines[i].last = true
+    r.lines[i].mute = false
+    if r.lines[i].begun { r.shut(i, mut out) } else { r.fail(i, why.status(), why.why(), now_ms, mut out) }
+}
+
+// --- What workers send ---------------------------------------------------------------------------
+
+/// Bytes from the worker that a line talks to.
+pub fn Relay.heard(mut r: Relay, line: u64, data: [u8], now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    let at: u64 = 0
+    while at < data.len() {
+        match r.lines[i].reading {
+            // Nobody asked for more.
+            .Done => return r.shut(i, mut out),
+            .Body => {
+                let n = std.num.min(r.lines[i].left, data.len() - at)
+                r.say(i, data[at..at + n], mut out)
+                r.lines[i].left = r.lines[i].left - n
+                at = at + n
+                if r.lines[i].left == 0 { r.lines[i].reading = .Done }
+            },
+            .Head => {
+                r.lines[i].early.push_bytes(data[at..])
+                at = data.len()
+                let s = Search.new()
+                let early = std.mem.take(mut r.lines[i].early)
+                match s.run(early) {
+                    .More => {
+                        r.lines[i].early = move early
+                        return
+                    },
+                    .Bad { .. } => return r.shut(i, mut out),
+                    .Here { from, to, next } => {
+                        let .Some((status, length, close)) = read_answer(early[from..to]) else { return r.shut(i, mut out) }
+                        r.say(i, early[..next], mut out)
+                        // Below 200 the worker is only ready for the body. Its answer is still to come.
+                        if status >= 200 {
+                            r.lines[i].begun = true
+                            if close { r.lines[i].last = true }
+                            r.lines[i].left = if r.lines[i].mute { 0 } else { length }
+                            r.lines[i].reading = if r.lines[i].left == 0 { .Done } else { .Body }
+                        }
+                        if next < early.len() {
+                            let rest = early[next..].to_vec()
+                            return r.heard(line, rest, now_ms, mut out)
+                        }
+                    },
+                }
+            },
+        }
+    }
+    r.settle(i, now_ms, mut out)
+    r.resume(line, now_ms, mut out)
+}
+
+/// The status, the length and whether the connection ends, from an answer's head.
+priv fn read_answer(d: [u8]) -> Option<(u16, u64, bool)> {
+    if d.len() < 12 || !d.starts_with(b"HTTP/1.1 ") { return .None }
+    let status = digits(d[9..12])?
+    let length: u64 = 0
+    let close = false
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n') + 1
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\r')
+        let colon = std.bytes.find_byte(d, at, end, ':')
+        if colon < end {
+            let from = colon + 1
+            while from < end && is_blank(d[from]) { from = from + 1 }
+            if same_name(d[at..colon], "content-length") { length = digits(d[from..end])? }
+            if same_name(d[at..colon], "connection") && lists(d[from..end], "close") { close = true }
+        }
+        at = end + 2
+    }
+    .Some((status.to_u16(), length, close))
+}
+
+/// Ends the exchange if the request and its answer are both through.
+priv fn Relay.settle(mut r: Relay, i: u64, now_ms: u64, mut out: RelayOut) {
+    if !(r.lines[i].reading is .Done) || !r.lines[i].begun { return }
+    // An answer that came before the end of the body, such as a refusal, may be the last word.
+    if r.lines[i].last { return r.shut(i, mut out) }
+    if !(r.lines[i].way is .Waiting) { return }
+    r.lines[i].way = .Head
+    r.lines[i].begun = false
+    r.arm(i, now_ms, IDLE)
+}
+
+/// The connection to the worker has ended, or can't be made.
+pub fn Relay.cut_off(mut r: Relay, line: u64, now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    r.lines[i].lane = .None
+    if r.lines[i].way is .Head | .Taking | .Ordered { return }
+    if r.lines[i].begun { return r.shut(i, mut out) }
+    r.fail(i, 503, NO_WORKER, now_ms, mut out)
+    r.resume(line, now_ms, mut out)
+}

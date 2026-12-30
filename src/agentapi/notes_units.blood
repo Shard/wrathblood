@@ -1,0 +1,404 @@
+/// Events for what no note names: health, power, levels, stats, money, bags and skills.
+///
+/// From wrathplus-app-ui: ui_unit.rs (`fire_transitions` and `feed_units`), ui_char.rs, ui_paperdoll.rs,
+/// ui_items/{feed,currency}.rs and ui_honor.rs. They keep a snapshot of each unit and compare it in every
+/// frame. So does this, ten times a second at most, with a number for each event instead of a snapshot:
+/// a token that names somebody takes 112 bytes, and one that names nobody takes none.
+///
+/// Left out: the transitions of raid members, UNIT_ATTACK for weapon skills, and the bank's slots, which
+/// come as BAG_UPDATE of the bank's bags alone. Which skills are announced is judged by their category,
+/// not by SkillRaceClassInfo.dbc.
+namespace agentapi
+
+/// The tokens whose units are watched, in the order of their events.
+const WATCHED: [str; 13] = [
+    "player", "pet", "target", "targettarget", "focus", "party1", "party2", "party3", "party4", "partypet1", "partypet2", "partypet3", "partypet4",
+]
+
+const UNIT_EVENTS: [str; 22] = [
+    "UNIT_HEALTH", "UNIT_MAXHEALTH", "UNIT_LEVEL", "UNIT_DISPLAYPOWER", "UNIT_FLAGS", "PLAYER_FLAGS_CHANGED", "UNIT_DYNAMIC_FLAGS",
+    "UNIT_MANA", "UNIT_MAXMANA", "UNIT_RAGE", "UNIT_MAXRAGE", "UNIT_FOCUS", "UNIT_MAXFOCUS", "UNIT_ENERGY", "UNIT_MAXENERGY",
+    "UNIT_HAPPINESS", "UNIT_MAXHAPPINESS", "UNIT_RUNIC_POWER", "UNIT_MAXRUNIC_POWER", "UNIT_NAME_UPDATE", "UNIT_CLASSIFICATION_CHANGED", "UNIT_FACTION",
+]
+
+/// The first and last of those that only an edge of the field itself fires, not another unit's value.
+const FLAGS_FROM: u64 = 4
+const FLAGS_TO: u64 = 6
+
+/// What a token named last.
+@derive(Copy)
+struct Watched { token: u8, who: u64, look: [u32; 22] }
+
+/// Our own numbers that change often, and those that seldom do.
+const QUICK: u64 = 9
+const SLOW: u64 = 9
+
+const SLOW_EVENTS: [str; 9] = [
+    "UNIT_STATS", "UNIT_RESISTANCES", "UNIT_DAMAGE", "UNIT_ATTACK_SPEED", "UNIT_ATTACK_POWER", "UNIT_RANGED_ATTACK_POWER", "UNIT_RANGEDDAMAGE",
+    "UNIT_INVENTORY_CHANGED", "COMBAT_RATING_UPDATE",
+]
+
+/// Ourselves, as we were last.
+struct MyLook {
+    known: bool = false,
+    quick: [u32; 9] = [0; 9],
+    slow_known: bool = false,
+    slow: [u32; 9] = [0; 9],
+    /// How worn the things on us are.
+    wear: u32 = 0,
+    /// The backpack, four bags and the keys.
+    bags: [u32; 6] = [0; 6],
+    /// Lines of skill and their values.
+    skills: Vec<(u16, u16)> = [],
+}
+
+const LOOK_MS: u64 = 90
+const SLOW_LOOK_MS: u64 = 500
+
+@overflow(wrap)
+priv fn mix(h: u32, x: u32) -> u32 { (h ^ x) * 16_777_619 }
+
+priv fn mix_fields(see: play.See, who: u64, from: u16, count: u16) -> u32 {
+    let h: u32 = 2_166_136_261
+    for i in 0u16..count { h = mix(h, see.field(who, from + i)) }
+    h
+}
+
+/// Looks what has changed since the last time, and makes events of it. The host's tick calls it.
+fn Mind.look(mut m: Mind, mut c: game.Call) {
+    if c.now < m.agents.look_at { return }
+    m.agents.look_at = c.now.saturating_add(LOOK_MS)
+    m.near_old(c.now)
+    m.tell_held(mut c)
+    m.look_at_glue(mut c)
+    m.look_at_logout(c)
+    if m.agents.channels {
+        m.agents.channels = false
+        m.events.add("CHANNEL_UI_UPDATE", c.now)
+    }
+    if !is_there(c) {
+        m.agents.watched.clear()
+        return
+    }
+    m.learn_names(mut c)
+    // Into the game, and not from one map to another.
+    let login = m.agents.entering && !m.agents.mine.known
+    m.look_at_me(c)
+    m.look_at_units(c)
+    if m.agents.entering {
+        m.events.add("UNIT_COMBO_POINTS", c.now)
+        m.events.str("player")
+        m.events.add("CURRENCY_DISPLAY_UPDATE", c.now)
+    }
+    if c.now >= m.agents.slow_at || m.agents.entering {
+        m.agents.slow_at = c.now.saturating_add(SLOW_LOOK_MS)
+        m.look_slowly(c)
+    }
+    if login {
+        // What a client tells of its interface once it is there.
+        for e in ["ACTIONBAR_UPDATE_COOLDOWN", "UPDATE_SHAPESHIFT_COOLDOWN", "SPELL_UPDATE_COOLDOWN", "BAG_UPDATE_COOLDOWN", "LANGUAGE_LIST_CHANGED", "PLAYER_MONEY"] {
+            m.events.add(e, c.now)
+        }
+    }
+    if m.agents.entering { for e in ["UPDATE_BONUS_ACTIONBAR", "ACTIONBAR_UPDATE_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, c.now) } }
+    m.agents.entering = false
+}
+
+/// Our own numbers: experience, rest, money, level, combat.
+priv fn Mind.look_at_me(mut m: Mind, c: game.Call) {
+    let (see, me, at) = (c.see, c.see.me(), c.now)
+    let flags = see.field(me, fields.PLAYER_FLAGS)
+    let now: [u32; 9] = [
+        mix(see.field(me, fields.PLAYER_XP), see.field(me, fields.PLAYER_NEXT_LEVEL_XP)),
+        mix(see.field(me, fields.PLAYER_REST_STATE_EXPERIENCE), see.field(me, fields.PLAYER_BYTES2) >> 24),
+        flags & 0x20,
+        flags & 0x3000,
+        see.level(me),
+        see.unit_flags(me) & 0x8_0000,
+        see.field(me, fields.PLAYER_COINAGE),
+        mix(see.field(me, fields.PLAYER_HONOR_CURRENCY), see.field(me, fields.PLAYER_ARENA_CURRENCY)),
+        see.field(me, fields.PLAYER_CHARACTER_POINTS1) | (see.field(me, fields.PLAYER_CHARACTER_POINTS2) << 16),
+    ]
+    let old = m.agents.mine.quick
+    let first = !m.agents.mine.known
+    m.agents.mine.known = true
+    m.agents.mine.quick = now
+    if first || m.agents.entering || old[0] != now[0] { m.events.add("PLAYER_XP_UPDATE", at) }
+    if first || m.agents.entering || old[1] != now[1] { m.events.add("UPDATE_EXHAUSTION", at) }
+    if m.agents.entering {
+        for e in ["PLAYER_ENTERING_WORLD", "UNIT_THREAT_SITUATION_UPDATE", "UNIT_THREAT_LIST_UPDATE"] { m.events.add(e, at) }
+    }
+    if first && now[5] != 0 { m.events.add("PLAYER_REGEN_DISABLED", at) }
+    if first { return }
+    if old[6] != now[6] { m.events.add("PLAYER_MONEY", at) }
+    if old[2] != now[2] { m.events.add("PLAYER_UPDATE_RESTING", at) }
+    if old[3] != now[3] { m.events.add("PLAYTIME_CHANGED", at) }
+    if old[4] != now[4] {
+        let gained = if m.agents.gained_level == now[4] { m.agents.gained_health } else { 0i32 }
+        m.events.add("PLAYER_LEVEL_UP", at)
+        m.events.int(now[4].to_i64())
+        m.events.int(gained.to_i64())
+        m.events.int(0)
+        m.events.int(if now[4] >= 10 { 1i64 } else { 0i64 })
+        for _ in 0..5 { m.events.int(0) }
+    }
+    if old[5] != now[5] { m.events.add(if now[5] != 0 { "PLAYER_REGEN_DISABLED" } else { "PLAYER_REGEN_ENABLED" }, at) }
+    if old[7] != now[7] {
+        m.events.add("HONOR_CURRENCY_UPDATE", at)
+        m.events.add("CURRENCY_DISPLAY_UPDATE", at)
+    }
+    if old[8] != now[8] {
+        m.events.add("CHARACTER_POINTS_CHANGED", at)
+        m.events.int((now[8] & 0xffff).to_i64() - (old[8] & 0xffff).to_i64())
+        m.events.int((now[8] >> 16).to_i64() - (old[8] >> 16).to_i64())
+    }
+}
+
+/// Stats, gear, bags and skills. They take some hundred fields, so twice a second is enough.
+priv fn Mind.look_slowly(mut m: Mind, c: game.Call) {
+    let (see, me, at) = (c.see, c.see.me(), c.now)
+    let (gear, wear) = (1u32, 1u32)
+    for slot in 0u16..23 {
+        let item = see.guid(me, fields.PLAYER_INV_SLOT_HEAD + slot * 2)
+        if item == 0 { continue }
+        gear = mix(mix(gear, slot.to_u32() + 1), mix_item(see, item))
+        if slot < 19 { wear = mix(mix(wear, slot.to_u32()), see.field(item, fields.ITEM_DURABILITY)) }
+    }
+    let now: [u32; 9] = [
+        mix_fields(see, me, fields.UNIT_STAT0, 15),
+        mix_fields(see, me, fields.UNIT_RESISTANCES, 21),
+        mix(mix_fields(see, me, fields.UNIT_MINDAMAGE, 4), mix(see.field(me, fields.PLAYER_MOD_DAMAGE_DONE_POS), see.field(me, fields.PLAYER_MOD_DAMAGE_DONE_NEG))),
+        mix_fields(see, me, fields.UNIT_BASEATTACKTIME, 2),
+        mix_fields(see, me, fields.UNIT_ATTACK_POWER, 3),
+        mix_fields(see, me, fields.UNIT_RANGED_ATTACK_POWER, 3),
+        mix(mix_fields(see, me, fields.UNIT_MINRANGEDDAMAGE, 2), see.field(me, fields.UNIT_RANGEDATTACKTIME)),
+        gear,
+        mix(mix_fields(see, me, fields.PLAYER_COMBAT_RATING1, 25), mix_fields(see, me, fields.PLAYER_BLOCK_PERCENTAGE, 15)),
+    ]
+    let old = m.agents.mine.slow
+    let first = !m.agents.mine.slow_known
+    m.agents.mine.slow_known = true
+    m.agents.mine.slow = now
+    let worn = first || m.agents.mine.wear != wear
+    m.agents.mine.wear = wear
+    for i in 0u64..SLOW {
+        if i == 7 && first {
+            m.events.add("UNIT_ATTACK", at)
+            m.events.str("player")
+        }
+        if i == 7 && worn { for e in ["UPDATE_INVENTORY_ALERTS", "UPDATE_INVENTORY_DURABILITY"] { m.events.add(e, at) } }
+        if !first && old[i] == now[i] { continue }
+        if i == 8 {
+            if !first { m.events.add(SLOW_EVENTS[i], at) }
+            continue
+        }
+        m.events.add(SLOW_EVENTS[i], at)
+        m.events.str("player")
+    }
+    // The bags, as BAG_UPDATE numbers them: 0 to 4, and -2 for the keys.
+    for i in 0u16..6 {
+        let h: u32 = 1
+        if i == 0 || i == 5 {
+            let from = if i == 0 { fields.PLAYER_PACK_SLOT1 } else { fields.PLAYER_KEYRING_SLOT1 }
+            for k in 0u16..(if i == 0 { 16u16 } else { 32u16 }) {
+                let item = see.guid(me, from + k * 2)
+                if item != 0 { h = mix(mix(h, k.to_u32() + 1), mix_item(see, item)) }
+            }
+        } else {
+            let bag = see.guid(me, fields.PLAYER_INV_SLOT_HEAD + (18 + i) * 2)
+            if bag == 0 { h = 0 } else {
+                h = mix(h, see.entry(bag))
+                for k in 0u16..std.num.min(see.field(bag, fields.CONTAINER_NUM_SLOTS), 36u32).to_u16() {
+                    let item = see.guid(bag, fields.CONTAINER_SLOT1 + k * 2)
+                    if item != 0 { h = mix(mix(h, k.to_u32() + 1), mix_item(see, item)) }
+                }
+            }
+        }
+        let was = m.agents.mine.bags[i.to_u64()]
+        m.agents.mine.bags[i.to_u64()] = h
+        if was == h { continue }
+        // A bag that was taken off closes, and is no longer there to be updated.
+        m.events.add(if h == 0 { "BAG_CLOSED" } else { "BAG_UPDATE" }, at)
+        m.events.int(if i == 5 { -2i64 } else { i.to_i64() })
+    }
+    m.look_at_skills(first, c)
+}
+
+/// What bags and dolls show of an item.
+priv fn mix_item(see: play.See, item: u64) -> u32 {
+    let h = mix(see.entry(item), see.field(item, fields.ITEM_STACK_COUNT))
+    h = mix(h, see.field(item, fields.ITEM_FLAGS))
+    h = mix(h, see.field(item, fields.ITEM_DURABILITY))
+    mix(h, see.field(item, fields.ITEM_ENCHANTMENT))
+}
+
+/// ui_char.rs, `watch_skill_ups`: SKILL_LINES_CHANGED, and a line for a skill that is new or better.
+priv fn Mind.look_at_skills(mut m: Mind, first: bool, c: game.Call) {
+    let (see, me, at) = (c.see, c.see.me(), c.now)
+    let moved = false
+    let seen: u64 = 0
+    for i in 0u16..128 {
+        let head = see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3)
+        let id = (head & 0xffff).to_u16()
+        if id == 0 { continue }
+        seen += 1
+        let value = (see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3 + 1) & 0xffff).to_u16()
+        let k = m.agents.mine.skills.find_index({ s => s.0 == id })
+        let old: Option<u16> = if k is .Some(n) { .Some(m.agents.mine.skills[n].1) } else { .None }
+        if k is .Some(n) { m.agents.mine.skills[n] = (id, value) } else { m.agents.mine.skills.push((id, value)) }
+        if old is .Some(o) && o == value { continue }
+        moved = true
+        if first { continue }
+        let .Some(s) = c.see.tables.data.skill(id.to_u32()) else { continue }
+        // Weapons, secondary skills and professions. The rest grows by itself, without a word.
+        if !(s.category() == 6 || s.category() == 9 || s.category() == 11) { continue }
+        if old is .Some(o) {
+            if value > o { m.chat_line("SKILL", "ERR_SKILL_UP_SI", [.Text(s.name()), .Num(value.to_i64())], at) }
+        } else { m.chat_line("SKILL", "ERR_SKILL_GAINED_S", [.Text(s.name())], at) }
+    }
+    if seen < m.agents.mine.skills.len() {
+        // One is forgotten. The next look has them all again, in silence.
+        let left: Vec<(u16, u16)> = []
+        for i in 0u16..128 {
+            let id = (see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3) & 0xffff).to_u16()
+            if id != 0 { left.push((id, (see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3 + 1) & 0xffff).to_u16())) }
+        }
+        m.agents.mine.skills = move left
+        moved = true
+    }
+    if moved { m.events.add("SKILL_LINES_CHANGED", at) }
+}
+
+/// Whom each watched token names now.
+priv fn watched_unit(c: game.Call, m: Mind, token: u64) -> u64 {
+    match token {
+        0 => c.see.me(),
+        1 => pet_guid(c, c.see.me()),
+        2 => c.game.play.targets.now,
+        3 => if c.game.play.targets.now == 0 { 0 } else if c.game.play.targets.now == c.see.me() { c.see.me() } else { c.see.guid(c.game.play.targets.now, fields.UNIT_TARGET) },
+        4 => m.units.focus,
+        5 | 6 | 7 | 8 => c.game.play.party.slot(token - 5) ?? 0,
+        _ => {
+            let owner = c.game.play.party.slot(token - 9) ?? 0
+            if owner == 0 { 0 } else { pet_guid(c, owner) }
+        },
+    }
+}
+
+priv fn pet_guid(c: game.Call, who: u64) -> u64 {
+    let g = c.see.guid(who, fields.UNIT_SUMMON)
+    if g != 0 { return g }
+    let charmed = c.see.guid(who, fields.UNIT_CHARM)
+    if charmed != 0 { charmed } else { c.game.play.party.pet_of(who, true) ?? 0 }
+}
+
+/// The numbers behind `UNIT_EVENTS`. `.None` for somebody nothing is known of.
+priv fn unit_look(c: game.Call, who: u64) -> Option<[u32; 22]> {
+    let see = c.see
+    let out: [u32; 22] = [0; 22]
+    if !see.known(who) {
+        // A member who is far away has a record in the party.
+        let l = c.game.play.party.look(who)?
+        out[0] = l.health
+        out[1] = l.max_health
+        out[2] = l.level.to_u32()
+        out[5] = if l.online { 1u32 } else { 0u32 }
+        out[7] = l.power.to_u32()
+        out[8] = l.max_power.to_u32()
+        return .Some(out)
+    }
+    let dynamic = see.field(who, fields.UNIT_DYNAMIC_FLAGS)
+    // Who plays dead shows other numbers than he has.
+    let feigns = (dynamic & 0x20) << 26
+    out[0] = see.health(who) ^ feigns
+    out[1] = see.field(who, fields.UNIT_MAX_HEALTH)
+    out[2] = see.level(who)
+    out[3] = see.power_type(who)
+    out[4] = see.unit_flags(who)
+    out[5] = if see.is_player(who) { see.field(who, fields.PLAYER_FLAGS) } else { 0u32 }
+    out[6] = dynamic
+    for i in 0u16..6 {
+        let kind = if i == 5 { 6u16 } else { i }
+        out[7 + i.to_u64() * 2] = see.field(who, fields.UNIT_POWER + kind) ^ feigns
+        out[8 + i.to_u64() * 2] = see.field(who, fields.UNIT_MAX_POWER + kind)
+    }
+    let entry = see.entry(who)
+    out[19] = if entry != 0 { entry } else { mix((who & 0xffff_ffff).to_u32(), 1) }
+    if entry != 0 && c.kit.shared.creature(entry) is .Some(t) { out[20] = t.rank }
+    let side = if see.tables.data.faction_template(see.field(who, fields.UNIT_FACTION_TEMPLATE)) is .Some(t) { t.group_mask() & 6 } else { 0u32 }
+    out[21] = ((see.field(who, fields.UNIT_BYTES2) >> 8) & 5) | (side << 4) | ((dynamic & 4) << 8)
+    .Some(out)
+}
+
+/// Compares every unit with a token with what it was.
+fn Mind.look_at_units(mut m: Mind, c: game.Call) {
+    for t in 0u64..WATCHED.len() {
+        let who = watched_unit(c, m, t)
+        let k = m.agents.watched.find_index({ w => w.token.to_u64() == t })
+        let now: Option<[u32; 22]> = if who == 0 { .None } else { unit_look(c, who) }
+        let .Some(look) = now else {
+            if k is .Some(i) { let _ = try m.agents.watched.remove(i) }
+            continue
+        }
+        let old: Option<Watched> = if k is .Some(i) { .Some(m.agents.watched[i]) } else { .None }
+        let entry = Watched { token: t.to_u8(), who, look }
+        // Somebody else bears the token now. Our own buffs were told as we came.
+        if t != 0 && !(old is .Some(o) && o.who == who) {
+            m.events.add("UNIT_AURA", c.now)
+            m.events.str(WATCHED[t])
+        }
+        if k is .Some(i) { m.agents.watched[i] = entry } else { m.agents.watched.push(entry) }
+        for i in 0u64..UNIT_EVENTS.len() {
+            let same = if old is .Some(o) { o.look[i] == look[i] } else { false }
+            if same { continue }
+            if i >= FLAGS_FROM && i <= FLAGS_TO && !(old is .Some(o) && o.who == who) { continue }
+            m.events.add(UNIT_EVENTS[i], c.now)
+            m.events.str(WATCHED[t])
+        }
+    }
+}
+
+/// A name came: whoever has a token and bears it.
+fn Mind.unit_named(mut m: Mind, key: u64, what: play.What, c: game.Call) {
+    for i in 0u64..m.agents.watched.len() {
+        let w = m.agents.watched[i]
+        let his = match what {
+            .Player => w.who,
+            .Creature => c.see.entry(w.who).to_u64(),
+            _ => (wire.pet_number(w.who) ?? 0).to_u64(),
+        }
+        if his != key || his == 0 { continue }
+        m.events.add("UNIT_NAME_UPDATE", c.now)
+        m.events.str(WATCHED[w.token.to_u64()])
+    }
+}
+
+/// Every token that names a unit, in the client's order.
+fn tokens_of(c: game.Call, m: Mind, who: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if who == 0 { return out }
+    if who == c.see.me() { out.push("player") }
+    if who == pet_guid(c, c.see.me()) { out.push("pet") }
+    let p: view play.Party = c.game.play.party
+    if p.grouped() {
+        for i in 0u64..4 {
+            if p.slot(i) is .Some(g) {
+                if g == who { out.push("party${i + 1}") } else if pet_guid(c, g) == who { out.push("partypet${i + 1}") }
+            }
+        }
+        if p.is_raid() {
+            for i in 0u64..40 { if p.raid_slot(c.see.me(), i) is .Some(g) && g == who { out.push("raid${i + 1}"); break } }
+        }
+    }
+    if who == c.game.play.targets.now { out.push("target") }
+    if who == m.units.focus { out.push("focus") }
+    out
+}
+
+/// An event for each token of a unit.
+fn Mind.for_tokens(mut m: Mind, event: str, who: u64, c: game.Call) {
+    for t in tokens_of(c, m, who) {
+        m.events.add(event, c.now)
+        m.events.str(t)
+    }
+}

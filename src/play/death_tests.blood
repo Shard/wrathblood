@@ -1,0 +1,132 @@
+/// Expected values from the tests of wrathplus-app-ui/src/ui_death.rs and
+/// wrathplus-app-world/src/death/net.rs.
+namespace play
+
+priv fn dead() -> Option<Rig> {
+    let r = rig(1, [(20707u32, [(11u64, 0x0800_0000u32)]), (57723u32, [(95u64, 314u32)])])?
+    r.look()
+    change(mut r.o, ME, [(fields.UNIT_HEALTH, 0u32), (fields.PLAYER_FIELD_BYTES, 0x08u32)])
+    r.look()
+    .Some(move r)
+}
+
+priv fn ghost(mut r: Rig) {
+    change(mut r.o, ME, [(fields.UNIT_HEALTH, 1u32), (fields.PLAYER_FLAGS, 0x10u32)])
+    r.look()
+}
+
+priv fn corpse_body(map: i32, x: f32, real: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1u8)
+    b.push_u32_le(map.to_u32())
+    for v in [x, 0.0f32, 0.0f32] { b.push_u32_le(bits(v)) }
+    b.push_u32_le(real)
+    b.push_u32_le(0)
+    b.view_of().to_vec()
+}
+
+test "dying, being a ghost and coming back are told once" {
+    let assert .Some(r) = dead()
+    assert r.notes.list.contains(Note.Death(.Died)) && r.p.death.life == .Dead
+    r.look()
+    assert r.notes.list.is_empty()
+    // Six minutes until the client leaves the body by itself.
+    assert !r.p.death.release_due(r.now + 359_999) && r.p.death.release_due(r.now + 360_000)
+    ghost(mut r)
+    assert r.notes.list == [Note.Death(.Released)] && sent(r.notes.tx) == [wire.MSG_CORPSE_QUERY.to_u32()] && !r.p.death.release_due(r.now + 999_999)
+    change(mut r.o, ME, [(fields.PLAYER_FLAGS, 0u32)])
+    r.look()
+    assert r.notes.list == [Note.Death(.Back)] && sent(r.notes.tx) == [wire.MSG_CORPSE_QUERY.to_u32()]
+}
+
+test "when the spirit leaves by itself" {
+    // The bits of the field, the flag of a player in a battleground, and what follows.
+    for (bits, flags, at) in [(0x10u32, 0u32, 100_000u64), (0x18u32, 0u32, 100_000u64), (0x08u32, 0u32, 460_000u64), (0x08u32, 0x4000u32, 0u64), (0u32, 0u32, 0u64)] {
+        let assert .Some(r) = rig(1, [])
+        change(mut r.o, ME, [(fields.UNIT_HEALTH, 0u32), (fields.PLAYER_FIELD_BYTES, bits), (fields.PLAYER_FLAGS, flags)])
+        r.look()
+        assert r.p.death.release_at == at
+    }
+}
+
+test "a corpse is taken back near it and after the delay" {
+    let assert .Some(r) = dead()
+    assert r.p.release(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None && sent(r.tx) == [wire.CMSG_REPOP_REQUEST]
+    ghost(mut r)
+    assert back(mut r, 0) == .Some(.NoCorpse)
+    assert r.got(wire.MSG_CORPSE_QUERY, corpse_body(0, 41.0, 0)) && r.notes.bad == 0
+    assert back(mut r, 0) == .Some(.TooFar) && back(mut r, 1) == .Some(.TooFar)
+    r.p.stand.x = 1.0
+    assert r.got(wire.SMSG_CORPSE_RECLAIM_DELAY, words([30_000]))
+    assert back(mut r, 0) == .Some(.TooSoon { ms: 30_000 })
+    r.now += 30_000
+    // Someone offered to raise us: taking the body back declines.
+    let offer = std.bytes.Bytes.new()
+    offer.push_u64_le(PAL)
+    offer.push_u32_le(1)
+    offer.push_bytes(b"\0\0\0")
+    assert r.got(wire.SMSG_RESURRECT_REQUEST, offer.view_of()) && r.notes.list == [Note.Death(.Offer { by: PAL })]
+    let body = 0xf101_0000_0000_0001u64
+    put(mut r.o, body, .Corpse, (41.0, 0.0, 0.0), [(fields.CORPSE_OWNER, ME.to_u32())])
+    assert back(mut r, 0) is .None && sent(r.tx) == [wire.CMSG_RESURRECT_RESPONSE, wire.CMSG_RECLAIM_CORPSE]
+    assert sent_body(r.tx, wire.CMSG_RECLAIM_CORPSE) == words([1, 0xf101_0000]) && sent_body(r.tx, wire.CMSG_RESURRECT_RESPONSE)[8] == 0u8
+    // Bones don't count.
+    change(mut r.o, body, [(fields.CORPSE_FLAGS, 1u32)])
+    assert r.see().my_corpse() == 0
+}
+
+priv fn back(mut r: Rig, map: u32) -> Option<DeathRefusal> {
+    r.tx.clear()
+    r.p.reclaim(map, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+}
+
+test "a healer raises ghosts beside her, and offers are answered once" {
+    let assert .Some(r) = dead()
+    put(mut r.o, GUARD, .Unit, (5.0, 0.0, 0.0), [(fields.UNIT_HEALTH, 5u32), (fields.UNIT_COMBATREACH, bits(1.5))])
+    assert ask_healer(mut r) == .Some(.NotGhost)
+    ghost(mut r)
+    assert ask_healer(mut r) is .None && sent(r.tx) == [wire.CMSG_SPIRIT_HEALER_ACTIVATE]
+    r.p.stand.x = -1.0
+    assert ask_healer(mut r) == .Some(.TooFar)
+    assert r.p.answer_offer(true, mut r.tx) == .Some(.NoOffer)
+    // A summons lasts as long as it says.
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(PAL)
+    b.push_u32_le(12)
+    b.push_u32_le(120_000)
+    assert r.got(wire.SMSG_SUMMON_REQUEST, b.view_of()) && r.p.answer_summon(true, r.now + 120_000, mut r.tx) == .Some(.NoOffer)
+    r.tx.clear()
+    assert r.got(wire.SMSG_SUMMON_REQUEST, b.view_of()) && r.p.answer_summon(true, r.now, mut r.tx) is .None && sent(r.tx) == [wire.CMSG_SUMMON_RESPONSE]
+    assert r.got(wire.SMSG_SUMMON_REQUEST, b.view_of()) && r.got(wire.SMSG_SUMMON_CANCEL, []) && r.p.answer_summon(true, r.now, mut r.tx) == .Some(.NoOffer)
+}
+
+priv fn ask_healer(mut r: Rig) -> Option<DeathRefusal> {
+    r.tx.clear()
+    r.p.take_healer(GUARD, See { who: 1, objects: r.o, tables: r.t }, mut r.tx)
+}
+
+test "some auras keep the dead down, but not everyone" {
+    let assert .Some(r) = dead()
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, ME)
+    b.push_byte(0u8)
+    b.push_u32_le(57723)
+    b.push_bytes(b"\x88\x01\x01")
+    assert r.got(wire.SMSG_AURA_UPDATE, b.view_of()) && r.notes.bad == 0
+    r.tx.clear()
+    assert r.p.release(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.Held)
+    assert r.p.raise_self(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) == .Some(.NoMeans)
+    change(mut r.o, ME, [(fields.PLAYER_SELF_RES_SPELL, 20707u32)])
+    assert r.p.raise_self(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.tx) is .None && sent(r.tx) == [wire.CMSG_SELF_RES]
+}
+
+test "no packet about death traps" {
+    let assert .Some(r) = dead()
+    for (op, body) in [
+        (wire.MSG_CORPSE_QUERY, corpse_body(0, 1.0, 0)), (wire.SMSG_CORPSE_RECLAIM_DELAY, words([5])), (wire.SMSG_DEATH_RELEASE_LOC, words([0, 0, 0, 0])),
+        (wire.SMSG_RESURRECT_REQUEST, b"\x07\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec()), (wire.SMSG_SPIRIT_HEALER_CONFIRM, words([1, 2])),
+        (wire.SMSG_SUMMON_REQUEST, words([1, 2, 3, 4])), (wire.SMSG_PRE_RESURRECT, b"\x01\x07".to_vec()),
+    ] {
+        hammer(body, op.to_u64() * 7 + 1, { x => let _ = r.got(op, x) })
+    }
+}

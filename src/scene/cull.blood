@@ -1,0 +1,196 @@
+/// What walls hide: which rooms of a building show, and from inside one, what shows of all else.
+///
+/// Rooms are joined by portals. From the room the eye is in, one looks through each portal that
+/// faces the eye, with a rectangle of the picture that gets smaller at each, and so on from room to
+/// room. A portal onto an outer wall is a door to the open: only through such doors does the land
+/// show, with its doodads and other buildings. From outside, the walk begins at the outer walls.
+///
+/// From wrathplus-world/src/wmo_portal/{mod,room_vis}.rs and exterior_cull.rs, where the client's
+/// addresses are. In which room the eye is, `ground.Land.room` says. Left out: `across`, the second
+/// room to begin from while the eye passes through a hole in a floor.
+namespace scene
+
+/// One room.
+@derive(Copy, Eq, Show)
+pub struct Way {
+    pub shows: bool
+    /// It is seen through rooms only, so it lies in the fog of the eye's room.
+    pub fog: bool
+}
+
+/// All rooms of a building. Without any it shows whole, as one without portals always does.
+pub struct Seen { priv rooms: Vec<Way> }
+
+@inline
+pub fn Seen.room(s: Seen, i: u64) -> Way { if i < s.rooms.len() { s.rooms[i] } else { Way { shows: s.rooms.is_empty(), fog: false } } }
+
+/// Part of the picture, from -1 to 1 along each side.
+@derive(Copy, Show)
+pub struct Opening { pub left: f32, pub low: f32, pub right: f32, pub high: f32 }
+
+pub const WHOLE: Opening = Opening { left: -1.0, low: -1.0, right: 1.0, high: 1.0 }
+/// Thinner openings are shut, and the client draws no land through one thinner than the second.
+priv const THIN: f32 = 0.001
+priv const THIN_DOOR: f32 = 0.02
+
+priv const OUTER: u32 = 0x8
+priv const OUTER_LIGHT: u32 = 0x40
+/// Groups that show whenever they are ahead. Two dozen in the game have it.
+priv const ALWAYS: u32 = 0x10000
+
+/// Through what the open land shows.
+pub struct Doors {
+    /// The eye is in the open.
+    pub all: bool
+    pub open: Vec<Opening>
+}
+
+@inline
+pub fn Doors.sees(d: Doors, s: Sight, p: [f32; 3], radius: f32) -> bool {
+    if !s.sees(p, radius) { return false }
+    if d.all { return true }
+    for o in d.open { if s.sees_box_in(o, [p[0] - radius, p[1] - radius, p[2] - radius], [p[0] + radius, p[1] + radius, p[2] + radius]) { return true } }
+    false
+}
+
+pub fn Doors.sees_box(d: Doors, s: Sight, lo: [f32; 3], hi: [f32; 3]) -> bool {
+    if d.all { return s.sees_box(lo, hi) }
+    for o in d.open { if s.sees_box_in(o, lo, hi) { return true } }
+    false
+}
+
+/// A place as the picture has it, times its depth, and the depth.
+@inline
+priv fn on_screen(s: Sight, p: [f32; 3]) -> [f32; 3] {
+    let d = [p[0] - s.at[0], p[1] - s.at[1], p[2] - s.at[2]]
+    [along(d, s.right) / s.wide, along(d, s.up) / s.high, along(d, s.ahead)]
+}
+
+priv struct Walk { rooms: Vec<Way>, doors: Vec<Opening>, stamped: Vec<bool>, steps: u32 }
+/// A room to enter: from which, through what, how many before it, and whether all of those were rooms.
+@derive(Copy)
+priv struct Step { room: u32, from: u32, through: Opening, depth: u32, chain: bool }
+
+/// The client gives up ten rooms deep.
+priv const DEEPEST: u32 = 10
+/// No building needs nearly as many. It ends a walk through a damaged one.
+priv const MOST_STEPS: u32 = 65536
+
+/// Which rooms show. `inside` is the room of this building that the eye is in, one that isn't open
+/// to the sky. `doors` gets the ways out, when it is.
+priv fn walk_rooms(h: HouseArt, t: Site, s: Sight, inside: Option<u32>, mut doors: Vec<Opening>) -> Seen {
+    if h.b.portals.is_empty() || h.b.doorways.is_empty() { return Seen { rooms: [] } }
+    let w = Walk { rooms: Vec.filled(h.rooms.len(), Way { shows: false, fog: false }), doors: [], stamped: Vec.filled(h.b.portals.len(), false), steps: 0 }
+    let todo: Vec<Step> = []
+    if inside is .Some(r) {
+        todo.push(Step { room: r, from: NOWHERE, through: WHOLE, depth: 0, chain: true })
+        walk(mut w, h, t, s, mut todo, true)
+        // Outer walls that a door shows, and what lies behind their own doors.
+        let out = w.doors.clone()
+        for o in out {
+            for i in 0u64..h.rooms.len() {
+                if h.rooms[i].flags & (OUTER | ALWAYS) != OUTER { continue }
+                let (lo, hi) = t.boxes[i]
+                if s.sees_box_in(o, lo, hi) { todo.push(Step { room: i.to_u32(), from: NOWHERE, through: o, depth: 0, chain: false }) }
+            }
+            walk(mut w, h, t, s, mut todo, false)
+        }
+        for o in w.doors { if o.right - o.left >= THIN_DOOR && o.high - o.low >= THIN_DOOR { doors.push(o) } }
+    } else {
+        for i in 0u64..h.rooms.len() {
+            if h.rooms[i].flags & OUTER != 0 { todo.push(Step { room: i.to_u32(), from: NOWHERE, through: WHOLE, depth: 0, chain: false }) }
+        }
+        walk(mut w, h, t, s, mut todo, false)
+    }
+    for i in 0u64..h.rooms.len() { if h.rooms[i].flags & ALWAYS != 0 { w.rooms[i].shows = true } }
+    let Walk { rooms, .. } = move w
+    Seen { rooms: move rooms }
+}
+
+priv fn walk(mut w: Walk, h: HouseArt, t: Site, s: Sight, mut todo: Vec<Step>, inside: bool) {
+    let eye = t.back.point(vec_of(s.at))
+    while true {
+        let q = todo.pop() ?? break
+        w.steps += 1
+        if w.steps > MOST_STEPS || q.room.to_u64() >= h.rooms.len() { continue }
+        let r = h.rooms[q.room.to_u64()]
+        // Only true rooms lie in fog, and the first that isn't one ends it for all behind.
+        let chain = q.chain && r.flags & (OUTER | OUTER_LIGHT) == 0
+        let old = w.rooms[q.room.to_u64()]
+        w.rooms[q.room.to_u64()] = Way { shows: true, fog: old.fog || chain }
+        if q.depth >= DEEPEST { continue }
+        let from: u64 = r.first_doorway.to_u64()
+        for i in from..std.num.min(from + r.doorways.to_u64(), h.b.doorways.len()) {
+            let d = h.b.doorways[i]
+            // Not back through the same door.
+            if d.room == 0xFFFF || d.room.to_u32() == q.from || d.portal.to_u64() >= h.b.portals.len() { continue }
+            let portal = h.b.portals[d.portal.to_u64()]
+            let away: f32 = portal.normal.dot(eye) + portal.away
+            if (if d.side < 0 { -away } else { away }) < 0.0 { continue }
+            let corners = h.b.corners(d.portal)
+            // Standing in the door, one sees everything.
+            let shape: Option<Opening> = if away.abs() <= 0.01 && lies_in(corners, portal.normal, eye) { .Some(WHOLE) } else { opening_of(corners, t.at, s) }
+            let .Some(o) = shape else { continue }
+            let .Some(both) = both_of(o, q.through) else { continue }
+            if inside && d.room.to_u64() < h.rooms.len() && h.rooms[d.room.to_u64()].flags & OUTER != 0 && !w.stamped[d.portal.to_u64()] {
+                w.stamped[d.portal.to_u64()] = true
+                w.doors.push(both)
+            }
+            todo.push(Step { room: d.room.to_u32(), from: q.room, through: both, depth: q.depth + 1, chain })
+        }
+    }
+}
+
+/// What two openings share, unless that is next to nothing.
+priv fn both_of(a: Opening, b: Opening) -> Option<Opening> {
+    let o = Opening { left: a.left.max(b.left), low: a.low.max(b.low), right: a.right.min(b.right), high: a.high.min(b.high) }
+    if o.right - o.left >= THIN && o.high - o.low >= THIN { .Some(o) } else { .None }
+}
+
+/// Whether a point of a portal's plane lies in the portal: seen along the way it faces most.
+priv fn lies_in(corners: [models.Vec3], normal: models.Vec3, p: models.Vec3) -> bool {
+    if corners.len() < 3 { return false }
+    let n = [normal.x.abs(), normal.y.abs(), normal.z.abs()]
+    let (u, v): (u64, u64) = if n[0] >= n[1] && n[0] >= n[2] { (1, 2) } else if n[1] >= n[2] { (0, 2) } else { (0, 1) }
+    let (x, y) = (list_of(p)[u], list_of(p)[v])
+    let inside = false
+    let last = list_of(corners[corners.len() - 1])
+    for c in corners {
+        let a = list_of(c)
+        if (a[v] > y) != (last[v] > y) && x < (last[u] - a[u]) * (y - a[v]) / (last[v] - a[v]) + a[u] { inside = !inside }
+        last = a
+    }
+    inside
+}
+
+/// The rectangle round a portal in the picture. Corners behind the eye are not cut off, but turn over
+/// to the other side, as in the client: a door that one is passing through then opens wide instead of
+/// shutting.
+priv fn opening_of(corners: [models.Vec3], at: models.Mat, s: Sight) -> Option<Opening> {
+    if corners.len() < 3 { return .None }
+    let shape = [on_screen(s, list_of(at.point(c))) for c in corners]
+    for side in 0u64..4 {
+        let cut: Vec<[f32; 3]> = []
+        for i in 0u64..shape.len() {
+            let (a, b) = (shape[i], shape[(i + 1) % shape.len()])
+            let (fa, fb) = (past(a, side), past(b, side))
+            if fa >= 0.0 { cut.push(a) }
+            if (fa >= 0.0) != (fb >= 0.0) {
+                let t = fa / (fa - fb)
+                cut.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t])
+            }
+        }
+        if cut.len() < 3 { return .None }
+        shape = move cut
+    }
+    let o = Opening { left: std.f32.MAX, low: std.f32.MAX, right: std.f32.MIN, high: std.f32.MIN }
+    for c in shape {
+        let w: f32 = if c[2].abs() < 0.001 { 1.0e-5 } else { c[2] }
+        o = Opening { left: o.left.min(c[0] / w), low: o.low.min(c[1] / w), right: o.right.max(c[0] / w), high: o.high.max(c[1] / w) }
+    }
+    .Some(o)
+}
+
+/// How far a corner lies within one side of the picture.
+@inline
+priv fn past(c: [f32; 3], side: u64) -> f32 { match side { 0 => c[2] + c[0], 1 => c[2] - c[0], 2 => c[2] + c[1], _ => c[2] - c[1] } }

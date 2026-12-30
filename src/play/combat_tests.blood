@@ -1,0 +1,151 @@
+/// Expected values from the tests of wrathplus-app-world/src/{swing_refusal,creature_anim}.rs,
+/// target/attack_gate.rs and wrathplus-app-net/src/net/{wrath_melee,wrath_threat}.rs.
+namespace play
+
+priv fn strike(mut r: Rig, whom: u64) -> Option<AttackRefusal> {
+    r.tx.clear()
+    r.p.attack(whom, r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.shared, mut r.notes, mut r.tx)
+}
+
+priv fn two(a: u64, b: u64) -> Vec<u8> {
+    let x = std.bytes.Bytes.new()
+    x.push_u64_le(a)
+    x.push_u64_le(b)
+    x.view_of().to_vec()
+}
+
+priv fn stop_body(a: u64, b: u64, dead: u32) -> Vec<u8> {
+    let x = std.bytes.Bytes.new()
+    wire.put_packed(mut x, a)
+    wire.put_packed(mut x, b)
+    x.push_u32_le(dead)
+    x.view_of().to_vec()
+}
+
+test "why we may not attack, in this order" {
+    let assert .Some(r) = rig(1, [])
+    put_foe(mut r.o, FOE, 3.0)
+    for (field, value, want) in [
+        (fields.UNIT_MOUNT_DISPLAY_ID, 5u32, AttackRefusal.Mounted), (fields.UNIT_FLAGS, 0x0040_0000u32, AttackRefusal.Confused), (fields.UNIT_FLAGS, 0x00c0_0000u32, AttackRefusal.Fleeing),
+        (fields.UNIT_FLAGS, 0x00c2_0000u32, AttackRefusal.Pacified), (fields.UNIT_FLAGS, 0x00c6_0000u32, AttackRefusal.Stunned), (fields.UNIT_CHARMEDBY, 9u32, AttackRefusal.Charmed),
+        (fields.UNIT_HEALTH, 0u32, AttackRefusal.Dead),
+    ] {
+        change(mut r.o, ME, [(field, value)])
+        assert strike(mut r, FOE) == .Some(want) && r.tx.len() == 0
+    }
+}
+
+test "an attack starts once, and stands up for it" {
+    let assert .Some(r) = rig(1, [])
+    assert strike(mut r, 0) == .Some(.NoTarget) && strike(mut r, FOE) == .Some(.OutOfView)
+    put_foe(mut r.o, FOE, 3.0)
+    change(mut r.o, ME, [(fields.UNIT_BYTES1, 1u32)])
+    assert strike(mut r, 0) is .None
+    assert sent(r.tx) == [wire.CMSG_SET_SELECTION, wire.CMSG_CREATURE_QUERY, wire.CMSG_ATTACKSWING, wire.CMSG_STANDSTATECHANGE, wire.CMSG_SET_SHEATHED]
+    r.engaged(FOE)
+    assert r.p.combat.victim == FOE && strike(mut r, 0) is .None && r.tx.len() == 0
+    r.p.stop_attack(mut r.tx)
+    assert sent(r.tx) == [wire.CMSG_ATTACKSTOP]
+    assert r.got(wire.SMSG_ATTACKSTOP, stop_body(ME, FOE, 0)) && r.p.combat.victim == 0
+    // Nothing to stop.
+    r.tx.clear()
+    r.p.stop_attack(mut r.tx)
+    assert r.tx.len() == 0
+    // A target that can't be attacked keeps being the target, and is refused.
+    change(mut r.o, FOE, [(fields.UNIT_FLAGS, 0x2u32)])
+    assert r.p.targets.now == FOE && strike(mut r, 0) == .Some(.BadTarget) && r.tx.len() == 0
+    change(mut r.o, FOE, [(fields.UNIT_FLAGS, 0u32), (fields.UNIT_HEALTH, 0u32)])
+    assert strike(mut r, FOE) == .Some(.BadTarget)
+}
+
+test "who attacks us is known until they stop, die or leave" {
+    let assert .Some(r) = rig(1, [])
+    for i in 0u64..3u64 {
+        put_foe(mut r.o, FOE + i, 3.0)
+        assert r.got(wire.SMSG_ATTACKSTART, two(FOE + i, ME))
+    }
+    assert r.got(wire.SMSG_ATTACKSTART, two(FOE, ME)) && r.notes.list.is_empty()
+    assert r.p.combat.attackers.len() == 3
+    assert r.got(wire.SMSG_ATTACKSTOP, stop_body(FOE, ME, 0)) && r.p.combat.attackers.len() == 2
+    change(mut r.o, FOE + 1, [(fields.UNIT_HEALTH, 0u32)])
+    r.look()
+    assert r.p.combat.attackers.len() == 1 && r.p.combat.attackers[0].guid == FOE + 2
+    r.o.remove(FOE + 2)
+    r.look()
+    assert r.p.combat.attackers.is_empty()
+}
+
+test "the server's refusal is repeated every four seconds until a swing lands" {
+    let assert .Some(r) = rig(1, [])
+    put_foe(mut r.o, FOE, 3.0)
+    r.engaged(FOE)
+    assert r.p.combat.complaint(r.now) is .None
+    assert r.got(wire.SMSG_ATTACKSWING_NOTINRANGE, [])
+    assert r.p.combat.complaint(r.now) == .Some(.NotInRange) && r.p.combat.complaint(r.now + 3999) is .None
+    assert r.p.combat.complaint(r.now + 4000) == .Some(.NotInRange)
+    assert r.p.combat.swing_trouble() == .Some(.NotInRange)
+    // A target that can't be attacked at all ends the attack.
+    assert r.got(wire.SMSG_ATTACKSWING_CANT_ATTACK, []) && sent(r.notes.tx) == [wire.CMSG_ATTACKSTOP]
+    assert r.got(wire.SMSG_CANCEL_COMBAT, []) && sent(r.notes.tx) == [wire.CMSG_ATTACKSTOP]
+}
+
+priv fn threats(op: u16, unit: u64, first: Option<u64>, rows: [(u64, u32)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, unit)
+    if op == wire.SMSG_HIGHEST_THREAT_UPDATE { wire.put_packed(mut b, first ?? 0u64) }
+    b.push_u32_le(rows.len().to_u32())
+    for (who, value) in rows {
+        wire.put_packed(mut b, who)
+        b.push_u32_le(value)
+    }
+    b.view_of().to_vec()
+}
+
+test "threat is kept by creature" {
+    let assert .Some(r) = rig(1, [])
+    put_foe(mut r.o, FOE, 3.0)
+    assert r.got(wire.SMSG_THREAT_UPDATE, threats(wire.SMSG_THREAT_UPDATE, FOE, .None, [(ME, 500u32), (PAL, 900u32)])) && r.notes.bad == 0
+    assert r.p.combat.threat(FOE, ME) == 500 && r.p.combat.hates_most(FOE) == PAL
+    assert r.got(wire.SMSG_HIGHEST_THREAT_UPDATE, threats(wire.SMSG_HIGHEST_THREAT_UPDATE, FOE, .Some(ME), [(ME, 1200u32), (PAL, 900u32)])) && r.notes.bad == 0
+    assert r.p.combat.hates_most(FOE) == ME && r.p.combat.threat(FOE, ME) == 1200
+    let gone = std.bytes.Bytes.new()
+    wire.put_packed(mut gone, FOE)
+    wire.put_packed(mut gone, ME)
+    assert r.got(wire.SMSG_THREAT_REMOVE, gone.view_of()) && r.p.combat.threat(FOE, ME) == 0 && r.p.combat.threat(FOE, PAL) == 900
+    let all = std.bytes.Bytes.new()
+    wire.put_packed(mut all, FOE)
+    assert r.got(wire.SMSG_THREAT_CLEAR, all.view_of()) && r.p.combat.threat(FOE, PAL) == 0
+}
+
+test "no combat packet traps" {
+    let assert .Some(r) = rig(1, [])
+    put_foe(mut r.o, FOE, 3.0)
+    let one = std.bytes.Bytes.new()
+    wire.put_packed(mut one, FOE)
+    let combo = one.clone()
+    combo.push_byte(3u8)
+    let pair = one.clone()
+    wire.put_packed(mut pair, ME)
+    // A plain swing for 7: the flags, both, damage, nothing spare, one part of it, and the rest.
+    let hit = std.bytes.Bytes.new()
+    hit.push_u32_le(2)
+    wire.put_packed(mut hit, FOE)
+    wire.put_packed(mut hit, ME)
+    hit.push_u32_le(7)
+    hit.push_u32_le(0)
+    hit.push_byte(1u8)
+    for w in [1u32, bits(7.0), 7] { hit.push_u32_le(w) }
+    hit.push_byte(1u8)
+    for w in [0u32, 0] { hit.push_u32_le(w) }
+    assert r.got(wire.SMSG_ATTACKERSTATEUPDATE, hit.view_of()) && r.notes.bad == 0
+    // Whoever hits us becomes the target when we have none, and we don't strike back.
+    assert r.p.targets.now == FOE && r.p.combat.attackers.len() == 1 && !sent(r.notes.tx).contains(wire.CMSG_ATTACKSWING)
+    for (op, body) in [
+        (wire.SMSG_ATTACKSTART, two(ME, FOE)), (wire.SMSG_ATTACKSTOP, stop_body(ME, FOE, 0)), (wire.SMSG_ATTACKERSTATEUPDATE, hit.view_of().to_vec()),
+        (wire.SMSG_UPDATE_COMBO_POINTS, combo.view_of().to_vec()), (wire.SMSG_THREAT_UPDATE, threats(wire.SMSG_THREAT_UPDATE, FOE, .None, [(ME, 5u32)])),
+        (wire.SMSG_HIGHEST_THREAT_UPDATE, threats(wire.SMSG_HIGHEST_THREAT_UPDATE, FOE, .Some(ME), [(ME, 5u32)])), (wire.SMSG_THREAT_REMOVE, pair.view_of().to_vec()),
+        (wire.SMSG_THREAT_CLEAR, one.view_of().to_vec()), (wire.SMSG_PARTYKILLLOG, two(ME, FOE)), (wire.SMSG_CLEAR_TARGET, two(FOE, 0)[0..8].to_vec()), (wire.SMSG_BREAK_TARGET, one.view_of().to_vec()),
+    ] {
+        hammer(body, op.to_u64() * 91 + 3, { x => let _ = r.got(op, x) })
+    }
+}

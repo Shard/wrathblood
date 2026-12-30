@@ -1,0 +1,183 @@
+/// A small world drawn as the real one is: WrathPlus's static_gx into half floats with depth, then
+/// the FFXGlow combine into bytes. Pictures land in the folder GFX_OUT names, if it is set.
+namespace gfx
+
+priv fn keep_picture(name: str, w: u32, h: u32, format: Format, data: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var("GFX_OUT") else { return }
+    match png(w, h, format, data, false, 6) {
+        .Ok(file) => { std.sys.Fs.write("$dir/$name.png", file)?; std.sys.Stdio.eprintln("$dir/$name.png") }
+        .Err(why) => std.sys.Stdio.eprintln(why),
+    }
+}
+
+/// The scene of the first experiment in C: a floor and `boxes` boxes in four checkered textures.
+priv struct Boxes {
+    words: Vec<u32>
+    index: Vec<u32>
+}
+
+priv fn boxes_of(count: u32) -> Boxes {
+    let words: Vec<u32> = []
+    let index: Vec<u32> = []
+    for b in 0u32..=count {
+        let (cx, cy, cz, hx, hy, hz) = (0.0f32, -1.0f32, 0.0f32, 300.0f32, 1.0f32, 300.0f32)
+        if b > 0 {
+            let r = b.wrapping_mul(2654435761)
+            cx = ((r & 1023).to_f32() / 1023.0 - 0.5) * 300.0
+            cz = 60.0 - ((r >> 10) & 1023).to_f32() / 1023.0 * 330.0
+            hx = (1 + ((r >> 20) & 3)).to_f32()
+            hz = (1 + ((r >> 22) & 3)).to_f32()
+            hy = (1 + ((r >> 24) & 7)).to_f32()
+            cy = hy
+        }
+        for axis in 0u64..3 {
+            for sign in [-1.0f32, 1.0f32] {
+                let first = (words.len() / 16).to_u32()
+                for k in 0u32..4 {
+                    let u: f32 = if k == 1 || k == 2 { 1.0 } else { -1.0 }
+                    let t: f32 = if k >= 2 { 1.0 } else { -1.0 }
+                    let o = [0.0f32; 3]
+                    o[axis] = sign
+                    o[(axis + 1) % 3] = u * sign
+                    o[(axis + 2) % 3] = t
+                    let n = [0.0f32; 3]
+                    n[axis] = sign
+                    let wide: f32 = if b > 0 { 1.0 } else { 60.0 }
+                    for f in [cx + o[0] * hx, cy + o[1] * hy, cz + o[2] * hz, n[0], n[1], n[2], u * wide, t * wide, 1.0, 1.0, 1.0, 1.0] { words.push(f.to_bits()) }
+                    // The item, repeating both ways, with a texture.
+                    words.push((b & 0xffff) | 0x10000 | 0x20000 | 0x200000)
+                    for f in [cx, cy, cz] { words.push(f.to_bits()) }
+                }
+                for i in [0u32, 1, 2, 0, 2, 3] { index.push(first + i) }
+            }
+        }
+    }
+    Boxes { words, index }
+}
+
+priv fn checkers() -> Vec<u8> {
+    let base: [[u8; 3]; 4] = [[110, 130, 80], [150, 110, 80], [120, 120, 130], [170, 160, 120]]
+    let out = Vec.with_capacity<u8>(64 * 64 * 16)
+    for l in 0u64..4 {
+        for y in 0u64..64 {
+            for x in 0u64..64 {
+                let k: u8 = if ((x >> 3) ^ (y >> 3)) & 1 != 0 { 25 } else { 0 }
+                for c in 0u64..3 { out.push(base[l][c] + k) }
+                out.push(255)
+            }
+        }
+    }
+    out
+}
+
+/// The header of the light buffer: ambient, sun, its direction, specular, fog and its span.
+priv const DAY: [f32; 24] = [
+    0.35, 0.38, 0.45, 1.0, 0.85, 0.8, 0.7, 1.0, -0.4, -0.8, -0.45, 0.0,
+    1.0, 1.0, 1.0, 20.0, 0.55, 0.65, 0.8, 1.0, 120.0, 350.0, 0.0, 350.0,
+]
+
+priv struct World { bytes: Vec<u8>, first_ms: f64, each_ms: f64 }
+
+priv fn draw_boxes(d: Device, w: u32, h: u32, count: u32, samples: u32, rounds: u64) -> World needs { Gpu } fails { Failed } {
+    let ground = d.load("static_gx", ["static_gx"], [], [])?
+    let glow = d.load("ffx_glow", ["ffx_glow"], [], [])?
+    let pipe = d.pipeline(ground, PipelineDesc { label: "static", vertices: vertices(.Static), targets: [Target { format: .Rgba16Float }], depth: .Some(.{}), cull: .Back, samples })?
+    let combine = d.pipeline(glow, PipelineDesc { label: "combine", vertex: "fullscreen_vertex", fragment: "fs_combine", targets: [Target { format: .Bgra8Srgb }] })?
+
+    let eye = Camera.looking([0.0, 30.0, 80.0], 0.0, -0.35, w, h)
+    let view = d.buffer_of_floats("view", eye.view(), UNIFORM)?
+    let clock = d.buffer("clock", 16, UNIFORM)?
+    let light = d.buffer("light", LIGHT_RIG_BONES * 16, STORAGE)?
+    d.write_floats(light, 0, DAY)?
+    let seen = d.group("view", ground.layouts[0], [(0, .Buffer(view)), (11, .Buffer(clock)), (90, .Buffer(light))])?
+
+    let cell = d.buffer("cell", 16, UNIFORM)?
+    let recs: Vec<u32> = []
+    for i in 0u32..=count { recs.push(i % 4); recs.push(0); recs.push(0); recs.push(0) }
+    let items = d.buffer_of_words("items", recs, STORAGE)?
+    let art = d.texture(TextureDesc { label: "checkers", w: 64, h: 64, layers: 4, format: .Rgba8, usage: SAMPLED | COPY_IN })?
+    d.upload(art, Region { layers: 4 }, checkers())?
+    let repeat = d.sampler("repeat", .{})?
+    let clamp = d.sampler("clamp", SamplerDesc { u: .Clamp, v: .Clamp })?
+    let things = d.group("cell", ground.layouts[1], [(0, .Buffer(cell)), (1, .Buffer(items)), (2, .Texture(art)), (3, .Sampler(repeat)), (4, .Sampler(clamp))])?
+
+    let mesh = boxes_of(count)
+    let vb = d.buffer_of_words("boxes", mesh.words, VERTICES)?
+    let ib = d.buffer_of_words("boxes", mesh.index, INDICES)?
+
+    let hdr = d.texture(TextureDesc { label: "world", w, h, format: .Rgba16Float, usage: TARGET | SAMPLED })?
+    let depth = d.texture(TextureDesc { label: "depth", w, h, format: .Depth32, usage: TARGET, samples })?
+    let many = if samples > 1 { d.texture(TextureDesc { label: "samples", w, h, format: .Rgba16Float, usage: TARGET, samples })? } else { hdr }
+    let out = d.texture(TextureDesc { label: "picture", w, h, format: .Bgra8Srgb, usage: TARGET | COPY_OUT })?
+    let black = d.texture(TextureDesc { label: "black", w: 1, h: 1, format: .Rgba8, usage: SAMPLED | COPY_IN })?
+    let lane = d.buffer("glow", 32, UNIFORM)?
+    let whole = d.group("combine", glow.layouts[0], [(0, .Texture(hdr)), (1, .Sampler(clamp)), (2, .Texture(black)), (3, .Buffer(lane)), (4, .Texture(black)), (5, .Sampler(repeat))])?
+    let back = d.readback("picture", w, h, .Bgra8Srgb)?
+
+    let sky: [f64; 4] = [0.55, 0.65, 0.8, 1.0]
+    let bytes: Vec<u8> = []
+    let start = std.perf.now_ns()
+    let first_ms = 0.0f64
+    for round in 0..rounds {
+        let f = d.frame("boxes")?
+        let to = if samples > 1 { Colour { to: many.whole(), resolve: .Some(hdr.whole()), clear: .Some(sky), store: false } } else { Colour { to: hdr.whole(), clear: .Some(sky) } }
+        let p = f.pass("world", [to], .Some(DepthTo { to: depth.whole() }))?
+        p.pipeline(pipe)
+        p.bind(0, seen)
+        p.bind(1, things)
+        p.vertices(0, vb, 0)
+        p.indices(ib, true, 0)
+        p.draw_indexed(Indexed { count: mesh.index.len().to_u32() })
+        p.end()
+        let q = f.pass("combine", [Colour { to: out.whole(), clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .None)?
+        q.pipeline(combine)
+        q.bind(0, whole)
+        q.draw(0, 3)
+        q.end()
+        f.copy_out(out, 0, 0, back)
+        f.submit()?
+        bytes = back.take()?
+        if round == 0 { first_ms = (std.perf.now_ns() - start).to_f64() / 1e6; start = std.perf.now_ns() }
+    }
+    let each_ms = if rounds > 1 { (std.perf.now_ns() - start).to_f64() / 1e6 / (rounds - 1).to_f64() } else { 0.0 }
+    World { bytes, first_ms, each_ms }
+}
+
+priv fn near(p: [u8], w: u64, x: u64, y: u64, want: [u8; 3], off: i64) -> bool {
+    let i = (y * w + x) * 4
+    for c in 0u64..3 { if (p[i + c].to_i64() - want[c].to_i64()).abs() > off { return false } }
+    true
+}
+
+test "picture: boxes on a floor" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("boxes on a floor") else { return }
+        defer d.close()
+        let rounds = std.num.parse_u64(std.sys.Env.var("GFX_ROUNDS") ?? "2") ?? 2
+        let got = draw_boxes(d, 1280, 720, 2000, 1, rounds)?
+        let sum = 0u64
+        for b in got.bytes { sum = sum.wrapping_mul(31).wrapping_add(b.to_u64()) }
+        std.sys.Stdio.eprintln("first frame ${got.first_ms} ms, then ${got.each_ms} ms each, sum $sum")
+        keep_picture("boxes", 1280, 720, .Bgra8Srgb, got.bytes)?
+        // The clear colour comes out as the byte it stands for: gamma in, decoded once, encoded once.
+        assert near(got.bytes, 1280, 640, 2, [204, 166, 140], 1)
+        // The floor right below the camera, lit by sun and sky: 110 or 135 of the checkers, green ahead.
+        let i = (718u64 * 1280 + 100) * 4
+        assert got.bytes[i + 1] > got.bytes[i + 2] && got.bytes[i + 2] > got.bytes[i] && got.bytes[i + 1] > 80
+    }
+}
+
+test "picture: four samples smooth the edges and nothing else" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("four samples") else { return }
+        defer d.close()
+        let one = draw_boxes(d, 320, 180, 200, 1, 1)?.bytes
+        let four = draw_boxes(d, 320, 180, 200, 4, 1)?.bytes
+        keep_picture("samples1", 320, 180, .Bgra8Srgb, one)?
+        keep_picture("samples4", 320, 180, .Bgra8Srgb, four)?
+        let other = 0u64
+        for i in 0..one.len() / 4 { if one[i * 4 + 1].to_i64() - four[i * 4 + 1].to_i64() > 8 || four[i * 4 + 1].to_i64() - one[i * 4 + 1].to_i64() > 8 { other = other + 1 } }
+        std.sys.Stdio.eprintln("$other of ${one.len() / 4} pixels differ")
+        assert other > 100 && other < one.len() / 4 / 3
+    }
+}

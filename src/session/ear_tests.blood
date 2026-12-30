@@ -1,0 +1,165 @@
+namespace session
+
+/// Writes down what it hears, and answers some of it.
+struct Notebook { heard: Vec<(u16, u64)> = [], turns: u32 = 0, left: u32 = 0, health: u32 = 0, refuse: u16 = 0, stage_ok: bool = true }
+
+impl Ear for Notebook {
+    fn hear(mut e: Self, who: u64, op: u16, body: [u8], mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+        assert who == 7
+        e.heard.push((op, body.len()))
+        // The world has seen it already.
+        if op == wire.SMSG_UPDATE_OBJECT { e.health = w.objects.field(ME, fields.UNIT_HEALTH) }
+        if op == wire.SMSG_MESSAGECHAT {
+            tx.push_u32_le(wire.CMSG_AREATRIGGER)
+            tx.push_u32_le(4)
+            tx.push_u32_le(99)
+            tx.push_u32_le(wire.CMSG_LOGOUT_CANCEL)
+            tx.push_u32_le(0)
+        }
+        op != e.refuse
+    }
+    fn turn(mut e: Self, who: u64, mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) { e.turns += 1 }
+    fn due(e: Self, who: u64) -> Option<u64> { .None }
+    fn left(mut e: Self, who: u64) { e.left += 1 }
+    fn stirred(mut e: Self) -> Option<u64> { .None }
+}
+
+/// Gives the session one packet, heard by `n`.
+fn Play.say_to(mut p: Play, op: u16, body: [u8], mut n: Notebook) {
+    p.server.say(op, body, mut p.back)
+    let d = p.back.view_of().to_vec()
+    p.back.clear()
+    p.s.bytes_for(7, d, p.now, mut p.out, mut n)
+    p.server.hears(p.out.tx, p.now, mut p.back)
+    p.out.tx.clear()
+}
+
+test "a listener hears each packet after the world, and its answers go out in order" {
+    let p = entered(login(1), Script {})
+    let n = Notebook {}
+    p.say_to(wire.SMSG_UPDATE_OBJECT, health(ME, 55), mut n)
+    p.say_to(wire.SMSG_MESSAGECHAT, [1u8, 2u8, 3u8], mut n)
+    p.say_to(wire.SMSG_PONG, [1u8], mut n)
+    assert n.heard == [(wire.SMSG_UPDATE_OBJECT, health(ME, 55).len()), (wire.SMSG_MESSAGECHAT, 3u64), (wire.SMSG_PONG, 1u64)]
+    assert n.health == 55 && p.out.orders.is_empty()
+    let got = p.server.got.len()
+    assert p.server.got[got - 2].op == wire.CMSG_AREATRIGGER && p.server.got[got - 2].body == [99u8, 0u8, 0u8, 0u8]
+    assert p.server.got[got - 1].op == wire.CMSG_LOGOUT_CANCEL
+    assert p.s.stats().sent == got.to_u32()
+}
+
+test "a listener that can't trust the stream ends the connection" {
+    let p = entered(login(1), Script {})
+    let n = Notebook { refuse: wire.SMSG_MESSAGECHAT }
+    p.say_to(wire.SMSG_MESSAGECHAT, [], mut n)
+    assert p.s.stage() == .Closed && p.s.why() == .Some(.Broken { stage: .InWorld })
+    p.s.turn(7, p.now, mut p.out, mut n)
+    assert n.turns == 0
+}
+
+test "orders go out only in the world" {
+    let p = play(login(1), Script {})
+    assert !p.s.order(wire.CMSG_AREATRIGGER, [1u8], mut p.out)
+    p.wait(0)
+    assert p.s.order(wire.CMSG_AREATRIGGER, [1u8], mut p.out)
+    p.run()
+    assert p.count(wire.CMSG_AREATRIGGER) == 1
+    // What the framing can't carry is refused, and nothing goes out.
+    assert !p.s.order(wire.CMSG_AREATRIGGER, Vec.filled(70_000, 0u8), mut p.out) && p.out.tx.is_empty()
+}
+
+/// A session that waits at the character screen.
+priv fn chooser() -> Play {
+    let l = login(1)
+    l.choose = true
+    l.unattended = true
+    let p = play(move l, Script {})
+    p.wait(0)
+    assert p.s.stage() == .Choosing
+    p
+}
+
+test "one who chooses waits at the character screen, for as long as it takes" {
+    let p = chooser()
+    assert [c.name.clone() for c in p.s.roster()] == ["Arthas", "Jaina"]
+    // Pings keep the connection.
+    p.wait(600_000)
+    assert p.s.stage() == .Choosing && p.count(wire.CMSG_PING) == 20
+    assert !p.s.obey(.Enter { guid: 12345 }, p.now, mut p.out) && p.out.tx.is_empty()
+    assert p.s.obey(.Enter { guid: OTHER }, p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .InWorld && p.s.guid() == OTHER && p.s.roster().is_empty()
+    // Not from here.
+    assert !p.s.obey(.Refresh, p.now, mut p.out) && !p.s.obey(.Delete { guid: ME }, p.now, mut p.out)
+    // After a loss the same character goes in again.
+    p.s.lost(p.now, mut p.out)
+    p.run()
+    p.wait(60_000)
+    assert p.s.stage() == .InWorld && p.s.guid() == OTHER && p.s.stats().entered == 2
+}
+
+test "a new character, a refusal and a deletion" {
+    let p = chooser()
+    let turn = p.s.screen_changes()
+    let who = wire.Create { name: "Thrall", race: 1, class: 1, gender: 0 }
+    assert p.s.obey(.Create { who }, p.now, mut p.out)
+    p.run()
+    assert p.count(wire.CMSG_CHAR_CREATE) == 1 && p.s.verdict() is .None
+    p.say(wire.SMSG_CHAR_CREATE, [0x32u8])
+    assert p.s.verdict() == .Some(Verdict { deed: .Create, code: 0x32 }) && p.s.screen_changes() == turn + 1u8
+    // With a yes the new list comes first.
+    p.server.script.mute = [wire.CMSG_CHAR_ENUM]
+    p.say(wire.SMSG_CHAR_CREATE, [CREATED])
+    assert p.s.verdict() is .None && p.count(wire.CMSG_CHAR_ENUM) == 2
+    p.server.script.mute = []
+    assert p.s.obey(.Refresh, p.now, mut p.out)
+    p.run()
+    assert p.s.verdict() == .Some(Verdict { deed: .Create, code: CREATED }) && p.s.screen_changes() == turn + 2u8
+    assert !p.s.obey(.Create { who: wire.Create { name: "X", race: 99, class: 1, gender: 0 } }, p.now, mut p.out)
+    assert p.s.obey(.Delete { guid: ME }, p.now, mut p.out)
+    p.run()
+    assert p.count(wire.CMSG_CHAR_DELETE) == 1
+    p.say(wire.SMSG_CHAR_DELETE, [DELETED])
+    assert p.s.verdict() is .Some(v) && v.good() && v.deed == .Delete
+    // Broken answers are only counted.
+    let bad = p.s.stats().bad
+    p.say(wire.SMSG_CHAR_DELETE, [])
+    p.say(wire.SMSG_CHAR_ENUM, [9u8])
+    assert p.s.stats().bad == bad + 2 && p.s.roster().len() == 2 && p.s.stage() == .Choosing
+}
+
+test "back to the character screen, and in again" {
+    let p = chooser()
+    assert p.s.obey(.Enter { guid: ME }, p.now, mut p.out)
+    p.run()
+    let n = Notebook {}
+    assert p.s.obey(.Characters, p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .LoggingOut
+    // Taken back, it stays.
+    assert p.s.obey(.Stay, p.now, mut p.out)
+    assert p.s.stage() == .InWorld
+    p.run()
+    assert p.s.obey(.Characters, p.now, mut p.out)
+    p.run()
+    p.say_to(wire.SMSG_LOGOUT_COMPLETE, [], mut n)
+    assert n.left == 1 && n.heard.is_empty() && p.s.world.objects.count() == 0
+    p.run()
+    assert p.s.stage() == .Choosing && p.s.roster().len() == 2
+    assert p.s.obey(.Enter { guid: ME }, p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .InWorld && p.s.world.objects.me() == ME
+    // A refused login leads back too, and says why.
+    assert p.s.obey(.Characters, p.now, mut p.out)
+    p.run()
+    p.say(wire.SMSG_LOGOUT_COMPLETE, [])
+    p.server.script.mute = [wire.CMSG_PLAYER_LOGIN]
+    assert p.s.obey(.Enter { guid: ME }, p.now, mut p.out)
+    p.run()
+    p.say(wire.SMSG_CHARACTER_LOGIN_FAILED, [0x3fu8])
+    assert p.s.stage() == .Choosing && p.s.verdict() == .Some(Verdict { deed: .Enter, code: 0x3f })
+    // And a logout from here ends it.
+    assert p.s.obey(.Logout, p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .Closed && p.last() == .Some(.LoggedOut)
+}

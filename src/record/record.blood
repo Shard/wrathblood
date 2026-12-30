@@ -1,0 +1,157 @@
+/// Recordings: every packet of a session in the world, both ways, with its time, in a file that plays
+/// again through the same code.
+///
+/// **A recording holds the chat**, whispers and letters included, the names of everyone who was near,
+/// and what the character owns. Treat one like a private log, and ask before you pass it on. It never
+/// holds a password, a session key or a token: see `keeps`.
+///
+/// The file is WrathPlus's AZBWRPK1 (wrathplus-app-net/src/net/io/wrath/recorder.rs and
+/// wrathplus-protocol/src/wrath_capture.rs): `HEADER`, then records of a time in microseconds, an
+/// opcode, a length and a body. Its own recordings play here as they are. Ours differ in what the
+/// records are:
+///
+/// - Each record of the file is a block, with the opcode `BLOCK`. Its body is a `Head` and then a zstd
+///   frame, and in that lie the packets as records of the same form. So a program that knows only
+///   AZBWRPK1 finds whole records of a kind it doesn't know. `Recording.plain` writes it one it can read.
+/// - What the client sent is there too, with `SENT` in its opcode. Nobody else says where our own
+///   character went.
+/// - `BEGIN` stands wherever the state of the world begins anew, and `LEFT` where the character leaves.
+///
+/// Whoever is killed while recording loses the block that was being filled, ten seconds at most, and
+/// nothing before it. Left out of WrathPlus's recorder: its limit of 256 MiB, which is a hundred hours.
+namespace record
+
+/// What a program says to whoever turns recording on.
+pub const WARNING: str = "The recording will hold everything this character hears and says, whispers and letters included, and the names of everyone near it. It holds no password. Keep it to yourself unless they agree."
+
+/// `AZBWRPK1`, then build 12340.
+pub const HEADER: [u8; 12] = [0x41, 0x5a, 0x42, 0x57, 0x52, 0x50, 0x4b, 0x31, 0x34, 0x30, 0, 0]
+
+/// In the opcode of a packet that the client sent. No opcode of the game comes near it.
+pub const SENT: u16 = 0x8000
+// Records of our own.
+const BLOCK: u16 = 0xff00
+const BEGIN: u16 = 0xff01
+const LEFT: u16 = 0xff02
+
+/// Bytes before the body of a record.
+const RECORD: u64 = 14
+/// Bytes of a `Head`.
+const HEAD: u64 = 16
+
+/// The most a block may unpack to. The largest packet has 8 MiB.
+const MAX_BLOCK: u64 = 16_777_216
+
+/// Whether a packet may be in a recording at all. `sent` is for the client's own.
+///
+/// Out are the packets that carry a password, a key or a proof made from one: the login to the world,
+/// Warden, moves to another server, and channels with a password. Out are the settings that a client
+/// stores with the server, which are nobody's business, and bundles that may hold any of these. And out
+/// are chat lines that begin with a dot or an exclamation mark: they are commands to the server that
+/// nobody else ever sees, and `.account password` is one of them. Some servers take the same commands from
+/// addons, so what the client's own addons send is out too.
+pub fn keeps(op: u16, sent: bool, body: [u8]) -> bool {
+    let n = op.to_u32()
+    if !sent {
+        return match op {
+            wire.SMSG_AUTH_SRP6_RESPONSE | wire.SMSG_AUTH_CHALLENGE | wire.SMSG_AUTH_RESPONSE | wire.SMSG_WARDEN_DATA => false,
+            wire.SMSG_REDIRECT_CLIENT | wire.SMSG_UPDATE_ACCOUNT_DATA | wire.SMSG_MULTIPLE_PACKETS => false,
+            _ => n < SENT.to_u32(),
+        }
+    }
+    match n {
+        wire.CMSG_AUTH_SRP6_BEGIN | wire.CMSG_AUTH_SRP6_PROOF | wire.CMSG_AUTH_SRP6_RECODE | wire.CMSG_AUTH_SESSION => false,
+        wire.CMSG_WARDEN_DATA | wire.CMSG_REDIRECTION_AUTH_PROOF | wire.CMSG_UPDATE_ACCOUNT_DATA => false,
+        wire.CMSG_JOIN_CHANNEL | wire.CMSG_CHANNEL_PASSWORD => false,
+        wire.CMSG_MESSAGECHAT => !is_command(body),
+        _ => n < SENT.to_u32(),
+    }
+}
+
+/// Whether CMSG_MESSAGECHAT holds a command to the server, or can't be read.
+priv fn is_command(body: [u8]) -> bool {
+    let r = std.bytes.Reader.new(body)
+    let (Some(kind), Some(language)) = (r.u32_le(), r.u32_le()) else { return true }
+    if language == proto.chat.ADDON { return true }
+    let at = r.pos()
+    if kind == proto.chat.WHISPER.to_u32() || kind == proto.chat.CHANNEL.to_u32() {
+        // To whom.
+        at = std.bytes.find_byte(body, at, body.len(), 0) + 1
+    }
+    while at < body.len() && body[at] == ' ' { at += 1 }
+    at >= body.len() || body[at] == '.' || body[at] == '!'
+}
+
+/// What a block says about itself without being unpacked.
+@derive(Copy, Eq, Show)
+struct Head {
+    /// The time of its last record.
+    until_us: u64,
+    count: u32,
+    /// The first record is a `BEGIN`.
+    begins: bool,
+}
+
+fn put_record(mut b: std.bytes.Bytes, us: u64, op: u16, body: [u8]) {
+    b.push_u64_le(us)
+    b.push_u16_le(op)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+}
+
+/// Packs records into a block, ready for the file.
+fn put_block(mut b: std.bytes.Bytes, first_us: u64, h: Head, plain: [u8], mut z: std.compress.zstd.CompressScratch) {
+    let packed: Vec<u8> = []
+    let _ = std.compress.zstd.compress_with_scratch_into(plain, mut z, mut packed)
+    b.push_u64_le(first_us)
+    b.push_u16_le(BLOCK)
+    b.push_u32_le((HEAD + packed.len()).to_u32())
+    b.push_u64_le(h.until_us)
+    b.push_u32_le(h.count)
+    b.push_u32_le(if h.begins { 1u32 } else { 0u32 })
+    b.push_bytes(packed)
+}
+
+/// One record. `sent` is taken out of the opcode, and the body is `d[from..to]` of what it was read from.
+@derive(Copy)
+struct Record { us: u64, op: u16, sent: bool, from: u64, to: u64 }
+
+/// Reads the record at `at` in `d` and moves `at` past it. `.None` at the end, and when it isn't whole.
+fn next_record(d: [u8], mut at: u64) -> Option<Record> {
+    let r = std.bytes.Reader.new(d)
+    r.seek(at)?
+    let (us, op, size) = (r.u64_le()?, r.u16_le()?, r.u32_le()?.to_u64())
+    let from = r.pos()
+    r.skip(size)?
+    at = r.pos()
+    let ours = op >= BLOCK
+    .Some(Record { us, op: if ours { op } else { op & ~SENT }, sent: !ours && op & SENT != 0, from, to: from + size })
+}
+
+/// How a state of the world began.
+@derive(Copy, Eq, Show)
+pub struct Begin {
+    /// Our character.
+    pub guid: u64,
+    /// The time of day at which it was, in milliseconds since 1970.
+    pub unix_ms: u64,
+    /// The recorder came later than the character. The world as it was then stands in for the packets
+    /// before it. What isn't in it: the spell book, the bars, cooldowns, the group, how fast creatures
+    /// go, and earlier talk.
+    pub late: bool,
+}
+
+const BEGIN_SIZE: u64 = 17
+
+fn put_begin(mut b: std.bytes.Bytes, us: u64, g: Begin) {
+    let body = std.bytes.Bytes.with_capacity(BEGIN_SIZE)
+    body.push_u64_le(g.guid)
+    body.push_u64_le(g.unix_ms)
+    body.push_byte(if g.late { 1u8 } else { 0u8 })
+    put_record(mut b, us, BEGIN, body)
+}
+
+fn read_begin(body: [u8]) -> Option<Begin> {
+    let r = std.bytes.Reader.new(body)
+    .Some(Begin { guid: r.u64_le()?, unix_ms: r.u64_le()?, late: r.u8()? != 0 })
+}

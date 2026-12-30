@@ -1,0 +1,494 @@
+/// Letters: the open box, and the letter that is being written.
+///
+/// From WrathPlus: wrathplus-ui/src/script/mail.rs with mail/*, and wrathplus-app-ui/src/ui_mail. The box
+/// is `play`'s. A session pays for a letter only while it writes one. Left out: complaining about a
+/// letter, gift wrap (`GetNumPackages`), and the bills of auctions as `GetInboxInvoiceInfo`.
+namespace agentapi
+
+/// Something from our bags in a slot of the letter that we write, counted from 0.
+@derive(Copy)
+struct Enclosed { slot: u64, at: play.At, item: u64, entry: u32 }
+
+/// The letter that we write.
+pub struct Draft {
+    items: Vec<Enclosed> = [],
+    money: u32 = 0,
+    price: u32 = 0,
+    paper: u32 = 0,
+    showing: bool = false,
+}
+
+const ENCLOSED_MAX: u64 = proto.mail.ITEMS_MAX
+
+fn letter_has(m: Mind, at: play.At) -> bool { m.things.draft.items.any({ x => x.at == at }) }
+
+fn copy_bytes(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+// --- The box ------------------------------------------------------------------------------------
+
+/// shown, total.
+fn get_inbox_num_items(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let open = c.game.play.letters.mailbox != 0
+    vm.push(if open { c.game.play.letters.all.len().to_f64() } else { 0.0 })
+    vm.push(if open { c.game.play.letters.total.to_f64() } else { 0.0 })
+    2
+}
+
+/// The place in the list of the letter that argument 1 numbers.
+priv fn letter_at(c: game.Call, vm: luavm.Vm) -> Option<u64> needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    if n < 1 || c.game.play.letters.mailbox == 0 || n.to_u64() > c.game.play.letters.all.len() { return .None }
+    .Some(n.to_u64() - 1)
+}
+
+const FROM_THE_GM: u32 = 61
+
+/// Who sent it, or nil while the name is on its way.
+priv fn push_sender(mut c: game.Call, goods: Goods, vm: luavm.Vm, i: u64) needs { luavm.Lua } {
+    let (from, sender, paper) = (c.game.play.letters.all[i].from, c.game.play.letters.all[i].sender, c.game.play.letters.all[i].stationery)
+    match from {
+        proto.mail.FROM_PLAYER | proto.mail.FROM_CALENDAR => {
+            if paper == FROM_THE_GM {
+                vm.push_bytes(goods.text("GM_EMAIL_NAME"))
+                return
+            }
+            let who = if from == proto.mail.FROM_PLAYER { sender } else { std.num.max(read_digits(std.bytes.of_str(c.game.play.letters.all[i].subject)), 0).to_u64() }
+            if who != 0 && c.ask(.Player, who, 0) && c.kit.shared.player(who) is .Some(p) { vm.push_bytes(p.name) } else { vm.push_nil() }
+        },
+        proto.mail.FROM_AUCTION => if c.see.tables.table(.AuctionHouses).find(sender.to_u32()) is .Some(row) { vm.push_bytes(row.local(4)) } else { vm.push_nil() },
+        proto.mail.FROM_CREATURE => if c.ask(.Creature, sender, 0) && c.kit.shared.creature(sender.to_u32()) is .Some(x) { vm.push_bytes(x.name) } else { vm.push_nil() },
+        proto.mail.FROM_OBJECT => if c.ask(.Object, sender, 0) && c.kit.shared.object(sender.to_u32()) is .Some(x) { vm.push_bytes(x.name) } else { vm.push_nil() },
+        _ => vm.push_nil(),
+    }
+}
+
+/// What a letter is about: an auction's notice is numbers that name an item, and a template has its own.
+priv fn letter_subject(mut c: game.Call, goods: Goods, i: u64) -> std.bytes.Bytes {
+    let out = copy_bytes(std.bytes.of_str(c.game.play.letters.all[i].subject))
+    let from = c.game.play.letters.all[i].from
+    if from == proto.mail.FROM_AUCTION && auction_words(out.view_of()) is .Some(x) {
+        let (entry, result) = x
+        let key = match result { 0 => "AUCTION_OUTBID_MAIL_SUBJECT", 1 => "AUCTION_WON_MAIL_SUBJECT", 2 => "AUCTION_SOLD_MAIL_SUBJECT", 3 => "AUCTION_EXPIRED_MAIL_SUBJECT", 4 | 5 => "AUCTION_REMOVED_MAIL_SUBJECT", _ => "AUCTION_INVOICE_MAIL_SUBJECT" }
+        if has_template(mut c, entry) && template_of(c, entry) is .Some(t) { out = fill_text(goods.text(key), [.Text(t.name)]) }
+    }
+    if from == proto.mail.FROM_CALENDAR {
+        let title: u64 = 0
+        while title < out.len() && out.view_of()[title] != 0x3au8 { title += 1 }
+        let key = if c.game.play.letters.all[i].flags & 0x100 != 0 { "CALENDAR_INVITE_REMOVED_MAIL_SUBJECT" } else { "CALENDAR_EVENT_REMOVED_MAIL_SUBJECT" }
+        out = fill_text(goods.text(key), [.Text(out.view_of()[std.num.min(title + 1, out.len())..])])
+    }
+    if c.see.tables.table(.MailTemplates).find(c.game.play.letters.all[i].template) is .Some(row) && c.game.play.letters.all[i].template != 0 { out = copy_bytes(row.local(1)) }
+    if c.game.play.letters.all[i].flags & proto.mail.COD_PAYMENT != 0 { out = fill_text(goods.text("COD_PAYMENT"), [.Text(out.view_of())]) }
+    out
+}
+
+/// `item:roll:result`, with an auction's number and the count behind it or not. The item and the result.
+priv fn auction_words(b: [u8]) -> Option<(u32, u32)> {
+    let words: Vec<i64> = []
+    let from: u64 = 0
+    for i in 0u64..b.len() + 1 {
+        if i < b.len() && b[i] != 0x3au8 { continue }
+        let word = b[from..i]
+        let any = false
+        for k in 0u64..word.len() { if std.text.is_ascii_digit(word[k]) { any = true } else if !(k == 0 && word[k] == 0x2du8) { return .None } }
+        if !any { return .None }
+        words.push(read_digits(word))
+        from = i + 1
+    }
+    if (words.len() != 3 && words.len() != 5) || words[0] < 0 || words[0] > 0xffff_ffff || words[2] < 0 || words[2] > 6 { return .None }
+    .Some((words[0].to_u32(), words[2].to_u32()))
+}
+
+/// packageIcon, stationeryIcon, sender, subject, money, price, daysLeft, itemCount, wasRead, wasReturned,
+/// textCreated, canReply, isGM, itemQuantity.
+fn get_inbox_header_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: GetInboxHeaderInfo(index)") }
+    let .Some(i) = letter_at(c, vm) else {
+        for k in 0..14 { if k >= 4 && k < 7 { vm.push(0.0) } else { vm.push_nil() } }
+        return 14
+    }
+    let n = c.game.play.letters.all[i].items.len()
+    let only: Option<proto.mail.Item> = if n == 1 { .Some(c.game.play.letters.all[i].items[0]) } else { .None }
+    if only is .Some(x) { push_icon_of(mut c, goods, vm, x.item) } else if n > 1 { push_icon(vm, goods, 7913) } else { vm.push_nil() }
+    let paper = c.game.play.letters.all[i].stationery
+    let sheet: u32 = 0
+    for p in goods.papers { if p.id == paper { sheet = p.item } }
+    push_icon_of(mut c, goods, vm, sheet)
+    push_sender(mut c, goods, vm, i)
+    vm.push_bytes(letter_subject(mut c, goods, i).view_of())
+    vm.push(c.game.play.letters.all[i].money.to_f64())
+    vm.push(c.game.play.letters.all[i].price.to_f64())
+    vm.push(c.game.play.letters.all[i].ends_ms.saturating_sub(c.now).to_f64() / 86_400_000.0)
+    if n > 0 { vm.push(n.to_f64()) } else { vm.push_nil() }
+    let flags = c.game.play.letters.all[i].flags
+    push_flag(vm, flags & proto.mail.READ != 0)
+    push_flag(vm, flags & proto.mail.RETURNED != 0)
+    push_flag(vm, flags & proto.mail.COPIED != 0)
+    push_flag(vm, c.game.play.letters.all[i].can_answer())
+    push_flag(vm, paper == FROM_THE_GM)
+    if only is .Some(x) { vm.push(x.count.to_f64()) } else { vm.push_nil() }
+    14
+}
+
+/// text, stationery, takeable, invoice. It marks the letter as read.
+fn get_inbox_text(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: GetInboxText(index)") }
+    let .Some(i) = letter_at(c, vm) else {
+        for _ in 0..4 { vm.push_nil() }
+        return 4
+    }
+    let id = c.game.play.letters.all[i].id
+    let _ = c.game.play.letters.read(id, mut c.kit.notes)
+    let from = c.game.play.letters.all[i].from
+    let auction: Option<(u32, u32)> = if from == proto.mail.FROM_AUCTION { auction_words(std.bytes.of_str(c.game.play.letters.all[i].subject)) } else { .None }
+    let bill = auction is .Some(x) && (x.1 == 1 || x.1 == 2 || x.1 == 6)
+    if c.game.play.letters.all[i].text.is_empty() {
+        if c.see.tables.table(.MailTemplates).find(c.game.play.letters.all[i].template) is .Some(row) { vm.push_bytes(npc_words(c, row.local(18)).view_of()) } else { vm.push_nil() }
+    } else if from == proto.mail.FROM_AUCTION { vm.push_nil() }
+    else if from == proto.mail.FROM_PLAYER || from == proto.mail.FROM_CALENDAR { vm.push_text(c.game.play.letters.all[i].text) }
+    else { vm.push_bytes(npc_words(c, std.bytes.of_str(c.game.play.letters.all[i].text)).view_of()) }
+    let paper = c.game.play.letters.all[i].stationery
+    let look = copy_bytes(std.bytes.of_str("STATIONERYTEST"))
+    for p in goods.papers { if p.id == paper { look = copy_bytes(goods.paper_look(p)) } }
+    vm.push_bytes(look.view_of())
+    push_flag(vm, c.game.play.letters.all[i].can_copy(bill))
+    push_flag(vm, bill)
+    4
+}
+
+/// name, icon, count, quality, usable. One nil for an empty slot.
+fn get_inbox_item(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot = whole_at(vm, 2) ?? 1
+    let found: Option<proto.mail.Item> = .None
+    if letter_at(c, vm) is .Some(i) { for x in c.game.play.letters.all[i].items { if x.slot.to_i32() + 1 == slot { found = .Some(x) } } }
+    let .Some(x) = found else {
+        vm.push_nil()
+        return 1
+    }
+    let known = has_template(mut c, x.item)
+    if known && template_of(c, x.item) is .Some(t) {
+        let name = std.bytes.Bytes.new()
+        put_rolled_name(mut name, c.see.tables, t.name, x.random_property)
+        vm.push_bytes(name.view_of())
+    } else { vm.push_nil() }
+    push_icon_of(mut c, goods, vm, x.item)
+    vm.push(x.count.to_f64())
+    vm.push(if known && template_of(c, x.item) is .Some(t) { t.quality.to_f64() } else { 0.0 })
+    push_flag(vm, entry_usable(c, x.item))
+    5
+}
+
+/// Without a slot, or with 0, the first thing in it. Nothing at all for an empty slot.
+fn get_inbox_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: GetInboxItemLink(messageIndex, attachIndex)") }
+    let slot = if vm.num(2) is .Some(x) { near_number(x) } else { 0 }
+    let found: Option<proto.mail.Item> = .None
+    if letter_at(c, vm) is .Some(i) {
+        for x in c.game.play.letters.all[i].items { if x.slot.to_i32() + 1 == slot || (slot == 0 && (found is .None || (found is .Some(y) && y.slot > x.slot))) { found = .Some(x) } }
+    }
+    let .Some(x) = found else { return 0 }
+    let link = plain_link(mut c, x.item, LinkWords {
+        enchant: x.enchants[0].id.to_i32(), gems: [x.enchants[2].id.to_i32(), x.enchants[3].id.to_i32(), x.enchants[4].id.to_i32()],
+        roll: x.random_property, unique: x.suffix.to_i32(),
+    }, c.see.level(c.see.me()))
+    if link is .None { return 0 }
+    push_link(vm, link)
+    1
+}
+
+fn inbox_item_can_delete(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, letter_at(c, vm) is .Some(i) && c.game.play.letters.all[i].can_delete())
+    1
+}
+
+fn has_new_mail(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.letters.waiting(c.now))
+    1
+}
+
+fn check_inbox(mut c: game.Call) -> i32 {
+    let _ = c.game.play.letters.list(c.now, mut c.kit.tx)
+    0
+}
+
+/// What is to be done with a letter of the box.
+@derive(Copy)
+enum LetterDeed { Money, Delete, Return, Text, All }
+
+fn letter_deed(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm, deed: LetterDeed) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail(if deed is .All { "Usage: AutoLootMailItem(index)" } else { "Usage: TakeInboxMoney, DeleteInboxItem, ReturnInboxItem or TakeInboxTextItem(index)" }) }
+    let .Some(i) = letter_at(c, vm) else { return 0 }
+    let id = c.game.play.letters.all[i].id
+    let no = match deed {
+        .Money => c.game.play.letters.take_money(id, mut c.kit.tx), .Delete => c.game.play.letters.delete(id, mut c.kit.tx),
+        .Return => c.game.play.letters.give_back(id, mut c.kit.tx), .Text => c.game.play.letters.take_text(id, mut c.kit.tx),
+        .All => c.game.play.letters.take_all(id, mut c.kit.tx),
+    }
+    tell_refusal(mut m, goods, no, c.now)
+    0
+}
+
+/// TakeInboxItem(letter [, slot]): the first thing in it without a slot.
+fn take_inbox_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: TakeInboxItem(messageIndex, attachIndex)") }
+    let .Some(i) = letter_at(c, vm) else { return 0 }
+    let slot: Option<u8> = .None
+    if vm.num(2) is .Some(x) {
+        let n = near_number(x)
+        if n < 1 || n > 12 { return 0 }
+        slot = .Some((n - 1).to_u8())
+    }
+    tell_refusal(mut m, goods, c.game.play.letters.take_item(c.game.play.letters.all[i].id, slot, mut c.kit.tx), c.now)
+    0
+}
+
+fn close_mail(mut c: game.Call) -> i32 {
+    c.game.play.letters.close(mut c.kit.notes)
+    0
+}
+
+/// Up to three names of who sent the newest letters.
+fn get_latest_three_senders(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = 0i32
+    for k in 0u64..c.game.play.letters.senders.len() {
+        if n == 3 { break }
+        let s = c.game.play.letters.senders[k]
+        if s.seconds > 0.0 { continue }
+        if s.stationery == FROM_THE_GM && s.from == proto.mail.FROM_PLAYER.to_u32() { vm.push_bytes(goods.text("GM_EMAIL_NAME")) }
+        else if s.from == proto.mail.FROM_PLAYER.to_u32() {
+            if !c.ask(.Player, s.who, 0) { continue }
+            let .Some(p) = c.kit.shared.player(s.who) else { continue }
+            vm.push_bytes(p.name)
+        } else if s.from == proto.mail.FROM_AUCTION.to_u32() {
+            let .Some(row) = c.see.tables.table(.AuctionHouses).find(s.entry) else { continue }
+            vm.push_bytes(row.local(4))
+        } else if s.from == proto.mail.FROM_CREATURE.to_u32() {
+            if !c.ask(.Creature, s.entry.to_u64(), 0) { continue }
+            let .Some(x) = c.kit.shared.creature(s.entry) else { continue }
+            vm.push_bytes(x.name)
+        } else { continue }
+        n += 1
+    }
+    n
+}
+
+// --- Writing one --------------------------------------------------------------------------------
+
+/// SendMail(name, subject, text) with what lies in the letter. Nothing goes out for money together with
+/// a price, or for a price without an item.
+fn send_mail(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (a, b, d) = (vm.text(1), vm.text(2), vm.text(3))
+    if a is .None || b is .None || d is .None { return vm.fail("Usage: SendMail(\"target\", \"subject\", \"body\")") }
+    if m.things.draft.price != 0 && (m.things.draft.money != 0 || m.things.draft.items.is_empty()) { return 0 }
+    // The game sends nothing before a paper is chosen. Its window does that, and we have none: the
+    // plain one is taken here.
+    let order: Vec<u64> = []
+    m.things.draft.items.sort_by({ x, y => x.slot.cmp(y.slot) })
+    for x in m.things.draft.items {
+        if c.see.item_at(x.at) != x.item {
+            tell_error(mut m, goods, "ERR_ITEM_NOT_FOUND", c.now)
+            return 0
+        }
+        order.push(x.item)
+    }
+    let no = c.game.play.letters.post(proto.mail.Draft {
+        to: a ?? "", subject: b ?? "", text: d ?? "", items: order, money: m.things.draft.money,
+        price: m.things.draft.price, stationery: if m.things.draft.paper == 0 { 41 } else { m.things.draft.paper },
+    }, c.see, mut c.kit.tx)
+    tell_refusal(mut m, goods, no, c.now)
+    0
+}
+
+/// SetSendMailMoney(copper) -> 1, or nil for more than we have.
+fn set_send_mail_money(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SetSendMailMoney(amount)") }
+    if n < 0 || n.to_u32() > c.see.field(c.see.me(), fields.PLAYER_COINAGE) {
+        tell_error(mut m, goods, "ERR_NOT_ENOUGH_MONEY", c.now)
+        vm.push_nil()
+        return 1
+    }
+    m.things.draft.money = n.to_u32()
+    m.events.add("SEND_MAIL_MONEY_CHANGED", c.now)
+    vm.push(1.0)
+    1
+}
+
+fn set_send_mail_cod(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SetSendMailCOD(amount)") }
+    if m.things.draft.items.is_empty() || n < 0 { return 0 }
+    m.things.draft.price = n.to_u32()
+    m.events.add("SEND_MAIL_COD_CHANGED", c.now)
+    0
+}
+
+fn get_send_mail_sum(m: Mind, vm: luavm.Vm, price: bool) -> i32 needs { luavm.Lua } {
+    vm.push(if price { m.things.draft.price.to_f64() } else { m.things.draft.money.to_f64() })
+    1
+}
+
+/// 30 copper for each thing in it, 30 without any, and the money.
+fn get_send_mail_price(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(30.0 * std.num.max(m.things.draft.items.len(), 1).to_f64() + m.things.draft.money.to_f64())
+    1
+}
+
+/// name, icon, count, quality of what lies in a slot, the first without a number.
+fn get_send_mail_item(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot = (whole_at(vm, 1) ?? 1).saturating_sub(1)
+    let found: Option<Enclosed> = .None
+    for x in m.things.draft.items { if x.slot.to_i64() == slot.to_i64() { found = .Some(x) } }
+    let .Some(x) = found else {
+        vm.push_nil()
+        vm.push_nil()
+        vm.push(0.0)
+        vm.push(0.0)
+        return 4
+    }
+    let known = has_template(mut c, x.entry)
+    if known && template_of(c, x.entry) is .Some(t) {
+        let name = std.bytes.Bytes.new()
+        put_rolled_name(mut name, c.see.tables, t.name, c.see.field(x.item, fields.ITEM_RANDOM_PROPERTIES_ID).to_i32())
+        vm.push_bytes(name.view_of())
+    } else { vm.push_nil() }
+    push_icon_of(mut c, goods, vm, x.entry)
+    vm.push(c.see.stack(x.item).to_f64())
+    vm.push(if known && template_of(c, x.entry) is .Some(t) { t.quality.to_f64() } else { 0.0 })
+    4
+}
+
+fn get_send_mail_item_link(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot = (whole_at(vm, 1) ?? 1).saturating_sub(1)
+    let item: u64 = 0
+    for x in m.things.draft.items { if x.slot.to_i64() == slot.to_i64() { item = x.item } }
+    push_link(vm, link_of(mut c, item))
+    1
+}
+
+/// Why a thing can't go into a letter: the key of a text.
+priv fn unsendable(mut c: game.Call, item: u64, entry: u32) -> Option<str> {
+    if has_template(mut c, entry) && template_of(c, entry) is .Some(t) {
+        if c.see.field(item, fields.ITEM_FLAGS) & 1 != 0 {
+            if t.binds == 4 { return .Some("ERR_MAIL_QUEST_ITEM") }
+            if t.flags & 0x0800_0000 == 0 { return .Some("ERR_MAIL_BOUND_ITEM") }
+        }
+        return if t.flags & 2 != 0 { .Some("ERR_MAIL_CONJURED_ITEM") } else { .None }
+    }
+    if c.see.field(item, fields.ITEM_FLAGS) & 1 != 0 { .Some("ERR_ITEM_NOT_FOUND") } else { .None }
+}
+
+/// Puts the item of the cursor into a slot of the letter, the first free one without a number, or takes
+/// out what lies there. With `true` behind the number it goes back to its bag.
+fn click_send_mail_item_button(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot: i64 = -1
+    if vm.num(1) is .Some(x) { slot = cut_number(x - 1.0).to_i64() }
+    else if vm.count() < 1 || vm.kind(1) is .Nil { for k in 0i64..12i64 { if slot < 0 && !m.things.draft.items.any({ x => x.slot.to_i64() == k }) { slot = k } } }
+    if slot < 0 || slot >= 12 { return 0 }
+    let there: Option<Enclosed> = .None
+    for x in m.things.draft.items { if x.slot.to_i64() == slot { there = .Some(x) } }
+    if vm.kind(2) is .Bool && vm.truth(2) {
+        if there is .Some(x) {
+            m.things.draft.items.retain({ y => y.slot != x.slot })
+            lock_told(mut m, x.at, c.now)
+            m.events.add("MAIL_SEND_INFO_UPDATE", c.now)
+        }
+        return 0
+    }
+    match m.things.held {
+        .Item { at, item, entry, .. } => {
+            if there is .Some(x) && x.at == at { drop_held(mut m, c.now) } else {
+                if letter_has(m, at) { return 0 }
+                if unsendable(mut c, item, entry) is .Some(key) {
+                    tell_error(mut m, goods, key, c.now)
+                    return 0
+                }
+                drop_held(mut m, c.now)
+                m.things.draft.items.retain({ y => y.slot.to_i64() != slot })
+                m.things.draft.items.push(Enclosed { slot: slot.to_u64(), at, item, entry })
+                lock_told(mut m, at, c.now)
+                if there is .Some(x) { hold(mut m, .Item { at: x.at, item: x.item, entry: x.entry, count: 0 }, c.now) }
+                m.events.add("MAIL_SEND_INFO_UPDATE", c.now)
+            }
+        },
+        .Nothing => if there is .Some(x) {
+            m.things.draft.items.retain({ y => y.slot != x.slot })
+            hold(mut m, .Item { at: x.at, item: x.item, entry: x.entry, count: 0 }, c.now)
+            m.events.add("MAIL_SEND_INFO_UPDATE", c.now)
+        },
+        _ => {},
+    }
+    0
+}
+
+fn clear_send_mail(mut c: game.Call, mut m: Mind) -> i32 {
+    let was: Vec<play.At> = [x.at for x in m.things.draft.items]
+    let showing = m.things.draft.showing
+    m.things.draft = Draft { showing }
+    for at in was { lock_told(mut m, at, c.now) }
+    m.events.add("SEND_MAIL_MONEY_CHANGED", c.now)
+    m.events.add("SEND_MAIL_COD_CHANGED", c.now)
+    m.events.add("MAIL_SEND_SUCCESS", c.now)
+    0
+}
+
+fn set_send_mail_showing(mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !(vm.kind(1) is .Bool) { return vm.fail("Usage: SetSendMailShowing(bool)") }
+    m.things.draft.showing = vm.truth(1)
+    0
+}
+
+// --- Papers -------------------------------------------------------------------------------------
+
+/// The papers we could write on: those anybody can buy and those we carry, by price.
+priv fn papers(mut c: game.Call, goods: Goods) -> Vec<Paper> {
+    let all: Vec<(u64, Paper)> = []
+    for p in goods.papers {
+        if !has_template(mut c, p.item) || (!p.sold && count_of(c.see, p.item, false, false) == 0) { continue }
+        if template_of(c, p.item) is .Some(t) { all.push(((t.buy_price.to_u64() << 32) | p.id.to_u64(), p)) }
+    }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    [x.1 for x in all]
+}
+
+fn get_num_stationeries(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(papers(mut c, goods).len().to_f64())
+    1
+}
+
+/// name, icon, price. Nil for the price of one we carry.
+fn get_stationery_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetStationeryInfo(index)") }
+    let all = papers(mut c, goods)
+    if n < 1 || n.to_u64() > all.len() {
+        for _ in 0..3 { vm.push_nil() }
+        return 3
+    }
+    let item = all[n.to_u64() - 1].item
+    if template_of(c, item) is .Some(t) {
+        vm.push_bytes(t.name)
+        push_icon(vm, goods, t.display)
+        if count_of(c.see, item, false, false) > 0 { vm.push_nil() } else { vm.push(t.buy_price.to_f64()) }
+    }
+    3
+}
+
+fn select_stationery(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SelectStationery(index)") }
+    let all = papers(mut c, goods)
+    m.things.draft.paper = if n >= 1 && n.to_u64() <= all.len() { all[n.to_u64() - 1].id } else { 0 }
+    0
+}
+
+fn get_selected_stationery_texture(m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    for p in goods.papers {
+        if m.things.draft.paper != 0 && p.id == m.things.draft.paper {
+            vm.push_bytes(goods.paper_look(p))
+            return 1
+        }
+    }
+    vm.push_nil()
+    1
+}

@@ -1,0 +1,270 @@
+/// Merchants: what they sell, what we sold them, and repairs.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{merchant,wrath_merchant}.rs and
+/// wrathplus-app-ui/src/ui_merchant. Prices of repairs are those of `play`, which a real server's
+/// agree with; WrathPlus's are a third higher. Left out: the shapes of the cursor.
+namespace agentapi
+
+/// A number to the nearest whole one, away from zero in the middle.
+fn round_at(vm: luavm.Vm, at: i32) -> Option<i32> needs { luavm.Lua } {
+    let n = vm.num(at)?
+    .Some(cut_number(if n < 0.0 { n - 0.5 } else { n + 0.5 }))
+}
+
+/// Says why something wasn't done, as the game does in the middle of the screen.
+fn tell_refusal(mut m: Mind, goods: Goods, why: Option<play.Refusal>, now: u64) {
+    if why is .Some(r) && r is .Says(line) { tell_error(mut m, goods, line.key(), now) }
+}
+
+fn get_merchant_num_items(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.shop.vendor == 0 { 0.0 } else { c.game.play.shop.wares.len().to_f64() })
+    1
+}
+
+/// Row `n` of the open merchant, counted from 1.
+fn ware_at(c: game.Call, n: i32) -> Option<proto.vendor.Ware> {
+    if c.game.play.shop.vendor == 0 || n < 1 || n.to_u64() > c.game.play.shop.wares.len() { return .None }
+    .Some(c.game.play.shop.wares[(n - 1).to_u64()])
+}
+
+/// name, icon, price, quantity, numAvailable, isUsable, extendedCost. A row that isn't there is nil,
+/// nil, 0, 1, 0, 1, nil. numAvailable is -1 for as many as one likes.
+fn get_merchant_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = round_at(vm, 1) else { return vm.fail("Usage: GetMerchantItemInfo(index)") }
+    let .Some(w) = ware_at(c, n) else {
+        vm.push_nil()
+        vm.push_nil()
+        vm.push(0.0)
+        vm.push(1.0)
+        vm.push(0.0)
+        vm.push(1.0)
+        vm.push_nil()
+        return 7
+    }
+    if has_template(mut c, w.item) && template_of(c, w.item) is .Some(t) { vm.push_bytes(t.name) } else { vm.push_nil() }
+    push_icon(vm, goods, w.display)
+    vm.push(w.price.to_f64())
+    vm.push(w.stack.to_f64())
+    vm.push(w.left.to_i32().to_f64())
+    let cost = c.see.tables.table(.ItemCosts).find(w.extra_cost)
+    push_flag(vm, entry_usable(c, w.item) && (cost is .None || rating_met(c, cost)))
+    push_flag(vm, w.extra_cost != 0 && cost is .Some(_))
+    7
+}
+
+/// Whether one of our arena teams is as large and as good as a price asks.
+priv fn rating_met(c: game.Call, cost: Option<gamedata.Row>) -> bool {
+    let .Some(row) = cost else { return true }
+    let need = row.u32(14)
+    if need == 0 { return true }
+    let least = match row.u32(3) { 0 => 2u32, 1 => 3u32, 2 => 5u32, _ => return false }
+    let me = c.see.me()
+    for i in 0u16..3u16 {
+        let at = fields.PLAYER_ARENA_TEAM_INFO11 + i * 7
+        if c.see.field(me, at + 1) >= least && c.see.field(me, at + 6) >= need { return true }
+    }
+    false
+}
+
+fn get_merchant_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = if ware_at(c, whole_at(vm, 1) ?? 0) is .Some(w) { w.item } else { 0u32 }
+    push_link(vm, plain_link(mut c, entry, LinkWords {}, 0))
+    1
+}
+
+fn get_merchant_item_max_stack(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetMerchantItemMaxStack(index)") }
+    let most = 1i32
+    if ware_at(c, n) is .Some(w) && w.stack.to_i32() <= 1 && has_template(mut c, w.item) && template_of(c, w.item) is .Some(t) { most = t.stack }
+    vm.push(most.to_f64())
+    1
+}
+
+/// honor, arena points, how many kinds of items
+fn get_merchant_item_cost_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = round_at(vm, 1) else { return vm.fail("Usage: GetMerchantItemCostInfo(index)") }
+    let (honor, arena, kinds) = (0u32, 0u32, 0u32)
+    if ware_at(c, n) is .Some(w) && c.see.tables.table(.ItemCosts).find(w.extra_cost) is .Some(row) {
+        honor = row.u32(1)
+        arena = row.u32(2)
+        for i in 0u64..5u64 { if row.u32(4 + i) != 0 { kinds += 1 } }
+    }
+    vm.push(honor.to_f64())
+    vm.push(arena.to_f64())
+    vm.push(kinds.to_f64())
+    3
+}
+
+/// icon, count, link of an item that a row costs. Without its template only nil and the count.
+fn get_merchant_item_cost_item(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (n, k) = (round_at(vm, 1), round_at(vm, 2))
+    if n is .None || k is .None { return vm.fail("Usage: GetMerchantItemCostItem(index, itemIndex)") }
+    let (entry, count, i) = (0u32, 0u32, 0i32)
+    if ware_at(c, n ?? 0) is .Some(w) && c.see.tables.table(.ItemCosts).find(w.extra_cost) is .Some(row) {
+        for at in 0u64..5u64 {
+            if row.u32(4 + at) == 0 { continue }
+            i += 1
+            if i == (k ?? 0) {
+                entry = row.u32(4 + at)
+                count = row.u32(9 + at)
+            }
+        }
+    }
+    if entry == 0 || !has_template(mut c, entry) {
+        vm.push_nil()
+        vm.push(count.to_f64())
+        return 2
+    }
+    push_icon_of(mut c, goods, vm, entry)
+    vm.push(count.to_f64())
+    push_link(vm, plain_link(mut c, entry, LinkWords {}, 0))
+    3
+}
+
+/// Buys a row, `count` of it: 1 when it is no number, and at most 255.
+fn buy_merchant_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    let count = std.num.max(1i32, std.num.min(255i32, whole_at(vm, 2) ?? 1))
+    if n >= 1 { tell_refusal(mut m, goods, c.game.play.shop.buy((n - 1).to_u64(), count.to_u32(), mut c.kit.tx), c.now) }
+    0
+}
+
+/// Sells what the cursor holds, or else takes a row of the merchant on it. The same row again lets go.
+fn pickup_merchant_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.things.held is .Item { item, count, .. } {
+        let _ = c.game.play.shop.sell(item, count, mut c.kit.tx)
+        m.things.held = .Nothing
+        cursor_told(mut m, c.now)
+        return 0
+    }
+    let before = if m.things.held is .Ware { row, .. } { row.to_i32() + 1 } else { 0 }
+    drop_held(mut m, c.now)
+    let n = whole_at(vm, 1) ?? 0
+    if n != before && ware_at(c, n) is .Some(w) { hold(mut m, .Ware { row: (n - 1).to_u64(), entry: w.item }, c.now) }
+    0
+}
+
+fn close_merchant(mut c: game.Call, mut m: Mind) -> i32 {
+    c.game.play.shop.close(mut c.kit.notes)
+    m.things.repairing = false
+    0
+}
+
+// --- Buying back --------------------------------------------------------------------------------
+
+fn sold_at(c: game.Call, n: i32) -> Option<play.Sold> {
+    if c.game.play.shop.vendor == 0 || n < 1 { return .None }
+    let all = play.sold_items(c.see)
+    if n.to_u64() > all.len() { .None } else { .Some(all[(n - 1).to_u64()]) }
+}
+
+fn get_num_buyback_items(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.shop.vendor == 0 { 0.0 } else { play.sold_items(c.see).len().to_f64() })
+    1
+}
+
+/// name, icon, price, quantity, numAvailable, isUsable
+fn get_buyback_item_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(s) = sold_at(c, whole_at(vm, 1) ?? 0) else {
+        vm.push_nil()
+        vm.push_nil()
+        vm.push(0.0)
+        vm.push(1.0)
+        vm.push(0.0)
+        vm.push(1.0)
+        return 6
+    }
+    let entry = c.see.entry(s.item)
+    if has_template(mut c, entry) && template_of(c, entry) is .Some(t) {
+        vm.push_bytes(t.name)
+        push_icon(vm, goods, t.display)
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    vm.push(s.price.to_f64())
+    vm.push(c.see.stack(s.item).to_f64())
+    vm.push(0.0)
+    push_flag(vm, entry_usable(c, entry))
+    6
+}
+
+/// The link, or nothing at all.
+fn get_buyback_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetBuybackItemLink(index)") }
+    let .Some(s) = sold_at(c, n) else { return 0 }
+    // The plain link of its kind, as WrathPlus gives it, whatever it was enchanted with.
+    let .Some(link) = link_to(mut c, c.see.entry(s.item), 0, 0) else { return 0 }
+    vm.push_bytes(link)
+    1
+}
+
+fn buyback_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? 0
+    if n >= 1 { tell_refusal(mut m, goods, c.game.play.shop.buy_back((n - 1).to_u64(), c.see, mut c.kit.tx), c.now) }
+    0
+}
+
+// --- Repairs ------------------------------------------------------------------------------------
+
+priv fn mend(p: play.Play, see: play.See, mut kit: game.Kit, item: u64) -> Option<play.Refusal> {
+    let t = play.RepairTables { costs: see.tables.table(.DurabilityCosts), qualities: see.tables.table(.DurabilityQualities) }
+    p.repair(item, t, see, kit.shared, mut kit.tx)
+}
+
+priv fn mend_all(p: play.Play, see: play.See, mut kit: game.Kit, guild: bool) -> Option<play.Refusal> {
+    let t = play.RepairTables { costs: see.tables.table(.DurabilityCosts), qualities: see.tables.table(.DurabilityQualities) }
+    p.repair_all(guild, t, see, kit.shared, mut kit.tx)
+}
+
+priv fn price_of_all(p: play.Play, see: play.See, mut kit: game.Kit, now: u64) -> (u32, bool) {
+    let t = play.RepairTables { costs: see.tables.table(.DurabilityCosts), qualities: see.tables.table(.DurabilityQualities) }
+    p.repair_all_price(t, now, see, mut kit.shared, mut kit.tx)
+}
+
+/// Mends one item at the open merchant.
+fn repair_one(mut c: game.Call, item: u64) -> Option<play.Refusal> {
+    mend(c.game.play, c.see, mut c.kit, item)
+}
+
+fn can_merchant_repair(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.shop.repairs(c.see))
+    1
+}
+
+/// copper, whether anything is damaged. A single 0 where nobody mends.
+fn get_repair_all_cost(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !c.game.play.shop.repairs(c.see) {
+        vm.push(0.0)
+        return 1
+    }
+    let (cost, any) = price_of_all(c.game.play, c.see, mut c.kit, c.now)
+    vm.push(cost.to_f64())
+    push_flag(vm, any)
+    2
+}
+
+/// Mends all that we wear and carry. A yes has the guild pay.
+fn repair_all_items(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !c.game.play.shop.repairs(c.see) { return 0 }
+    tell_refusal(mut m, goods, mend_all(c.game.play, c.see, mut c.kit, flag_at(vm, 1)), c.now)
+    0
+}
+
+/// From now on a click on an item mends it.
+fn show_repair_cursor(mut c: game.Call, mut m: Mind) -> i32 {
+    if !c.game.play.shop.repairs(c.see) { return 0 }
+    drop_held(mut m, c.now)
+    m.things.repairing = true
+    0
+}
+
+fn hide_repair_cursor(mut m: Mind) -> i32 {
+    m.things.repairing = false
+    0
+}
+
+fn in_repair_mode(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, m.things.repairing)
+    1
+}

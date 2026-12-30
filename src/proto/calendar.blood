@@ -1,0 +1,510 @@
+/// The calendar: events and invitations to them, raids we are saved to, and the realm's holidays.
+///
+/// From wrathplus-protocol/src/wrath_calendar.rs, and the times from wrathplus-ui/src/script/
+/// wrath_calendar/date.rs. Titles, texts and names are raw bytes.
+///
+/// These requests are one value, or nothing:
+/// - nothing: CMSG_CALENDAR_GET_CALENDAR, CMSG_CALENDAR_GET_NUM_PENDING
+/// - u64, the event: CMSG_CALENDAR_GET_EVENT
+/// - u32, the team: CMSG_CALENDAR_ARENA_TEAM
+///
+/// SMSG_CALENDAR_CLEAR_PENDING_ACTION is empty and SMSG_CALENDAR_SEND_NUM_PENDING is a u32. Left out
+/// are the three opcodes about notes and changed invitations that no server sends.
+namespace proto.calendar
+
+/// A minute by the realm's clock. The game counts from 2000.
+@derive(Copy, Eq, Ord, Show)
+pub struct Moment { pub year: u16, pub month: u8, pub day: u8, pub hour: u8, pub minute: u8 }
+
+const DAYS_BEFORE: [u16; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+const DAY_S: u64 = 86_400
+
+/// Reads a time as packets have it. `.None` for 0, which stands for no time, and for a day or an
+/// hour that doesn't exist.
+pub fn Moment.of(packed: u32) -> Option<Moment> {
+    if packed == 0u32 { return .None }
+    let m = Moment {
+        year: 2000u16 + ((packed >> 24) & 0x1f).to_u16(), month: ((packed >> 20) & 0xf).to_u8() + 1u8, day: ((packed >> 14) & 0x3f).to_u8() + 1u8,
+        hour: ((packed >> 6) & 0x1f).to_u8(), minute: (packed & 0x3f).to_u8(),
+    }
+    if m.exists() { .Some(m) } else { .None }
+}
+
+/// Whether there is such a minute, from 2000 to 2031.
+pub fn Moment.exists(m: Moment) -> bool {
+    m.year >= 2000 && m.year <= 2031 && m.month >= 1 && m.month <= 12 && m.day >= 1 && m.day <= days_in(m.year, m.month) && m.hour < 24 && m.minute < 60
+}
+
+/// 31 for a month that doesn't exist.
+pub fn days_in(year: u16, month: u8) -> u8 {
+    match month {
+        2 => if year % 4 == 0 { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn Moment.days(m: Moment) -> u64 {
+    let y = (m.year - 2000).to_u64()
+    let leap = if m.year % 4 == 0 && m.month > 2 { 1u64 } else { 0u64 }
+    y * 365 + (y + 3) / 4 + DAYS_BEFORE[(m.month - 1).to_u64()].to_u64() + leap + (m.day - 1).to_u64()
+}
+
+/// 0 for Sunday. 1 January 2000 was a Saturday. 0 for a moment that doesn't exist too.
+pub fn Moment.weekday(m: Moment) -> u8 { if m.exists() { ((m.days() + 6) % 7).to_u8() } else { 0 } }
+
+/// Seconds since 2000 began, 0 for a moment that doesn't exist.
+pub fn Moment.seconds(m: Moment) -> u64 { if m.exists() { m.days() * DAY_S + m.hour.to_u64() * 3600 + m.minute.to_u64() * 60 } else { 0 } }
+
+/// The minute that began at most 59 seconds before. The end of 2031 is as far as it goes.
+pub fn Moment.from_seconds(s: u64) -> Moment {
+    let days = s / DAY_S
+    if days >= 32 * 365 + 8 { return Moment { year: 2031, month: 12, day: 31, hour: 23, minute: 59 } }
+    // Four years at a time, the first of them with a leap day.
+    let year = 2000u16 + (days / 1461 * 4).to_u16()
+    let left = days % 1461
+    while true {
+        let n: u64 = if year % 4 == 0 { 366 } else { 365 }
+        if left < n { break }
+        left -= n
+        year += 1
+    }
+    let month: u8 = 1
+    while left >= days_in(year, month).to_u64() {
+        left -= days_in(year, month).to_u64()
+        month += 1
+    }
+    let rest = s % DAY_S
+    Moment { year, month, day: left.to_u8() + 1u8, hour: (rest / 3600).to_u8(), minute: (rest % 3600 / 60).to_u8() }
+}
+
+/// As packets have it. 0 for a moment that doesn't exist.
+pub fn Moment.packed(m: Moment) -> u32 {
+    if !m.exists() { return 0 }
+    ((m.year - 2000).to_u32() << 24) | ((m.month - 1).to_u32() << 20) | ((m.day - 1).to_u32() << 14) | (m.weekday().to_u32() << 11) | (m.hour.to_u32() << 6) | m.minute.to_u32()
+}
+
+// `Guest.status`.
+pub const INVITED: u8 = 0
+pub const ACCEPTED: u8 = 1
+pub const DECLINED: u8 = 2
+/// By whoever leads the event.
+pub const CONFIRMED: u8 = 3
+pub const OUT: u8 = 4
+pub const STANDBY: u8 = 5
+/// To a guild's event.
+pub const SIGNED_UP: u8 = 6
+pub const NOT_SIGNED_UP: u8 = 7
+pub const TENTATIVE: u8 = 8
+
+// `Guest.rank`.
+pub const PLAYER: u8 = 0
+pub const MODERATOR: u8 = 1
+pub const CREATOR: u8 = 2
+
+// `Event.flags`.
+pub const BY_PLAYER: u32 = 0x1
+/// Nobody may answer any more.
+pub const LOCKED: u32 = 0x10
+pub const AUTO_APPROVE: u32 = 0x20
+/// To the whole guild, without invitations.
+pub const ANNOUNCEMENT: u32 = 0x40
+/// The guild's own, to sign up for.
+pub const OF_GUILD: u32 = 0x400
+
+/// Our invitation to an event.
+@derive(Copy, Eq, Show)
+pub struct Invite { pub event: u64, pub invite: u64, pub status: u8, pub rank: u8, pub signed_up: bool, pub from: u64 }
+
+impl proto.npc.Row for Invite {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let i = Invite { event: r.u64_le()?, invite: r.u64_le()?, status: r.u8()?, rank: r.u8()?, signed_up: r.u8()? != 0u8, from: wire.packed(mut r)? }
+        at = r.pos()
+        .Some(i)
+    }
+}
+
+/// An event in the list. `kind` is 0 to 4: a raid, a dungeon, fighting players, a meeting, another.
+/// `dungeon` is a row of LFGDungeons.dbc, or -1.
+@derive(Copy)
+pub struct Listed { pub event: u64, pub title: [u8], pub kind: u32, pub time: u32, pub flags: u32, pub dungeon: i32, pub creator: u64 }
+
+impl proto.npc.Row for Listed {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let l = Listed { event: r.u64_le()?, title: proto.npc.text(d, mut r)?, kind: r.u32_le()?, time: r.u32_le()?, flags: r.u32_le()?, dungeon: r.i32_le()?, creator: wire.packed(mut r)? }
+        at = r.pos()
+        .Some(l)
+    }
+}
+
+/// A raid we are saved to.
+@derive(Copy, Eq, Show)
+pub struct Lockout { pub map: u32, pub difficulty: u32, pub seconds: u32, pub instance: u64 }
+
+impl proto.npc.Row for Lockout {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let l = Lockout { map: r.u32_le()?, difficulty: r.u32_le()?, seconds: r.u32_le()?, instance: r.u64_le()? }
+        at = r.pos()
+        .Some(l)
+    }
+}
+
+/// A raid that opens anew for everybody, `offset` seconds after `Calendar.resets_from` and then
+/// every `period`.
+@derive(Copy, Eq, Show)
+pub struct Reset { pub map: i32, pub period: i32, pub offset: i32 }
+
+impl proto.npc.Row for Reset {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let x = Reset { map: r.i32_le()?, period: r.i32_le()?, offset: r.i32_le()? }
+        at = r.pos()
+        .Some(x)
+    }
+}
+
+/// A row of Holidays.dbc as the realm has it, for a `part` of the world. `dates` are when it begins, 0 for none, and it lasts
+/// the first of `hours`.
+@derive(Copy)
+pub struct Holiday {
+    pub id: u32, pub part: u32, pub looping: u32, pub priority: u32, pub filter: u32,
+    pub dates: [u32; 26], pub hours: [u32; 10], pub flags: [u32; 10],
+    pub texture: [u8],
+}
+
+impl proto.npc.Row for Holiday {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let h = Holiday { id: r.u32_le()?, part: r.u32_le()?, looping: r.u32_le()?, priority: r.u32_le()?, filter: r.u32_le()?, dates: [0u32; 26], hours: [0u32; 10], flags: [0u32; 10], texture: [] }
+        for i in 0u64..26u64 { h.dates[i] = r.u32_le()? }
+        for i in 0u64..10u64 { h.hours[i] = r.u32_le()? }
+        for i in 0u64..10u64 { h.flags[i] = r.u32_le()? }
+        h.texture = proto.npc.text(d, mut r)?
+        at = r.pos()
+        .Some(h)
+    }
+}
+
+/// Everything at once. `unix` is the realm's time in seconds since 1970, and `now` the same by its
+/// own clock.
+@derive(Copy)
+pub struct Calendar {
+    pub invites: proto.npc.Rows<Invite>,
+    pub events: proto.npc.Rows<Listed>,
+    pub unix: u32,
+    pub now: u32,
+    pub lockouts: proto.npc.Rows<Lockout>,
+    pub resets_from: u32,
+    pub resets: proto.npc.Rows<Reset>,
+    pub holidays: proto.npc.Rows<Holiday>,
+}
+
+priv fn some<T: proto.npc.Row>(d: [u8], mut r: std.bytes.Reader) -> Option<proto.npc.Rows<T>> {
+    let count = r.u32_le()?
+    let at = r.pos()
+    let all = proto.npc.rows<T>(d, mut at, count)?
+    r.seek(at)?
+    .Some(all)
+}
+
+/// Reads SMSG_CALENDAR_SEND_CALENDAR.
+pub fn calendar(d: [u8]) -> Option<Calendar> {
+    let r = std.bytes.Reader.new(d)
+    let c = Calendar {
+        invites: some<Invite>(d, mut r)?, events: some<Listed>(d, mut r)?, unix: r.u32_le()?, now: r.u32_le()?, lockouts: some<Lockout>(d, mut r)?,
+        resets_from: r.u32_le()?, resets: some<Reset>(d, mut r)?, holidays: some<Holiday>(d, mut r)?,
+    }
+    if !r.is_empty() { return .None }
+    .Some(c)
+}
+
+/// Somebody invited. `answered` is when they last answered. For never it is 0, or the beginning of 2000.
+@derive(Copy)
+pub struct Guest { pub who: u64, pub level: u8, pub status: u8, pub rank: u8, pub signed_up: bool, pub invite: u64, pub answered: u32, pub note: [u8] }
+
+impl proto.npc.Row for Guest {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let g = Guest { who: wire.packed(mut r)?, level: r.u8()?, status: r.u8()?, rank: r.u8()?, signed_up: r.u8()? != 0u8, invite: r.u64_le()?, answered: r.u32_le()?, note: proto.npc.text(d, mut r)? }
+        at = r.pos()
+        .Some(g)
+    }
+}
+
+// `Event.why`.
+pub const ASKED: u8 = 0
+/// We just made it.
+pub const ADDED: u8 = 1
+pub const COPIED: u8 = 2
+
+/// `repeats`: 0 never, 1 weekly, 2 every two weeks, 3 monthly. `locks` is when nobody may answer any
+/// more, though servers don't look at it.
+@derive(Copy)
+pub struct Event {
+    pub why: u8,
+    pub creator: u64,
+    pub event: u64,
+    pub title: [u8],
+    pub text: [u8],
+    pub kind: u8,
+    pub repeats: u8,
+    pub most: u32,
+    pub dungeon: i32,
+    pub flags: u32,
+    pub time: u32,
+    pub locks: u32,
+    pub guild: u32,
+    pub guests: proto.npc.Rows<Guest>,
+}
+
+/// Reads SMSG_CALENDAR_SEND_EVENT.
+pub fn event(d: [u8]) -> Option<Event> {
+    let r = std.bytes.Reader.new(d)
+    let e = Event {
+        why: r.u8()?, creator: wire.packed(mut r)?, event: r.u64_le()?, title: proto.npc.text(d, mut r)?, text: proto.npc.text(d, mut r)?, kind: r.u8()?, repeats: r.u8()?,
+        most: r.u32_le()?, dungeon: r.i32_le()?, flags: r.u32_le()?, time: r.u32_le()?, locks: r.u32_le()?, guild: r.u32_le()?, guests: some<Guest>(d, mut r)?,
+    }
+    if !r.is_empty() { return .None }
+    .Some(e)
+}
+
+/// Nobody knows what the byte is. The realm sends 0.
+@derive(Copy, Eq, Show)
+pub struct Found { pub who: u64, pub byte: u8 }
+
+impl proto.npc.Row for Found {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let f = Found { who: wire.packed(mut r)?, byte: r.u8()? }
+        at = r.pos()
+        .Some(f)
+    }
+}
+
+/// Reads SMSG_CALENDAR_FILTER_GUILD and SMSG_CALENDAR_ARENA_TEAM: who could be invited.
+pub fn found(d: [u8]) -> Option<proto.npc.Rows<Found>> { proto.npc.counted<Found>(d) }
+
+/// Somebody was invited to an event, or to the one we are planning if `event` is 0. `done` is
+/// false for whoever signed up.
+@derive(Copy, Eq, Show)
+pub struct Invited { pub who: u64, pub event: u64, pub invite: u64, pub level: u8, pub status: u8, pub answered: u32, pub done: bool }
+
+/// Reads SMSG_CALENDAR_EVENT_INVITE.
+pub fn invited(d: [u8]) -> Option<Invited> {
+    let r = std.bytes.Reader.new(d)
+    let i = Invited { who: wire.packed(mut r)?, event: r.u64_le()?, invite: r.u64_le()?, level: r.u8()?, status: r.u8()?, answered: 0, done: false }
+    if r.u8()? != 0u8 { i.answered = r.u32_le()? }
+    i.done = r.u8()? != 0u8
+    if !r.is_empty() { return .None }
+    .Some(i)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Uninvited { pub who: u64, pub event: u64, pub flags: u32, pub done: bool }
+
+/// Reads SMSG_CALENDAR_EVENT_INVITE_REMOVED.
+pub fn uninvited(d: [u8]) -> Option<Uninvited> {
+    let r = std.bytes.Reader.new(d)
+    let u = Uninvited { who: wire.packed(mut r)?, event: r.u64_le()?, flags: r.u32_le()?, done: r.u8()? != 0u8 }
+    if !r.is_empty() { return .None }
+    .Some(u)
+}
+
+/// Somebody answered, or was given another status.
+@derive(Copy, Eq, Show)
+pub struct Answered { pub who: u64, pub event: u64, pub time: u32, pub flags: u32, pub status: u8, pub rank: u8, pub answered: u32 }
+
+/// Reads SMSG_CALENDAR_EVENT_STATUS.
+pub fn answered(d: [u8]) -> Option<Answered> {
+    let r = std.bytes.Reader.new(d)
+    let a = Answered { who: wire.packed(mut r)?, event: r.u64_le()?, time: r.u32_le()?, flags: r.u32_le()?, status: r.u8()?, rank: r.u8()?, answered: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(a)
+}
+
+/// What came of an order. `name` is empty for most errors.
+@derive(Copy)
+pub struct Outcome { pub name: [u8], pub error: u32 }
+
+/// Reads SMSG_CALENDAR_COMMAND_RESULT.
+pub fn outcome(d: [u8]) -> Option<Outcome> {
+    let r = std.bytes.Reader.new(d)
+    r.skip(5)?
+    let o = Outcome { name: proto.npc.text(d, mut r)?, error: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(o)
+}
+
+/// Reads SMSG_CALENDAR_RAID_LOCKOUT_ADDED: the realm's time, and the raid.
+pub fn saved(d: [u8]) -> Option<(u32, Lockout)> {
+    let r = std.bytes.Reader.new(d)
+    let now = r.u32_le()?
+    .Some((now, unsaved(d[r.pos()..d.len()])?))
+}
+
+/// Reads SMSG_CALENDAR_RAID_LOCKOUT_REMOVED.
+pub fn unsaved(d: [u8]) -> Option<Lockout> {
+    let at: u64 = 0
+    let l = Lockout.read(d, mut at)?
+    if at != d.len() { return .None }
+    .Some(l)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Extended { pub now: u32, pub map: u32, pub difficulty: u32, pub was: u32, pub seconds: u32 }
+
+/// Reads SMSG_CALENDAR_RAID_LOCKOUT_UPDATED: a raid was extended, or no longer is.
+pub fn extended(d: [u8]) -> Option<Extended> {
+    let r = std.bytes.Reader.new(d)
+    let e = Extended { now: r.u32_le()?, map: r.u32_le()?, difficulty: r.u32_le()?, was: r.u32_le()?, seconds: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(e)
+}
+
+/// We are invited.
+@derive(Copy)
+pub struct Alert { pub listed: Listed, pub invite: u64, pub status: u8, pub rank: u8, pub from: u64 }
+
+/// Reads SMSG_CALENDAR_EVENT_INVITE_ALERT.
+pub fn alert(d: [u8]) -> Option<Alert> {
+    let r = std.bytes.Reader.new(d)
+    let l = Listed { event: r.u64_le()?, title: proto.npc.text(d, mut r)?, kind: 0, time: r.u32_le()?, flags: r.u32_le()?, dungeon: 0, creator: 0 }
+    l.kind = r.u32_le()?
+    l.dungeon = r.i32_le()?
+    let (invite, status, rank) = (r.u64_le()?, r.u8()?, r.u8()?)
+    l.creator = wire.packed(mut r)?
+    let a = Alert { listed: l, invite, status, rank, from: wire.packed(mut r)? }
+    if !r.is_empty() { return .None }
+    .Some(a)
+}
+
+/// Reads SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT: we are no longer invited to this event.
+pub fn no_longer_invited(d: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(d)
+    let event = r.u64_le()?
+    r.skip(9)?
+    if !r.is_empty() { return .None }
+    .Some(event)
+}
+
+/// Reads SMSG_CALENDAR_EVENT_REMOVED_ALERT: whether that answers an order of ours, and the event
+/// that is no more.
+pub fn removed(d: [u8]) -> Option<(bool, u64)> {
+    let r = std.bytes.Reader.new(d)
+    let (done, event) = (r.u8()? != 0u8, r.u64_le()?)
+    r.skip(4)?
+    if !r.is_empty() { return .None }
+    .Some((done, event))
+}
+
+/// An event was changed. `time` is the new one.
+@derive(Copy)
+pub struct Updated { pub done: bool, pub event: u64, pub was: u32, pub flags: u32, pub time: u32, pub kind: u8, pub dungeon: i32, pub title: [u8], pub text: [u8], pub repeats: u8, pub most: u32 }
+
+/// Reads SMSG_CALENDAR_EVENT_UPDATED_ALERT.
+pub fn updated(d: [u8]) -> Option<Updated> {
+    let r = std.bytes.Reader.new(d)
+    let u = Updated {
+        done: r.u8()? != 0u8, event: r.u64_le()?, was: r.u32_le()?, flags: r.u32_le()?, time: r.u32_le()?, kind: r.u8()?, dungeon: r.i32_le()?,
+        title: proto.npc.text(d, mut r)?, text: proto.npc.text(d, mut r)?, repeats: r.u8()?, most: r.u32_le()?,
+    }
+    r.skip(4)?
+    if !r.is_empty() { return .None }
+    .Some(u)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ranked { pub who: u64, pub event: u64, pub rank: u8, pub done: bool }
+
+/// Reads SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT.
+pub fn ranked(d: [u8]) -> Option<Ranked> {
+    let r = std.bytes.Reader.new(d)
+    let x = Ranked { who: wire.packed(mut r)?, event: r.u64_le()?, rank: r.u8()?, done: r.u8()? != 0u8 }
+    if !r.is_empty() { return .None }
+    .Some(x)
+}
+
+/// An event as its maker writes it. See `Event` for the numbers.
+@derive(Copy)
+pub struct Plan { pub title: [u8], pub text: [u8], pub kind: u8, pub repeats: u8, pub most: u32, pub dungeon: i32, pub time: u32, pub locks: u32, pub flags: u32 }
+
+priv fn put_plan(mut b: std.bytes.Bytes, p: Plan) {
+    wire.put_text(mut b, p.title)
+    wire.put_text(mut b, p.text)
+    b.push_byte(p.kind)
+    b.push_byte(p.repeats)
+    b.push_u32_le(p.most)
+    b.push_u32_le(p.dungeon.to_u32())
+    for x in [p.time, p.locks, p.flags] { b.push_u32_le(x) }
+}
+
+/// Writes the beginning of CMSG_CALENDAR_ADD_EVENT. That is all for an announcement. Otherwise the
+/// count of guests follows as a u32, and each with `put_guest`.
+pub fn put_add(mut b: std.bytes.Bytes, p: Plan) { put_plan(mut b, p) }
+
+pub fn put_guest(mut b: std.bytes.Bytes, who: u64, status: u8, rank: u8) {
+    wire.put_packed(mut b, who)
+    b.push_byte(status)
+    b.push_byte(rank)
+}
+
+/// Writes CMSG_CALENDAR_UPDATE_EVENT. `invite` is our own.
+pub fn put_update(mut b: std.bytes.Bytes, event: u64, invite: u64, p: Plan) {
+    b.push_u64_le(event)
+    b.push_u64_le(invite)
+    put_plan(mut b, p)
+}
+
+/// Writes CMSG_CALENDAR_REMOVE_EVENT with its flags, CMSG_CALENDAR_COPY_EVENT with the new time, or
+/// CMSG_CALENDAR_EVENT_RSVP with the answer.
+pub fn put_about(mut b: std.bytes.Bytes, event: u64, invite: u64, x: u32) {
+    b.push_u64_le(event)
+    b.push_u64_le(invite)
+    b.push_u32_le(x)
+}
+
+/// Writes CMSG_CALENDAR_EVENT_INVITE. `planned` when there is no event yet: `event` and `invite` are
+/// 0 then, and the server says whether they could come.
+pub fn put_invite(mut b: std.bytes.Bytes, event: u64, invite: u64, name: [u8], planned: bool, of_guild: bool) {
+    b.push_u64_le(event)
+    b.push_u64_le(invite)
+    wire.put_text(mut b, name)
+    b.push_byte(if planned { 1u8 } else { 0u8 })
+    b.push_byte(if of_guild { 1u8 } else { 0u8 })
+}
+
+/// Writes CMSG_CALENDAR_EVENT_REMOVE_INVITE. `own` is our invitation.
+pub fn put_uninvite(mut b: std.bytes.Bytes, who: u64, invite: u64, own: u64, event: u64) {
+    wire.put_packed(mut b, who)
+    b.push_u64_le(invite)
+    b.push_u64_le(own)
+    b.push_u64_le(event)
+}
+
+/// Writes CMSG_CALENDAR_EVENT_STATUS with a status, or CMSG_CALENDAR_EVENT_MODERATOR_STATUS with a
+/// rank. The order isn't that of `put_uninvite`.
+pub fn put_change(mut b: std.bytes.Bytes, who: u64, event: u64, invite: u64, own: u64, x: u8) {
+    wire.put_packed(mut b, who)
+    b.push_u64_le(event)
+    b.push_u64_le(invite)
+    b.push_u64_le(own)
+    b.push_byte(x)
+}
+
+/// Writes CMSG_CALENDAR_GUILD_FILTER. `rank` is the lowest that may come, 0 for the guild's master.
+pub fn put_filter(mut b: std.bytes.Bytes, least: u32, most: u32, rank: u32) { for x in [least, most, rank] { b.push_u32_le(x) } }
+
+/// Writes CMSG_CALENDAR_EVENT_SIGNUP.
+pub fn put_sign_up(mut b: std.bytes.Bytes, event: u64, tentative: bool) {
+    b.push_u64_le(event)
+    b.push_byte(if tentative { 1u8 } else { 0u8 })
+}
+
+/// Writes CMSG_CALENDAR_COMPLAIN.
+pub fn put_complain(mut b: std.bytes.Bytes, event: u64, creator: u64) {
+    b.push_u64_le(event)
+    b.push_u64_le(creator)
+}

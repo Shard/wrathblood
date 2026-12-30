@@ -1,0 +1,257 @@
+/// `wrathblood-cameras`: pictures of clients that play, of places near them, and of recordings.
+///
+/// It is a program of its own, so that a program that plays characters needs no graphics card. It finds the
+/// clients of every such program on this machine by the sockets in `record.views_folder()`.
+///
+/// ```sh
+/// wrathblood-cameras                                      # every client can be watched, by its name
+/// wrathblood-cameras --look alice --window                # follow alice in a window
+/// wrathblood-cameras --look alice --picture alice.png     # one picture, and done
+/// wrathblood-cameras --wall '*' --size 1920x1080 --window # everyone at once
+/// wrathblood-cameras --look alice --pipe - --bare | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x720 -r 30 -i - alice.mp4
+/// ```
+///
+/// The first line it prints has the port of the JSON interface (control.blood), its token and the port of
+/// the streams.
+///
+/// The parts: `Hosts` hears what clients see, `Tapes` plays recordings, `Stage` has all that is drawn, a
+/// `Shot` is one view of it, and a `Camera` has shots, a size and somewhere to send its pictures. `Program`
+/// turns them all on one thread. Others read files, play recordings and serve streams.
+namespace cameras
+
+const VERSION: str = "wrathblood-cameras 0.1.0"
+
+/// Watches clients of wrathblood that play on this machine, and recordings.
+@derive(cli.Command)
+struct Args {
+    @cli.Command(value_name: "NAME", help: "Look at this client.")
+    look: Option<str> = .None,
+    @cli.Command(value_name: "X,Y,Z", help: "Look at a place, seen by the clients near it. Needs --map.")
+    place: Option<str> = .None,
+    @cli.Command(value_name: "X,Y,Z", help: "Look from this place, with --yaw and --pitch. Needs --map. Write --eye=-8913,-133,95 when it begins with a minus.")
+    eye: Option<str> = .None,
+    @cli.Command(value_name: "ID", help: "The map of --place or --eye: 0 Eastern Kingdoms, 1 Kalimdor, 530 Outland, 571 Northrend.")
+    map: Option<u32> = .None,
+    @cli.Command(value_name: "PATH", help: "Play a recording.")
+    recording: Option<str> = .None,
+    @cli.Command(value_name: "SECONDS", help: "Where in the recording to begin.")
+    at: Option<str> = .None,
+    @cli.Command(value_name: "TIMES", help: "How fast the recording plays. 0 stands still.")
+    speed: Option<str> = .None,
+    @cli.Command(value_name: "NAMES", help: "Many clients in one picture: names with commas between, or * for all.")
+    wall: Option<str> = .None,
+    @cli.Command(value_name: "WHERE", help: "behind or eyes.")
+    from: Option<str> = .None,
+    @cli.Command(value_name: "DEGREES", help: "Round to the left of the character. For a place or an eye 0 is north and 90 west.")
+    yaw: Option<str> = .None,
+    @cli.Command(value_name: "DEGREES", help: "Below 0 looks down.")
+    pitch: Option<str> = .None,
+    @cli.Command(value_name: "YARDS", help: "How far behind, up to 50.")
+    distance: Option<str> = .None,
+    @cli.Command(value_name: "WxH", help: "The size of the picture.")
+    size: str = "1280x720",
+    @cli.Command(value_name: "N", help: "Pictures a second, for a window and a pipe.")
+    fps: Option<str> = .None,
+    @cli.Command(help: "Show it in a window. A held button turns the camera, the wheel changes the distance.")
+    window: bool = false,
+    @cli.Command(help: "Keep the window off the screen, for measuring.")
+    hidden: bool = false,
+    @cli.Command(value_name: "PATH", help: "Write plain frames to a named pipe, or - for standard output.")
+    pipe: Option<str> = .None,
+    @cli.Command(help: "Only pixels go to the pipe, as ffmpeg's rawvideo takes them: bgra.")
+    bare: bool = false,
+    @cli.Command(value_name: "PATH", help: "Write one picture and end: a .jpg, or else a PNG.")
+    picture: Option<str> = .None,
+    @cli.Command(value_name: "JSON", help: "A camera as the JSON interface takes it. May be there several times.")
+    camera: Vec<str> = [],
+    @cli.Command(value_name: "PATH", help: "Where the clients' sockets are: a folder, or a socket. May be there several times.")
+    views: Vec<str> = [],
+    @cli.Command(value_name: "PORT", help: "The port of the JSON interface. 0 takes a free one.")
+    port: u16 = 0,
+    @cli.Command(value_name: "PORT", help: "The port of the streams. 0 takes a free one.")
+    stream_port: u16 = 0,
+    @cli.Command(value_name: "N", help: "1 or 4 samples a pixel. 4 smooths edges.")
+    samples: u32 = 1,
+    @cli.Command(value_name: "PATH", help: "The game's Data folder. Left out, WOW_DATA names it.")
+    data: Option<str> = .None,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu, std.os.Libc } {
+        let args = try { cli.parse_versioned<Args>("wrathblood-cameras", VERSION, std.os.args())? } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0u8 { let _ = try std.sys.Stdio.write_out("$message\n") } else { std.sys.Stdio.eprintln(message) }
+                return code
+            }
+        }
+        try { run(args)? } catch {
+            Refused { why } => { std.sys.Stdio.eprintln("wrathblood-cameras: $why"); 2 },
+            gfx.Failed { call, label, why } => { std.sys.Stdio.eprintln("wrathblood-cameras: ${gfx.Failed { call, label, why }.text()}"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(if path.is_empty() { "wrathblood-cameras: $kind" } else { "wrathblood-cameras: $path: $kind" }); 1 },
+        }
+    }
+}
+
+/// The cameras that the flags ask for. They go through the same door as those that come over HTTP.
+fn asked_for(a: Args) -> Vec<Spec> fails { Refused } {
+    let out: Vec<Spec> = []
+    for text in a.camera { out.push(read_spec(std.bytes.of_str(text), Spec.named("camera${out.len() + 1}"))?) }
+    let b = std.bytes.Bytes.new()
+    let looks = false
+    for (k, v) in [("look", a.look.clone()), ("recording", a.recording.clone()), ("from", a.from.clone()), ("pipe", a.pipe.clone())] {
+        if v is .Some(x) { looks = looks || k == "look" || k == "recording"; b.push_str(",\"$k\":"); std.json.push_str(mut b, x) }
+    }
+    for (k, v) in [("place", a.place.clone()), ("eye", a.eye.clone())] { if v is .Some(x) { looks = true; b.push_str(",\"$k\":[$x]") } }
+    if a.wall is .Some(x) {
+        looks = true
+        b.push_str(",\"wall\":")
+        if x == "*" { b.push_str("\"*\"") } else {
+            b.push_byte('[')
+            let parts = x.split(",")
+            for i in 0u64..parts.len() { if i > 0 { b.push_byte(',') }; std.json.push_str(mut b, parts[i]) }
+            b.push_byte(']')
+        }
+    }
+    if a.map is .Some(x) { b.push_str(",\"map\":$x") }
+    for (k, v) in [("at", a.at.clone()), ("speed", a.speed.clone()), ("yaw", a.yaw.clone()), ("pitch", a.pitch.clone()), ("distance", a.distance.clone()), ("fps", a.fps.clone())] { if v is .Some(x) { b.push_str(",\"$k\":$x") } }
+    if a.window { b.push_str(",\"window\":true") }
+    if a.bare { b.push_str(",\"bare\":true") }
+    if !looks {
+        if a.window || a.pipe is .Some(_) || a.picture is .Some(_) && out.is_empty() { fail Refused { why: "say what to look at: --look, --place, --eye, --recording or --wall" } }
+        return move out
+    }
+    b.push_str(",\"size\":")
+    std.json.push_str(mut b, a.size)
+    b.push_byte('}')
+    // The name comes first, and with it no comma too many.
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"name\":\"main\"")
+    text.push_bytes(b)
+    out.push(read_spec(text, Spec.named("main"))?)
+    out
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu, std.os.Libc } fails { Refused, gfx.Failed, std.sys.IoError } {
+    let specs = asked_for(a)?
+    let base = Spec.named("")
+    let (w, h) = read_size(a.size)?
+    base.w = w
+    base.h = h
+    if a.samples != 1 && a.samples != 4 { fail Refused { why: "a pixel has 1 or 4 samples" } }
+    if a.picture is .Some(_) && specs.len() != 1 { fail Refused { why: "--picture is for one camera" } }
+    let data = a.data ?? std.sys.Env.var("WOW_DATA") ?? ""
+    if data.is_empty() { fail Refused { why: "say where the game's Data folder is, with --data or WOW_DATA" } }
+    let views = a.views.clone()
+    if views.is_empty() { if record.views_folder() is .Some(x) { views.push(move x) } else { fail Refused { why: "say where the clients' sockets are, with --views" } } }
+    let token = std.sys.Env.var("WRATHBLOOD_CAMERAS_TOKEN") ?? ""
+    let given = !token.is_empty()
+    if !given { let .Ok(b) = try std.sys.Random.bytes(24) else { fail std.sys.io(.Invalid, "random bytes") }; token = std.text.to_hex(b) }
+    std.sys.Process.ignore_sigpipe()
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let chain = own_chain(data)?
+    defer archive.Chain.close(move chain)
+    let asks = std.sync.Channel.new<Ask>(0)
+    defer std.sync.Channel.release(move asks)
+    let news = std.sync.Channel.new<News>(0)
+    defer std.sync.Channel.release(move news)
+    let plots = std.sync.Channel.new<Plot>(0)
+    defer std.sync.Channel.release(move plots)
+    let loans = std.sync.Channel.new<Loan>(0)
+    defer end_loans(move loans)
+    let tapes = std.sync.Channel.new<TapeAsk>(0)
+    defer std.sync.Channel.release(move tapes)
+    let said = std.sync.Channel.new<TapeSaid>(0)
+    defer std.sync.Channel.release(move said)
+    let pours = std.sync.Channel.new<Pour>(0)
+    defer std.sync.Channel.close_drain(move pours) { move x => let Pour { to, .. } = move x; std.sys.close_quiet(move to) }
+    let desks = std.sync.Channel.new<(feed.Desk, u16)>(0)
+    defer std.sync.Channel.close_drain(move desks) { move x => let (d, _) = move x; d.release() }
+    // Every thread rings the same bell when it has something.
+    let up = poller.waker(.{ raw: BELL })?
+    defer std.sys.Waker.release(move up)
+
+    let (first_w, first_h) = if specs.is_empty() || specs[0].is_wall { (w, h) } else { (specs[0].w, specs[0].h) }
+    let stage = Stage.open(chain, first_w, first_h, a.samples)?
+    let blit = Blit.open(stage.dev)?
+    let web = Web.open(a.port, token, mut poller)?
+    let port = web.port
+    let p = Program {
+        stage: move stage, blit, land: ground.Land.new(), hosts: Hosts.new(views), tapes: Tapes.new(), web: move web, cameras: [], made: 0, everyone: [], edition: 0, base, stream_port: 0,
+        pipes: [], file: .None, begun_ns: std.sys.Clock.now(), hidden: a.hidden,
+    }
+    let begin = Begin { specs, picture: a.picture.clone(), token: if given { "" } else { token.clone() }, port, quiet: a.pipe == .Some("-") }
+    let shop: Option<Shop> = .None
+    let done: Result<(), gfx.Failed> = .Ok(())
+    let served: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let world = fork { bring_world(data, asks, news, up) }
+        let solid = fork { bring_ground(data, plots, loans, up) }
+        let player = fork { play_tapes(data, tapes, said, up) }
+        let sender = fork { try serve_streams(token, a.stream_port, desks, pours, up) }
+        done = try work(mut p, begin, chain, mut poller, stop, desks, Lines { asks, news, plots, loans, tapes, said, pours })
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(plots)
+        std.sync.Channel.close(tapes)
+        if move std.tasks.Task.join(move world) is .Ok(x) { shop = .Some(move x) }
+        let _ = std.tasks.Task.join(move solid)
+        let _ = std.tasks.Task.join(move player)
+        if move std.tasks.Task.join(move sender) is .Ok(r) { served = move r }
+    }
+    let file = std.mem.take(mut p.file)
+    p.close(move shop ?? Shop { land: [], water: .None, goals: [], next: 0 })
+    done?
+    served?
+    if move file is .Some(.Err(why)) { fail Refused { why } }
+    0
+}
+
+/// What the program begins with. `token` is empty when whoever started us knows it.
+priv struct Begin { specs: Vec<Spec>, picture: Option<str>, token: str, port: u16, quiet: bool }
+
+priv fn work(mut p: Program, b: Begin, chain: archive.Chain, mut poller: std.sys.Poller, stop: std.sys.SignalWatcher, desks: std.sync.Channel<(feed.Desk, u16)>, x: Lines) needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu, std.os.Libc } fails { gfx.Failed } {
+    // Without a port for its streams the feed's thread has ended, and says why when it is joined.
+    let .Ok((desk, port)) = try desks.recv() else { return }
+    p.stream_port = port
+    p.hosts.port = port
+    let r: Result<(), gfx.Failed> = try p.begin(b, desk)
+    if r is .Ok(_) { r = try p.run(chain, mut poller, stop, desk, x) }
+    std.sync.Channel.close(x.pours)
+    desk.wake()
+    desk.release()
+    r?
+}
+
+priv fn Program.begin(mut p: Program, b: Begin, desk: feed.Desk) needs { std.sys.Host, gfx.Gpu } fails { gfx.Failed } {
+    for s in b.specs { if p.add(s, desk) is .Err(why) { fail gfx.Failed { call: "camera", label: s.name.clone(), why: move why } } }
+    if b.picture is .Some(path) {
+        let how = if path.ends_with(".jpg") || path.ends_with(".jpeg") { "format=jpg&quality=90" } else { "" }
+        p.cameras[0].wants.push(Wanted { how: feed.Still.of(std.bytes.of_str(how)), whom: .File(path.clone()), since: p.now().seconds })
+        return
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"port\":${b.port},\"streams\":${p.stream_port}")
+    if !b.token.is_empty() { line.push_str(",\"token\":\"${b.token}\"") }
+    line.push_str("}\n")
+    let _ = if b.quiet { try std.sys.Stdio.write_err_bytes(line) } else { try std.sys.Stdio.write_out(line) }
+}
+
+/// Serves streams and pipes until the pours end.
+priv fn serve_streams(token: str, port: u16, desks: std.sync.Channel<(feed.Desk, u16)>, pours: std.sync.Channel<Pour>, bell: std.sys.Waker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    defer std.sync.Channel.close(desks)
+    let f = feed.Feed.open(.{ port, token: token.clone() }, .Some(bell.share()))?
+    defer f.close()
+    if desks.try_send((f.desk(), f.port()?)) is .Err(.Full { item } | .Closed { item }) { let (d, _) = move item; d.release() }
+    while true {
+        f.step(1_000 * MS)?
+        while true {
+            match pours.try_recv() {
+                .Ok(q) => { let Pour { camera, to, plain } = move q; let _ = try f.pour(camera, move to, .Pipe, plain) },
+                .Err(e) => { if e is .Closed { return }; break },
+            }
+        }
+    }
+}

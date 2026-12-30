@@ -1,0 +1,435 @@
+/// The files' readers. Vectors named after WrathPlus are those of its tests in crates/wrathplus-adt,
+/// wrathplus-wdt, wrathplus-formats/src/{terrain,wdl,wrath_liquid_surface}.rs.
+namespace ground
+
+priv fn refusal_adt(b: [u8]) -> Option<Damage> { let r: Result<Adt, Damage> = try Adt.read(b); if r is .Err(e) { .Some(e) } else { .None } }
+
+test "a chunk of a tile" {
+    for from_body in [false, true] {
+        let normals = Vec.filled<u8>(HEIGHTS * 3, 0)
+        normals[3] = 0x81
+        normals[4] = 0x7F
+        let shadow = Vec.filled<u8>(512, 0)
+        shadow[8] = 0b10
+        let b = made_tile(32, 48, [], { col, row, i => 100.0 + (col + row).to_f32() + i.to_f32() / 8.0 }, { col, row =>
+            Extra { flags: if col == 3 { 2 } else { 0 }, area: col + row * 16 + 1, holes: if row == 5 { 0x8001 } else { 0 }, from_body, normals: normals.clone(), shadow: shadow.clone(), layers: [7, 0, 0, 40, 9, 0x100, 0, 41] }
+        })
+        let a = Adt.read(b)?
+        assert a.chunk_count() == 256
+        assert a.chunk(256) is .None
+        let assert .Some(c) = a.chunk(5 * 16 + 3)
+        assert (c.x, c.y) == (3u32, 5u32)
+        assert c.area == 84
+        assert c.is_forbidden()
+        assert c.has_ground()
+        assert c.height(0) == 108.0
+        assert c.height(144) == 126.0
+        // Rows of 9 and 8 by turns; the inner ones lie in the middle of the cells.
+        assert c.point(17) == [line_at(48 * 128 + 41), line_at(32 * 128 + 24), 110.125]
+        let q = c.point(9)
+        assert near_to(q[0], line_at(48 * 128 + 40) - UNIT / 2.0, 0.002)
+        assert near_to(q[1], line_at(32 * 128 + 24) - UNIT / 2.0, 0.002)
+        // Two bits of holes, each for 2 by 2 cells: the first and the last.
+        assert c.is_hole(0, 0)
+        assert c.is_hole(1, 1)
+        assert !c.is_hole(0, 2)
+        assert c.is_hole(7, 6)
+        assert c.normal(1) == .Some([-1.0, 1.0, 0.0])
+        assert c.normal(145) is .None
+        assert c.layer_count() == 2
+        assert c.layer(1) == .Some(Layer { texture: 9, flags: 0x100, alpha_at: 0, effect: 41 })
+        assert c.layer(2) is .None
+        // Bytes 0, 37, 74 ... hold two bits a cell.
+        assert c.top_layer(0, 4) == 1
+        assert c.top_layer(0, 5) == 1
+        assert c.top_layer(0, 6) == 2
+        assert c.is_bare(2, 2)
+        assert !c.is_bare(2, 3)
+        assert c.has_shadow()
+        assert c.is_shadowed(1, 1)
+        assert !c.is_shadowed(1, 0)
+        assert !c.is_shadowed(64, 0)
+    }
+}
+
+test "tiles that share a side compute the same line" {
+    for n in [0i64, 1, 4095, 4096, 6144, 8192] { assert line_of(line_at(n)) == .Some(n) }
+    assert line_of(1.0e9) is .None
+    assert line_of(std.f32.NAN) is .None
+    // WrathPlus's world_to_tile.
+    assert tile_of(-6601.98, -531.87) == (32u32, 44u32)
+    assert tile_of(-6601.98, -535.0) == (33u32, 44u32)
+    assert tile_of(1.0e9, -1.0e9) == (63u32, 0u32)
+    assert tile_file("Azeroth", 32, 48) == "World\\Maps\\Azeroth\\Azeroth_32_48.adt"
+}
+
+test "textures and placements" {
+    let rest: Vec<u8> = []
+    add_part(mut rest, "MTEX", b"a.blp\0b\\c.blp\0")
+    rest.push_bytes(made_puts([Put { model: "Tree.mdx", id: 5, at: [100.0, -200.0, 7.5], turn: [1.0, 2.0, 3.0], scale: 1.5 }], true))
+    rest.push_bytes(made_puts([Put { model: "Inn.wmo", id: 9, at: [-50.0, 60.0, 1.0], set: 2, name_set: 3 }], false))
+    let b = made_tile(31, 31, rest, { _, _, _ => 0.0 }, { _, _ => Extra {} })
+    let a = Adt.read(b)?
+    assert a.texture_count() == 2
+    assert std.bytes.eq(a.texture(1), b"b\\c.blp")
+    assert a.texture(2).is_empty()
+    let assert .Some(d) = a.doodad(0)
+    assert std.bytes.eq(d.name, b"Tree.mdx")
+    assert d.id == 5
+    assert near_to(d.at[0], 100.0, 0.01) && near_to(d.at[1], -200.0, 0.01) && d.at[2] == 7.5
+    assert d.turn == [1.0, 2.0, 3.0]
+    assert d.scale == 1.5
+    assert a.doodad(1) is .None
+    let assert .Some(w) = a.wmo(0)
+    assert std.bytes.eq(w.name, b"Inn.wmo")
+    assert (w.doodad_set, w.name_set) == (2u16, 3u16)
+    assert near_to(w.at[0], -50.0, 0.01) && near_to(w.at[1], 60.0, 0.01)
+    assert w.scale == 1.0
+}
+
+// combined_alpha.rs of WrathPlus: 4 bits spread to 8 and runs that end with the map.
+test "alpha maps" {
+    let out = Vec.filled<u8>(ALPHA_BYTES, 9)
+    let plain = Vec.filled<u8>(2048, 0x8F)
+    let runs: Vec<u8> = [0x03, 1, 2, 3]
+    // 127 at a time goes past the end, and the last run is cut there.
+    for _ in 0u32..40 { runs.push(0xFF); runs.push(200) }
+    let b = made_tile(0, 0, [], { _, _, _ => 0.0 }, { col, _ =>
+        if col == 0 { Extra { layers: [0, 0, 0, 0, 1, 0x100, 0, 0], alpha: plain.clone() } }
+        else if col == 1 { Extra { layers: [0, 0, 0, 0, 1, 0x300, 0, 0], alpha: runs.clone() } }
+        else if col == 2 { Extra { layers: [0, 0, 0, 0, 1, 0x300, 0, 0], alpha: [0x82, 77, 0x85] } }
+        else { Extra { flags: 0x8000, layers: [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0], alpha: [std.num.min(i, 255).to_u8() for i in 0u64..4096] } }
+    })
+    let a = Adt.read(b)?
+    let assert .Some(c) = a.chunk(0)
+    assert !c.alpha_map(false, mut out[0..ALPHA_BYTES - 1])
+    assert c.alpha_map(false, mut out)
+    assert out[0..8] == [255u8, 0, 0, 255, 136, 0, 0, 255]
+    // The last column and row repeat the ones before them.
+    assert out[63 * 4] == 255
+    assert out[(63 * 64 + 1) * 4] == 136
+    // The same bytes as 8 bits don't fill a map.
+    assert c.alpha_map(true, mut out)
+    assert out[0] == 0
+    let assert .Some(c) = a.chunk(1)
+    assert c.alpha_map(false, mut out)
+    assert [out[k * 4] for k in 0u64..5] == [1u8, 2, 3, 200, 200]
+    assert out[4095 * 4] == 200
+    // A run without its byte leaves the rest at 0.
+    let assert .Some(c) = a.chunk(2)
+    assert c.alpha_map(false, mut out)
+    assert [out[k * 4] for k in 0u64..4] == [77u8, 77, 0, 0]
+    let assert .Some(c) = a.chunk(3)
+    assert c.alpha_map(true, mut out)
+    assert (out[200 * 4], out[200 * 4 + 1], out[63 * 4]) == (200u8, 200u8, 63u8)
+}
+
+/// WrathPlus's layer: 2 by 1 cells at column 2 and row 3, of which the second is wet.
+priv fn made_water(format: u16, kind: u16) -> Vec<u8> {
+    let b = Vec.filled<u8>(HEADS, 0)
+    let at = (2u64 * 16 + 7) * 12
+    b.put_u32_le(at, HEADS.to_u32())
+    b.put_u32_le(at + 4, 1)
+    b.put_u32_le(at + 8, (HEADS + 24).to_u32())
+    b.push_u16_le(kind)
+    b.push_u16_le(format)
+    b.push_bytes(floats([-10.0, 50.0]))
+    b.push_bytes([2u8, 3, 2, 1])
+    b.push_u32_le((HEADS + 40).to_u32())
+    b.push_u32_le((HEADS + 41).to_u32())
+    b.push_u64_le(1 << 63)
+    b.push_u64_le(0x1234)
+    b.push(0b10)
+    if format != 2 { b.push_bytes(floats([10.0, 11.0, 12.0, 13.0, 14.0, 15.0])) }
+    if format == 1 { for _ in 0u32..6 { b.push_u16_le(65535); b.push_u16_le(32768) } } else { b.push_bytes([0u8, 1, 127, 128, 254, 255]) }
+    move b
+}
+priv fn with_water(water: [u8]) -> Vec<u8> {
+    let rest: Vec<u8> = []
+    add_part(mut rest, "MH2O", water)
+    let b: Vec<u8> = []
+    b.push_bytes(rest)
+    add_part(mut b, "MCNK", made_chunk(0, 0, 7, 2, Vec.filled<f32>(HEIGHTS, 0.0), Extra {}))
+    move b
+}
+
+test "a layer of water keeps what the file says" {
+    let b = with_water(made_water(0, 65535))
+    let a = Adt.read(b)?
+    assert a.water_count(7, 2) == 1
+    assert a.water_count(2, 7) == 0
+    assert a.water_count(16, 0) == 0
+    let assert .Some(w) = a.water(7, 2, 0)
+    assert a.water(7, 2, 1) is .None
+    assert (w.kind, w.lo, w.hi) == (65535u32, -10.0f32, 50.0f32)
+    assert (w.x, w.y, w.wide, w.deep) == (2u64, 3u64, 2u64, 1u64)
+    assert !w.is_wet(0, 0)
+    assert w.is_wet(1, 0)
+    assert !w.is_wet(2, 0)
+    assert [w.height(i % 3, i / 3) for i in 0u64..6] == [10.0f32, 11.0, 12.0, 13.0, 14.0, 15.0]
+    assert [w.depth(i % 3, i / 3) for i in 0u64..6] == [0u8, 1, 127, 128, 254, 255]
+    assert w.uv(0, 0) is .None
+    assert a.water_marks(7, 2) == .Some(WaterMarks { fishable: 1 << 63, deep: 0x1234 })
+    assert a.water_marks(0, 0) is .None
+
+    let b = with_water(made_water(1, 7))
+    let a = Adt.read(b)?
+    let assert .Some(w) = a.water(7, 2, 0)
+    assert w.uv(2, 1) == .Some((65535u16, 32768u16))
+    assert w.height(2, 1) == 15.0
+    assert w.depth(0, 0) == 255
+
+    // The open sea has depths and no heights, which are then 0.
+    let b = with_water(made_water(2, 2))
+    let a = Adt.read(b)?
+    let assert .Some(w) = a.water(7, 2, 0)
+    assert w.height(1, 1) == 0.0
+    assert w.depth(2, 1) == 255
+}
+
+test "water that makes no sense refuses the tile" {
+    let good = made_water(0, 5)
+    let row = HEADS
+    for (at, value, why) in [
+        (row + 12, 7u8, Damage.BadWater), (row + 14, 0, .BadWater), (row + 2, 9, .BadWater), (row + 18, 9, .CutShort),
+        (row + 22, 9, .CutShort), (row + 41 + 3, 0x7F, .BadWater), ((2 * 16 + 7) * 12 + 6, 1, .CutShort), ((2 * 16 + 7) * 12 + 10, 1, .CutShort),
+    ] {
+        let bad = good.clone()
+        bad[at] = value
+        assert refusal_adt(with_water(bad)) == .Some(why)
+    }
+    assert refusal_adt(with_water(good)) is .None
+}
+
+test "water from before Wrath" {
+    let b: Vec<u8> = floats([1.0, 2.0])
+    for i in 0u32..81 { b.push_u32_le(0); b.push_bytes(floats([i.to_f32()])) }
+    // Two cells of magma, and the rest dry but one that has no height.
+    for i in 0u32..64 { b.push(if i < 2 { 6 } else if i == 9 { 1 } else { 15 }) }
+    while b.len() < OLD_BLOCK { b.push(0) }
+    b.put_u32_le(8 + 21 * 8 + 4, 1.0e20f32.to_bits())
+    let file = made_tile(3, 4, [], { _, _, _ => 0.0 }, { col, _ => if col == 1 { Extra { flags: 0x10, liquid: b.clone() } } else { Extra {} } })
+    let a = Adt.read(file)?
+    let assert .Some(c) = a.chunk(1)
+    let assert .Some(w) = c.old_water(0)
+    assert c.old_water(1) is .None
+    assert (w.kind, w.lo) == (Liquid.Magma, 1.0f32)
+    assert w.is_wet(1, 0)
+    assert !w.is_wet(2, 0)
+    assert !w.is_wet(1, 1) || w.height(2, 2) != 1.0e20
+    assert w.height(3, 2) == 1.0e20
+    assert w.height(2, 1) == 11.0
+    let assert .Some(c) = a.chunk(0)
+    assert c.old_water(0) is .None
+}
+
+test "a map's tiles" {
+    let b = made_wdt(0x4, [(32, 48), (0, 63)])
+    let w = Wdt.read(b)?
+    assert w.has_tile(32, 48)
+    assert w.has_tile(0, 63)
+    assert !w.has_tile(48, 32)
+    assert !w.has_tile(64, 0)
+    assert w.big_alpha()
+    assert w.building() is .None
+    let far = made_wdt(0x80, [])
+    assert Wdt.read(far)?.big_alpha()
+    let old = made_wdt(0x2, [])
+    assert !Wdt.read(old)?.big_alpha()
+    // StormwindJail is like this: one building in the middle, placed in the world's own axes.
+    let b = made_whole("world\\wmo\\jail.wmo")
+    let assert .Some(p) = Wdt.read(b)?.building()
+    assert std.bytes.eq(p.name, b"world\\wmo\\jail.wmo")
+    assert p.at == [0.0, 0.0, 0.0]
+    assert p.turn == [0.0, 180.0, 0.0]
+}
+
+/// WrathPlus's hills, in the only tile, 30 by 41.
+priv fn made_wdl() -> Vec<u8> {
+    let b: Vec<u8> = []
+    add_part(mut b, "MVER", words([18]))
+    let index = Vec.filled<u8>(4096 * 4, 0)
+    index.put_u32_le((41 * 64 + 30) * 4, 16404)
+    add_part(mut b, "MAOF", index)
+    let z: Vec<u8> = []
+    for i in 0i32..289 { z.push_u16_le((i * 37 % 251 - 100).to_i16().to_u16()) }
+    for i in 0i32..256 { z.push_u16_le((i * 53 % 211 - 60).to_i16().to_u16()) }
+    assert z.len() == 1090
+    add_part(mut b, "MARE", z)
+    move b
+}
+
+test "far hills" {
+    let b = made_wdl()
+    let w = Wdl.read(b)?
+    assert w.has_tile(30, 41)
+    assert !w.has_tile(41, 30)
+    assert w.outer(30, 41, 0, 3) == 11
+    assert w.inner(30, 41, 0, 2) == 46
+    for i in 0i32..289 { assert w.outer(30, 41, (i / 17).to_u64(), (i % 17).to_u64()).to_i32() == i * 37 % 251 - 100 }
+    for i in 0i32..256 { assert w.inner(30, 41, (i / 16).to_u64(), (i % 16).to_u64()).to_i32() == i * 53 % 211 - 60 }
+    assert w.height(0.0, 0.0) is .None
+    assert w.height(std.f32.NAN, 0.0) is .None
+    let (north, west) = (EDGE - 41.0 * TILE, EDGE - 30.0 * TILE)
+    for row in 0u64..16 {
+        for col in 0u64..16 {
+            // Corners and middles, a hair inside so that rounding can't leave the tile.
+            let (x, y) = (north - row.to_f32() * CHUNK, west - col.to_f32() * CHUNK)
+            let assert .Some(z) = w.height(x - 0.01, y - 0.01)
+            assert near_to(z, w.outer(30, 41, row, col).to_f32(), 0.3)
+            let assert .Some(z) = w.height(x - CHUNK / 2.0, y - CHUNK / 2.0)
+            assert near_to(z, w.inner(30, 41, row, col).to_f32(), 0.05)
+        }
+    }
+}
+
+test "a building's files" {
+    assert group_file("World\\wmo\\A.WMO", 0) == "world\\wmo\\a_000.wmo"
+    assert group_file("a.wmo", 12) == "a_012.wmo"
+    assert group_file("a.wmo", 123) == "a_123.wmo"
+    assert group_file("a.wmo", 1234) == "a_1234.wmo"
+    let d = Disk.new()
+    put_wmo(mut d, "a.wmo", 77, [Hollow { flags: 9, area: 5, tris: quad(1.0, 2.0), kinds: [0x20, 0x04] }], [Arch { corners: [[1.0, 2.0, 3.0]], plane: [0.0, 0.0, 1.0, -3.0] }], [(0, 0, -1)], [("x.mdx", [4.0, 5.0, 6.0])])
+    let r = WmoRoot.read(d.files[0])?
+    assert (r.id, r.groups, r.flags) == (77u32, 1u64, 4u32)
+    assert r.group_box(1) is .None
+    assert r.set(0) == .Some(DoodadSet { first: 0, count: 1 })
+    let assert .Some(p) = r.doodad(0)
+    assert std.bytes.eq(p.name, b"x.mdx")
+    assert p.at == [4.0, 5.0, 6.0]
+    let assert .Some(g) = portal_of(r, 0)
+    assert (g.corners.len(), g.d) == (12u64, -3.0f32)
+    assert portal_of(r, 1) is .None
+    let g = WmoGroup.read(d.files[1])?
+    assert (g.flags, g.area, g.face_count()) == (9u32, 5u32, 2u64)
+    let assert .Some(f) = face_of(g, 1)
+    assert (f.flags, f.material, f.a, f.c) == (4u8, 3u8, 3u32, 5u32)
+}
+
+// The client's 0x7D7310, with WrathPlus's cases of it: numbers up to 20 are classes, and a group
+// that is by the sea has ocean for water.
+test "which liquid a group has" {
+    assert liquid_of(4, 0, 5) == 13
+    assert liquid_of(4, 0x80000, 1) == 14
+    assert liquid_of(4, 0, 2) == 14
+    assert liquid_of(4, 0, 3) == 19
+    assert liquid_of(4, 0, 4) == 20
+    assert liquid_of(4, 0, 0) == 0
+    assert liquid_of(4, 0, 181) == 181
+    // Without the flag they are one less, and 15 is none.
+    assert liquid_of(0, 0, 0) == 13
+    assert liquid_of(0, 0, 2) == 19
+    assert liquid_of(0, 0, 15) == 0
+    assert liquid_of(0, 0, 0xFFFF_FFFF) == 0
+}
+
+test "hulls" {
+    let b = box_m2(1.0, 2.0)
+    let assert .Some(h) = Hull.read(b)?
+    assert h.triangles() == 12
+    assert h.solid.points.len() == 8
+    assert Hull.read(made_m2([], []))? is .None
+    // A triangle without a surface stops nobody.
+    assert Hull.read(made_m2([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [0, 1, 2]))? is .None
+    let r: Result<Option<Hull>, Damage> = try Hull.read(made_m2([[0.0, 0.0, 0.0]], [0, 1, 2]))
+    assert r is .Err(.CutShort)
+    assert model_file("World\\A.MDX") == "world\\a.m2"
+    assert model_file("b.mdl") == "b.m2"
+    assert model_file("b.m2") == "b.m2"
+}
+
+/// Asks a file for everything it has, whatever it is.
+priv fn read_all(b: [u8], mut out: [u8]) -> u64 {
+    let n = 0u64
+    if (try Adt.read(b)) is .Ok(a) {
+        for i in 0u64..std.num.min(a.chunk_count(), 3) {
+            let .Some(c) = a.chunk(i) else { continue }
+            n += 1
+            for k in [0u64, 144, 145, 9999] { let _ = c.height(k); let _ = c.point(k); let _ = c.normal(k) }
+            for k in 0u64..6 { let _ = c.layer(k); if c.old_water(k) is .Some(w) { let _ = w.height(8, 8); let _ = w.is_wet(9, 9) } }
+            let _ = c.alpha_map(i & 1 == 0, mut out)
+            let _ = c.is_shadowed(63, 63)
+            for k in 0u64..std.num.min(a.water_count(c.x, c.y), 4) {
+                if a.water(c.x, c.y, k) is .Some(w) { let _ = w.height(w.wide, w.deep); let _ = w.depth(8, 8); let _ = w.uv(8, 8); let _ = w.is_wet(7, 7) }
+            }
+            let _ = a.water_marks(c.x, c.y)
+        }
+        for i in 0u64..4 { let _ = a.doodad(i); let _ = a.wmo(i); let _ = a.texture(i) }
+        let t = bare_tile(0, 3, 4)
+        lay_ground(mut t, a, Liquids.stock())
+        let _ = ground_height(t, line_at(4 * 128) - 1.0, line_at(3 * 128) - 1.0)
+        let _ = open_water(t, line_at(4 * 128) - 90.0, line_at(3 * 128) - 250.0)
+    }
+    if (try Wdt.read(b)) is .Ok(w) { n += 1; let _ = w.has_tile(63, 63); if w.building() is .Some(p) { let _ = frame_of(p) } }
+    if (try Wdl.read(b)) is .Ok(w) { n += 1; for i in 0u32..64 { let _ = w.height(line_at((i * 128).to_i64()) - 5.0, line_at(30 * 128) - 9.0) } }
+    if (try WmoRoot.read(b)) is .Ok(r) {
+        n += 1
+        let m = start_building()
+        add_group(mut m, r, .None, Liquids.stock())
+        if (try WmoGroup.read(b)) is .Ok(g) { add_group(mut m, r, .Some(g), Liquids.stock()) }
+        let _ = finish_building(move m, r, Vec.filled<Option<(u32, Box)>>(r.doodad_count(), .Some((0u32, NOWHERE))))
+    }
+    if (try WmoGroup.read(b)) is .Ok(g) {
+        n += 1
+        let d = Disk.new()
+        put_wmo(mut d, "a.wmo", 1, [Hollow {}], [], [], [])
+        if (try WmoRoot.read(d.files[0])) is .Ok(r) {
+            let m = start_building()
+            add_group(mut m, r, .Some(g), Liquids.stock())
+            let made = finish_building(move m, r, [])
+            let _ = by_portals(made, ZERO, .None)
+            let _ = pool_at(made, frame_of(Placement { name: b[0..0], model: 0, id: 0, at: [0.0, 0.0, 0.0], turn: [0.0, 0.0, 0.0], scale: 1.0, flags: 0, doodad_set: 0, name_set: 0, lo: [0.0, 0.0, 0.0], hi: [0.0, 0.0, 0.0] }), ZERO, true)
+        }
+    }
+    if (try Hull.read(b)) is .Ok(h) { n += 1; if h is .Some(x) { let far = 100.0f32; let _ = first_hit(x.solid, V { x: 0.0, y: 0.0, z: 9.0 }, V { x: 0.0, y: 0.0, z: -1.0 }, .Body, mut far) } }
+    n
+}
+
+/// One of each kind, as small as they get.
+priv fn samples() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let old = Vec.filled<u8>(OLD_BLOCK, 1)
+    let small = with_water(made_water(0, 5))
+    small.push_bytes(made_puts([Put { model: "a.m2", id: 1, at: [0.0, 0.0, 0.0] }], true))
+    small.push_bytes(made_puts([Put { model: "a.wmo", id: 1, at: [0.0, 0.0, 0.0] }], false))
+    add_part(mut small, "MCNK", made_chunk(3, 4, 7, 2, Vec.filled<f32>(HEIGHTS, 1.0), Extra { liquid: move old, layers: [0, 0, 0, 0, 1, 0x200, 0, 0], alpha: [0x85, 7], shadow: Vec.filled<u8>(512, 1), normals: Vec.filled<u8>(448, 1) }))
+    out.push(move small)
+    out.push(made_whole("a.wmo"))
+    out.push(made_wdl())
+    let d = Disk.new()
+    let pool = made_pool(2, 1, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [0, 15])
+    put_wmo(mut d, "a.wmo", 77, [Hollow { flags: 0x1000, tris: quad(1.0, 2.0), refs: 1, liquid: 5, pool: move pool }], [Arch { corners: [[1.0, 2.0, 3.0], [4.0, 2.0, 3.0], [1.0, 9.0, 3.0]], plane: [0.0, 0.0, 1.0, -3.0] }], [(0, 0, -1)], [("x.mdx", [4.0, 5.0, 6.0])])
+    out.push(d.files[0].clone())
+    out.push(d.files[1].clone())
+    out.push(box_m2(1.0, 2.0))
+    move out
+}
+
+test "files cut at any length never trap" {
+    let out = Vec.filled<u8>(ALPHA_BYTES, 0)
+    for b in samples() {
+        assert read_all(b, mut out) > 0
+        // The long empty stretches of the maps' files needn't be tried byte by byte.
+        let n = 0u64
+        while n < b.len() { let _ = read_all(b.view_of()[0..n], mut out); n += if b.len() > 9000 && n > 200 && n + 1300 < b.len() { 97u64 } else { 1 } }
+    }
+}
+
+test "files with junk in them never trap" {
+    let out = Vec.filled<u8>(ALPHA_BYTES, 0)
+    let j = new_junk()
+    let read = 0u64
+    for b in samples() {
+        for _ in 0u32..if b.len() > 9000 { 400u32 } else { 3000 } {
+            let v = b.clone()
+            for _ in 0u32..3 {
+                let at = j.next() % v.len()
+                // Counts and offsets are where one byte does most, and those are rarely 0.
+                for _ in 0u32..50 { if v[at] != 0 { break }; at = (at + 1) % v.len() }
+                v[at] = if j.next() & 3 == 0 { 0xFF } else { (j.next() & 0xFF).to_u8() }
+            }
+            read += read_all(v, mut out)
+        }
+    }
+    assert read > 1000
+}

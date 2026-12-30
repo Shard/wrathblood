@@ -1,0 +1,314 @@
+/// SRP6 login maths and the world header cipher.
+///
+/// From wrathplus-srp/src/lib.rs. All byte arrays are little endian, as on the wire.
+/// Left out: `generate_account`'s random salt and the loop that redraws the secret. Both need
+/// randomness, so they belong to the caller. The group is pinned instead of taken from the server.
+namespace srp
+
+/// The safe prime N that every 3.3.5a logon server uses.
+pub const PRIME: [u8; 32] = [
+    0xb7, 0x9b, 0x3e, 0x2a, 0x87, 0x82, 0x3c, 0xab, 0x8f, 0x5e, 0xbf, 0xbf, 0x8e, 0xb1, 0x01, 0x08,
+    0x53, 0x50, 0x06, 0x29, 0x8b, 0x5b, 0xad, 0xbd, 0x5b, 0x53, 0xe1, 0x89, 0x5e, 0x64, 0x4b, 0x89,
+]
+/// The generator g.
+pub const GENERATOR: u8 = 7
+
+const G: [u64; 4] = [7, 0, 0, 0]
+
+/// Longest account name or password.
+pub const NAME_MAX: u64 = 16
+
+/// An account name or password in the form both sides hash: upper case ASCII.
+@derive(Copy)
+pub struct Name { bytes: [u8; 16], len: u64 }
+
+/// `.None` unless `raw` is 1 to 16 ASCII bytes without control characters.
+pub fn name(raw: [u8]) -> Option<Name> {
+    if raw.is_empty() || raw.len() > NAME_MAX { return .None }
+    let n = Name { bytes: [0u8; 16], len: raw.len() }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 0x20u8 || c > 0x7eu8 { return .None }
+        n.bytes[i] = upper(c)
+    }
+    .Some(n)
+}
+
+pub fn Name.text(n: Name) -> [u8] { n.bytes[0..n.len] }
+
+priv fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32u8 } else { c } }
+
+/// Whether the server offers the group we know. Refuse any other: a weak one would leak the password.
+pub fn group_ok(g: [u8], n: [u8]) -> bool { g.len() == 1 && g[0] == GENERATOR && n == PRIME }
+
+/// Whether a public key may be used. 0 and N are the only 32-byte multiples of N, and either
+/// would make the session key predictable.
+pub fn public_ok(key: [u8; 32]) -> bool {
+    let zero = true
+    let prime = true
+    for i in 0u64..32u64 {
+        if key[i] != 0u8 { zero = false }
+        if key[i] != PRIME[i] { prime = false }
+    }
+    !zero && !prime
+}
+
+/// The client's half of a logon.
+@derive(Copy)
+pub struct Proof {
+    /// Our public key A.
+    pub a: [u8; 32],
+    /// Our proof M1.
+    pub m1: [u8; 20],
+    /// The session key K, which also keys the world header cipher.
+    pub key: [u8; 40],
+    /// False when servers may hash one of these values at another width. Draw a new secret then:
+    /// about 1 draw in 50 needs it. Always false when the server's key is refused, so check
+    /// `public_ok` before drawing again.
+    pub stable: bool,
+}
+
+/// Answers the server's challenge with one drawn `secret`. Letter case of `user` and `pass` doesn't matter.
+pub fn prove(m: Mont, user: [u8], pass: [u8], salt: [u8; 32], b: [u8; 32], secret: [u8; 32]) -> Proof {
+    if !public_ok(b) { return Proof { a: [0u8; 32], m1: [0u8; 20], key: [0u8; 40], stable: false } }
+    let x = pad(hash_x(user, pass, salt))
+    let own = uint.U256.from_le_bytes(secret)
+    let a = to_bytes(power(m, own))
+    let u = pad(sha(a, b))
+    // S = (B - 3 * g^x) ^ (a + u * x)
+    let base = m.sub(m.reduce(from_bytes(b)), m.triple(power(m, x)))
+    let s = to_bytes(m.pow(base, u.mul_wide(x).wrapping_add(own.to_u512()).to_limbs()))
+    let key = interleave(s)
+    let m1 = hash_m1(user, salt, a, b, key)
+    // Servers that drop zero bytes from the high end hash a different A, K or M1, and AzerothCore's
+    // interleave drops them from the low end of S.
+    Proof { a, m1, key, stable: a[31] != 0u8 && s[0] != 0u8 && key[39] != 0u8 && m1[19] != 0u8 }
+}
+
+/// Whether the server proved it knows our verifier. False usually means a wrong password.
+pub fn server_ok(p: Proof, m2: [u8; 20]) -> bool { same(hash_m2(p.a, p.m1, p.key), m2) }
+
+/// What a server stores beside the salt: g^x.
+pub fn verifier(m: Mont, user: [u8], pass: [u8], salt: [u8; 32]) -> [u8; 32] {
+    to_bytes(power(m, pad(hash_x(user, pass, salt))))
+}
+
+/// The realm's half of a logon, for the fake realm.
+@derive(Copy)
+pub struct Server { user: Name, v: [u8; 32], salt: [u8; 32], secret: [u8; 32], b: [u8; 32] }
+
+/// What the realm learns from a good proof.
+@derive(Copy)
+pub struct Accepted { pub key: [u8; 40], pub m2: [u8; 20] }
+
+/// A `user` that breaks the name rules gets a server that accepts nobody.
+pub fn Server.new(m: Mont, user: [u8], v: [u8; 32], salt: [u8; 32], secret: [u8; 32]) -> Server {
+    let who = name(user) ?? Name { bytes: [0u8; 16], len: 0 }
+    // B = 3 * v + g^b
+    let b = m.add(m.triple(m.reduce(from_bytes(v))), power(m, uint.U256.from_le_bytes(secret)))
+    Server { user: who, v, salt, secret, b: to_bytes(b) }
+}
+
+pub fn Server.public(s: Server) -> [u8; 32] { s.b }
+
+pub fn Server.accept(s: Server, m: Mont, a: [u8; 32], m1: [u8; 20]) -> Option<Accepted> {
+    if s.user.len == 0 || !public_ok(a) || !public_ok(s.b) { return .None }
+    let u = pad(sha(a, s.b))
+    // S = (A * v^u) ^ b
+    let base = m.times(m.reduce(from_bytes(a)), m.pow(m.reduce(from_bytes(s.v)), wide(u)))
+    let key = interleave(to_bytes(m.pow(base, wide(uint.U256.from_le_bytes(s.secret)))))
+    if !same(hash_m1(s.user.text(), s.salt, a, s.b, key), m1) { return .None }
+    .Some(Accepted { key, m2: hash_m2(a, m1, key) })
+}
+
+/// x = SHA1(salt | SHA1(USER:PASS))
+priv fn hash_x(user: [u8], pass: [u8], salt: [u8; 32]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    update_upper(mut h, user)
+    h.update(b":")
+    update_upper(mut h, pass)
+    sha(salt, h.finish())
+}
+
+/// M1 = SHA1((SHA1(N) ^ SHA1(g)) | SHA1(USER) | salt | A | B | K)
+priv fn hash_m1(user: [u8], salt: [u8; 32], a: [u8; 32], b: [u8; 32], key: [u8; 40]) -> [u8; 20] {
+    let group = std.crypto.sha1(PRIME)
+    let g = std.crypto.sha1([GENERATOR])
+    for i in 0u64..20u64 { group[i] = group[i] ^ g[i] }
+    let who = std.crypto.Sha1.new()
+    update_upper(mut who, user)
+    let h = std.crypto.Sha1.new()
+    h.update(group)
+    h.update(who.finish())
+    h.update(salt)
+    h.update(a)
+    h.update(b)
+    h.update(key)
+    h.finish()
+}
+
+/// M2 = SHA1(A | M1 | K)
+priv fn hash_m2(a: [u8; 32], m1: [u8; 20], key: [u8; 40]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(a)
+    h.update(m1)
+    h.update(key)
+    h.finish()
+}
+
+/// K: SHA-1 of the even and of the odd bytes of S, interleaved. All 32 bytes count, zeros too.
+priv fn interleave(s: [u8; 32]) -> [u8; 40] {
+    let even: [u8; 16] = [0u8; 16]
+    let odd: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        even[i] = s[2 * i]
+        odd[i] = s[2 * i + 1]
+    }
+    let g = std.crypto.sha1(even)
+    let h = std.crypto.sha1(odd)
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0u64..20u64 {
+        key[2 * i] = g[i]
+        key[2 * i + 1] = h[i]
+    }
+    key
+}
+
+priv fn update_upper(mut h: std.crypto.Sha1, text: [u8]) {
+    for i in 0u64..text.len() { h.update([upper(text[i])]) }
+}
+
+priv fn sha(first: [u8], second: [u8]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(first)
+    h.update(second)
+    h.finish()
+}
+
+priv fn same(a: [u8; 20], b: [u8; 20]) -> bool {
+    let diff: u8 = 0
+    for i in 0u64..20u64 { diff = diff | (a[i] ^ b[i]) }
+    diff == 0u8
+}
+
+priv fn pad(d: [u8; 20]) -> uint.U256 {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0u64..20u64 { b[i] = d[i] }
+    uint.U256.from_le_bytes(b)
+}
+
+/// g ^ exp mod N
+priv fn power(m: Mont, exp: uint.U256) -> [u64; 4] { m.pow(G, wide(exp)) }
+
+priv fn wide(x: uint.U256) -> [u64; 8] { x.to_u512().to_limbs() }
+priv fn from_bytes(b: [u8; 32]) -> [u64; 4] { uint.U256.from_le_bytes(b).to_limbs() }
+priv fn to_bytes(x: [u64; 4]) -> [u8; 32] { uint.U256.from_limbs(x).to_le_bytes() }
+
+// 256-bit modular arithmetic: fixed-size Montgomery form, no heap.
+
+/// Constants for one modulus. Build it once with `prime()` and share it between sessions.
+@derive(Copy)
+pub struct Mont { n: [u64; 4], n0: u64, rr: [u64; 4], one: [u64; 4] }
+
+pub fn prime() -> Mont { Mont.new(from_bytes(PRIME)) }
+
+/// `n` must be odd and have its top bit set.
+@overflow(wrap)
+priv fn Mont.new(n: [u64; 4]) -> Mont {
+    let inv: u64 = 1
+    for _i in 0u64..6u64 { inv = inv * (2u64 - n[0] * inv) }
+    // R mod n and R^2 mod n, by doubling 1.
+    let x: [u64; 4] = [1, 0, 0, 0]
+    let one: [u64; 4] = [0; 4]
+    for i in 0u64..512u64 {
+        let top = x[3] >> 63
+        x = less([x[0] << 1, (x[1] << 1) | (x[0] >> 63), (x[2] << 1) | (x[1] >> 63), (x[3] << 1) | (x[2] >> 63)], top != 0, n)
+        if i == 255 { one = x }
+    }
+    Mont { n, n0: 0u64 - inv, rr: x, one }
+}
+
+/// base ^ exp mod n. `base` must already be below n.
+priv fn Mont.pow(m: Mont, base: [u64; 4], exp: [u64; 8]) -> [u64; 4] {
+    let b = m.mul(base, m.rr)
+    let acc = m.one
+    let started = false
+    let i: u64 = 512
+    while i > 0 {
+        i = i - 1
+        if started { acc = m.mul(acc, acc) }
+        if ((exp[i / 64] >> (i % 64)) & 1u64) == 1u64 {
+            acc = m.mul(acc, b)
+            started = true
+        }
+    }
+    m.mul(acc, [1, 0, 0, 0])
+}
+
+/// a * b mod n, for plain numbers below n.
+priv fn Mont.times(m: Mont, a: [u64; 4], b: [u64; 4]) -> [u64; 4] { m.mul(m.mul(a, m.rr), b) }
+
+/// Any 256-bit number mod n. One subtraction is enough because n has its top bit set.
+priv fn Mont.reduce(m: Mont, x: [u64; 4]) -> [u64; 4] { less(x, false, m.n) }
+
+priv fn Mont.triple(m: Mont, x: [u64; 4]) -> [u64; 4] { m.add(m.add(x, x), x) }
+
+priv fn Mont.add(m: Mont, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, over) = uint.U256.from_limbs(a).overflowing_add(uint.U256.from_limbs(b))
+    less(s.to_limbs(), over, m.n)
+}
+
+priv fn Mont.sub(m: Mont, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let x = uint.U256.from_limbs(a)
+    let y = uint.U256.from_limbs(b)
+    let d = if x.ge(y) { x.wrapping_sub(y) } else { x.wrapping_add(uint.U256.from_limbs(m.n)).wrapping_sub(y) }
+    d.to_limbs()
+}
+
+/// Montgomery product: a * b / R mod n.
+@overflow(wrap)
+priv fn Mont.mul(m: Mont, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0u64..4u64 {
+        let ai = a[i]
+        let (r0, c) = mac(t0, ai, b[0], 0u64)
+        let (r1, c) = mac(t1, ai, b[1], c)
+        let (r2, c) = mac(t2, ai, b[2], c)
+        let (r3, c) = mac(t3, ai, b[3], c)
+        let (r4, over) = std.u64.carrying_add(t4, c, false)
+        let q = r0 * m.n0
+        let (_, c) = mac(r0, q, m.n[0], 0u64)
+        let (s0, c) = mac(r1, q, m.n[1], c)
+        let (s1, c) = mac(r2, q, m.n[2], c)
+        let (s2, c) = mac(r3, q, m.n[3], c)
+        let (s3, over2) = std.u64.carrying_add(r4, c, false)
+        t0 = s0
+        t1 = s1
+        t2 = s2
+        t3 = s3
+        t4 = (if over { 1u64 } else { 0u64 }) + (if over2 { 1u64 } else { 0u64 })
+    }
+    less([t0, t1, t2, t3], t4 != 0, m.n)
+}
+
+/// acc + a * b + c, as (low, high).
+@inline(always) @overflow(wrap)
+priv fn mac(acc: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+    let w = std.u64.mul_wide(a, b)
+    let (lo, c1) = std.u64.carrying_add(w.lo, acc, false)
+    let (lo, c2) = std.u64.carrying_add(lo, c, false)
+    (lo, w.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 }))
+}
+
+/// x mod n for x below 2n. `over` says x also has bit 256 set.
+priv fn less(x: [u64; 4], over: bool, n: [u64; 4]) -> [u64; 4] {
+    let (d0, b) = std.u64.borrowing_sub(x[0], n[0], false)
+    let (d1, b) = std.u64.borrowing_sub(x[1], n[1], b)
+    let (d2, b) = std.u64.borrowing_sub(x[2], n[2], b)
+    let (d3, b) = std.u64.borrowing_sub(x[3], n[3], b)
+    if over || !b { [d0, d1, d2, d3] } else { x }
+}

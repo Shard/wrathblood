@@ -1,0 +1,298 @@
+/// Dungeons and raids: which we are bound to, how hard they are to be, and when they are reset.
+///
+/// From wrathplus-app-ui/src/{ui_instance,wrath_saved_instances,wrath_unit_popup}.rs and
+/// ui_native/wrath_difficulty.rs. Left out: the names of difficulties, which the lines carry, and how
+/// a raid that can switch to heroic shows its own.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum InstanceNote {
+    /// The list of what we are bound to came, or changed.
+    Bound,
+    /// How hard dungeons (`raid` false) or raids are for us changed: `Instances.difficulty`.
+    Difficulty { raid: bool, difficulty: u8 },
+    /// The instance we are in is so hard. `heroic` when a raid was switched to it.
+    Here { difficulty: u8, heroic: bool },
+    /// We are bound to this instance in `ms`, unless we leave. `bosses` has a bit for each that is dead.
+    Warned { ms: u32, bosses: u32, extended: bool },
+    /// We came into a raid that is reset in `seconds`.
+    Welcome { map: u32, difficulty: u32, seconds: u32, locked: bool, extended: bool },
+    Says(Line),
+    /// The same about an instance, and a number of hours or minutes that some have.
+    SaysMap { line: Line, map: u32, difficulty: u32, number: u32 },
+    /// Our body lies outside, so we can't be raised here.
+    CorpseOutside,
+    /// The frames of the bosses we fight.
+    Boss(proto.instances.Encounter),
+}
+
+pub struct Instances {
+    /// How hard we want dungeons and raids, and how our group has them.
+    own: [u8; 2],
+    group: [u8; 2],
+    /// Of the instance we are in, as the server said when we came.
+    here: u8,
+    heroic: bool,
+    /// Why the reset of a dungeon can be offered: the server says that we are bound to one, or we
+    /// walked out of one ourselves.
+    binds: bool,
+    walked: bool,
+    /// The map we are on.
+    map: u32,
+    priv book: Option<Box<BoundBook>>,
+}
+
+pub fn Instances.new() -> Instances { Instances { own: [0, 0], group: [0, 0], here: 0, heroic: false, binds: false, walked: false, map: NOWHERE, book: .None } }
+
+const NOWHERE: u32 = 0xffff_ffff
+
+priv struct BoundBook {
+    rows: Vec<proto.instances.Bound>,
+    /// When the rows came: their seconds count from then.
+    at_ms: u64,
+    /// The last dungeon we left, and when.
+    last: u32,
+    last_ms: u64,
+    /// Until when we can leave without being bound.
+    warned: Option<(proto.instances.Warning, u64)>,
+}
+
+/// More than there are instances. What comes past it isn't kept.
+const MOST_BOUND: u64 = 1000
+
+/// The game offers a reset this long after we left.
+const RESET_OFFER_MS: u64 = 90_000_000
+
+priv fn Instances.write(mut i: Instances, on: |mut BoundBook| -> ()) {
+    if i.book is .None { i.book = .Some(Box.new(BoundBook { rows: [], at_ms: 0, last: NOWHERE, last_ms: 0, warned: .None })) }
+    let idle = false
+    alter(mut i.book, { mut b =>
+        on(mut b)
+        idle = b.rows.is_empty() && b.last == NOWHERE && b.warned is .None
+    })
+    if idle { i.book = .None }
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// Of `party` it needs to know whether we are in a group.
+pub fn Instances.packet(mut i: Instances, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, party: Party) -> bool {
+    match op {
+        wire.SMSG_RAID_INSTANCE_INFO => {
+            let .Some(rows) = proto.instances.read_bound(body) else { return notes.spoiled() }
+            let none = rows.len() == 0 && i.book is .None
+            if !none {
+                let list: Vec<proto.instances.Bound> = Vec.with_capacity(std.num.min(rows.len(), MOST_BOUND))
+                while list.len() < MOST_BOUND && rows.next() is .Some(r) { list.push(r) }
+                i.write({ mut b =>
+                    std.mem.swap(mut b.rows, mut list)
+                    b.at_ms = now_ms
+                })
+            }
+            notes.add(.Instances(.Bound))
+        },
+        wire.MSG_SET_DUNGEON_DIFFICULTY | wire.MSG_SET_RAID_DIFFICULTY => {
+            let .Some(d) = proto.instances.read_difficulty(body) else { return notes.spoiled() }
+            let raid = op == wire.MSG_SET_RAID_DIFFICULTY
+            let k = if raid { 1u64 } else { 0u64 }
+            let was = i.difficulty(raid, party)
+            // There are four at most.
+            let to = std.num.min(d.difficulty, 255u32).to_u8()
+            if d.own { i.own[k] = to }
+            if d.in_group { i.group[k] = to }
+            let is = i.difficulty(raid, party)
+            if is != was {
+                notes.add(.Instances(.Difficulty { raid, difficulty: is }))
+                notes.add(.Instances(.SaysMap { line: if raid { .RaidDifficulty } else { .DungeonDifficulty }, map: NOWHERE, difficulty: is.to_u32(), number: is.to_u32() + 1u32 }))
+            }
+        },
+        wire.SMSG_INSTANCE_DIFFICULTY => {
+            let .Some(h) = proto.instances.read_here(body) else { return notes.spoiled() }
+            i.here = std.num.min(h.difficulty, 255u32).to_u8()
+            i.heroic = h.heroic
+            notes.add(.Instances(.Here { difficulty: i.here, heroic: i.heroic }))
+        },
+        wire.SMSG_INSTANCE_LOCK_WARNING_QUERY => {
+            let .Some(w) = proto.instances.read_warning(body) else { return notes.spoiled() }
+            if w.ms != 0u32 || i.book is .Some(_) { i.write({ mut b => b.warned = if w.ms == 0u32 { .None } else { .Some((w, later(now_ms, w.ms.to_u64()))) } }) }
+            if w.ms != 0u32 { notes.add(.Instances(.Warned { ms: w.ms, bosses: w.bosses, extended: w.extended })) }
+        },
+        wire.SMSG_INSTANCE_SAVE_CREATED => {
+            let .Some(kind) = proto.instances.read_word(body) else { return notes.spoiled() }
+            // 1 is a remark for game masters, more than that nothing.
+            if kind == 0u32 && i.book is .Some(_) { i.write({ mut b => b.warned = .None }) }
+            if kind < 2u32 { notes.add(.Instances(.Says(.InstanceSaved))) }
+        },
+        wire.SMSG_RAID_INSTANCE_MESSAGE => {
+            let .Some(n) = proto.instances.read_notice(body) else { return notes.spoiled() }
+            // The client counts in signed numbers.
+            let s = std.num.max(n.seconds.to_i32(), 0).to_u32()
+            let told: Option<(Line, u32)> = match n.kind {
+                proto.instances.RESETS_IN_HOURS => .Some((.ResetHours, s / 3600u32)),
+                proto.instances.RESETS_IN_MINUTES => .Some((.ResetMinutes, s / 60u32)),
+                proto.instances.RESETS_NOW => .Some((.ResetSoon, s / 60u32)),
+                proto.instances.EXPIRED => .Some((.RaidExpired, 0u32)),
+                _ => .None,
+            }
+            if told is .Some((line, number)) { notes.add(.Instances(.SaysMap { line, map: n.map, difficulty: n.difficulty, number })) }
+            if n.kind == proto.instances.WELCOME {
+                notes.add(.Instances(.Welcome { map: n.map, difficulty: n.difficulty, seconds: n.seconds, locked: n.locked, extended: n.extended }))
+            }
+        },
+        wire.SMSG_INSTANCE_RESET => {
+            let .Some(map) = proto.instances.read_word(body) else { return notes.spoiled() }
+            if i.book is .Some(_) { i.write({ mut b => b.last = NOWHERE }) }
+            i.walked = false
+            notes.add(.Instances(.SaysMap { line: .InstanceReset, map, difficulty: 0, number: 0 }))
+        },
+        wire.SMSG_INSTANCE_RESET_FAILED => {
+            let .Some(f) = proto.instances.read_not_reset(body) else { return notes.spoiled() }
+            let line: Option<Line> = match f.why { 0 => .Some(.ResetFailed), 1 => .Some(.ResetOffline), 2 => .Some(.ResetZoning), _ => .None }
+            if line is .Some(l) { notes.add(.Instances(.SaysMap { line: l, map: f.map, difficulty: 0, number: 0 })) }
+        },
+        wire.SMSG_UPDATE_LAST_INSTANCE => {
+            let .Some(map) = proto.instances.read_word(body) else { return notes.spoiled() }
+            i.left(map, now_ms, see)
+        },
+        wire.SMSG_UPDATE_INSTANCE_OWNERSHIP => {
+            let .Some(x) = proto.instances.read_word(body) else { return notes.spoiled() }
+            i.binds = x != 0u32
+        },
+        wire.SMSG_RESET_FAILED_NOTIFY => {
+            if proto.instances.read_word(body) is .None { return notes.spoiled() }
+        },
+        wire.SMSG_CORPSE_NOT_IN_INSTANCE => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Instances(.CorpseOutside))
+        },
+        wire.SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT => {
+            let .Some(e) = proto.instances.read_encounter(body) else { return notes.spoiled() }
+            notes.add(.Instances(.Boss(e)))
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// We were in the instance `map` and may want it reset. Not while we stand in it: the server tells of
+/// each one that we are bound to when we change maps.
+/// Raids are no dungeons, and can't be reset.
+priv fn Instances.left(mut i: Instances, map: u32, now_ms: u64, see: See) {
+    if map == i.map || !is_party_dungeon(map, see) { return }
+    i.write({ mut b =>
+        b.last = map
+        b.last_ms = now_ms
+    })
+}
+
+/// We came to a map. `party_dungeon` of the one we were on: having been inside, we are bound to it.
+fn Instances.entered(mut i: Instances, map: u32, now_ms: u64, see: See) {
+    let was = i.map
+    i.map = map
+    i.here = 0
+    i.heroic = false
+    if was != map && was != NOWHERE && is_party_dungeon(was, see) {
+        i.walked = true
+        i.left(was, now_ms, see)
+    }
+}
+
+/// `Party` reads the list of the group. It also says how hard its instances are.
+fn Instances.grouped(mut i: Instances, party: Party) {
+    if party.grouped() { i.group = [party.loot.dungeon_difficulty, party.loot.raid_difficulty] }
+}
+
+priv fn is_party_dungeon(map: u32, see: See) -> bool { see.tables.data.map(map) is .Some(m) && m.instance_type() == 1u32 }
+
+// --- What there is to know ----------------------------------------------------------------------
+
+/// How hard a dungeon or a raid is that we go into: 0 normal and 1 heroic, and for raids 0 for 10, 1 for
+/// 25, 2 and 3 for the same heroic.
+pub fn Instances.difficulty(i: Instances, raid: bool, party: Party) -> u8 {
+    let k = if raid { 1u64 } else { 0u64 }
+    if party.grouped() { i.group[k] } else { i.own[k] }
+}
+
+/// Of the instance we are in, and whether it was switched to heroic.
+pub fn Instances.here(i: Instances) -> (u8, bool) { (i.here, i.heroic) }
+
+/// The map we are on. 0xffffffff before the login.
+pub fn Instances.map(i: Instances) -> u32 { i.map }
+
+/// Every instance we are bound to, with the seconds until its reset from now on. `ask` first.
+pub fn Instances.each(i: Instances, now_ms: u64, on: |proto.instances.Bound| -> ()) {
+    let .Some(x) = i.book else { return }
+    let b = x.view_of()[0]
+    let passed = std.num.min(now_ms.saturating_sub(b.at_ms) / 1000, 0xffff_ffff).to_u32()
+    for r in b.rows { on(proto.instances.Bound { seconds: r.seconds.saturating_sub(passed), ..r }) }
+}
+
+/// How long until we are bound to the instance we are in, in milliseconds.
+pub fn Instances.warning(i: Instances, now_ms: u64) -> Option<u64> {
+    let .Some(x) = i.book else { return .None }
+    let .Some((_, until)) = x.view_of()[0].warned else { return .None }
+    if until > now_ms { .Some(until - now_ms) } else { .None }
+}
+
+/// The dungeon that the game would offer to reset now.
+pub fn Instances.can_reset(i: Instances, now_ms: u64, see: See) -> Option<u32> {
+    if !(i.binds || i.walked) || is_party_dungeon(i.map, see) { return .None }
+    let .Some(x) = i.book else { return .None }
+    let b = x.view_of()[0]
+    if b.last == NOWHERE || now_ms > later(b.last_ms, RESET_OFFER_MS) { return .None }
+    .Some(b.last)
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks what we are bound to.
+pub fn Instances.ask(_i: Instances, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_REQUEST_RAID_INFO) }
+
+/// Resets the dungeons we were in, so that we find them new. In a group its leader does it.
+pub fn Play.reset_instances(p: Play, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if p.party.grouped() && p.party.leader != see.me() { return .Some(.Says(.NotLeader)) }
+    if p.instances.can_reset(now_ms, see) is .None { return .Some(.NoSuch) }
+    send_empty(mut tx, wire.CMSG_RESET_INSTANCES)
+    .None
+}
+
+/// Chooses how hard dungeons (0 or 1) or raids (0 to 3) are to be. In a group its leader does it. The
+/// server's answer sets it.
+pub fn Play.set_difficulty(p: Play, raid: bool, difficulty: u8, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if difficulty > (if raid { 3u8 } else { 1u8 }) { return .Some(.NoSuch) }
+    if p.party.grouped() && p.party.leader != see.me() { return .Some(.Says(.NotLeader)) }
+    let at = begin(mut tx, (if raid { wire.MSG_SET_RAID_DIFFICULTY } else { wire.MSG_SET_DUNGEON_DIFFICULTY }).to_u32())
+    tx.push_u32_le(difficulty.to_u32())
+    end(mut tx, at)
+    .None
+}
+
+/// Keeps an instance past its reset, or no longer.
+pub fn Instances.extend(mut i: Instances, row: u64, on: bool, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if i.book is .None { return .Some(.NoSuch) }
+    let found = false
+    i.write({ mut b =>
+        if row < b.rows.len() {
+            found = true
+            let at = begin(mut tx, wire.CMSG_SET_SAVED_INSTANCE_EXTEND)
+            proto.instances.put_extend(mut tx, b.rows[row].map, b.rows[row].difficulty, on)
+            end(mut tx, at)
+            b.rows[row].extended = on
+        }
+    })
+    if found { .None } else { .Some(.NoSuch) }
+}
+
+/// Answers `Warned`: stays and is bound at once, or is put out.
+pub fn Instances.answer_warning(i: Instances, stay: bool, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if i.warning(now_ms) is .None { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_INSTANCE_LOCK_RESPONSE)
+    tx.push_byte(if stay { 1u8 } else { 0u8 })
+    end(mut tx, at)
+    .None
+}
+
+pub fn Instances.heap(i: Instances) -> u64 {
+    let .Some(b) = i.book else { return 0 }
+    std.mem.size_of<BoundBook>() + b.view_of()[0].rows.cap() * std.mem.size_of<proto.instances.Bound>()
+}

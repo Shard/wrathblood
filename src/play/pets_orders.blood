@@ -1,0 +1,280 @@
+/// Orders to our pet: its buttons, commands and stances, what it casts by itself, and its menu.
+///
+/// From wrathplus-app-ui/src/ui_pet/{drain,usable,menu}.rs, ui_action/toggle.rs and
+/// wrathplus-app-world/src/{spell/cast_target.rs,target/attack_gate.rs,target/scan/pet_attack.rs}.
+/// Differences: a spell that needs a place answers `WantsPlace`, since there is no cursor, and is
+/// cast with `Play.pet_casts_at`. Whether the pet may attack a unit is judged as if we did. WrathPlus
+/// can't press the buttons of a vehicle, whose bar the server always sends switched off: here they
+/// cast with CMSG_PET_CAST_SPELL, the packet for units that we act through.
+namespace play
+
+/// Why an order wasn't sent.
+@derive(Copy, Eq, Show)
+pub enum PetRefusal {
+    /// Nobody obeys us.
+    NoPet,
+    /// It can't act now, or we can't tell it to: see `Pets.obeys`. The client says nothing.
+    Deaf,
+    /// The button is empty or holds what nobody knows.
+    Empty,
+    /// The spell needs a place: `Play.pet_casts_at`.
+    WantsPlace,
+    /// It can't attack, or not that one, and doesn't fight already.
+    CantAttack,
+    /// The pet never casts this by itself.
+    NotAutomatic,
+    /// It isn't ours to name or to let go for good, or can't be named again.
+    NotAllowed,
+    /// ERR_NAME_NO_NAME.
+    NoName,
+}
+
+/// Presses a button of the bar, counted from 0. `whom` is 0 for our target.
+pub fn Play.press_pet(mut p: Play, place: u64, whom: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.pets.bars.is_empty() { return .Some(.NoPet) }
+    if place >= proto.pets.BUTTONS { return .Some(.Empty) }
+    p.order_pet(p.pets.bars[0].words[place], whom, now_ms, see, mut shared, mut notes, mut tx)
+}
+
+/// Gives the pet an order: a word such as `proto.pets.ATTACK`, or one of its buttons or spells.
+pub fn Play.order_pet(mut p: Play, word: u32, whom: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.pets.bars.is_empty() { return .Some(.NoPet) }
+    if is_seat_button(word) { return p.press_seat(word & 0x00ff_ffff, whom, now_ms, see, mut notes, mut tx) }
+    if !p.pets.obeys(see) { return .Some(.Deaf) }
+    let pet = p.pets.bars[0].pet
+    let target = if whom != 0 { whom } else { p.targets.now }
+    match proto.pets.act(word) {
+        .Unknown => { return .Some(.Empty) },
+        .Spell(id) => {
+            let .Some(s) = see.spell(id) else { return .Some(.Empty) }
+            // What it does already, it stops doing.
+            if p.pet_shows(s, now_ms) {
+                let at = begin(mut tx, wire.CMSG_PET_CANCEL_AURA)
+                proto.pets.put_spell(mut tx, pet, id)
+                end(mut tx, at)
+                return .None
+            }
+            if wants_place(s) { return .Some(.WantsPlace) }
+            // A possessed unit casts as we do, and so do spells that pick their target themselves.
+            if !p.pets.possessed(see) && s.attributes(4) & 0x20 == 0 {
+                p.pets.bars[0].cooldowns.start_global(id, s, now_ms, p.spells, see.family())
+                notes.add(.Pets(.Cooldowns))
+            }
+        },
+        .Stance(id) => {
+            p.pets.bars[0].stance = id.to_u8()
+            notes.add(.Pets(.Changed))
+        },
+        .Command(id) => match id {
+            0 | 1 => {
+                p.pets.bars[0].command = id.to_u8()
+                notes.add(.Pets(.Changed))
+            },
+            2 => {
+                let blocked = pet_blocked(pet, see)
+                if !blocked && p.pick_for_pet(pet, target, now_ms, see, mut shared, mut notes, mut tx) { p.pets.bars[0].attacking = true }
+                // One that fights already is told all the same.
+                if !p.pets.bars[0].attacking { return .Some(.CantAttack) }
+                notes.add(.Pets(.Changed))
+                put_pet_action(pet, word, if blocked { target } else { p.targets.now }, mut tx)
+                return .None
+            },
+            _ => (),
+        },
+    }
+    put_pet_action(pet, word, target, mut tx)
+    .None
+}
+
+/// Casts a spell of the vehicle that we steer.
+priv fn Play.press_seat(mut p: Play, spell: u32, whom: u64, now_ms: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    let pet = p.pets.bars[0].pet
+    let .Some(s) = see.spell(spell) else { return .Some(.Empty) }
+    if !see.known(pet) || see.master(pet) != see.me() || see.unit_flags(pet) & HELPLESS != 0 { return .Some(.Deaf) }
+    if wants_place(s) { return .Some(.WantsPlace) }
+    let target = if whom != 0 { whom } else { p.targets.now }
+    p.cast_through(pet, spell, if target != 0 && wanted(s) & T_UNITS != 0 { .Unit(target) } else { .Implied }, mut tx)
+    p.pets.bars[0].cooldowns.start_global(spell, s, now_ms, p.spells, see.family())
+    notes.add(.Pets(.Cooldowns))
+    .None
+}
+
+priv fn Play.cast_through(mut p: Play, pet: u64, spell: u32, aim: proto.spells.Target, mut tx: std.bytes.Bytes) {
+    let count = p.casting.next_count()
+    let at = begin(mut tx, wire.CMSG_PET_CAST_SPELL)
+    proto.pets.put_cast(mut tx, pet, count, spell, aim)
+    end(mut tx, at)
+}
+
+priv fn put_pet_action(pet: u64, word: u32, target: u64, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_PET_ACTION)
+    proto.pets.put_action(mut tx, pet, word, target)
+    end(mut tx, at)
+}
+
+/// Whether the spell's button is lit because its effect is on the pet, so that a press ends it.
+pub fn Play.pet_shows(p: Play, s: gamedata.Spell, now_ms: u64) -> bool {
+    let first = if s.effect(0) is .Some(e) { e.aura() } else { 0u32 }
+    (s.active_icon() != 0 || first == 78) && p.auras.find(p.pets.guid(), s.id(), now_ms) is .Some(a) && a.flags & proto.auras.HELPFUL != 0
+}
+
+/// Whether a pet's spell goes to a place on the ground.
+pub fn wants_place(s: gamedata.Spell) -> bool {
+    let word = wanted(s)
+    (s.effect(0) is .Some(e) && e.target_a() == 16) || (word & (T_SOURCE | T_DEST) != 0 && word & T_UNITS == 0)
+}
+
+/// Lets the pet, or the vehicle that we steer, cast one of its spells at a place.
+pub fn Play.pet_casts_at(mut p: Play, spell: u32, place: [f32; 3], see: See, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.pets.bars.is_empty() { return .Some(.NoPet) }
+    let pet = p.pets.bars[0].pet
+    let obeys = if p.pets.bars[0].is_vehicle() { see.known(pet) && see.master(pet) == see.me() && see.unit_flags(pet) & HELPLESS == 0 } else { p.pets.obeys(see) }
+    if !obeys { return .Some(.Deaf) }
+    let .Some(s) = see.spell(spell) else { return .Some(.Empty) }
+    let from = wanted(s) & (T_SOURCE | T_DEST) == T_SOURCE
+    p.cast_through(pet, spell, if from { .Source(place) } else { .Dest(place) }, mut tx)
+    .None
+}
+
+/// What keeps a pet from attacking anyone. Unlike us, it may sit on something, but not channel.
+priv fn pet_blocked(pet: u64, see: See) -> bool {
+    if attack_blocked(pet, see) is .Some(why) && why != .Mounted { return true }
+    let channel = see.field(pet, fields.UNIT_CHANNEL_SPELL)
+    channel != 0 && see.spell(channel) is .Some(_)
+}
+
+/// Selects whom the pet is to attack: `target`, or the nearest enemy if that is a friend or nobody.
+/// Whether it can attack who is selected then.
+priv fn Play.pick_for_pet(mut p: Play, pet: u64, target: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> bool {
+    if target == 0 || (see.known(target) && p.reaction(pet, target, see) >= 4) {
+        let _ = p.target_near(.Enemy, now_ms, see, mut shared, mut notes, mut tx)
+    } else if see.known(target) { let _ = p.select(target, now_ms, see, mut shared, mut notes, mut tx) }
+    let guid = p.targets.now
+    guid != 0 && see.known(guid) && p.fair_target(guid, see)
+}
+
+/// Calls the pet back from its attack. False when it isn't attacking.
+pub fn Pets.stop_attack(mut p: Pets, mut tx: std.bytes.Bytes) -> bool {
+    if p.bars.is_empty() || !p.bars[0].attacking { return false }
+    send_guid(mut tx, wire.CMSG_PET_STOP_ATTACK, p.bars[0].pet)
+    p.bars[0].attacking = false
+    true
+}
+
+/// Whether the pet casts the spell of this button by itself, `.None` when it never does.
+pub fn PetBar.automatic(b: PetBar, place: u64) -> Option<bool> {
+    if place >= proto.pets.BUTTONS || b.words[place] & proto.pets.AUTO_ALLOWED == 0 { return .None }
+    .Some(b.words[place] & proto.pets.AUTO_ON != 0)
+}
+
+/// Turns on or off that the pet casts the spell of a button by itself.
+pub fn Pets.toggle_auto(mut p: Pets, place: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    if !p.obeys(see) { return .Some(.Deaf) }
+    if p.bars[0].automatic(place) is .None { return .Some(.NotAutomatic) }
+    let word = p.bars[0].words[place] ^ proto.pets.AUTO_ON
+    p.bars[0].words[place] = word
+    p.note_auto(word)
+    let at = begin(mut tx, wire.CMSG_PET_SET_ACTION)
+    proto.pets.put_button(mut tx, p.bars[0].pet, place.to_u32(), word, .None)
+    end(mut tx, at)
+    notes.add(.Pets(.Changed))
+    .None
+}
+
+/// The same for a spell of its book, which needs no button.
+pub fn Pets.set_auto(mut p: Pets, spell: u32, on: bool, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    if !p.obeys(see) { return .Some(.Deaf) }
+    let .Some(i) = p.bars[0].spells.find_index({ w => w & 0x00ff_ffff == spell }) else { return .Some(.Empty) }
+    let word = p.bars[0].spells[i]
+    if word & proto.pets.AUTO_ALLOWED == 0 { return .Some(.NotAutomatic) }
+    word = if on { word | proto.pets.AUTO_ON } else { word & ~proto.pets.AUTO_ON }
+    p.note_auto(word)
+    for place in 0u64..proto.pets.BUTTONS {
+        let w = p.bars[0].words[place]
+        if proto.pets.act(w) == .Spell(spell) && w & proto.pets.AUTO_ALLOWED != 0 { p.bars[0].words[place] = (w & ~proto.pets.AUTO_ON) | (word & proto.pets.AUTO_ON) }
+    }
+    let at = begin(mut tx, wire.CMSG_PET_SPELL_AUTOCAST)
+    proto.pets.put_autocast(mut tx, p.bars[0].pet, spell, on)
+    end(mut tx, at)
+    notes.add(.Pets(.Changed))
+    .None
+}
+
+/// Brings the book in line with a button that was switched.
+priv fn Pets.note_auto(mut p: Pets, word: u32) {
+    for i in 0u64..p.bars[0].spells.len() {
+        let w = p.bars[0].spells[i]
+        if w & 0x00ff_ffff == word & 0x00ff_ffff { p.bars[0].spells[i] = (w & ~proto.pets.AUTO_ON) | (word & proto.pets.AUTO_ON) }
+    }
+}
+
+/// Puts another word on a button, or exchanges two buttons if `also` names a second one.
+pub fn Pets.set_button(mut p: Pets, place: u64, word: u32, also: Option<(u64, u32)>, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    // The buttons of a possessed unit stay where they are.
+    if !p.obeys(see) || p.kind(see) == .Possessed { return .Some(.Deaf) }
+    if place >= proto.pets.BUTTONS || (also is .Some(o) && o.0 >= proto.pets.BUTTONS) { return .Some(.Empty) }
+    p.bars[0].words[place] = word
+    let second: Option<(u32, u32)> = .None
+    if also is .Some(other) {
+        p.bars[0].words[other.0] = other.1
+        second = .Some((other.0.to_u32(), other.1))
+    }
+    let at = begin(mut tx, wire.CMSG_PET_SET_ACTION)
+    proto.pets.put_button(mut tx, p.bars[0].pet, place.to_u32(), word, second)
+    end(mut tx, at)
+    notes.add(.Pets(.Changed))
+    .None
+}
+
+// --- The pet's menu -----------------------------------------------------------------------------
+
+/// Whether we may give the pet a name, and whether we may let it go for good.
+pub fn Pets.allows(p: Pets, see: See) -> (bool, bool) {
+    let pet = p.guid()
+    if pet == 0 || see.guid(pet, fields.UNIT_SUMMONEDBY) != see.me() { return (false, false) }
+    let bits = see.field(pet, fields.UNIT_BYTES2)
+    (bits & 0x0001_0000 != 0, bits & 0x0002_0000 != 0)
+}
+
+/// Longer names are cut.
+const LONGEST_PET_NAME: u64 = 79
+
+/// Names the pet. That can be done once, and the server answers only a bad name.
+pub fn Pets.rename(p: Pets, name: [u8], see: See, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    if !p.allows(see).0 { return .Some(.NotAllowed) }
+    if name.is_empty() || name[0] == 0u8 { return .Some(.NoName) }
+    // Not in the middle of a letter.
+    let end_at = std.num.min(name.len(), LONGEST_PET_NAME)
+    while end_at > 0 && end_at < name.len() && name[end_at] & 0xc0 == 0x80 { end_at -= 1 }
+    let at = begin(mut tx, wire.CMSG_PET_RENAME)
+    proto.pets.put_name(mut tx, p.bars[0].pet, name[0..end_at])
+    end(mut tx, at)
+    .None
+}
+
+/// Lets a hunter's pet go for good. It can't be called again.
+pub fn Pets.abandon(p: Pets, see: See, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    if !p.allows(see).1 { return .Some(.NotAllowed) }
+    send_guid(mut tx, wire.CMSG_PET_ABANDON, p.bars[0].pet)
+    .None
+}
+
+/// Sends the pet away. A demon is gone, a beast can be called again.
+pub fn Pets.dismiss(p: Pets, see: See, mut tx: std.bytes.Bytes) -> Option<PetRefusal> {
+    if p.bars.is_empty() { return .Some(.NoPet) }
+    if !p.obeys(see) { return .Some(.Deaf) }
+    put_pet_action(p.bars[0].pet, proto.pets.DISMISS, 0, mut tx)
+    .None
+}
+
+/// Sends our small companion away. False when none is with us.
+pub fn dismiss_critter(see: See, mut tx: std.bytes.Bytes) -> bool {
+    let critter = see.guid(see.me(), fields.UNIT_CRITTER)
+    if critter != 0 { send_guid(mut tx, wire.CMSG_DISMISS_CRITTER, critter) }
+    critter != 0
+}

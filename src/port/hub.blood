@@ -1,0 +1,394 @@
+/// The control ports of all sessions, and the fleet port above them: bytes in, bytes out.
+///
+/// From `start`, `handle`, `route`, `files` and `lua_search` in wrathplus-agent/src/server.rs, and
+/// `serve_jobs` in lib.rs. There every request has a thread. Here a waiting one is a small record:
+/// a long poll, or a question to the program (see game.blood).
+///
+/// The program owns the sockets and calls the hub like this, with one `Out` for all:
+/// - For a new connection `Hub.open`; for what it sends `Hub.bytes`; when it is gone `Hub.lost`.
+/// - After every call, write out `Out.sends`, answer `Out.asks`, then `Out.clear`. Once a
+///   connection's bytes are all with the kernel, call `Hub.sent`: a client that sends many requests
+///   at once gets its next answer only then.
+/// - Whenever `Hub.due` has come, `Hub.timer`.
+/// - `Hub.push` for a session's events.
+///
+/// The checks come in WrathPlus's order: token, contract, route, body.
+namespace port
+
+/// The port of the fleet, as a `door` for `Hub.open`.
+pub const FLEET: u64 = 0
+
+/// The most bytes of a chunk or a module.
+pub const BODY_MAX: u64 = 1_048_576
+/// The most bytes of a new session's JSON.
+const LOGIN_MAX: u64 = 65_536
+/// Connections one session's port takes at a time, and the fleet port.
+pub const SESSION_CONNS: u32 = 64
+pub const FLEET_CONNS: u32 = 16_384
+/// The most a client may send ahead while it waits for an answer. Past it, it is cut off.
+const AHEAD_MAX: u64 = 65_536
+/// A body nobody wants is read past if it is no longer than this. Otherwise the connection ends.
+const SKIP_MAX: u64 = 16_777_216
+
+/// Events in one answer unless the request names a `limit`: few enough for a language model to read.
+const EVENTS: u64 = 100
+/// The longest an events read waits.
+const WAIT_MAX: u64 = 30_000
+/// Results of a search unless the request names a `limit`.
+const FOUND: u64 = 20
+
+// Deadlines, in milliseconds.
+/// For the program's answer. agents/mcp gives up after 90 seconds.
+const ANSWER: u64 = 60_000
+/// For a request that has begun to be whole.
+const WHOLE: u64 = 30_000
+/// For an answer to be taken.
+const TAKE: u64 = 30_000
+/// For a connection without a request.
+const IDLE: u64 = 300_000
+/// For a client to read why it is cut off. Closing at once could lose the answer.
+const LINGER: u64 = 2_000
+
+/// A session as its port knows it.
+pub struct Member {
+    /// What it goes by in the fleet port's `/s/<name>/`.
+    pub name: str,
+    /// At least 16 characters.
+    pub token: str,
+    /// Where its modules are, in full. agents/mcp finds its own folders beside it.
+    pub folder: str,
+    pub contract: Option<Contract> = .None,
+    /// Its own port, or 0 when it has none. Only `/sessions` shows it.
+    pub port: u16 = 0,
+    /// The most memory its event log takes. A busy fight makes 10,000 events of 1 MB in all, which many
+    /// sessions can't have each. A reader who comes too late is told how many it missed.
+    pub log_bytes: u64 = LOG_MAX,
+}
+
+struct Room {
+    gen: u32,
+    live: bool,
+    member: Member,
+    screen: Option<Screen>,
+    /// `time` in `/status` and in events counts from here. It starts again with each session, and
+    /// agents/mcp takes a clock that went back for a restarted client.
+    opened_ms: u64,
+    log: Log,
+    /// Connections with a parked read.
+    polls: Vec<u32>,
+    conns: u32,
+}
+
+/// What a connection is doing.
+enum Phase {
+    /// Between requests, or in a head.
+    Head,
+    /// Taking in a body.
+    Body { plan: Box<Plan> },
+    /// The program has a question to answer.
+    Asked { job: Box<Job> },
+    Parked { poll: Box<Poll> },
+    /// An answer is on its way.
+    Sending,
+    /// It has got its last answer. What still comes is dropped.
+    Leaving,
+}
+
+/// What a body is for.
+enum Plan { Lua { budget: Option<u64> }, Save { name: str }, Start }
+
+/// What becomes of the program's reply.
+enum Job {
+    Status,
+    /// Holds the start of the code, for the log.
+    Lua { shown: str },
+    Nearby { yards: f32 },
+    Quests,
+    List,
+    Read { name: str },
+    Save { name: str, bytes: u64 },
+    Drop { name: str },
+    Search { q: str, kinds: Vec<u8>, limit: u64, globals: str },
+    Doc { name: str, step: Step },
+    Start,
+    Stop { name: str },
+}
+
+/// How far a look for a name has come.
+@derive(Copy, Eq)
+enum Step { Own, Globals, Near }
+
+struct Poll { since: u64, limit: u64, filter: Filter }
+
+struct Conn {
+    gen: u32,
+    live: bool,
+    /// The session whose port it is on, or `FLEET`.
+    door: u64,
+    /// The session its request is for.
+    session: u64,
+    /// Counts its requests, so an answer to an old one is told apart.
+    turn: u32,
+    /// It has shown a token that opens something.
+    known: bool,
+    /// Its place in the order of all connections.
+    came: u64,
+    phase: Phase,
+    /// Bytes not used yet, and how far they were searched.
+    inbox: Vec<u8>,
+    search: Search,
+    /// What is still to come of the request's body, and what of it is kept.
+    body: Framing,
+    held: Vec<u8>,
+    /// Some of a request has come.
+    begun: bool,
+    /// The connection ends with this answer.
+    last: bool,
+    /// HEAD wants no body.
+    mute: bool,
+}
+
+/// Bytes for a connection.
+@derive(Copy)
+pub struct Send {
+    pub conn: u64,
+    /// The place in `Out.tx`. It can be empty.
+    pub from: u64,
+    pub to: u64,
+    /// Close the connection once the bytes are out. The hub has forgotten it already.
+    pub close: bool,
+}
+
+/// What the hub wants after a call. The program owns one and lends it to every call.
+pub struct Out {
+    pub tx: std.bytes.Bytes,
+    pub sends: Vec<Send>,
+    /// Questions, oldest first. One that nobody answers becomes a 504.
+    pub asks: std.VecDeque<Ask>,
+    /// The body being written.
+    body: std.bytes.Bytes,
+}
+
+pub fn Out.new() -> Out { Out { tx: std.bytes.Bytes.new(), sends: [], asks: std.VecDeque.new(), body: std.bytes.Bytes.new() } }
+
+/// Empties it for the next call. It keeps its memory, unless an answer was huge.
+pub fn Out.clear(mut o: Out) {
+    if o.tx.view_of().len() > BODY_MAX { o.tx = std.bytes.Bytes.new() } else { o.tx.clear() }
+    o.sends.clear()
+    o.asks.clear()
+}
+
+pub struct Hub {
+    rooms: Vec<Room>,
+    free_rooms: Vec<u32>,
+    by_name: Map<str, u64>,
+    conns: Vec<Conn>,
+    free_conns: Vec<u32>,
+    timers: std.sys.TimerHeap,
+    names: Names,
+    /// The fleet port's token. Empty when there is no fleet port.
+    operator: str,
+    lobby: u32,
+    /// How many connections there have been.
+    came: u64,
+}
+
+/// A hub without sessions. `operator` is the fleet port's token, which opens every session, or empty
+/// for no fleet port.
+pub fn Hub.new(operator: str) -> Result<Hub, str> {
+    if !operator.is_empty() && !valid_token(operator) { return .Err(BAD_TOKEN) }
+    .Ok(Hub { rooms: [], free_rooms: [], by_name: Map.new(), conns: [], free_conns: [], timers: std.sys.TimerHeap.new(), names: Names.new(), operator: operator.clone(), lobby: 0, came: 0 })
+}
+
+/// Adds a session, and gives the number it goes by from now on. The error is in words.
+pub fn Hub.add(mut h: Hub, move m: Member, now_ms: u64) -> Result<u64, str> {
+    if !valid_name(m.name) { return .Err("name: 1 to 64 letters, digits, _, - and .") }
+    if !valid_token(m.token) { return .Err(BAD_TOKEN) }
+    if h.by_name.contains(m.name) { return .Err("a session named ${m.name} is there already") }
+    let name = m.name.clone()
+    let log = Log.new(std.num.min(m.log_bytes, LOG_MAX))
+    let slot = h.rooms.len().to_u32()
+    if h.free_rooms.is_empty() {
+        h.rooms.push(Room { gen: 1, live: true, member: m, screen: .None, opened_ms: now_ms, log, polls: [], conns: 0 })
+    } else {
+        slot = h.free_rooms[h.free_rooms.len() - 1]
+        h.free_rooms.truncate(h.free_rooms.len() - 1)
+        let gen = h.rooms[slot.to_u64()].gen
+        h.rooms[slot.to_u64()] = Room { gen, live: true, member: m, screen: .None, opened_ms: now_ms, log, polls: [], conns: 0 }
+    }
+    let id = (h.rooms[slot.to_u64()].gen.to_u64() << 32) | slot.to_u64()
+    h.by_name.insert(name, id)
+    .Ok(id)
+}
+
+/// Ends a session. Whoever waits for it gets a 503, and its own port's connections end. False when
+/// it is not there.
+pub fn Hub.drop(mut h: Hub, session: u64, now_ms: u64, mut out: Out) -> bool {
+    let .Some(r) = h.room(session) else { return false }
+    for c in 0u64..h.conns.len() {
+        if !h.conns[c].live { continue() }
+        let here = h.conns[c].door == session
+        if !here && h.conns[c].session != session { continue() }
+        let waits = match h.conns[c].phase {
+            .Parked { .. } => true,
+            // Whoever asked for the end is told of it by the program's answer.
+            .Asked { job } => !(job.view() is .Stop { .. }),
+            _ => false,
+        }
+        if here { h.conns[c].last = true }
+        if waits {
+            h.fail(c, 503, "game loop stopped", now_ms, mut out)
+        } else if here && !(h.conns[c].phase is .Sending | .Leaving) {
+            h.shut(c, mut out)
+        }
+    }
+    let _ = h.by_name.remove(h.rooms[r].member.name)
+    let gen = h.rooms[r].gen.wrapping_add(1)
+    h.rooms[r] = Room { gen, live: false, member: Member { name: "", token: "", folder: "" }, screen: .None, opened_ms: 0, log: Log.new(), polls: [], conns: 0 }
+    h.free_rooms.push(r.to_u32())
+    true
+}
+
+/// Notes a session's screen, for the fleet port's list.
+pub fn Hub.screen(mut h: Hub, session: u64, screen: Screen) { if h.room(session) is .Some(r) { h.rooms[r].screen = .Some(screen) } }
+
+/// How many sessions there are.
+pub fn Hub.len(h: Hub) -> u64 { h.by_name.len() }
+
+/// Bytes a session's events take.
+pub fn Hub.held(h: Hub, session: u64) -> u64 { if h.room(session) is .Some(r) { h.rooms[r].log.held() } else { 0 } }
+
+/// Logs events, a `Batch`'s bytes, and wakes the reads that waited for one of them.
+pub fn Hub.push(mut h: Hub, session: u64, batch: [u8], now_ms: u64, mut out: Out) {
+    let .Some(r) = h.room(session) else { return }
+    let from = h.rooms[r].log.next
+    h.rooms[r].log.push(mut h.names, batch)
+    if h.rooms[r].polls.is_empty() { return }
+    // Getting to the first new event means a walk through its block, so all reads share the one.
+    let new = h.rooms[r].log.from(from)
+    let i: u64 = 0
+    while i < h.rooms[r].polls.len() {
+        let c = h.rooms[r].polls[i].to_u64()
+        let woken = match h.conns[c].phase {
+            .Parked { poll } => h.rooms[r].log.any(h.names, new, poll.view().since, poll.view().filter),
+            _ => false,
+        }
+        // Answering takes the read off the list.
+        if woken { h.end_poll(c, now_ms, mut out) } else { i = i + 1 }
+    }
+}
+
+/// Takes in a connection to `door`: a session's number, or `FLEET`. `.None` means close it: there is
+/// no such door, or it has too many. When a door is full, the oldest connection that never showed a
+/// token makes room, or anybody could lock an agent out by holding its port.
+pub fn Hub.open(mut h: Hub, door: u64, now_ms: u64, mut out: Out) -> Option<u64> {
+    if door == FLEET {
+        if h.operator.is_empty() || (h.lobby >= FLEET_CONNS && !h.make_room(door, mut out)) { return .None }
+        h.lobby = h.lobby + 1
+    } else {
+        let r = h.room(door)?
+        if h.rooms[r].conns >= SESSION_CONNS && !h.make_room(door, mut out) { return .None }
+        h.rooms[r].conns = h.rooms[r].conns + 1
+    }
+    h.came = h.came + 1
+    let slot = h.conns.len().to_u32()
+    if h.free_conns.is_empty() {
+        h.conns.push(Conn.new(1, door))
+    } else {
+        slot = h.free_conns[h.free_conns.len() - 1]
+        h.free_conns.truncate(h.free_conns.len() - 1)
+        h.conns[slot.to_u64()] = Conn.new(h.conns[slot.to_u64()].gen, door)
+    }
+    h.conns[slot.to_u64()].came = h.came
+    h.arm(slot.to_u64(), now_ms, IDLE)
+    .Some(h.id(slot.to_u64()))
+}
+
+/// Ends the oldest connection to a door that hasn't shown a token. False when all have.
+priv fn Hub.make_room(mut h: Hub, door: u64, mut out: Out) -> bool {
+    let oldest: Option<u64> = .None
+    for c in 0u64..h.conns.len() {
+        if !h.conns[c].live || h.conns[c].door != door || h.conns[c].known { continue() }
+        if oldest is .Some(o) { if h.conns[o].came < h.conns[c].came { continue() } }
+        oldest = .Some(c)
+    }
+    let .Some(c) = oldest else { return false }
+    h.shut(c, mut out)
+    true
+}
+
+fn Conn.new(gen: u32, door: u64) -> Conn {
+    Conn { gen, live: true, door, session: door, turn: 0, known: false, came: 0, phase: .Head, inbox: [], search: Search.new(), body: Framing.length(0), held: [], begun: false, last: false, mute: false }
+}
+
+/// The client has gone. An answer to what it asked is no longer needed.
+pub fn Hub.lost(mut h: Hub, conn: u64) { if h.conn(conn) is .Some(c) { h.forget(c) } }
+
+/// Bytes from a client, split anywhere.
+pub fn Hub.bytes(mut h: Hub, x: Index, conn: u64, data: [u8], now_ms: u64, mut out: Out) {
+    let .Some(c) = h.conn(conn) else { return }
+    if h.conns[c].inbox.is_empty() {
+        // Whole requests are read right where they came in.
+        let used = h.run(x, c, conn, data, now_ms, mut out)
+        if used < data.len() { h.keep(conn, data[used..].to_vec(), mut out) }
+    } else {
+        let d = std.mem.take(mut h.conns[c].inbox)
+        d.push_bytes(data)
+        h.go_on(x, c, conn, move d, now_ms, mut out)
+    }
+}
+
+/// The program has written out all bytes it had for a connection.
+pub fn Hub.sent(mut h: Hub, x: Index, conn: u64, now_ms: u64, mut out: Out) {
+    let .Some(c) = h.conn(conn) else { return }
+    if !(h.conns[c].phase is .Sending) { return }
+    h.conns[c].phase = .Head
+    h.arm(c, now_ms, IDLE)
+    let d = std.mem.take(mut h.conns[c].inbox)
+    if !d.is_empty() { h.go_on(x, c, conn, move d, now_ms, mut out) }
+}
+
+priv fn Hub.go_on(mut h: Hub, x: Index, c: u64, conn: u64, move d: Vec<u8>, now_ms: u64, mut out: Out) {
+    let used = h.run(x, c, conn, d, now_ms, mut out)
+    if used == 0 { h.keep(conn, move d, mut out) } else if used < d.len() { h.keep(conn, d[used..].to_vec(), mut out) }
+}
+
+/// Holds bytes back until there is more, or the answer before them is out.
+priv fn Hub.keep(mut h: Hub, conn: u64, move rest: Vec<u8>, mut out: Out) {
+    let .Some(c) = h.conn(conn) else { return }
+    if rest.len() > AHEAD_MAX { h.shut(c, mut out) } else { h.conns[c].inbox = rest }
+}
+
+/// When `Hub.timer` is to be called next.
+pub fn Hub.due(h: Hub) -> Option<u64> { h.timers.next() }
+
+/// Ends whatever has waited long enough.
+pub fn Hub.timer(mut h: Hub, now_ms: u64, mut out: Out) {
+    while h.timers.pop_due(now_ms) is .Some(c) {
+        if !h.conns[c].live { continue() }
+        let what = match h.conns[c].phase {
+            .Parked { .. } => 1u8,
+            .Asked { .. } => 2u8,
+            .Body { .. } => 3u8,
+            .Head => if h.conns[c].begun { 3u8 } else { 0u8 },
+            .Sending | .Leaving => 0u8,
+        }
+        if what == 1u8 {
+            h.end_poll(c, now_ms, mut out)
+        } else if what == 2u8 {
+            h.fail(c, 504, "the game did not answer in time", now_ms, mut out)
+        } else if what == 3u8 {
+            h.cut(c, 408, "the request took longer than 30 seconds", now_ms, mut out)
+        } else {
+            h.shut(c, mut out)
+        }
+    }
+}
+
+/// The program's answer to an `Ask`. One that comes too late is dropped.
+pub fn Hub.answer(mut h: Hub, x: Index, t: Ticket, move reply: Reply, now_ms: u64, mut out: Out) {
+    let .Some(c) = h.conn(t.conn) else { return }
+    if h.conns[c].turn != t.turn || !(h.conns[c].phase is .Asked { .. }) { return }
+    let .Asked { job } = std.mem.replace(mut h.conns[c].phase, .Head) else { return }
+    h.finish(x, c, job.take(), reply, now_ms, mut out)
+}

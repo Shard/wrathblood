@@ -1,0 +1,111 @@
+/// What is drawn, and what a view of it remembers.
+///
+/// A `Stage` has all art and all land that is there, once for the program. Any number of cameras can
+/// take turns on it. What a camera needs for itself is in `Camera`: the hour, the weather, who is in
+/// view and how far their steps are.
+namespace viewer
+
+struct Stage {
+    dev: gfx.Device
+    painter: scene.Painter
+    world: scene.World
+    sky: scene.Sky
+    waters: scene.Waters
+    foam: scene.Foam
+    specks: scene.Specks
+    falling: scene.WeatherArt
+    costumes: scene.Costumes
+    /// Files that were missing or broken, each once.
+    bad: Vec<str>
+}
+
+/// Opens the card and reads what every place needs. Give the kit to `bring_world`.
+fn Stage.open(c: archive.Chain, w: u32, h: u32, samples: u32) -> (Stage, Kit) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let dev = gfx.Device.open(.{})?
+    let p = scene.Painter.open(dev, .{ w, h, samples })?
+    let land = scene.Loader.open(mut p)?
+    let water = scene.WaterLoader.open(mut p, c)?
+    let sky = scene.Sky.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let foam = scene.Foam.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let specks = scene.Specks.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let falling = scene.WeatherArt.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let world = scene.World.open(land)
+    let s = Stage { dev, painter: move p, world: move world, sky: move sky, waters: scene.Waters.new(), foam: move foam, specks: move specks, falling: move falling, costumes: scene.Costumes.open(c), bad: [] }
+    for m in s.sky.missing { s.bad.push(m.clone()) }
+    for m in s.foam.missing { s.bad.push(m.clone()) }
+    for m in s.falling.missing { s.bad.push(m.clone()) }
+    for m in s.costumes.wardrobe.missing { s.bad.push(m.clone()) }
+    (move s, Kit { land: move land, water: move water })
+}
+
+fn Stage.close(move s: Stage, move k: Option<Kit>) needs { gfx.Gpu } {
+    let Stage { dev, world, waters, foam, specks, falling, costumes, .. } = move s
+    waters.close(dev)
+    world.close()
+    foam.close(dev)
+    specks.close(dev)
+    falling.close(dev)
+    costumes.close(dev)
+    if move k is .Some(kit) { let Kit { land, .. } = move kit; land.close() }
+    dev.close()
+}
+
+/// One view of the world.
+struct Camera {
+    eye: scene.Eye
+    hour: scene.Hour
+    weather: scene.Weather
+    /// Who is there, as a session sees them. `Camera.draw` puts them on the ground.
+    units: Vec<scene.Unit>
+    cast: scene.Cast
+}
+
+fn Camera.new(eye: scene.Eye, map: u32, minute: f32) -> Camera {
+    Camera { eye, hour: scene.Hour { map, minute, day: minute.to_f64() / 1440.0 }, weather: scene.Weather.new(), units: [], cast: scene.Cast.new() }
+}
+
+/// Puts a picture of what the camera sees together. `Painter.finish` then draws it.
+fn Stage.view(mut s: Stage, mut c: Camera, l: ground.Land, chain: archive.Chain, seconds: f64) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let map = c.hour.map
+    s.painter.begin(c.eye, seconds)
+    // First what walls hide, since everything else goes by it.
+    let _ = c.hour.look(s.painter.sight, mut s.world, l)
+    let feet = [c.eye.at[0], c.eye.at[1], c.eye.at[2] - scene.EYE_HEIGHT]
+    c.weather.pass(.{ seconds, eye: c.eye.at, feet, yaw: c.eye.yaw, hidden: scene.hides_weather(s.world) }, { at => if l.floor(map, at, 250.0) is .Some(f) { .Some(f.z) } else { .None } })
+    c.hour.storm = c.weather.storm
+    s.sky.add(mut s.painter, c.hour, { at => l.height(map, at[0], at[1]) })?
+    if s.sky.wants is .Some(name) { s.sky.bring(mut s.painter, name.clone(), { path, mut out => scene.read_file(chain, path, mut out) })? }
+    s.world.add(mut s.painter)?
+    s.waters.add(s.world, mut s.painter)?
+    let waders: Vec<scene.Wader> = []
+    let units: Vec<scene.Unit> = []
+    for u in c.units {
+        let x = u.settled(map, l, s.world, mut s.painter)
+        if x.water is .Some(_) { waders.push(.{ id: x.guid, feet: x.at, facing: x.facing, size: x.size, water: x.water, flags: .Some(x.doing.flags) }) }
+        units.push(x)
+    }
+    s.foam.pass(waders, s.waters, s.world, seconds)
+    s.foam.add(mut s.painter)?
+    c.cast.add(mut s.costumes, mut s.painter, chain, units)?
+    c.cast.shade(mut s.painter, map, l)?
+    s.specks.add(mut s.painter, c.hour.under)?
+    s.falling.add(mut s.painter, c.weather)?
+}
+
+/// Takes in a parcel or water, and asks for the water that the world now lacks.
+fn Stage.hold(mut s: Stage, move n: News, folder: str, mut post: Post, mut thirsty: bool) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    match move n {
+        .World { parcel, .. } => {
+            for b in parcel.bad { if !s.bad.contains(b) { s.bad.push(b.clone()) } }
+            s.world.hold(move parcel, mut s.painter)?
+        },
+        .Water(q) => { s.waters.hold(move q); thirsty = false },
+        .Trouble(e) => fail e,
+    }
+    // One request at a time, or the same water would be asked for twice.
+    if thirsty { return }
+    let want = s.waters.want(s.world, folder, s.dev)
+    if want.is_empty() { return }
+    thirsty = true
+    post.asks.push(.Water(move want))
+}

@@ -1,0 +1,452 @@
+/// Our casts under way, and those of everyone in view.
+///
+/// From WrathPlus: wrathplus-app-world/src/spell/{inflight,net,unit_cast,form_cancel}.rs. The rules
+/// of a new cast are in casting_ladder.blood and its sums in casting_rules.blood. Left out: spell
+/// effects to look at, the shamans' totem bar, and casts of our pet, which its own bar keeps.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum CastNote {
+    /// A unit began a cast or a channel. See `Casting.bar`.
+    Started { unit: u64, spell: u32, channel: bool },
+    /// It took longer, or a channel lost time.
+    Moved { unit: u64 },
+    /// A cast went off. `bar` says whether it had one, which is gone now.
+    Done { unit: u64, spell: u32, bar: bool },
+    /// A cast ended without effect. `reason` is a SpellCastResult, 0 when nobody said. Of our own
+    /// casts the server tells twice, and only one of them had a bar.
+    Failed { unit: u64, spell: u32, reason: u8, bar: bool },
+    /// Its cast bar is gone, since the unit left the view.
+    Stopped { unit: u64, spell: u32 },
+    ChannelEnd { unit: u64 },
+    /// The server refused our cast. `first` belongs to the reason, such as the item it lacks.
+    Refused { spell: u32, reason: u8, first: u32 },
+    Totem { slot: u8, spell: u32, ms: u32 },
+    Runes,
+}
+
+/// A cast or channel that takes time.
+@derive(Copy)
+priv struct UnitCast { unit: u64, start: u64, ms: u32, spell: u32, channel: bool }
+
+/// What a cast bar shows.
+@derive(Copy, Eq, Show)
+pub struct Bar { pub spell: u32, pub start: u64, pub end: u64, pub channel: bool }
+
+/// The cast of ours that waits for the server or runs, if any.
+@derive(Copy)
+priv struct Mine {
+    spell: u32,
+    /// After this we stop believing in it.
+    until: u64,
+    /// Whether other casts have to wait for it. Shots and strikes don't hold anything up.
+    guards: bool,
+    /// The item it came from, or 0.
+    item: u64,
+}
+
+pub struct Casting {
+    mine: Option<Mine>,
+    /// The strike that waits for our next swing, or 0.
+    strike: u32,
+    channel: u32,
+    channel_until: u64,
+    /// The shot that repeats by itself, Auto Shot or a wand's, or 0.
+    pub repeat: u32,
+    /// Numbers our casts, as the server wants.
+    count: u8,
+    units: Vec<UnitCast>,
+    /// The last spell we asked for, and when.
+    asked: u32,
+    asked_ms: u64,
+    /// When each of our six runes is ready, and their kinds: 0 blood, 1 unholy, 2 frost, 3 death.
+    runes: [u64; 6],
+    pub rune_kinds: [u8; 6],
+}
+
+pub fn Casting.new() -> Casting {
+    Casting {
+        mine: .None, strike: 0, channel: 0, channel_until: 0, repeat: 0, count: 0u8, units: [], asked: 0, asked_ms: 0,
+        runes: [0u64; 6], rune_kinds: [0u8, 0u8, 1u8, 1u8, 2u8, 2u8],
+    }
+}
+
+/// How long we wait for the server to say that a cast began, and how much longer than its time it
+/// may take.
+const SENT_MS: u64 = 5_000
+const ITEM_SENT_MS: u64 = 1_500
+const SLACK_MS: u64 = 2_000
+
+/// The spell other casts have to wait for, or 0.
+pub fn Casting.busy(c: Casting, now_ms: u64) -> u32 { if c.mine is .Some(m) && m.guards && now_ms < m.until { m.spell } else { 0 } }
+/// The strike that waits for our next swing, or 0.
+pub fn Casting.waiting_strike(c: Casting) -> u32 { c.strike }
+/// The spell we channel, or 0.
+pub fn Casting.channels(c: Casting, now_ms: u64) -> u32 { if c.channel != 0 && now_ms < c.channel_until { c.channel } else { 0 } }
+
+/// The cast or channel a unit is in. `.None` when it does nothing or only instant things.
+pub fn Casting.bar(c: Casting, unit: u64, now_ms: u64) -> Option<Bar> {
+    let found: Option<Bar> = .None
+    for u in c.units {
+        // A channel is shown before a cast.
+        if u.unit == unit && now_ms < later(u.start, u.ms.to_u64()) && (u.channel || found is .None) {
+            found = .Some(Bar { spell: u.spell, start: u.start, end: later(u.start, u.ms.to_u64()), channel: u.channel })
+        }
+    }
+    found
+}
+
+/// How long until one of our runes, from 0, is ready. 0 when it is.
+pub fn Casting.rune_wait(c: Casting, i: u64, now_ms: u64) -> u64 { if i < 6 { c.runes[i].saturating_sub(now_ms) } else { 0 } }
+
+/// A rune has come this far, of 255. How fast it comes back is a field of our character.
+priv fn Casting.set_rune(mut c: Casting, i: u64, passed: u8, now_ms: u64, see: See) {
+    let rate = std.f32.from_bits(see.field(see.me(), fields.PLAYER_RUNE_REGEN1 + (c.rune_kinds[i] & 3).to_u16()))
+    // Runes a second. Without a rate nothing is known, and the rune counts as ready.
+    let full = if rate > 0.001 && rate < 1000.0 { (1000.0 / rate.to_f64()).to_u64() } else { 0u64 }
+    c.runes[i] = if passed == 255 || full == 0 { 0 } else { later(now_ms, full - full * passed.to_u64() / 255) }
+}
+
+/// More units than cast at once in the largest fight.
+const MAX_CASTS: u64 = 256
+
+priv fn Casting.put_bar(mut c: Casting, x: UnitCast, now_ms: u64) {
+    // Whatever ran out without a word from the server goes too.
+    c.units.retain({ u => (u.unit != x.unit || u.channel != x.channel) && now_ms < later(u.start, u.ms.to_u64() + SLACK_MS) })
+    if x.ms != 0 && c.units.len() < MAX_CASTS { c.units.push(x) }
+}
+
+/// Takes the bar of a unit's cast away, if it is this spell's. A channel has its own and stays.
+priv fn Casting.end_bar(mut c: Casting, unit: u64, spell: u32) -> bool {
+    let before = c.units.len()
+    c.units.retain({ u => u.channel || u.unit != unit || u.spell != spell })
+    c.units.len() != before
+}
+
+/// Takes the bar of a unit's channel away.
+priv fn Casting.end_channel_bar(mut c: Casting, unit: u64) -> bool {
+    let before = c.units.len()
+    c.units.retain({ u => !u.channel || u.unit != unit })
+    c.units.len() != before
+}
+
+/// After units left the view: their bars go with them.
+pub fn Casting.sweep(mut c: Casting, see: See, mut notes: Notes) {
+    if c.units.is_empty() { return }
+    c.units.retain({ u =>
+        let there = see.known(u.unit)
+        if !there { notes.add(.Casting(if u.channel { .ChannelEnd { unit: u.unit } } else { .Stopped { unit: u.unit, spell: u.spell } })) }
+        there
+    })
+}
+
+// --- What orders do to it -----------------------------------------------------------------------
+
+/// The number of our next cast.
+pub fn Casting.next_count(mut c: Casting) -> u8 {
+    c.count = c.count.wrapping_add(1u8)
+    if c.count == 0u8 { c.count = 1u8 }
+    c.count
+}
+
+/// A cast of ours went out.
+pub fn Casting.sent(mut c: Casting, spell: u32, item: u64, guards: bool, now_ms: u64) {
+    c.mine = .Some(Mine { spell, item, guards, until: later(now_ms, if item != 0 { ITEM_SENT_MS } else { SENT_MS }) })
+}
+
+pub fn Casting.wait_strike(mut c: Casting, spell: u32) { c.strike = spell }
+
+priv fn Casting.over(mut c: Casting, spell: u32) {
+    if c.mine is .Some(m) && m.spell == spell { c.mine = .None }
+    if c.strike == spell { c.strike = 0 }
+}
+
+/// We died: nothing of ours is under way any more.
+pub fn Casting.end_mine(mut c: Casting) {
+    c.mine = .None
+    c.strike = 0
+    c.channel = 0
+    c.repeat = 0
+}
+
+priv fn cancel_order(count: u8, spell: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_CANCEL_CAST)
+    proto.spells.put_cancel_cast(mut tx, count, spell)
+    end(mut tx, at)
+}
+
+/// Stops the shot that repeats.
+pub fn Casting.end_repeat(mut c: Casting, mut tx: std.bytes.Bytes) {
+    if c.repeat == 0 { return }
+    c.repeat = 0
+    send_empty(mut tx, wire.CMSG_CANCEL_AUTO_REPEAT_SPELL)
+}
+
+/// Takes back the strike that waits for our next swing.
+pub fn Casting.drop_strike(mut c: Casting, mut tx: std.bytes.Bytes) {
+    if c.strike == 0 { return }
+    cancel_order(c.count, c.strike, mut tx)
+    c.strike = 0
+}
+
+/// Stops casting, as the Escape key does: the shot that repeats first, and only then the cast or
+/// the waiting strike. A channel goes on. False when there was nothing to stop.
+pub fn Play.stop_casting(mut p: Play, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    if p.casting.repeat != 0 {
+        p.casting.end_repeat(mut tx)
+        return true
+    }
+    p.casting.cancel_mine(now_ms, mut tx)
+}
+
+priv fn Casting.cancel_mine(mut c: Casting, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    let spell = c.busy(now_ms)
+    if spell != 0 {
+        cancel_order(c.count, spell, mut tx)
+        c.over(spell)
+        return true
+    }
+    if c.strike != 0 {
+        c.drop_strike(mut tx)
+        return true
+    }
+    false
+}
+
+/// Whoever moves us calls this when we start to move or jump: casts and channels that movement
+/// breaks end at once, without waiting for the server.
+pub fn Play.moved(mut p: Play, now_ms: u64, see: See, mut notes: Notes, mut tx: std.bytes.Bytes) {
+    // An item's cast outlives our waiting for it: then the bar still shows it.
+    let spell = p.casting.busy(now_ms)
+    if spell == 0 && p.casting.bar(see.me(), now_ms) is .Some(b) && !b.channel { spell = b.spell }
+    if spell != 0 && (if see.spell(spell) is .Some(s) { s.interrupt_flags() & 1 != 0 } else { true }) {
+        cancel_order(p.casting.count, spell, mut tx)
+        p.casting.over(spell)
+        if p.casting.end_bar(see.me(), spell) { notes.add(.Casting(.Failed { unit: see.me(), spell, reason: 0u8, bar: true })) }
+    }
+    let channel = p.casting.channels(now_ms)
+    if channel != 0 && (if see.spell(channel) is .Some(s) { s.channel_interrupt_flags() & 8 != 0 } else { true }) {
+        let _ = p.casting.stop_channel(now_ms, mut tx)
+    }
+}
+
+/// Ends the channel. The game has no key for this but walking; an agent may want to stay. The server
+/// answers with a channel that has no time left, and until then it goes on. False without one.
+pub fn Casting.stop_channel(c: Casting, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    let channel = c.channels(now_ms)
+    if channel == 0 { return false }
+    let at = begin(mut tx, wire.CMSG_CANCEL_CHANNELLING)
+    proto.spells.put_spell(mut tx, channel)
+    end(mut tx, at)
+    true
+}
+
+/// Takes an aura of ours off by a click. Refused for what can't be cancelled, and for shapes that
+/// can't be left.
+pub fn Play.cancel_aura(p: Play, spell: u32, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> bool {
+    let .Some(a) = p.auras.find(see.me(), spell, now_ms) else { return false }
+    if !a.helpful() { return false }
+    if see.spell(spell) is .Some(s) {
+        if s.attributes(0) & 0x8000_0000 != 0 { return false }
+        for i in 0u64..3u64 {
+            if s.effect(i) is .Some(e) && e.aura() == 36 && see.tables.form_flags(e.misc().to_u32()) & 2 != 0 { return false }
+        }
+    }
+    cancel_aura_order(spell, mut tx)
+    true
+}
+
+priv fn cancel_aura_order(spell: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, wire.CMSG_CANCEL_AURA)
+    proto.spells.put_spell(mut tx, spell)
+    end(mut tx, at)
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// The ranged weapon's time is added to the cooldown of shots that wait for it.
+priv fn weapon_wait(s: gamedata.Spell, see: See) -> u32 {
+    if s.attributes(0) & 0x2 != 0 && s.attributes(2) & 0x0002_0000 == 0 { see.field(see.me(), fields.UNIT_RANGEDATTACKTIME) } else { 0 }
+}
+
+pub fn Play.cast_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) -> bool {
+    let me = see.me()
+    match op {
+        wire.SMSG_SPELL_START => {
+            let .Some(s) = proto.spells.read_start(body) else { return notes.spoiled() }
+            if s.caster == me && s.cast_ms > 0 && p.casting.mine is .Some(m) {
+                p.casting.mine = .Some(Mine { spell: m.spell, item: m.item, guards: m.guards, until: later(now_ms, s.cast_ms.to_u64() + SLACK_MS) })
+            }
+            if s.cast_ms > 0 {
+                p.casting.put_bar(UnitCast { unit: s.caster, start: now_ms, ms: s.cast_ms, spell: s.spell, channel: false }, now_ms)
+                notes.add(.Casting(.Started { unit: s.caster, spell: s.spell, channel: false }))
+            }
+        },
+        wire.SMSG_SPELL_GO => {
+            let .Some(g) = proto.spells.read_go(body) else { return notes.spoiled() }
+            let bar = p.casting.end_bar(g.caster, g.spell)
+            notes.add(.Casting(.Done { unit: g.caster, spell: g.spell, bar }))
+            if g.caster == me && me != 0 { p.my_spell_went(g, now_ms, see, mut shared, mut notes) }
+        },
+        wire.SMSG_CAST_FAILED => {
+            let .Some(r) = proto.spells.read_refused(body) else { return notes.spoiled() }
+            p.my_spell_failed(r, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_SPELL_FAILURE | wire.SMSG_SPELL_FAILED_OTHER => {
+            let .Some(b) = proto.spells.read_broken(body) else { return notes.spoiled() }
+            if b.caster == me { p.casting.over(b.spell) }
+            let bar = p.casting.end_bar(b.caster, b.spell)
+            if bar || b.caster == me { notes.add(.Casting(.Failed { unit: b.caster, spell: b.spell, reason: b.reason, bar })) }
+            // Out of ammunition, or the wrong kind: shooting ends.
+            if op == wire.SMSG_SPELL_FAILURE && b.caster == me && b.reason >= 0x34 && b.reason <= 0x36 { p.casting.end_repeat(mut notes.tx) }
+        },
+        wire.SMSG_SPELL_DELAYED => {
+            let .Some(d) = proto.spells.read_caster_time(body) else { return notes.spoiled() }
+            let bar = false
+            for i in 0u64..p.casting.units.len() {
+                if p.casting.units[i].unit == d.caster && !p.casting.units[i].channel {
+                    // The bar slides back: it starts later and takes as long.
+                    p.casting.units[i].start = later(p.casting.units[i].start, d.ms.to_u64())
+                    bar = true
+                }
+            }
+            if d.caster == me && p.casting.mine is .Some(m) {
+                p.casting.mine = .Some(Mine { spell: m.spell, item: m.item, guards: m.guards, until: later(std.num.max(m.until, now_ms), d.ms.to_u64()) })
+            }
+            if bar { notes.add(.Casting(.Moved { unit: d.caster })) }
+        },
+        wire.MSG_CHANNEL_START => {
+            let .Some(c) = proto.spells.read_channel(body) else { return notes.spoiled() }
+            if c.ms == 0 { return true }
+            if c.caster == me {
+                p.casting.channel = c.spell
+                p.casting.channel_until = later(now_ms, c.ms.to_u64() + SLACK_MS)
+            }
+            p.casting.put_bar(UnitCast { unit: c.caster, start: now_ms, ms: c.ms, spell: c.spell, channel: true }, now_ms)
+            notes.add(.Casting(.Started { unit: c.caster, spell: c.spell, channel: true }))
+        },
+        wire.MSG_CHANNEL_UPDATE => {
+            let .Some(c) = proto.spells.read_caster_time(body) else { return notes.spoiled() }
+            if c.caster == me && p.casting.channel != 0 {
+                if c.ms == 0 { p.casting.channel = 0 } else { p.casting.channel_until = later(now_ms, c.ms.to_u64() + SLACK_MS) }
+            }
+            if c.ms == 0 {
+                if p.casting.end_channel_bar(c.caster) { notes.add(.Casting(.ChannelEnd { unit: c.caster })) }
+                return true
+            }
+            let bar = false
+            for i in 0u64..p.casting.units.len() {
+                let u = p.casting.units[i]
+                if u.unit == c.caster && u.channel {
+                    // It ends sooner and has lost its beginning: the bar is as long as it was.
+                    let full = u.ms.to_u64()
+                    let end = later(now_ms, c.ms.to_u64())
+                    p.casting.units[i].start = if end >= full { end - full } else { 0 }
+                    bar = true
+                }
+            }
+            if bar { notes.add(.Casting(.Moved { unit: c.caster })) }
+        },
+        wire.SMSG_CANCEL_AUTO_REPEAT => {
+            let .Some(unit) = proto.spells.read_auto_repeat_end(body) else { return notes.spoiled() }
+            // The client answers it with the same order as its own cancel.
+            if unit == me { p.casting.end_repeat(mut notes.tx) }
+        },
+        wire.SMSG_TOTEM_CREATED => {
+            let .Some(t) = proto.spells.read_totem(body) else { return notes.spoiled() }
+            notes.add(.Casting(.Totem { slot: t.slot, spell: t.spell, ms: t.ms }))
+        },
+        wire.SMSG_CONVERT_RUNE => {
+            let .Some(r) = proto.spells.read_converted_rune(body) else { return notes.spoiled() }
+            if r.value < 6 { p.casting.rune_kinds[r.value.to_u64()] = r.kind }
+            notes.add(.Casting(.Runes))
+        },
+        wire.SMSG_RESYNC_RUNES => {
+            let .Some(list) = proto.spells.read_runes(body) else { return notes.spoiled() }
+            let i = 0u64
+            list.each({ r =>
+                if i < 6 {
+                    p.casting.rune_kinds[i] = r.kind
+                    p.casting.set_rune(i, r.value, now_ms, see)
+                }
+                i += 1
+            })
+            notes.add(.Casting(.Runes))
+        },
+        wire.SMSG_ADD_RUNE_POWER => {
+            let .Some(bits) = proto.spells.read_ready_runes(body) else { return notes.spoiled() }
+            for i in 0u64..6u64 { if bits >> i.to_u32() & 1 == 1 { p.casting.runes[i] = 0 } }
+            notes.add(.Casting(.Runes))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// Our own spell went off: its cooldown starts, and what follows from it.
+priv fn Play.my_spell_went(mut p: Play, g: proto.spells.Go, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let known = see.spell(g.spell)
+    // The number is 0 for spells the server cast for us. Only an answer to our own cast leads on.
+    let answered = g.count != 0 && p.casting.mine is .Some(m) && m.spell == g.spell && now_ms < m.until
+    p.casting.over(g.spell)
+    if g.runes is .Some(r) {
+        for i in 0u64..6u64 { if r.before & ~r.after & (1u8 << i.to_u8()) != 0 { p.casting.set_rune(i, r.passed[i], now_ms, see) } }
+        notes.add(.Casting(.Runes))
+    }
+    let .Some(s) = known else { return }
+    // A chest we opened with a spell or a key: its window comes next.
+    if g.aim.object is .Some(object) && opens_locks(s) { p.loot.expect(object) }
+    if s.attributes(2) & 0x0010_0000 != 0 && p.combat.victim == 0 {
+        let first: Option<u64> = .None
+        g.each_hit({ guid => if first is .None { first = .Some(guid) } })
+        if first is .None { first = g.aim.unit }
+        if first is .Some(guid) { p.swing(guid, false, see, mut notes.tx) }
+    }
+    let entry = if g.item is .Some(i) { see.entry(i) } else { 0u32 }
+    let used: Option<proto.items.Spell> = if entry != 0 && shared.item(entry) is .Some(t) { use_spell(t) } else { .None }
+    if used is .Some(u) && u.id == g.spell {
+        p.cooldowns.start_item(entry, u, now_ms, see)
+    } else if entry != 0 {
+        p.cooldowns.start(g.spell, s, weapon_wait(s, see), now_ms, see, .None)
+    } else {
+        p.cooldowns.start(g.spell, s, weapon_wait(s, see), now_ms, see, .Some(p.spells))
+    }
+    notes.add(.Cooldowns(.Changed))
+    if answered { p.follow_up(s, now_ms, see, mut shared, mut notes) }
+}
+
+priv fn opens_locks(s: gamedata.Spell) -> bool {
+    for i in 0u64..3u64 { if s.effect(i) is .Some(e) && (e.kind() == 33 || e.kind() == 59) { return true } }
+    false
+}
+
+/// Some spells lead on to another: a hunter's shots to Auto Shot.
+pub fn Play.follow_up(mut p: Play, s: gamedata.Spell, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let next = s.next_spell()
+    if next == 0 || next == p.casting.repeat { return }
+    let tx = std.bytes.Bytes.new()
+    let _ = p.cast_now(next, .Selected, .None, true, now_ms, see, mut shared, mut notes, mut tx)
+    notes.tx.push_bytes(tx.view_of())
+}
+
+const DONT_REPORT: u8 = 0x1b
+const NOT_READY: u8 = 0x43
+
+priv fn Play.my_spell_failed(mut p: Play, r: proto.spells.Refused, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let known = see.spell(r.spell)
+    let answered = p.casting.mine is .Some(m) && m.spell == r.spell && now_ms < m.until
+    if r.reason != DONT_REPORT {
+        p.cooldowns.clear_global(r.spell, now_ms)
+        // One that would wait for its event never began.
+        if r.reason != NOT_READY && known is .Some(s) && held_back(s) { p.cooldowns.forget(r.spell) }
+        if p.casting.repeat == r.spell { p.casting.end_repeat(mut notes.tx) }
+        notes.add(.Casting(.Refused { spell: r.spell, reason: r.reason, first: r.first ?? 0 }))
+        notes.add(.Cooldowns(.Changed))
+    }
+    p.casting.over(r.spell)
+    if p.casting.end_bar(see.me(), r.spell) { notes.add(.Casting(.Failed { unit: see.me(), spell: r.spell, reason: r.reason, bar: true })) }
+    if answered && known is .Some(s) { p.follow_up(s, now_ms, see, mut shared, mut notes) }
+}
+
+/// The bytes it holds beside itself.
+pub fn Casting.heap(c: Casting) -> u64 { c.units.cap() * std.mem.size_of<UnitCast>() }

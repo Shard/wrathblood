@@ -1,0 +1,365 @@
+/// The dungeon finder: what we may enter and win, the queue, the group it proposes, and votes to put
+/// someone out.
+///
+/// From wrathplus-protocol/src/wrath_lfg/{mod,queue,proposal,boot,completion,dungeon,commands}.rs and
+/// the search flag of wrath_raid_browser.rs. A dungeon is named by its entry: its id, and its kind in
+/// the highest byte. Without a body: CMSG_LFG_LEAVE, CMSG_LFG_GET_STATUS,
+/// CMSG_LFD_PLAYER_LOCK_INFO_REQUEST, CMSG_LFD_PARTY_LOCK_INFO_REQUEST and SMSG_LFG_DISABLED.
+/// CMSG_SEARCH_LFG_JOIN and CMSG_SEARCH_LFG_LEAVE are an entry alone. Left out: SMSG_UPDATE_LFG_LIST, the
+/// rows of the raid browser.
+namespace proto.finder
+
+pub const LEADER: u8 = 1
+pub const TANK: u8 = 2
+pub const HEALER: u8 = 4
+pub const DAMAGE: u8 = 8
+
+/// The dungeon's id in LFGDungeons, without its kind.
+pub fn id_of(entry: u32) -> u32 { entry & 0xff_ffffu32 }
+
+/// A dungeon we can't choose, and why.
+@derive(Copy, Eq, Show)
+pub struct Lock { pub entry: u32, pub reason: u32 }
+
+impl proto.npc.Row for Lock {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Lock { entry: r.u32_le()?, reason: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// An item to win.
+@derive(Copy, Eq, Show)
+pub struct Prize { pub item: u32, pub display: u32, pub count: u32 }
+
+impl proto.npc.Row for Prize {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Prize { item: r.u32_le()?, display: r.u32_le()?, count: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Entry { pub entry: u32 }
+
+impl proto.npc.Row for Entry {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Entry { entry: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads rows behind a count of one byte.
+fn few<T: proto.npc.Row>(d: [u8], mut at: u64) -> Option<proto.npc.Rows<T>> {
+    let r = proto.npc.from(d, at)?
+    let count = r.u8()?.to_u32()
+    at = r.pos()
+    proto.npc.rows<T>(d, mut at, count)
+}
+
+/// Reads rows behind a count of four bytes.
+fn many<T: proto.npc.Row>(d: [u8], mut at: u64) -> Option<proto.npc.Rows<T>> {
+    let r = proto.npc.from(d, at)?
+    let count = r.u32_le()?
+    at = r.pos()
+    proto.npc.rows<T>(d, mut at, count)
+}
+
+/// A random dungeon and what it brings today.
+@derive(Copy)
+pub struct Random {
+    pub entry: u32,
+    /// We had the first reward of the day already.
+    pub done: bool,
+    pub money: u32,
+    pub experience: u32,
+    pub prizes: proto.npc.Rows<Prize>,
+}
+
+impl proto.npc.Row for Random {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Random { entry: r.u32_le()?, done: r.u8()? != 0u8, money: r.u32_le()?, experience: r.u32_le()?, prizes: proto.npc.none<Prize>(d) }
+        r.skip(8)?
+        at = r.pos()
+        row.prizes = few<Prize>(d, mut at)?
+        .Some(row)
+    }
+}
+
+/// SMSG_LFG_PLAYER_INFO: what we may choose, and win.
+@derive(Copy)
+pub struct Choices { pub randoms: proto.npc.Rows<Random>, pub locks: proto.npc.Rows<Lock> }
+
+pub fn read_choices(body: [u8]) -> Option<Choices> {
+    let at: u64 = 0
+    let c = Choices { randoms: few<Random>(body, mut at)?, locks: many<Lock>(body, mut at)? }
+    if at == body.len() { .Some(c) } else { .None }
+}
+
+/// What someone of our group can't enter.
+@derive(Copy)
+pub struct Locked { pub player: u64, pub locks: proto.npc.Rows<Lock> }
+
+impl proto.npc.Row for Locked {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let player = r.u64_le()?
+        at = r.pos()
+        .Some(Locked { player, locks: many<Lock>(d, mut at)? })
+    }
+}
+
+/// Reads SMSG_LFG_PARTY_INFO.
+pub fn read_party(body: [u8]) -> Option<proto.npc.Rows<Locked>> {
+    let at: u64 = 0
+    let all = few<Locked>(body, mut at)?
+    if at == body.len() { .Some(all) } else { .None }
+}
+
+/// SMSG_LFG_UPDATE_PLAYER and SMSG_LFG_UPDATE_PARTY: where we stand with the finder.
+@derive(Copy)
+pub struct Update {
+    /// What happened: 7 and 15 we left, 10 a group was made. The rest as sent.
+    pub kind: u8,
+    /// There is a request, and what follows says which.
+    pub known: bool,
+    pub joined: bool,
+    pub queued: bool,
+    pub dungeons: proto.npc.Rows<Entry>,
+    /// What we wrote about ourselves.
+    pub comment: [u8],
+}
+
+pub fn read_update(body: [u8], party: bool) -> Option<Update> {
+    let r = std.bytes.Reader.new(body)
+    let u = Update { kind: r.u8()?, known: r.u8()? != 0u8, joined: false, queued: false, dungeons: proto.npc.none<Entry>(body), comment: b"" }
+    if u.known {
+        if party { u.joined = r.u8()? != 0u8 }
+        u.queued = r.u8()? != 0u8
+        r.skip(if party { 5 } else { 2 })?
+        let at = r.pos()
+        u.dungeons = few<Entry>(body, mut at)?
+        r.seek(at)?
+        u.comment = proto.npc.text(body, mut r)?
+    }
+    if r.is_empty() { .Some(u) } else { .None }
+}
+
+/// SMSG_LFG_ROLE_CHOSEN: someone in the group picked his roles.
+@derive(Copy, Eq, Show)
+pub struct Chosen { pub player: u64, pub ready: bool, pub roles: u32 }
+
+pub fn read_chosen(body: [u8]) -> Option<Chosen> {
+    let r = std.bytes.Reader.new(body)
+    let c = Chosen { player: r.u64_le()?, ready: r.u8()? != 0u8, roles: r.u32_le()? }
+    if r.is_empty() { .Some(c) } else { .None }
+}
+
+/// Who of the group plays what.
+@derive(Copy, Eq, Show)
+pub struct Role { pub player: u64, pub ready: bool, pub roles: u32, pub level: u8 }
+
+impl proto.npc.Row for Role {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Role { player: r.u64_le()?, ready: r.u8()? != 0u8, roles: r.u32_le()?, level: r.u8()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// SMSG_LFG_ROLE_CHECK_UPDATE: the leader wants to queue, and everyone has to pick a role. `state`:
+/// 1 done, 2 under way, 3 nobody answered, 4 roles don't fit, 5 stopped, 6 nobody has a role.
+@derive(Copy)
+pub struct RoleCheck { pub state: u32, pub begins: bool, pub dungeons: proto.npc.Rows<Entry>, pub members: proto.npc.Rows<Role> }
+
+pub fn read_role_check(body: [u8]) -> Option<RoleCheck> {
+    let r = std.bytes.Reader.new(body)
+    let state = r.u32_le()?
+    let begins = r.u8()? != 0u8
+    let at = r.pos()
+    let c = RoleCheck { state, begins, dungeons: few<Entry>(body, mut at)?, members: few<Role>(body, mut at)? }
+    if at == body.len() { .Some(c) } else { .None }
+}
+
+/// SMSG_LFG_JOIN_RESULT. `result` 0 is success; 6 says in `locked` who can't come along.
+@derive(Copy)
+pub struct Joined { pub result: u32, pub detail: u32, pub locked: proto.npc.Rows<Locked> }
+
+pub fn read_joined(body: [u8]) -> Option<Joined> {
+    let r = std.bytes.Reader.new(body)
+    let j = Joined { result: r.u32_le()?, detail: r.u32_le()?, locked: proto.npc.none<Locked>(body) }
+    let at = r.pos()
+    if !r.is_empty() { j.locked = few<Locked>(body, mut at)? }
+    if at == body.len() { .Some(j) } else { .None }
+}
+
+/// SMSG_LFG_QUEUE_STATUS. Waits are in seconds, and below 0 when nobody knows.
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    pub entry: u32,
+    pub average: i32,
+    /// For us, and for each role.
+    pub ours: i32,
+    pub tank: i32,
+    pub healer: i32,
+    pub damage: i32,
+    /// How many of each are still missing.
+    pub tanks: u8,
+    pub healers: u8,
+    pub damagers: u8,
+    /// How long we have waited.
+    pub waited: u32,
+}
+
+pub fn read_queue(body: [u8]) -> Option<Queue> {
+    let r = std.bytes.Reader.new(body)
+    let q = Queue {
+        entry: r.u32_le()?, average: r.i32_le()?, ours: r.i32_le()?, tank: r.i32_le()?, healer: r.i32_le()?, damage: r.i32_le()?,
+        tanks: r.u8()?, healers: r.u8()?, damagers: r.u8()?, waited: r.u32_le()?,
+    }
+    if r.is_empty() { .Some(q) } else { .None }
+}
+
+/// Someone in a proposed group. The finder doesn't say who.
+@derive(Copy, Eq, Show)
+pub struct Seat {
+    pub roles: u32,
+    pub me: bool,
+    /// Already in the dungeon, and in our group.
+    pub inside: bool,
+    pub ours: bool,
+    pub answered: bool,
+    pub accepted: bool,
+}
+
+impl proto.npc.Row for Seat {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Seat {
+            roles: r.u32_le()?, me: r.u8()? != 0u8, inside: r.u8()? != 0u8, ours: r.u8()? != 0u8, answered: r.u8()? != 0u8, accepted: r.u8()? != 0u8,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// SMSG_LFG_PROPOSAL_UPDATE: a group is ready. `state`: 0 waits for answers, 1 failed, 2 made.
+@derive(Copy)
+pub struct Proposal {
+    pub entry: u32,
+    pub state: u8,
+    pub id: u32,
+    /// The bosses that are dead already, a bit for each.
+    pub bosses: u32,
+    /// It is to be shown without a window.
+    pub silent: bool,
+    pub seats: proto.npc.Rows<Seat>,
+}
+
+pub fn read_proposal(body: [u8]) -> Option<Proposal> {
+    let r = std.bytes.Reader.new(body)
+    let p = Proposal {
+        entry: r.u32_le()?, state: r.u8()?, id: r.u32_le()?, bosses: r.u32_le()?, silent: r.u8()? != 0u8, seats: proto.npc.none<Seat>(body),
+    }
+    let at = r.pos()
+    p.seats = few<Seat>(body, mut at)?
+    if at == body.len() { .Some(p) } else { .None }
+}
+
+/// SMSG_LFG_BOOT_PROPOSAL_UPDATE: the group votes on putting someone out.
+@derive(Copy)
+pub struct Vote {
+    pub open: bool,
+    /// We have voted, and how.
+    pub voted: bool,
+    pub agreed: bool,
+    pub victim: u64,
+    pub votes: u32,
+    pub agrees: u32,
+    pub seconds: u32,
+    /// How many have to agree.
+    pub needed: u32,
+    /// What the one who began it wrote.
+    pub reason: [u8],
+}
+
+pub fn read_vote(body: [u8]) -> Option<Vote> {
+    let r = std.bytes.Reader.new(body)
+    let v = Vote {
+        open: r.u8()? != 0u8, voted: r.u8()? != 0u8, agreed: r.u8()? != 0u8, victim: r.u64_le()?, votes: r.u32_le()?, agrees: r.u32_le()?,
+        seconds: r.u32_le()?, needed: r.u32_le()?, reason: proto.npc.text(body, mut r)?,
+    }
+    if r.is_empty() { .Some(v) } else { .None }
+}
+
+/// SMSG_LFG_PLAYER_REWARD: the dungeon is done.
+@derive(Copy)
+pub struct Reward {
+    /// What we had asked for, and where we were.
+    pub random: u32,
+    pub entry: u32,
+    pub again: bool,
+    /// How many of the group were strangers. Each adds the second money and experience.
+    pub strangers: u32,
+    pub money: u32,
+    pub experience: u32,
+    pub more_money: u32,
+    pub more_experience: u32,
+    pub prizes: proto.npc.Rows<Prize>,
+}
+
+pub fn read_reward(body: [u8]) -> Option<Reward> {
+    let r = std.bytes.Reader.new(body)
+    let w = Reward {
+        random: r.u32_le()?, entry: r.u32_le()?, again: r.u8()? != 0u8, strangers: r.u32_le()?, money: r.u32_le()?, experience: r.u32_le()?,
+        more_money: r.u32_le()?, more_experience: r.u32_le()?, prizes: proto.npc.none<Prize>(body),
+    }
+    let at = r.pos()
+    w.prizes = few<Prize>(body, mut at)?
+    if at == body.len() { .Some(w) } else { .None }
+}
+
+/// One number. SMSG_LFG_OFFER_CONTINUE: the entry of a dungeon that lost someone.
+/// SMSG_LFG_TELEPORT_DENIED: why we can't be taken in or out. SMSG_OPEN_LFG_DUNGEON_FINDER: the id of the
+/// dungeon to open the window at.
+pub fn read_word(body: [u8]) -> Option<u32> { proto.npc.only_u32(body) }
+
+/// SMSG_LFG_UPDATE_SEARCH: whether the raid browser lists us.
+pub fn read_search(body: [u8]) -> Option<bool> {
+    let r = std.bytes.Reader.new(body)
+    let on = r.u8()? != 0u8
+    if r.is_empty() { .Some(on) } else { .None }
+}
+
+// --- What we send -------------------------------------------------------------------------------
+
+/// The client offers no more.
+pub const MOST_DUNGEONS: u64 = 50
+
+/// CMSG_LFG_JOIN. Dungeons past `MOST_DUNGEONS` are left out.
+pub fn put_join(mut b: std.bytes.Bytes, roles: u8, entries: [u32], comment: [u8]) {
+    b.push_u32_le(roles.to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    let count = std.num.min(entries.len(), MOST_DUNGEONS)
+    b.push_byte(count.to_u8())
+    for i in 0u64..count { b.push_u32_le(entries[i]) }
+    // How many tanks, healers and others we miss: the finder knows better.
+    b.push_byte(3u8)
+    for _i in 0u8..3u8 { b.push_byte(0u8) }
+    wire.put_text(mut b, comment)
+}
+
+/// CMSG_LFG_PROPOSAL_RESULT.
+pub fn put_answer(mut b: std.bytes.Bytes, proposal: u32, yes: bool) {
+    b.push_u32_le(proposal)
+    b.push_byte(if yes { 1u8 } else { 0u8 })
+}

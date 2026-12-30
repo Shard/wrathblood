@@ -1,0 +1,360 @@
+/// TrueType faces: which glyph a character has, how far it moves the pen, and its outline. Nothing
+/// about widgets, sizes in units or colours is in here.
+///
+/// Ported from WrathPlus's crates/wrathplus-app-world/src/ui_text/engine, which leaves the reading
+/// to cosmic-text. A character is one glyph, as there: no ligatures and no kerning. Left out: the
+/// other kind of outlines (CFF), the hints, and characters that a face builds from several glyphs.
+///
+/// A font comes from an addon as well as from the game, so nothing in the file is trusted: what
+/// points outside of it reads as 0, and a face without the tables that are needed isn't one.
+///
+/// ```blood
+/// let .Some(f) = Face.open(move bytes) else { .. }
+/// let g = f.glyph('A')
+/// pen += std.f32.floor(f.step(g, 12)) + 1.0      // WrathPlus's step at 12 pixels
+/// ```
+namespace ui
+
+pub struct Face {
+    bytes: Vec<u8>,
+    /// Units of the outlines for one em.
+    pub em: f32,
+    /// How much of a line's height is above the baseline: 0.794 for Friz Quadrata.
+    pub ascent: f32,
+    glyphs: u32,
+    /// Offsets in `loca` have 32 bits.
+    wide: bool,
+    /// Glyphs from this number on have the last advance of `hmtx`.
+    wides: u32,
+    hmtx: u64,
+    loca: u64,
+    glyf: u64,
+    glyf_len: u64,
+    map: u64,
+    /// The format of `cmap`'s table: 0, 4, 6 or 12.
+    form: u16,
+    /// A symbol font has its characters at 0xF000 and up.
+    symbols: bool,
+    /// Glyph and advance of the characters below 256, which nearly all texts are made of.
+    low: Vec<(u16, u16)>,
+}
+
+/// A line or a bow of an outline, in the face's units, up is more. A line has its middle in `by`.
+@derive(Copy)
+pub struct Curve { pub from: [f32; 2], pub by: [f32; 2], pub to: [f32; 2], pub bent: bool }
+
+@inline
+fn half(b: [u8], at: u64) -> u32 { if at + 2 > b.len() { 0 } else { (b[at].to_u32() << 8) | b[at + 1].to_u32() } }
+@inline
+fn word(b: [u8], at: u64) -> u32 { (half(b, at) << 16) | half(b, at + 2) }
+@inline
+fn signed(b: [u8], at: u64) -> i32 { let n = half(b, at).to_i32(); if n >= 0x8000 { n - 0x10000 } else { n } }
+
+/// Where a table of the file is, and its length.
+fn table(b: [u8], tag: u32) -> Option<(u64, u64)> {
+    for i in 0u64..half(b, 4).to_u64() {
+        let row = 12 + i * 16
+        if word(b, row) != tag { continue }
+        let at = word(b, row + 8).to_u64()
+        if at >= b.len() { return .None }
+        return .Some((at, std.num.min(word(b, row + 12).to_u64(), b.len() - at)))
+    }
+    .None
+}
+
+/// `.None` for what isn't a TrueType face.
+pub fn Face.open(move bytes: Vec<u8>) -> Option<Face> {
+    let kind = word(bytes, 0)
+    if kind != 0x0001_0000 && kind != 0x7472_7565 { return .None }
+    let head = table(bytes, 0x6865_6164)?
+    let hhea = table(bytes, 0x6868_6561)?
+    let maxp = table(bytes, 0x6d61_7870)?
+    let hmtx = table(bytes, 0x686d_7478)?
+    let cmap = table(bytes, 0x636d_6170)?
+    // A face without outlines still measures.
+    let loca = table(bytes, 0x6c6f_6361) ?? (0u64, 0u64)
+    let glyf = table(bytes, 0x676c_7966) ?? (0u64, 0u64)
+    let em = half(bytes, head.0 + 18)
+    if em == 0 { return .None }
+    let up = signed(bytes, hhea.0 + 4).to_f32()
+    let down = signed(bytes, hhea.0 + 6).to_f32()
+    let tall = up + if down < 0.0 { -down } else { down }
+    let f = Face {
+        em: em.to_f32(), ascent: if tall > 0.0 && up > 0.0 { up / tall } else { 0.794 },
+        glyphs: half(bytes, maxp.0 + 4), wide: half(bytes, head.0 + 50) != 0, wides: half(bytes, hhea.0 + 34),
+        hmtx: hmtx.0, loca: loca.0, glyf: glyf.0, glyf_len: glyf.1, map: 0, form: 0, symbols: false, low: [], bytes: move bytes,
+    }
+    if !f.choose(cmap.0) { return .None }
+    let low: Vec<(u16, u16)> = []
+    for c in 0u32..256 { let g = f.look_up(c); low.push((g, f.advance(g))) }
+    f.low = move low
+    .Some(move f)
+}
+
+/// Finds the best table of characters: all of Unicode, then its first plane, then symbols, then the
+/// old Mac's.
+priv fn Face.choose(mut f: Face, cmap: u64) -> bool {
+    let best: u32 = 0
+    for i in 0u64..half(f.bytes, cmap + 2).to_u64() {
+        let row = cmap + 4 + i * 8
+        let who = half(f.bytes, row)
+        let what = half(f.bytes, row + 2)
+        let at = cmap + word(f.bytes, row + 4).to_u64()
+        let form = half(f.bytes, at)
+        if form != 0 && form != 4 && form != 6 && form != 12 { continue }
+        let good: u32 = if who == 3 && what == 10 { 6 } else if who == 0 && form == 12 { 5 } else if who == 3 && what == 1 { 4 }
+            else if who == 0 { 3 } else if who == 3 && what == 0 { 2 } else { 1 }
+        if good > best { best = good; f.map = at; f.form = form.to_u16(); f.symbols = good == 2 }
+    }
+    best > 0
+}
+
+/// The glyph of a character, 0 when the face has none: then nothing is drawn and the pen stays.
+pub fn Face.glyph(f: Face, ch: u32) -> u16 { if ch < 256 { f.low[ch.to_u64()].0 } else { f.look_up(ch) } }
+
+priv fn Face.look_up(f: Face, ch: u32) -> u16 {
+    let g = f.search(ch)
+    let g = if g == 0 && f.symbols && ch < 0x100 { f.search(ch + 0xf000) } else { g }
+    if g < f.glyphs { g.to_u16() } else { 0 }
+}
+
+priv fn Face.search(f: Face, ch: u32) -> u32 {
+    let b = f.bytes.view_of()
+    let t = f.map
+    if f.form == 0 { return if ch < 256 && t + 6 + ch.to_u64() < b.len() { b[t + 6 + ch.to_u64()].to_u32() } else { 0 } }
+    if f.form == 6 {
+        let first = half(b, t + 6)
+        return if ch >= first && ch - first < half(b, t + 8) { half(b, t + 10 + (ch - first).to_u64() * 2) } else { 0 }
+    }
+    if f.form == 12 {
+        let lo = 0u64
+        let hi = std.num.min(word(b, t + 12).to_u64(), b.len() / 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let row = t + 16 + mid * 12
+            if ch > word(b, row + 4) { lo = mid + 1 } else if ch < word(b, row) { hi = mid }
+            else { return word(b, row + 8).wrapping_add(ch - word(b, row)) }
+        }
+        return 0
+    }
+    if ch > 0xffff { return 0 }
+    // Format 4: pieces sorted by their last character.
+    let twice = half(b, t + 6).to_u64() & 0xfffe
+    let lo = 0u64
+    let hi = twice / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ch > half(b, t + 14 + mid * 2) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= twice / 2 { return 0 }
+    let first = half(b, t + 16 + twice + lo * 2)
+    if ch < first { return 0 }
+    let by = half(b, t + 16 + twice * 2 + lo * 2)
+    let place = t + 16 + twice * 3 + lo * 2
+    let far = half(b, place)
+    if far == 0 { return (ch + by) & 0xffff }
+    let g = half(b, place + far.to_u64() + (ch - first).to_u64() * 2)
+    if g == 0 { 0 } else { (g + by) & 0xffff }
+}
+
+/// In the face's units.
+fn Face.advance(f: Face, glyph: u16) -> u16 {
+    if f.wides == 0 { return 0 }
+    half(f.bytes, f.hmtx + std.num.min(glyph.to_u32(), f.wides - 1).to_u64() * 4).to_u16()
+}
+
+/// How far a glyph moves the pen at a size, in pixels and not rounded. WrathPlus moves it by the
+/// whole pixels of that and one more, and by one more again under a thick ring.
+pub fn Face.step(f: Face, glyph: u16, ppem: u32) -> f32 { f.advance(glyph).to_f32() / f.em * ppem.to_f32() }
+
+/// The same for a character, `.None` when the face hasn't got it. For measuring.
+pub fn Face.step_of(f: Face, ch: u32, ppem: u32) -> Option<f32> {
+    if ch < 256 {
+        let (g, a) = f.low[ch.to_u64()]
+        return if g == 0 { .None } else { .Some(a.to_f32() / f.em * ppem.to_f32()) }
+    }
+    let g = f.look_up(ch)
+    if g == 0 { .None } else { .Some(f.step(g, ppem)) }
+}
+
+// ---- outlines ----
+
+/// More than any letter has. A broken file could ask for millions.
+const MAX_CURVES: u64 = 20_000
+const MAX_PARTS: u32 = 200
+
+/// How a part of a glyph lies in it: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+struct Lie { a: f32, b: f32, c: f32, d: f32, e: f32, f: f32 }
+
+@inline
+priv fn Lie.put(l: Lie, x: f32, y: f32) -> [f32; 2] { [l.a * x + l.c * y + l.e, l.b * x + l.d * y + l.f] }
+
+/// The outline of a glyph, added to `out`. Nothing for a space.
+pub fn Face.outline(f: Face, glyph: u16, mut out: Vec<Curve>) {
+    let left = MAX_PARTS
+    f.trace(glyph.to_u32(), Lie { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }, 0, mut left, mut out)
+}
+
+priv fn Face.trace(f: Face, glyph: u32, lie: Lie, deep: u32, mut left: u32, mut out: Vec<Curve>) {
+    if deep > 6 || left == 0 || glyph >= f.glyphs || f.loca == 0 || f.glyf == 0 { return }
+    left -= 1
+    let b = f.bytes.view_of()
+    let n = glyph.to_u64()
+    let (from, to) = if f.wide { (word(b, f.loca + n * 4).to_u64(), word(b, f.loca + n * 4 + 4).to_u64()) }
+        else { (half(b, f.loca + n * 2).to_u64() * 2, half(b, f.loca + n * 2 + 2).to_u64() * 2) }
+    if to <= from || to > f.glyf_len || to - from < 10 { return }
+    let g = b[f.glyf + from..f.glyf + to]
+    let rings = signed(g, 0)
+    if rings >= 0 { trace_rings(g, rings.to_u64(), lie, mut out); return }
+    // Put together from others.
+    let at = 10u64
+    while at + 4 <= g.len() {
+        let flags = half(g, at)
+        let part = half(g, at + 2)
+        at += 4
+        let e: f32 = 0.0
+        let d: f32 = 0.0
+        if flags & 1 != 0 { e = signed(g, at).to_f32(); d = signed(g, at + 2).to_f32(); at += 4 }
+        else { e = tiny(g, at); d = tiny(g, at + 1); at += 2 }
+        // Otherwise the two are points that are to meet, which no font of the game does.
+        if flags & 2 == 0 { e = 0.0; d = 0.0 }
+        let p = Lie { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e, f: d }
+        if flags & 0x08 != 0 { p.a = share(g, at); p.d = p.a; at += 2 }
+        else if flags & 0x40 != 0 { p.a = share(g, at); p.d = share(g, at + 2); at += 4 }
+        else if flags & 0x80 != 0 { p.a = share(g, at); p.b = share(g, at + 2); p.c = share(g, at + 4); p.d = share(g, at + 6); at += 8 }
+        let origin = lie.put(p.e, p.f)
+        let x = Lie { e: 0.0, f: 0.0, ..lie }
+        let one = x.put(p.a, p.b)
+        let two = x.put(p.c, p.d)
+        f.trace(part, Lie { a: one[0], b: one[1], c: two[0], d: two[1], e: origin[0], f: origin[1] }, deep + 1, mut left, mut out)
+        if flags & 0x20 == 0 { return }
+    }
+}
+
+@inline
+priv fn share(g: [u8], at: u64) -> f32 { signed(g, at).to_f32() / 16384.0 }
+@inline
+fn tiny(g: [u8], at: u64) -> f32 { if at >= g.len() { 0.0 } else { let n = g[at].to_i32(); (if n >= 128 { n - 256 } else { n }).to_f32() } }
+
+/// Closed rings of points. Those off the line pull it: two in a row have a point of the line between them.
+priv fn trace_rings(g: [u8], rings: u64, lie: Lie, mut out: Vec<Curve>) {
+    if rings == 0 || 10 + rings * 2 + 2 > g.len() { return }
+    let points = half(g, 10 + rings * 2 - 2).to_u64() + 1
+    let flags: Vec<u8> = []
+    let (xs, ys) = read_points(g, 10 + rings * 2 + 2 + half(g, 10 + rings * 2).to_u64(), points, mut flags)
+    let first = 0u64
+    for r in 0u64..rings {
+        let end = half(g, 10 + r * 2).to_u64() + 1
+        if end <= first || end > ys.len() { return }
+        if end - first > 1 && out.len() + (end - first) * 2 <= MAX_CURVES { trace_ring(xs[first..end], ys[first..end], flags[first..end], lie, mut out) }
+        first = end
+    }
+}
+
+/// The points of a glyph, from where its flags begin. Nothing when the file ends too early.
+fn read_points(g: [u8], from: u64, points: u64, mut flags: Vec<u8>) -> (Vec<f32>, Vec<f32>) {
+    if points > MAX_CURVES { return ([], []) }
+    let at = from
+    while flags.len() < points {
+        if at >= g.len() { return ([], []) }
+        let f = g[at]
+        at += 1
+        flags.push(f)
+        if f & 8 != 0 {
+            let again = if at < g.len() { g[at] } else { 0 }
+            at += 1
+            for _ in 0u8..again { if flags.len() < points { flags.push(f) } }
+        }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(points)
+    at = places(g, at, flags, 2, 16, mut xs)
+    let ys: Vec<f32> = Vec.with_capacity(points)
+    let _ = places(g, at, flags, 4, 32, mut ys)
+    (move xs, move ys)
+}
+
+/// One coordinate of all points, each told as its way from the last. Returns where the next begin.
+priv fn places(g: [u8], from: u64, flags: [u8], short: u8, same: u8, mut out: Vec<f32>) -> u64 {
+    let at = from
+    let now: i32 = 0
+    for f in flags {
+        if f & short != 0 {
+            let n = if at < g.len() { g[at].to_i32() } else { 0 }
+            at += 1
+            now += if f & same != 0 { n } else { -n }
+        } else if f & same == 0 { now += signed(g, at); at += 2 }
+        out.push(now.to_f32())
+    }
+    at
+}
+
+@inline
+priv fn on(flags: u8) -> bool { flags & 1 != 0 }
+@inline
+priv fn middle(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5] }
+
+fn trace_ring(xs: [f32], ys: [f32], flags: [u8], lie: Lie, mut out: Vec<Curve>) {
+    let n = xs.len()
+    // Begin on the line: at the first point, or the last, or between the two.
+    let first = lie.put(xs[0], ys[0])
+    let last = lie.put(xs[n - 1], ys[n - 1])
+    let begin = if on(flags[0]) { first } else if on(flags[n - 1]) { last } else { middle(first, last) }
+    let pen = begin
+    let pull: Option<[f32; 2]> = .None
+    for i in (if on(flags[0]) { 1u64 } else { 0u64 })..n {
+        let p = lie.put(xs[i], ys[i])
+        if on(flags[i]) {
+            if pull is .Some(c) { out.push(Curve { from: pen, by: c, to: p, bent: true }) } else { out.push(Curve { from: pen, by: middle(pen, p), to: p, bent: false }) }
+            pen = p
+            pull = .None
+        } else {
+            if pull is .Some(c) { let m = middle(c, p); out.push(Curve { from: pen, by: c, to: m, bent: true }); pen = m }
+            pull = .Some(p)
+        }
+    }
+    if pull is .Some(c) { out.push(Curve { from: pen, by: c, to: begin, bent: true }) }
+    else if pen != begin { out.push(Curve { from: pen, by: middle(pen, begin), to: begin, bent: false }) }
+}
+
+// ---- the process's faces ----
+
+/// All faces of a process, by the path scripts name them with. Number 0 is Friz Quadrata, or
+/// whichever came first, and stands in for a path that isn't there, as in WrathPlus.
+pub struct Faces { all: Vec<Face>, paths: Vec<str> }
+
+pub fn Faces.new() -> Faces { Faces { all: [], paths: [] } }
+
+/// False when it isn't a TrueType face; then it stays unknown.
+pub fn Faces.add(mut f: Faces, path: str, move bytes: Vec<u8>) -> bool {
+    let .Some(x) = Face.open(move bytes) else { return false }
+    f.all.push(move x)
+    f.paths.push(plain_path(std.bytes.of_str(path)))
+    true
+}
+
+/// Is there one for this path?
+pub fn Faces.has(f: Faces, path: [u8]) -> bool {
+    if path.len() > 300 { return false }
+    let p = plain_path(path)
+    f.paths.any({ one => one == p })
+}
+
+pub fn Faces.count(f: Faces) -> u32 { f.all.len().to_u32() }
+
+/// There must be one: ask `count` first.
+pub fn Faces.at(f: Faces, n: u32) -> view Face { f.all[if n.to_u64() < f.all.len() { n.to_u64() } else { 0 }] }
+
+pub fn Faces.find(f: Faces, path: [u8]) -> u32 {
+    if path.len() > 300 { return 0 }
+    let p = plain_path(path)
+    for i in 0u64..f.paths.len() { if f.paths[i] == p { return i.to_u32() } }
+    0
+}
+
+/// The game doesn't mind the case, nor which slash it is.
+priv fn plain_path(path: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for c in path { out.push_byte(if c == 0x2f { 0x5c } else if c >= 0x41 && c <= 0x5a { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}

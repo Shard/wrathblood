@@ -1,0 +1,500 @@
+/// One character that is played: everything between the packets and those who give it orders.
+///
+/// A shard has a `Crew` that listens to its sessions (`session.Ear`) and holds a `Game` for each one
+/// that is in a world. A `Game` hands packets to `play.Play`, answers the server's orders about our
+/// movement, moves us, and says what happened as `News`. Whoever gives orders, a Lua function or a
+/// host, borrows it as a `Call`: see `Crew.lend`.
+///
+/// Replaces the plugins of wrathplus-app-world/src/player, wrathplus-app-net/src/net/{session,wire_in}.rs
+/// and parts of wrathplus-agent/src/{world,nav}.rs. There all of it runs in every frame. Here a game
+/// acts when a packet comes and at `Game.due`, and one that stands still has nothing due.
+///
+/// What a session pays for it: 0.9 KB here and 2.3 KB for `Play`, and what both keep in vectors.
+/// Measured over 1200 sessions that stand: 5 KiB with nobody in view, 6 to 10 KiB with 30 units of which
+/// some move, and 5 microseconds for each packet.
+namespace game
+
+pub struct Game {
+    /// The number of its session in the shard.
+    pub who: u32,
+    pub play: play.Play,
+    pub body: Body,
+    pub walk: Walk,
+    pub map: u32 = 0,
+    /// From SMSG_INIT_WORLD_STATES: the server says it whenever we come into another zone.
+    pub zone: u32 = 0,
+    pub area: u32 = 0,
+    /// The zone whose channels, General and the like, we are in.
+    tuned: u32 = 0,
+    /// What every route goes round.
+    pub avoid: Vec<nav.Circle> = [],
+    /// Malformed packets that were skipped.
+    pub bad: u32 = 0,
+    /// When it wants a turn for something new: a walk to begin, a jump, someone to click.
+    wake: Option<u64> = .None,
+    leaps: bool = false,
+    clicks: u64 = 0,
+    /// The walk has ended, and nobody knows yet.
+    done: bool = false,
+    moving: bool = false,
+    /// The last question about where a fall ends, and when that fall began.
+    fall: u32 = 0,
+    fell_ms: u64 = 0,
+    inbox: Vec<play.Errand> = [],
+    answers: Vec<(u32, Answer)> = [],
+    routes: Vec<(u32, Answer)> = [],
+    /// When `Play` wants its turn.
+    tend: Option<u64> = .None,
+    complain: Option<u64> = .None,
+    /// Where we were at the last turn, and the area trigger we are in.
+    was: [f32; 3] = [0.0f32; 3],
+    inside: u32 = 0,
+    /// No trigger is nearer to `calm_at` than this.
+    calm_at: [f32; 3] = [0.0f32; 3],
+    calm: f32 = 0.0,
+    /// When we could be in one, at the speed we have.
+    look: Option<u64> = .None,
+    /// Units that were hurt and may die, and when that was, for the combat log.
+    hurt: Vec<(u64, u64)> = [],
+}
+
+fn Game.new(who: u32) -> Game { Game { who, play: play.Play.new(), body: Body {}, walk: Walk.none() } }
+
+/// Whether our character stands in a world.
+pub fn Game.is_here(g: Game) -> bool { g.body.is_here() }
+
+/// What the games of one shard share, and what they write into.
+pub struct Kit {
+    /// Names and templates.
+    pub shared: play.Shared,
+    pub notes: play.Notes,
+    /// Packets to send. They go out behind those in `notes.tx`.
+    pub tx: std.bytes.Bytes,
+    /// What happened to whom.
+    pub news: Vec<(u32, News)>,
+    pub wishes: Vec<Wish>,
+    /// Answers for sessions that wait for the same question.
+    errands: Vec<play.Errand>,
+    tickets: u32 = 0,
+    /// Whether the combat log is read: `News.Blow`. Without it no agent hears of fights that aren't its own.
+    pub blows: bool = true,
+    /// How many of `notes` were passed on already.
+    passed: u64 = 0,
+}
+
+fn Kit.new() -> Kit {
+    Kit { shared: play.Shared.new(), notes: play.Notes.new(), tx: std.bytes.Bytes.new(), news: [], wishes: [], errands: [] }
+}
+
+/// A number for a question. Never 0.
+fn Kit.ticket(mut k: Kit) -> u32 {
+    k.tickets = k.tickets.wrapping_add(1)
+    if k.tickets == 0 { k.tickets = 1 }
+    k.tickets
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// Hears one packet that the world has seen. False when the stream can't be trusted any more.
+fn Game.hear(mut g: Game, op: u16, body: [u8], mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    w.objects.clock(now_ms)
+    match op {
+        wire.SMSG_MONSTER_MOVE | wire.SMSG_MONSTER_MOVE_TRANSPORT => {
+            let .Some(p) = proto.monster_move.read(op, body) else { return g.spoiled() }
+            let _ = w.objects.follow(p, body)
+            if p.guid == w.objects.me() && g.is_here() { g.carried(p, mut w, now_ms) }
+            return true
+        },
+        wire.SMSG_MULTIPLE_MOVES | wire.SMSG_COMPRESSED_MOVES => {
+            let parts: Vec<(u16, Vec<u8>)> = []
+            let whole = if op == wire.SMSG_COMPRESSED_MOVES { proto.authority.packed_moves(body, { part, inner => parts.push((part, inner.to_vec())) }) } else { proto.authority.bundle(body, { part, inner => parts.push((part, inner.to_vec())) }) }
+            if !whole { return g.spoiled() }
+            // A bundle holds no bundle.
+            for p in parts { if p.0 != wire.SMSG_MULTIPLE_MOVES && p.0 != wire.SMSG_COMPRESSED_MOVES && !g.hear(p.0, p.1, mut w, t, mut k, now_ms, mut tx) { return false } }
+            return true
+        },
+        _ => (),
+    }
+    if proto.movement.is_relay(op) {
+        let .Some(m) = proto.movement.relayed(op, body) else { return g.spoiled() }
+        if m.guid != w.objects.me() { let _ = w.objects.moved(m.guid, m.info) }
+        return true
+    }
+    if proto.authority.is_order(op) {
+        let .Some(o) = proto.authority.read(op, body) else { return g.spoiled() }
+        return g.ordered(o, mut w, mut k, now_ms, mut tx)
+    }
+    if proto.speeds.is_change(op) {
+        let .Some(c) = proto.speeds.change(op, body) else { return g.spoiled() }
+        w.objects.speed(c.guid, c.kind, c.speed)
+        return true
+    }
+    match op {
+        wire.SMSG_LOGIN_VERIFY_WORLD => if wire.read_verify_world(body) is .Some(p) { g.map = p.map },
+        wire.SMSG_TRANSFER_PENDING => if proto.transfer.pending(body) is .Some(p) {
+            g.body.stop(now_ms)
+            g.body.ours = false
+            if g.walk.is_on() { g.over(.Stopped, "left the map") }
+            k.news.push((g.who, .Leaving { map: p.map }))
+        },
+        wire.SMSG_TRANSFER_ABORTED => { g.body.ours = true },
+        wire.SMSG_NEW_WORLD => if proto.transfer.arrival(body) is .Some(p) {
+            if g.walk.is_on() { g.over(.Stopped, "left the map") }
+            g.body.vanish()
+            g.map = p.map
+            g.inside = 0
+            g.calm = 0.0
+        },
+        wire.SMSG_CLIENT_CONTROL_UPDATE => {
+            let .Some((guid, ours)) = proto.authority.control(body) else { return g.spoiled() }
+            if guid == w.objects.me() { g.control(ours, w, mut k, now_ms, mut tx) }
+        },
+        wire.SMSG_INIT_WORLD_STATES => if proto.states.read_world(body) is .Some(s) && (s.zone != g.zone || s.area != g.area) {
+            g.zone = s.zone
+            g.area = s.area
+            k.news.push((g.who, .Zone { zone: s.zone, area: s.area }))
+        },
+        wire.SMSG_TRIGGER_CINEMATIC => {
+            // Until we have seen it to the end the server keeps us where we are.
+            play.send_empty(mut tx, wire.CMSG_COMPLETE_CINEMATIC)
+            k.news.push((g.who, .Cinematic { id: proto.states.read_word(body) ?? 0 }))
+        },
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => if !g.is_here() { g.appear(mut w, mut k, now_ms, mut tx) },
+        _ => (),
+    }
+    // One who stands is where he was: whatever moved him said so by itself.
+    if g.body.is_moving() { g.place(mut w, now_ms) }
+    let see = play.See { who: g.who, objects: w.objects, tables: t }
+    if k.blows { g.strike(op, body, see, mut k, now_ms) }
+    let _ = g.play.packet(op, body, now_ms, mut k.notes, see, mut k.shared)
+    g.pass_on(see, mut k, now_ms, mut tx)
+    true
+}
+
+priv fn Game.spoiled(mut g: Game) -> bool {
+    g.bad = g.bad.wrapping_add(1)
+    true
+}
+
+/// Our character may have come into view: then the orders that waited for it are answered.
+priv fn Game.appear(mut g: Game, mut w: world.World, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    let me = w.objects.me()
+    let .Some(at) = w.objects.position(me) else { return }
+    let .Some((flags, speeds)) = w.objects.gait(me) else { return }
+    let login = g.play.death.life == .Unknown
+    g.body.appear(at, flags, speeds, now_ms)
+    g.was = [at.x, at.y, at.z]
+    for o in std.mem.take(mut g.body.early) { let _ = g.follow_up(g.body.answer(o, me, now_ms, mut tx), k, now_ms) }
+    // WrathPlus says where it is as soon as it knows.
+    g.body.greet(me, now_ms, mut tx)
+    // Lua asks for it sooner or later, and only the server knows it for sure.
+    let _ = k.shared.ask(.Player, me, me, g.who, now_ms, mut k.notes.tx)
+    k.news.push((g.who, .Entered { map: g.map, login }))
+    g.place(mut w, now_ms)
+    g.wake = .Some(now_ms)
+}
+
+/// An order about how we move.
+priv fn Game.ordered(mut g: Game, o: proto.authority.Order, mut w: world.World, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+    let me = w.objects.me()
+    // What has ended by now ended before the order.
+    let how = g.body.obey(o, me, now_ms, mut tx)
+    if !g.follow_up(how, k, now_ms) { return false }
+    if how is .Thrown { g.ask_landing(mut k) }
+    if how is .Moved { k.news.push((g.who, .Displaced)) }
+    g.place(mut w, now_ms)
+    true
+}
+
+priv fn Game.follow_up(mut g: Game, how: Obeyed, k: Kit, now_ms: u64) -> bool {
+    match how {
+        .Stale => { return false },
+        .Moved => {
+            g.astray()
+            g.calm = 0.0
+        },
+        .Thrown => { g.astray() },
+        _ => (),
+    }
+    g.wake = .Some(now_ms)
+    true
+}
+
+/// Asks where the fall under way ends.
+priv fn Game.ask_landing(mut g: Game, mut k: Kit) {
+    let b = g.body.base
+    let ticket = k.ticket()
+    g.fall = ticket
+    g.fell_ms = g.body.since
+    // A fall that began earlier goes on as one from here.
+    let feather = b.has(proto.movement.FEATHER_FALL)
+    let arc = b.arc
+    arc.up = motion.fall.velocity(b.arc.up, b.fall_ms.to_u64(), feather)
+    k.wishes.push(Wish { who: g.who, ticket, ask: .Landing { map: g.map, from: spot(b), arc, feather } })
+}
+
+/// The server moves us along a path, or stops us.
+priv fn Game.carried(mut g: Game, p: proto.monster_move.Path, mut w: world.World, now_ms: u64) {
+    let ends: Option<u64> = if w.objects.arrives(p.guid) is .Some(a) { .Some(a.0) } else { .None }
+    g.body.ride_on(p, ends, now_ms)
+    g.wake = .Some(now_ms)
+}
+
+/// The server takes our movement away, or gives it back.
+priv fn Game.control(mut g: Game, ours: bool, w: world.World, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    if ours == g.body.ours { return }
+    if !ours { g.body.halt(w.objects.me(), now_ms, mut tx) }
+    g.body.ours = ours
+    if ours { g.astray() }
+    g.wake = .Some(now_ms)
+    k.news.push((g.who, .Control { ours }))
+}
+
+/// Tells `Play` and the world where we are.
+fn Game.place(mut g: Game, mut w: world.World, now_ms: u64) {
+    if !g.is_here() { return }
+    let me = w.objects.me()
+    let i = g.body.at(now_ms)
+    if g.body.is_riding() {
+        let .Some(p) = w.objects.position(me) else { return }
+        g.play.stand = play.Stand { x: p.x, y: p.y, z: p.z, facing: p.facing, flags: i.flags | proto.movement.FORWARD, speed: g.body.speed(), walk: g.body.speeds[0] }
+        return
+    }
+    w.objects.stands(me, world.Pose { x: i.x, y: i.y, z: i.z, facing: i.facing })
+    g.play.stand = play.Stand { x: i.x, y: i.y, z: i.z, facing: i.facing, flags: i.flags, speed: g.body.speed(), walk: g.body.speeds[0] }
+}
+
+/// Passes on what `Play` noted, and sends what it wrote. Errands for others stay in the kit.
+fn Game.pass_on(mut g: Game, see: play.See, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    while true {
+        while k.shared.errand() is .Some(e) {
+            if e.who == g.who { g.run_errand(e, mut k, now_ms) } else { k.errands.push(e) }
+        }
+        if k.passed >= k.notes.list.len() { break }
+        let n = k.notes.list[k.passed]
+        k.passed += 1
+        k.news.push((g.who, .Play(n)))
+        if n is .Answered { what, .. } { g.play.answered(what, now_ms, see, mut k.shared, mut k.notes) }
+    }
+    g.bad = g.bad.wrapping_add(k.notes.bad)
+    k.notes.bad = 0
+    tx.push_bytes(k.notes.tx)
+    k.notes.tx.clear()
+    tx.push_bytes(k.tx)
+    k.tx.clear()
+}
+
+fn Game.run_errand(mut g: Game, e: play.Errand, mut k: Kit, now_ms: u64) {
+    if e.known is .Some(known) { k.notes.add(.Answered { what: e.what, key: e.key, known }) } else {
+        let _ = k.shared.ask(e.what, e.key, 0, g.who, now_ms, mut k.notes.tx)
+    }
+}
+
+// --- Turns --------------------------------------------------------------------------------------
+
+/// When it wants its next turn even if no packet comes.
+fn Game.due(g: Game) -> Option<u64> {
+    let next = g.wake
+    for d in [g.body.due(), g.walk_due(), g.tend, g.complain, g.look] { if d is .Some(at) { next = .Some(std.num.min(next ?? at, at)) } }
+    if g.play.death.life == .Dead && g.play.death.release_at != 0 { next = .Some(std.num.min(next ?? g.play.death.release_at, g.play.death.release_at)) }
+    next
+}
+
+/// Does what is due: after each round of packets, and at `due`.
+fn Game.turn(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    w.objects.clock(now_ms)
+    // What stands after this turn was found in it. A time left over from before would come due for ever.
+    let stands = g.wake is .None && !g.moving && !g.body.is_moving() && !g.walk.is_on() && !g.done && g.answers.is_empty()
+    g.wake = .None
+    g.look = .None
+    for e in std.mem.take(mut g.inbox) { g.run_errand(e, mut k, now_ms) }
+    let answers = std.mem.take(mut g.answers)
+    while answers.try_pop() is .Some(x) {
+        let (ticket, a) = move x
+        g.take_in(ticket, move a, mut k, now_ms)
+    }
+    // Most turns follow a packet about somebody else, and most characters stand.
+    if g.is_here() && !stands { g.move_on(mut w, t, mut k, now_ms, mut tx) }
+    let see = play.See { who: g.who, objects: w.objects, tables: t }
+    // First of all channels, so that Trade is always number 2 and our own begin with 5.
+    if g.is_here() && g.tuned != g.zone {
+        g.tuned = g.zone
+        g.play.chat.fit_zone(if g.area != 0 { g.area } else { g.zone }, t.table(.ChatChannels), see, mut k.notes)
+    }
+    if g.play.death.release_due(now_ms) { let _ = g.play.release(now_ms, see, mut k.tx) }
+    if g.complain is .None || g.complain is .Some(at) && now_ms >= at {
+        g.complain = .None
+        if g.play.combat.complaint(now_ms) is .Some(why) {
+            k.news.push((g.who, .SwingTrouble(why)))
+            g.complain = .Some(now_ms + 4_000)
+        }
+    }
+    g.pass_on(see, mut k, now_ms, mut tx)
+    g.tend = g.play.tend(now_ms, see, mut k.shared, mut k.notes)
+    g.pass_on(see, mut k, now_ms, mut tx)
+    k.notes.clear()
+    k.passed = 0
+}
+
+/// An answer to one of our wishes.
+priv fn Game.take_in(mut g: Game, ticket: u32, move a: Answer, mut k: Kit, now_ms: u64) {
+    if ticket == g.walk.ticket {
+        g.walk.ticket = 0
+        match move a {
+            .Route(r) => g.walk.walker.take(move r),
+            .NoRoute(why) => if g.walk.walker.refuse(why) is .Done { end } { g.walk.end = .Some(end) },
+            .Landing(_) => (),
+        }
+        return
+    }
+    if ticket == g.fall {
+        if move a is .Landing(l) {
+            let end: Option<Landing> = .None
+            if l is .Some((ms, at)) { end = .Some(Landing { at_ms: g.fell_ms + ms, at }) }
+            g.body.lands(end, now_ms)
+        }
+        return
+    }
+    if a is .Landing(_) { return }
+    // Nobody who asks for more than this wants the first ones any more.
+    if g.routes.len() >= MOST_ROUTES { let _ = try { g.routes.remove(0)? } }
+    g.routes.push((ticket, move a))
+    k.news.push((g.who, .Route { ticket }))
+}
+
+const MOST_ROUTES: u64 = 12
+
+/// Moves us up to this moment, and tells the server.
+priv fn Game.move_on(mut g: Game, mut w: world.World, t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    let me = w.objects.me()
+    if g.walk.is_on() && g.play.death.life == .Dead {
+        g.body.stop(now_ms)
+        g.over(.Failed, "you are dead")
+    }
+    // Every step changes something, and a few follow each other: a corner, the next leg, its end.
+    for _n in 0u32..32u32 {
+        let e = g.body.event(now_ms)
+        let at = now_ms
+        match e {
+            .None => (),
+            .WayEnd { at: then } => { at = then },
+            .Landed { at: then } => {
+                at = then
+                k.news.push((g.who, .Landed))
+                // The landing is told by itself, before we go on.
+                g.body.tell(me, now_ms, false, mut tx)
+            },
+            .RideEnd { at: then } => {
+                at = then
+                if w.objects.position(me) is .Some(p) { g.body.ride_off(p, me, now_ms, mut tx) }
+                g.astray()
+                k.news.push((g.who, .Displaced))
+            },
+        }
+        let still = !g.body.is_walking()
+        let see = play.See { who: g.who, objects: w.objects, tables: t }
+        let went = g.walk_on(at, see, mut k)
+        if went && still && g.body.is_walking() && !g.moving { g.set_off(see, mut k, now_ms) }
+        if !went && e is .None { break }
+    }
+    if g.leaps {
+        g.leaps = false
+        if g.body.jump(now_ms) {
+            let see = play.See { who: g.who, objects: w.objects, tables: t }
+            g.set_off(see, mut k, now_ms)
+            k.news.push((g.who, .Jumped))
+            if g.body.landing is .None { g.ask_landing(mut k) }
+        }
+    }
+    // What `set_off` broke off goes out before the step that did it.
+    tx.push_bytes(k.notes.tx)
+    k.notes.tx.clear()
+    tx.push_bytes(k.tx)
+    k.tx.clear()
+    g.body.tell(me, now_ms, false, mut tx)
+    g.place(mut w, now_ms)
+    let see = play.See { who: g.who, objects: w.objects, tables: t }
+    let here = [g.play.stand.x, g.play.stand.y, g.play.stand.z]
+    if here != g.was {
+        g.was = here
+        g.play.walked(g.play.stand.pose(), see, mut k.notes)
+    }
+    g.tread(me, here, t, mut k, now_ms, mut tx)
+    if g.moving != g.body.is_moving() {
+        g.moving = g.body.is_moving()
+        k.news.push((g.who, .Moving { on: g.moving }))
+    }
+    if g.done {
+        g.done = false
+        k.news.push((g.who, .WalkDone { state: g.walk.state }))
+    }
+    if g.clicks != 0 {
+        let whom = g.clicks
+        g.clicks = 0
+        let _ = g.face(whom, now_ms, see)
+        g.body.tell(me, now_ms, false, mut tx)
+        g.wake = .None
+        let _ = g.click(whom, now_ms, see, mut k)
+    }
+}
+
+/// We begin to move: casts break, and one who sits gets up.
+priv fn Game.set_off(mut g: Game, see: play.See, mut k: Kit, now_ms: u64) {
+    g.play.moved(now_ms, see, mut k.notes, mut k.tx)
+    if see.field(see.me(), fields.UNIT_BYTES1) & 0xff != 0 && g.play.death.life == .Alive {
+        let at = play.begin(mut k.tx, wire.CMSG_STANDSTATECHANGE)
+        k.tx.push_u32_le(0)
+        play.end(mut k.tx, at)
+    }
+}
+
+/// Looks whether we stepped into an area trigger. The server is told where we are first, because it
+/// checks.
+priv fn Game.tread(mut g: Game, me: u64, here: [f32; 3], t: play.Tables, mut k: Kit, now_ms: u64, mut tx: std.bytes.Bytes) {
+    if g.body.is_riding() { return }
+    let left = g.calm - motion.distance(here, g.calm_at)
+    let id = g.inside
+    if left <= 0.0 {
+        let (found, calm) = trigger_at(t, g.map, here)
+        id = found
+        g.calm_at = here
+        g.calm = calm
+        left = calm
+    }
+    // Some are thin, and between two heartbeats we would step right through. Near one we look ten
+    // times a second, and far from all not once more.
+    if g.body.is_moving() { g.look = .Some(now_ms + std.num.max((left / g.body.speed().max(1.0) * 1000.0).to_u64(), 100)) }
+    if id == g.inside { return }
+    g.inside = id
+    if id == 0 { return }
+    g.body.tell(me, now_ms, true, mut tx)
+    let at = play.begin(mut tx, wire.CMSG_AREATRIGGER)
+    tx.push_u32_le(id)
+    play.end(mut tx, at)
+    k.news.push((g.who, .Trigger { id }))
+}
+
+/// The area trigger a place is in, or 0, and how far one can go from there before that can change.
+fn trigger_at(t: play.Tables, map: u32, p: [f32; 3]) -> (u32, f32) {
+    let rows = t.table(.AreaTriggers)
+    let calm: f32 = 1000.0
+    for n in 0u64..rows.len() {
+        let .Some(r) = rows.at(n) else { continue }
+        if r.u32(1) != map { continue }
+        let d = [p[0] - r.f32(2), p[1] - r.f32(3), p[2] - r.f32(4)]
+        let far = d[0].hypot(d[1]).hypot(d[2])
+        let radius = r.f32(5)
+        let inside = far <= radius
+        if radius == 0.0 {
+            // A box, turned about the vertical.
+            let (long, wide, high) = (r.f32(6) / 2.0, r.f32(7) / 2.0, r.f32(8) / 2.0)
+            let (s, c) = r.f32(9).sin_cos()
+            inside = (d[0] * c + d[1] * s).abs() < long && (d[1] * c - d[0] * s).abs() < wide && d[2].abs() < high
+            radius = long.hypot(wide).hypot(high)
+        }
+        if inside { return (r.id(), 0.0) }
+        // Outside of the ball around a box we are outside of the box.
+        calm = calm.min((far - radius).max(0.0))
+    }
+    (0, calm)
+}

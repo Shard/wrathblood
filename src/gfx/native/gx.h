@@ -1,0 +1,75 @@
+// What the C files of gfx share. The calls Blood makes are declared in gpu.blood; the structs with
+// a Gx name are its @repr(C) twins and must keep their order.
+//
+// Everything Blood holds is a handle: kind, a number no other handle ever had, and a place in the
+// device's table. A handle that was released, or never was one, is reported and changes nothing.
+#ifndef GX_H
+#define GX_H
+#if !__has_include("webgpu/webgpu.h")
+#error "wgpu-native is missing: run tools/gfx-fetch"
+#endif
+#include "webgpu/webgpu.h"
+#include "webgpu/wgpu.h"
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    GX_BUFFER = 1, GX_TEXTURE, GX_VIEW, GX_SAMPLER, GX_SHADER, GX_LAYOUT, GX_GROUP, GX_PIPELINE,
+    GX_FRAME, GX_PASS, GX_READBACK, GX_SURFACE, GX_KINDS
+};
+
+typedef struct {
+    _Atomic uint64_t id;             // the handle, 0 while the place is free
+    void *obj;                       // the WGPU object, or this file's own struct for frames and readbacks
+    WGPUTextureView view;            // a texture's view of all of itself
+    uint64_t size;                   // a buffer's bytes
+    uint32_t w, h, layers, mips, format;
+    uint32_t next;                   // the next free place
+} GxSlot;
+
+#define GX_BLOCK 1024u               // places in a block; blocks never move, so finding one takes no lock
+#define GX_BLOCKS 1024u
+
+typedef struct Gx {
+    WGPUInstance instance;
+    WGPUAdapter adapter;
+    WGPUDevice device;
+    WGPUQueue queue;
+    bool bc;
+    WGPULimits limits;
+    char name[128];
+    uint32_t backend;
+    atomic_int lost;
+    char lost_why[512];
+    void *lock;                      // for making and releasing handles
+    _Atomic(GxSlot *) blocks[GX_BLOCKS];
+    uint32_t used, free;             // places ever used; the first free one, plus 1
+    atomic_uint live[GX_KINDS];
+} Gx;
+
+// Errors belong to the thread that made the call. `enter` starts a call and forgets the last error.
+void gx_enter(const char *call, const uint8_t *label, size_t label_len);
+void gx_fail(const char *format, ...) __attribute__((format(printf, 1, 2)));
+void gx_add(const char *format, const char *more);   // to the error that is there
+bool gx_failed(void);
+
+uint64_t gx_put(Gx *g, uint32_t kind, void *obj, GxSlot like);
+GxSlot *gx_slot(Gx *g, uint64_t id, uint32_t kind);   // NULL and an error when it isn't one
+GxSlot *gx_find(Gx *g, uint64_t id, uint32_t kind);   // NULL and no error
+void *gx_drop(Gx *g, uint64_t id, GxSlot *was);       // forget the handle; `was` gets what it held
+
+void gx_frame_forget(Gx *g, void *frame);             // free a frame or a readback nobody submitted
+void gx_readback_forget(void *readback);
+
+static inline WGPUStringView gx_text(const void *s, size_t n) {
+    return (WGPUStringView){ .data = (const char *)s, .length = s ? n : 0 };
+}
+
+// The bytes of one texel block and its width and height in texels, or false for a format gfx has no name for.
+bool gx_format(uint32_t format, uint32_t *bytes, uint32_t *side);
+
+// The window's CAMetalLayer, for gx_surface.
+void *gx_window_layer(uint64_t window);
+#endif

@@ -1,0 +1,611 @@
+/// The life of one client as a pure state machine: bytes and time in, bytes and wishes out.
+///
+/// From wrathplus-app-net/src/net/io.rs and net/io/wrath.rs (the login cycle), wrath_world.rs in
+/// wrathplus-protocol (its limits), net/io/wrath/transfer_authority.rs, and the retry rules in
+/// wrathplus-app-ui/src/login/mod.rs. Left out: threads, epochs and events, which only join threads;
+/// the realm screen, because a `Login` names its realm beforehand; and all rules of the game, movement
+/// included, which belong to whoever listens: see `Ear`. The character screen is in lobby.blood.
+///
+/// One thing differs: a new map whose place isn't a number is a bad packet like any other. WrathPlus
+/// ends the session there. Here one that was promised a new map waits for a good one, and gives up
+/// after `ARRIVE`.
+///
+/// A shard drives it like this, with one `Out` for all its sessions:
+/// - A new session is due at once. Whenever `Session.due` has come, call `Session.timer`.
+/// - After every call, send `Out.tx`, then do what `Out.want` says, then `Out.clear`.
+/// - `.Dial` replaces the connection the session has. Close the old one and report nothing more
+///   about it. Answer with `Session.connected`, or with `Session.lost` if the dial fails. If the
+///   dial has to wait for its turn, call `Session.dialing` when it begins.
+/// - A session with a listener gets `bytes_for` instead of `bytes`, and `turn` after each round.
+/// - `.Close` ends the connection, if there is one. A session that is still due some time dials
+///   again then. Otherwise it is over.
+namespace session
+
+/// Who logs in, and where.
+pub struct Login {
+    pub account: str,
+    pub password: str,
+    /// The realm's name. Empty takes the first one that is online.
+    pub realm: str,
+    /// The character's name. Empty takes the first on the list.
+    pub character: str,
+    /// Stop at the character screen, whatever `character` says, and wait for `Session.obey`. After a
+    /// lost connection the character that was in the world goes in again by itself.
+    pub choose: bool = false,
+    /// Every secret and every random delay of this session comes from here. Use fresh random bytes
+    /// for each session: whoever knows them can work out the session key.
+    pub seed: [u8; 32],
+    /// The logon server: `host` or `host:port`.
+    pub logon: str = "127.0.0.1",
+    /// Nobody is watching, so log in again after a lost connection. Leave it off for an account that
+    /// someone else may use: every new login throws out whoever holds the account.
+    pub unattended: bool = false,
+}
+
+/// What a session is waiting for.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Its first dial, or its next one after a loss.
+    Waiting,
+    LogonDial, Challenge, Proof, Realms,
+    WorldDial, Seed, Admission, Queued, Characters,
+    /// At the character screen, until someone chooses.
+    Choosing,
+    /// The login, or a new map, is under way until our own character appears.
+    Entering,
+    InWorld,
+    /// The server is about to name another map.
+    Transfer,
+    LoggingOut,
+    /// It is over.
+    Closed,
+}
+
+/// What a shard should do after a call.
+pub enum Want {
+    Nothing,
+    Dial { host: str, port: u16 },
+    Close { why: Why },
+}
+
+/// What a session asks for, and memory it borrows while it runs. A shard owns one and lends it to
+/// all its sessions.
+pub struct Out {
+    pub tx: std.bytes.Bytes,
+    pub want: Want,
+    pub scratch: world.Scratch,
+    /// What a listener wants sent, until `Session.seal_orders`. See `Ear` for its form.
+    pub orders: std.bytes.Bytes,
+    mont: srp.Mont,
+}
+
+pub fn Out.new() -> Out { Out { tx: std.bytes.Bytes.new(), want: .Nothing, scratch: world.Scratch.new(), orders: std.bytes.Bytes.new(), mont: srp.prime() } }
+
+/// Empties it for the next call. It keeps its memory.
+pub fn Out.clear(mut o: Out) {
+    o.tx.clear()
+    o.orders.clear()
+    o.want = .Nothing
+}
+
+/// Counts over the whole life of a session. They wrap.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// World packets.
+    pub received: u32 = 0,
+    pub sent: u32 = 0,
+    /// Packets nobody here reads.
+    pub skipped: u32 = 0,
+    /// Malformed packets.
+    pub bad: u32 = 0,
+    /// Dials to the logon server.
+    pub logons: u32 = 0,
+    /// Times our character came into a world: at each login and each change of map. A change of map
+    /// that fails doesn't count.
+    pub entered: u32 = 0,
+    /// Mean of the last pings, or 0.
+    pub latency_ms: u32 = 0,
+}
+
+// Deadlines, in milliseconds. WrathPlus gives a dial and each answer 10 seconds, and a place in the
+// queue 60 seconds.
+const DIAL: u64 = 10_000
+const ANSWER: u64 = 10_000
+const QUEUE: u64 = 60_000
+/// For our character to appear, and for the name of a new map. Servers load characters from a
+/// database, which takes a while when many come at once.
+const ARRIVE: u64 = 60_000
+/// A packet that has begun must be whole in this time.
+const WHOLE: u64 = 10_000
+/// The server lets us go 20 seconds after it agrees to.
+const LEAVE: u64 = 30_000
+
+/// No deadline.
+const NEVER: u64 = std.u64.MAX
+
+/// Secrets drawn for one logon. One in 50 is unusable, so running out means a hostile server.
+const DRAWS: u32 = 64
+
+pub struct Session {
+    /// What this client knows about the world it is in. Empty when it is in none.
+    pub world: world.World,
+    login: Login,
+    stage: Stage,
+    /// When the stage has lasted too long, or when `.Waiting` ends.
+    until: u64,
+    /// When the packet that has begun must be whole.
+    whole_by: u64,
+    frames: wire.Frames,
+    /// The start of a logon reply, only while there is one. Later the list of characters, while someone
+    /// chooses.
+    held: Vec<u8>,
+    /// From our proof to the world server's seed.
+    proof: Option<Box<srp.Proof>>,
+    pings: Pings,
+    guid: u64,
+    map: u32,
+    /// When this connection asked to enter the world.
+    since: u64,
+    draws: u32,
+    /// Losses in a row.
+    losses: u32,
+    realm: u8,
+    /// Someone called `logout`.
+    leaving: bool,
+    /// The server has been asked to log us out and hasn't said no, nor yes to taking it back.
+    asked: bool,
+    /// On the way into a world that `Stats.entered` doesn't count yet.
+    coming: bool,
+    /// `guid` has been in the world, and goes in again after a lost connection.
+    picked: bool,
+    /// The logout under way leads back to the character screen.
+    back: bool,
+    lobby: Lobby,
+    why: Option<Why>,
+    stats: Stats,
+}
+
+/// An empty world whose object table no server can see through. `Session.draw` begins at 1, so nothing
+/// else is made of number 0.
+priv fn nowhere(seed: [u8; 32]) -> world.World { world.World.keyed(drawn(seed, 0)) }
+
+pub fn Session.new(move l: Login) -> Session {
+    Session {
+        world: nowhere(l.seed), login: move l, stage: .Waiting, until: 0, whole_by: NEVER,
+        frames: wire.Frames.new(), held: [], proof: .None, pings: Pings.new(), guid: 0, map: 0, since: NEVER,
+        draws: 0, losses: 0, realm: 0, leaving: false, asked: false, coming: false, picked: false, back: false, lobby: Lobby {}, why: .None, stats: Stats {},
+    }
+}
+
+pub fn Session.stage(s: Session) -> Stage { s.stage }
+
+/// Our character's GUID, once it is chosen.
+pub fn Session.guid(s: Session) -> u64 { s.guid }
+
+/// The map we are on.
+pub fn Session.map(s: Session) -> u32 { s.map }
+
+/// Why the last connection ended.
+pub fn Session.why(s: Session) -> Option<Why> { s.why }
+
+pub fn Session.stats(s: Session) -> Stats { Stats { latency_ms: s.pings.latency(), ..s.stats } }
+
+/// Bytes it holds until the rest of a packet comes. A server can make this 8 MiB for each session.
+pub fn Session.unfinished(s: Session) -> u64 { s.frames.kept() + s.held.cap() }
+
+/// When to call `timer` next. `.None` once the session is over.
+pub fn Session.due(s: Session) -> Option<u64> {
+    let first = std.num.min(std.num.min(s.until, s.whole_by), s.pings.due())
+    if first == NEVER { .None } else { .Some(first) }
+}
+
+/// Runs whatever is due. Calling it early does nothing.
+pub fn Session.timer(mut s: Session, now_ms: u64, mut out: Out) {
+    if s.stage is .Waiting {
+        if now_ms >= s.until { s.dial(now_ms, mut out) }
+    } else if s.stage is .Closed {
+        // Nothing is ever due again.
+    } else if now_ms >= s.until || now_ms >= s.whole_by {
+        s.end(.Silent { stage: s.stage }, now_ms, mut out)
+    } else if now_ms >= s.pings.due() {
+        if s.pings.unheard >= DEAD_AFTER { return s.end(.Silent { stage: s.stage }, now_ms, mut out) }
+        let body = s.pings.next(now_ms)
+        s.send(wire.CMSG_PING, body, mut out)
+    }
+}
+
+/// The dial last asked for begins only now, so its deadline does too.
+pub fn Session.dialing(mut s: Session, now_ms: u64) {
+    if s.stage is .LogonDial | .WorldDial { s.until = later(now_ms, DIAL) }
+}
+
+/// The connection last asked for is up.
+pub fn Session.connected(mut s: Session, now_ms: u64, mut out: Out) {
+    if s.stage is .LogonDial {
+        let _ = wire.put_hello(mut out.tx, s.login.account)
+        s.enter(.Challenge, later(now_ms, ANSWER))
+    } else if s.stage is .WorldDial {
+        // The world server speaks first.
+        s.frames = wire.Frames.new()
+        s.enter(.Seed, later(now_ms, ANSWER))
+    }
+}
+
+/// The connection failed, or the server closed it.
+pub fn Session.lost(mut s: Session, now_ms: u64, mut out: Out) {
+    if !(s.stage is .Waiting | .Closed) { s.end(.Lost { stage: s.stage }, now_ms, mut out) }
+}
+
+/// Bytes arrived, in any split.
+pub fn Session.bytes(mut s: Session, data: [u8], now_ms: u64, mut out: Out) {
+    let nobody = Deaf {}
+    s.bytes_for(0, data, now_ms, mut out, mut nobody)
+}
+
+/// Ends the session for good. In the world it asks the server first, so the character leaves
+/// properly. If the server says no, as in a fight, the session is back at `.InWorld`.
+pub fn Session.logout(mut s: Session, now_ms: u64, mut out: Out) {
+    if s.stage is .Closed || s.leaving { return }
+    s.leaving = true
+    s.back = false
+    match s.stage {
+        .InWorld => s.ask_logout(now_ms, mut out),
+        // It asks as soon as the character is there.
+        .Entering | .Transfer | .LoggingOut => (),
+        _ => s.end(.LoggedOut, now_ms, mut out),
+    }
+}
+
+/// Takes a logout back, also during a change of map: a server that was asked before may still act
+/// on it.
+pub fn Session.cancel_logout(mut s: Session, mut out: Out) {
+    if !s.leaving && !s.back { return }
+    s.leaving = false
+    s.back = false
+    if s.asked { s.send(wire.CMSG_LOGOUT_CANCEL, [], mut out) }
+    if s.stage is .LoggingOut { s.enter(.InWorld, NEVER) }
+}
+
+// Moving between stages.
+
+priv fn later(now_ms: u64, wait: u64) -> u64 { std.u64.saturating_add(now_ms, wait) }
+
+fn Session.enter(mut s: Session, stage: Stage, until: u64) {
+    s.stage = stage
+    s.until = until
+}
+
+/// Asks for a connection to the logon server.
+priv fn Session.dial(mut s: Session, now_ms: u64, mut out: Out) {
+    if srp.name(s.login.account) is .None || srp.name(s.login.password) is .None { return s.end(.BadLogin, now_ms, mut out) }
+    s.stats.logons = s.stats.logons.wrapping_add(1)
+    let (host, port) = wire.host_port(s.login.logon, wire.LOGON_PORT)
+    out.want = .Dial { host, port }
+    s.enter(.LogonDial, later(now_ms, DIAL))
+}
+
+/// Ends the connection, and the session too unless it may try again.
+priv fn Session.end(mut s: Session, why: Why, now_ms: u64, mut out: Out) {
+    // Only a login that held for a while clears the slate. That takes longer than the longest
+    // delay, so two hosts that throw each other out of one account slow down for good.
+    if std.u64.saturating_sub(now_ms, s.since) >= STEADY { s.losses = 0 }
+    let again = s.login.unattended && !s.leaving && why.may_pass()
+    s.why = .Some(why)
+    s.world = nowhere(s.login.seed)
+    s.frames = wire.Frames.new()
+    s.held = []
+    s.proof = .None
+    s.pings = Pings.new()
+    s.whole_by = NEVER
+    s.since = NEVER
+    s.asked = false
+    s.back = false
+    s.lobby = Lobby {}
+    if again {
+        let wait = delay(s.losses, std.bytes.load_u64_le(s.draw(), 0))
+        s.losses = std.num.min(s.losses, 1000) + 1
+        s.enter(.Waiting, later(now_ms, wait))
+    } else { s.enter(.Closed, NEVER) }
+    out.want = .Close { why }
+}
+
+/// The next 32 bytes of this session's own randomness. No two are ever the same.
+priv fn Session.draw(mut s: Session) -> [u8; 32] {
+    s.draws = s.draws.wrapping_add(1)
+    drawn(s.login.seed, s.draws)
+}
+
+// The logon server.
+
+fn Session.logon_bytes(mut s: Session, data: [u8], now_ms: u64, mut out: Out) {
+    let all = std.mem.take(mut s.held)
+    all.push_bytes(data)
+    let at: u64 = 0
+    while s.stage is .Challenge | .Proof | .Realms {
+        let r = std.bytes.Reader.new(all[at..])
+        match try s.reply(mut r, now_ms, mut out) {
+            .Ok(true) => at = at + r.pos(),
+            .Ok(false) => {
+                s.held = if at == 0 { move all } else { all[at..].to_vec() }
+                return
+            },
+            .Err(why) => return s.end(why, now_ms, mut out),
+        }
+    }
+}
+
+/// Acts on one reply. False while bytes are missing.
+priv fn Session.reply(mut s: Session, mut r: std.bytes.Reader, now_ms: u64, mut out: Out) -> bool fails { Why } {
+    let stage = s.stage
+    match stage {
+        .Challenge => {
+            let .Some(c) = wire.read_challenge(mut r).map_err({ move e => no_logon(e, stage) })? else { return false }
+            s.prove(c, mut out)?
+            s.enter(.Proof, later(now_ms, ANSWER))
+        },
+        .Proof => {
+            let .Some(answer) = wire.read_proof_reply(mut r).map_err({ move e => no_logon(e, stage) })? else { return false }
+            let known = if s.proof is .Some(p) { srp.server_ok(p.view(), answer.m2) } else { false }
+            if !known { fail Why.Impostor }
+            wire.put_realms_ask(mut out.tx)
+            s.enter(.Realms, later(now_ms, ANSWER))
+        },
+        _ => {
+            let .Some(list) = wire.read_realms(mut r).map_err({ move e => no_logon(e, stage) })? else { return false }
+            let i = pick_realm(list, s.login.realm)?
+            s.realm = list[i].id
+            let (host, port) = wire.host_port(list[i].address, wire.WORLD_PORT)
+            out.want = .Dial { host, port }
+            s.enter(.WorldDial, later(now_ms, DIAL))
+        },
+    }
+    true
+}
+
+/// Answers the challenge. Servers don't agree on how to hash some values, so it draws secrets until
+/// one gives none of those.
+priv fn Session.prove(mut s: Session, c: wire.Challenge, mut out: Out) fails { Why } {
+    // With such a key no draw would ever do.
+    if !srp.public_ok(c.b) { fail Why.Broken { stage: s.stage } }
+    for _i in 0u32..DRAWS {
+        let secret = s.draw()
+        let p = srp.prove(out.mont, s.login.account, s.login.password, c.salt, c.b, secret)
+        if p.stable {
+            wire.put_proof(mut out.tx, p.a, p.m1)
+            s.proof = .Some(Box.new(p))
+            return
+        }
+    }
+    fail Why.Broken { stage: s.stage }
+}
+
+priv fn no_logon(e: wire.LogonErr, stage: Stage) -> Why {
+    match e {
+        .Refused { code } => .LogonRefused { code },
+        .Security { flags } => .Security { flags },
+        .Group => .OtherGroup,
+        .Malformed => .Broken { stage },
+    }
+}
+
+priv fn pick_realm(list: [wire.Realm], name: str) -> u64 fails { Why } {
+    let asleep = false
+    for i in 0u64..list.len() {
+        if !named(list[i].name, name) { continue }
+        if (list[i].flags & wire.REALM_OFFLINE) == 0u8 { return i }
+        asleep = true
+    }
+    if asleep { fail Why.RealmOffline }
+    fail Why.NoRealm
+}
+
+/// Whether `have` is the one we want. No name wants any, and case doesn't matter.
+priv fn named(have: [u8], want: str) -> bool { want.is_empty() || std.bytes.eq_ignore_ascii_case(have, 0, have.len(), want) }
+
+// The world server.
+
+fn Session.world_bytes<E: Ear>(mut s: Session, who: u64, data: [u8], now_ms: u64, mut out: Out, mut ear: E) {
+    s.pings.unheard = 0
+    let at: u64 = 0
+    // The end of the last whole packet.
+    let done: u64 = 0
+    while true {
+        match s.frames.next(data, mut at) {
+            .Err(_) => return s.end(.Broken { stage: s.stage }, now_ms, mut out),
+            .Ok(.More) => break,
+            .Ok(.Here { op, from, to }) => s.packet(who, op, data[from..to], now_ms, mut out, mut ear),
+            .Ok(.Kept { op }) => {
+                let body = s.frames.take()
+                s.packet(who, op, body, now_ms, mut out, mut ear)
+            },
+        }
+        if s.stage is .Waiting | .Closed { return }
+        done = at
+    }
+    if done == data.len() {
+        s.whole_by = NEVER
+    } else if done > 0 || s.whole_by == NEVER {
+        // The next packet has begun in this read.
+        s.whole_by = later(now_ms, WHOLE)
+    }
+}
+
+priv fn Session.packet<E: Ear>(mut s: Session, who: u64, op: u16, body: [u8], now_ms: u64, mut out: Out, mut ear: E) {
+    s.stats.received = s.stats.received.wrapping_add(1)
+    let there = s.stage.there()
+    match try s.handle(op, body, now_ms, mut out) {
+        .Ok(.Ok) => (),
+        .Ok(.Skipped) => s.stats.skipped = s.stats.skipped.wrapping_add(1),
+        .Ok(.Bad) => s.stats.bad = s.stats.bad.wrapping_add(1),
+        .Err(why) => s.end(why, now_ms, mut out),
+    }
+    if !there { return }
+    if !s.stage.there() { return ear.left(who) }
+    if !ear.hear(who, op, body, mut s.world, now_ms, mut out.orders) { return s.end(.Broken { stage: s.stage }, now_ms, mut out) }
+    s.seal_orders(mut out)
+}
+
+/// Acts on one packet. A bad one is only counted, except where nothing can go on without it.
+priv fn Session.handle(mut s: Session, op: u16, body: [u8], now_ms: u64, mut out: Out) -> world.Fate fails { Why } {
+    // We have no answer to Warden, and a server that asks throws us out if none comes.
+    if op == wire.SMSG_WARDEN_DATA { fail Why.Warden }
+    match s.stage {
+        .Seed => s.on_seed(op, body, now_ms, mut out)?,
+        .Admission | .Queued => s.on_admission(op, body, now_ms, mut out)?,
+        .Characters | .Choosing => s.on_characters(op, body, now_ms, mut out)?,
+        _ => s.on_world(op, body, now_ms, mut out)?,
+    }
+}
+
+/// The first packet of the connection, the only one that comes plain.
+priv fn Session.on_seed(mut s: Session, op: u16, body: [u8], now_ms: u64, mut out: Out) -> world.Fate fails { Why } {
+    if op != wire.SMSG_AUTH_CHALLENGE { fail Why.Broken { stage: s.stage } }
+    let .Some(server) = wire.read_auth_challenge(body) else { fail Why.Broken { stage: s.stage } }
+    let .Some(p) = std.mem.take(mut s.proof) else { fail Why.Broken { stage: s.stage } }
+    let key = p.view().key
+    let ours = std.bytes.load_u32_le(s.draw(), 0)
+    let at = s.frames.begin(mut out.tx)
+    wire.put_auth_session(mut out.tx, s.login.account, s.realm.to_u32(), ours, server, key)
+    let _ = s.frames.finish(mut out.tx, at, wire.CMSG_AUTH_SESSION)
+    s.stats.sent = s.stats.sent.wrapping_add(1)
+    s.frames.encrypt(srp.client_out(key), srp.client_in(key))
+    s.enter(.Admission, later(now_ms, ANSWER))
+    .Ok
+}
+
+priv fn Session.on_admission(mut s: Session, op: u16, body: [u8], now_ms: u64, mut out: Out) -> world.Fate fails { Why } {
+    // In a queue any packet, and so any pong, shows that the server still has us.
+    if s.stage is .Queued { s.until = later(now_ms, QUEUE) }
+    if op != wire.SMSG_AUTH_RESPONSE { return s.upkeep(op, body, now_ms, mut out) }
+    let .Some(said) = wire.read_auth_response(body) else { fail Why.Broken { stage: s.stage } }
+    s.pings.start(now_ms)
+    match said {
+        .In { .. } => {
+            s.send(wire.CMSG_CHAR_ENUM, [], mut out)
+            s.enter(.Characters, later(now_ms, ANSWER))
+        },
+        .Queued { .. } => s.enter(.Queued, later(now_ms, QUEUE)),
+        .Refused { code } => fail Why.WorldRefused { code },
+    }
+    .Ok
+}
+
+/// What comes at any time once we are in.
+fn Session.upkeep(mut s: Session, op: u16, body: [u8], now_ms: u64, mut out: Out) -> world.Fate {
+    match op {
+        wire.SMSG_PONG => {
+            let .Some(sequence) = wire.read_pong(body) else { return .Bad }
+            s.pings.pong(sequence, now_ms)
+            .Ok
+        },
+        wire.SMSG_TIME_SYNC_REQ => {
+            let .Some(counter) = wire.read_time_sync(body) else { return .Bad }
+            s.send(wire.CMSG_TIME_SYNC_RESP, wire.time_sync(counter, clock(now_ms)), mut out)
+            .Ok
+        },
+        _ => .Skipped,
+    }
+}
+
+/// The clock servers see, which will also stamp our movement. It wraps after 49 days.
+priv fn clock(now_ms: u64) -> u32 { now_ms.to_u32() }
+
+priv fn Session.on_world(mut s: Session, op: u16, body: [u8], now_ms: u64, mut out: Out) -> world.Fate fails { Why } {
+    match op {
+        wire.SMSG_PONG | wire.SMSG_TIME_SYNC_REQ => s.upkeep(op, body, now_ms, mut out),
+        wire.SMSG_LOGIN_VERIFY_WORLD => {
+            let .Some(p) = wire.read_verify_world(body) else { return .Bad }
+            s.map = p.map
+            .Ok
+        },
+        wire.SMSG_CHARACTER_LOGIN_FAILED => {
+            let .Some(code) = wire.read_result(body) else { return .Bad }
+            if !s.login.choose || s.leaving { fail Why.LoginRefused { code } }
+            s.come_back(.Some(Verdict { deed: .Enter, code }), now_ms, mut out)
+            .Ok
+        },
+        wire.SMSG_TRANSFER_PENDING => {
+            // The map, and for a boat its entry and the map it comes from.
+            if body.len() != 4 && body.len() != 12 { return .Bad }
+            s.enter(.Transfer, later(now_ms, ARRIVE))
+            .Ok
+        },
+        wire.SMSG_NEW_WORLD => {
+            // The same fields as in SMSG_LOGIN_VERIFY_WORLD.
+            let .Some(p) = wire.read_verify_world(body) else { return .Bad }
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() || !p.o.is_finite() { return .Bad }
+            s.map = p.map
+            s.world.clear()
+            s.send(wire.MSG_MOVE_WORLDPORT_ACK.to_u32(), [], mut out)
+            s.coming = true
+            s.enter(.Entering, later(now_ms, ARRIVE))
+            .Ok
+        },
+        wire.SMSG_TRANSFER_ABORTED => {
+            // The map and a reason. Three of the reasons bring one byte more.
+            if body.len() < 5 { return .Bad }
+            let more: u64 = if body[4] >= 7u8 && body[4] <= 9u8 { 1 } else { 0 }
+            if body.len() != 5 + more { return .Bad }
+            // We are still where we were.
+            if s.stage is .Transfer {
+                s.enter(.Entering, later(now_ms, ARRIVE))
+                s.arrive(now_ms, mut out)
+            }
+            .Ok
+        },
+        wire.SMSG_LOGOUT_RESPONSE => {
+            let .Some(l) = wire.read_logout(body) else { return .Bad }
+            if l.reason != 0 { s.asked = false }
+            if !(s.stage is .LoggingOut) { return .Ok }
+            if l.reason == 0 { s.until = later(now_ms, LEAVE) } else {
+                s.leaving = false
+                s.back = false
+                s.enter(.InWorld, NEVER)
+            }
+            .Ok
+        },
+        wire.SMSG_LOGOUT_COMPLETE => {
+            if !body.is_empty() { return .Bad }
+            if s.leaving { fail Why.LoggedOut }
+            if s.back {
+                s.come_back(.None, now_ms, mut out)
+                return .Ok
+            }
+            // Nobody here asked for it.
+            fail Why.Lost { stage: s.stage }
+        },
+        wire.SMSG_LOGOUT_CANCEL_ACK => {
+            if !body.is_empty() { return .Bad }
+            // Unless we have asked again since, and it answers the last time.
+            if !s.leaving { s.asked = false }
+            .Ok
+        },
+        _ => {
+            let fate = s.world.packet(op, body, clock(now_ms), mut out.scratch)
+            if s.stage is .Entering { s.arrive(now_ms, mut out) }
+            fate
+        },
+    }
+}
+
+/// We are in the world once our own character is.
+priv fn Session.arrive(mut s: Session, now_ms: u64, mut out: Out) {
+    if s.world.objects.me() != s.guid || s.world.objects.kind(s.guid) is .None { return }
+    if s.coming { s.stats.entered = s.stats.entered.wrapping_add(1) }
+    s.coming = false
+    s.enter(.InWorld, NEVER)
+    // Between two maps a server may not have listened, so what it hasn't answered goes out again.
+    if s.leaving { s.ask_logout(now_ms, mut out) } else if s.asked { s.send(wire.CMSG_LOGOUT_CANCEL, [], mut out) }
+}
+
+fn Session.ask_logout(mut s: Session, now_ms: u64, mut out: Out) {
+    s.asked = true
+    s.send(wire.CMSG_LOGOUT_REQUEST, [], mut out)
+    s.enter(.LoggingOut, later(now_ms, ANSWER))
+}
+
+/// Every body here is far below the limit, so it always fits.
+fn Session.send(mut s: Session, op: u32, body: [u8], mut out: Out) {
+    let _ = s.frames.seal(mut out.tx, op, body)
+    s.stats.sent = s.stats.sent.wrapping_add(1)
+}

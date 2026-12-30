@@ -1,0 +1,623 @@
+/// Sockets and timers for many sessions on one thread.
+///
+/// This replaces the threads, channels and epoch counters of wrathplus-app-net/src/net/io.rs and
+/// net/io/wrath.rs, where every client has a process of its own.
+///
+/// A host opens one shard per worker, adds sessions, and calls `Shard.step` for ever:
+///     let limit = shard.Limiter.new(32)      // one for the whole host
+///     let s = shard.Shard.open(.{})?
+///     let _ = s.add(move login)
+///     while going { s.step(limit, 50_000_000)? }
+///     s.close(limit)
+/// Sessions that play have a listener: a host calls `step_for` with it, and `act` to give orders
+/// between two steps. Sockets of the host's own, such as a control port's, can wait in the same place:
+/// see `watch_guest`.
+///
+/// One session's trouble, whatever its socket or its server does, ends only that session's
+/// connection. `step` fails only when the poller itself does.
+namespace shard
+
+/// Which servers a shard may dial. The logon server names the world server, so only a check at the
+/// dial itself holds for both.
+@derive(Copy, Eq, Show)
+pub enum Reach { Loopback, Anywhere }
+
+@derive(Copy)
+pub struct Config {
+    pub reach: Reach = .Loopback,
+    /// The most one read takes. What is left waits in the socket for the next turn.
+    pub read_bytes: u64 = 65536,
+    /// The most output a session keeps when its socket takes no more. Past it, its connection ends.
+    pub max_unsent: u64 = 65536,
+    /// A packet still missing its end may take `read_bytes` in every session, as good ones do. This is the
+    /// most that all of them together may take beyond that: one packet can be 8 MiB, and a server can
+    /// start one for each session. Past it, the session that holds the most loses its connection.
+    pub max_unfinished: u64 = 67_108_864,
+}
+
+/// What went wrong with a session's last connection, beyond what the session itself can say.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    None,
+    /// The host isn't an IP address or `localhost`. Looking names up would block the whole shard.
+    NoAddress,
+    /// `Reach.Loopback` forbids this address.
+    NotLoopback,
+    /// The server closed the connection.
+    HungUp,
+    /// It didn't read what we sent, up to `Config.max_unsent`.
+    NotReading,
+    /// It held more of an unfinished packet than any other when the shard came to `Config.max_unfinished`.
+    TooMuch,
+    Io { kind: std.sys.IoKind },
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    /// No connection, and none wanted now.
+    Idle,
+    /// Its dial waits for a place in the limiter.
+    Waiting,
+    Dialing,
+    Up,
+}
+
+/// One session and its connection.
+priv linear struct Slot {
+    session: Box<session.Session>,
+    fd: Option<std.os.Fd>,
+    /// What the socket hasn't taken. Empty, and without memory, nearly always.
+    unsent: std.bytes.Bytes,
+    phase: Phase,
+    /// Holds a place in the limiter.
+    flying: bool,
+    /// How it was last counted in `Shard.in_world`, `Shard.over` and `Shard.unfinished`.
+    there: bool,
+    over: bool,
+    unfinished: u64,
+    trouble: Trouble,
+    /// Its stage when it was last counted, and whether `Shard.moved` has it.
+    stage: session.Stage,
+    moved: bool,
+}
+
+/// What a session hears from its shard.
+@derive(Copy)
+priv enum News {
+    /// Its deadline has come.
+    Due,
+    /// Something happened elsewhere that its listener waits for.
+    Turn,
+    /// Its dial begins.
+    Dialing,
+    Up,
+    /// The last read brought bytes.
+    Bytes,
+    Lost,
+    Leave,
+}
+
+/// A dial that waits for its turn.
+@derive(Copy)
+priv struct Wish { slot: u32, to: std.sys.SocketAddr }
+
+pub linear struct Shard {
+    config: Config,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    slots: Vec<Slot>,
+    /// Places that `remove` has freed.
+    free: Vec<u64>,
+    /// What happened to the host's own sockets.
+    guests: Vec<std.sys.PollEvent>,
+    /// Sessions that reached another stage, each once.
+    moved: Vec<u64>,
+    /// The earliest deadline of each session, in milliseconds.
+    timers: std.sys.TimerHeap,
+    wishes: std.VecDeque<Wish>,
+    buf: std.bytes.Bytes,
+    out: session.Out,
+    /// Read once a turn.
+    now_ms: u64,
+    flying: u32,
+    in_world: u32,
+    over: u32,
+    unfinished: u64,
+    sends: u64,
+    reads: u64,
+}
+
+/// How long to sleep at most when dials of other shards fill the limiter: nothing wakes this shard
+/// when one of them is done.
+const RETRY_NS: u64 = 5_000_000
+
+/// Sessions use their numbers as tokens for the poller, and the host's sockets theirs from here on.
+const GUEST: u64 = 1 << 62
+/// The token of `waker`.
+const WAKE: u64 = (1 << 62) - 1
+
+pub fn Shard.open(config: Config) -> Shard needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    Shard {
+        config, poller: move poller, events: Vec.with_capacity(std.sys.Poll.batch_capacity()), slots: Vec.new_linear(), free: [], guests: [], moved: [],
+        timers: std.sys.TimerHeap.new(), wishes: std.VecDeque.new(), buf: std.bytes.Bytes.with_capacity(config.read_bytes),
+        out: session.Out.new(), now_ms: 0, flying: 0, in_world: 0, over: 0, unfinished: 0, sends: 0, reads: 0,
+    }
+}
+
+/// Hangs up on every server at once. Log sessions out first where that matters.
+pub fn Shard.close(move s: Shard, limit: Limiter) needs { std.sys.Net, std.sys.Poll } {
+    let Shard { slots, poller, .. } = move s
+    Vec.drain_with(move slots) { move x =>
+        let Slot { fd, flying, .. } = move x
+        if flying { limit.leave() }
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Adds a session and returns its number. It dials in the next turn, or as soon as the limiter lets it.
+pub fn Shard.add(mut s: Shard, move login: session.Login) -> u64 {
+    let one = Box.new(session.Session.new(move login))
+    let i = s.slots.len_linear()
+    if s.free.try_pop() is .Some(old) {
+        i = old
+        s.slots[i].session = move one
+        s.slots[i].trouble = .None
+    } else {
+        s.slots.push_linear(Slot {
+            session: move one, fd: .None, unsent: std.bytes.Bytes.new(), phase: .Idle,
+            flying: false, there: false, over: false, unfinished: 0, trouble: .None, stage: .Waiting, moved: false,
+        })
+    }
+    s.timers.set(i, .Some(0))
+    i
+}
+
+/// Forgets a session, which hangs up if it hasn't yet: call `logout` first and wait until it is
+/// `.Closed`. Its number goes to the next one that is added. What it knew is freed; an empty session of
+/// 1.3 KB stays in its place until then.
+pub fn Shard.remove<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    if s.free.contains(i) { return }
+    s.hang_up(i, limit)
+    ear.left(i)
+    s.slots[i].session = Box.new(session.Session.new(session.Login { account: "", password: "", realm: "", character: "", seed: [0u8; 32] }))
+    s.timers.set(i, .None)
+    if s.slots[i].there { s.in_world = s.in_world - 1 }
+    if s.slots[i].over { s.over = s.over - 1 }
+    s.unfinished = s.unfinished - s.slots[i].unfinished
+    s.slots[i].there = false
+    s.slots[i].over = false
+    s.slots[i].unfinished = 0
+    s.slots[i].stage = .Waiting
+    s.free.push(i)
+}
+
+/// Whether `take_moved` has something, from an order between two steps for instance.
+pub fn Shard.any_moved(s: Shard) -> bool { !s.moved.is_empty() }
+
+/// Sessions that have come to another stage since the last call.
+pub fn Shard.take_moved(mut s: Shard) -> Vec<u64> {
+    let all = std.mem.take(mut s.moved)
+    for i in all { s.slots[i].moved = false }
+    all
+}
+
+/// The highest number of a session, plus one. Those that were removed count.
+pub fn Shard.len(s: Shard) -> u64 { s.slots.len_linear() }
+
+/// Waits for a socket of the host's own in `step` too. What happened to it is in `take_guests` then. `n`
+/// is the host's own number for it, below 2 to the power of 62.
+pub fn Shard.watch_guest(mut s: Shard, fd: std.os.Fd, n: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut s.poller, fd.borrow(), .{ raw: GUEST + n }, std.sys.Interest.of(.Readable))?
+}
+
+/// Whether to wait for room to send on it as well.
+pub fn Shard.guest_sends(mut s: Shard, fd: std.os.Fd, n: u64, on: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let what = std.sys.Interest.of(.Readable)
+    if on { what = what.with(.Writable) }
+    std.sys.Poll.modify_fd(mut s.poller, fd.borrow(), .{ raw: GUEST + n }, what)?
+}
+
+/// Call it before you close such a socket: the poller remembers sockets by number, and the next one may
+/// get this number.
+pub fn Shard.drop_guest(mut s: Shard, fd: std.os.Fd) needs { std.sys.Poll } { let _ = try std.sys.Poll.deregister_fd(mut s.poller, fd.borrow()) }
+
+/// What happened to the host's own sockets in the last step, with their numbers as tokens. One that was
+/// dropped and replaced since may be among them, which does no harm when no call waits.
+pub fn Shard.take_guests(mut s: Shard) -> Vec<std.sys.PollEvent> { std.mem.take(mut s.guests) }
+
+/// Ends the wait of `step` from another thread. Release it.
+pub fn Shard.waker(mut s: Shard) -> std.sys.Waker fails { std.sys.IoError } { s.poller.waker(.{ raw: WAKE })? }
+
+/// Sessions in the world now, and sessions that are over for good.
+pub fn Shard.in_world(s: Shard) -> u32 { s.in_world }
+pub fn Shard.over(s: Shard) -> u32 { s.over }
+
+/// Calls to sockets so far, also ones that found nothing or no room.
+pub fn Shard.sends(s: Shard) -> u64 { s.sends }
+pub fn Shard.reads(s: Shard) -> u64 { s.reads }
+
+pub fn Shard.session(s: Shard, i: u64) -> view session.Session from { s } { s.slots[i].session.view() }
+
+/// Ends a session for good. In the world the server is asked first, which can take 20 seconds.
+pub fn Shard.logout(mut s: Shard, i: u64, limit: Limiter) needs { std.sys.Net, std.sys.Poll } {
+    let nobody = session.Deaf {}
+    s.tell(i, .Leave, mut nobody)
+    s.settle(i, limit, mut nobody)
+}
+
+/// The number of the socket a session has now, for tests that break it.
+pub fn Shard.socket(s: Shard, i: u64) -> Option<i32> { if s.slots[i].fd is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None } }
+
+/// What went wrong with a session's last connection.
+pub fn Shard.trouble(s: Shard, i: u64) -> Trouble { s.slots[i].trouble }
+
+/// One turn: waits for up to `longest_ns`, then serves every socket that is ready and every session
+/// that is due. Each session sends at most once, except to a socket that had stopped taking bytes.
+pub fn Shard.step(mut s: Shard, limit: Limiter, longest_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let nobody = session.Deaf {}
+    s.step_for(limit, longest_ns, mut nobody)?
+}
+
+/// `step` with a listener for all sessions. Their numbers here are the `who` it hears.
+pub fn Shard.step_for<E: session.Ear>(mut s: Shard, limit: Limiter, longest_ns: u64, mut ear: E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    s.rouse(limit, mut ear)
+    let patience = s.patience(limit, longest_ns)
+    let _ = std.sys.Poll.wait(mut s.poller, mut s.events, .Some(patience))?
+    s.now_ms = std.sys.Clock.now() / 1_000_000
+    for k in 0u64..s.events.len() {
+        let e = s.events[k]
+        if e.token.raw >= GUEST {
+            e.token = .{ raw: e.token.raw - GUEST }
+            s.guests.push(e)
+        } else if e.token.raw != WAKE { s.on_event(e, limit, mut ear) }
+    }
+    while s.timers.pop_due(s.now_ms) is .Some(i) { s.on_due(i, limit, mut ear) }
+    s.rouse(limit, mut ear)
+    // Dials come last, so no event of this turn can be for a connection newer than itself.
+    s.start_dials(limit, mut ear)
+}
+
+/// Lets someone act for session `i` between two steps. `on` gets the session, the time, and what it may
+/// write into: packets for the server go into `Out.orders`. Call `sent` right after it.
+///
+/// They are two functions because Blood 0.0.26 won't let one lend the listener to a closure and use it
+/// again afterwards.
+pub fn Shard.act(mut s: Shard, i: u64, on: |mut session.Session, u64, mut session.Out| -> ()) needs { std.sys.Clock } {
+    s.now_ms = std.sys.Clock.now() / 1_000_000
+    let one = s.slots[i].session.view_of_mut()
+    on(mut one[0], s.now_ms, mut s.out)
+    session.Session.seal_orders(mut one[0], mut s.out)
+}
+
+/// Sends what `act` left for session `i`, and does what the session wants now.
+pub fn Shard.sent<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } { s.settle(i, limit, mut ear) }
+
+/// Gives a turn to the sessions whose listener has news from elsewhere.
+priv fn Shard.rouse<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let first = true
+    while ear.stirred() is .Some(i) {
+        if i >= s.len() { continue }
+        if first { s.now_ms = std.sys.Clock.now() / 1_000_000 }
+        first = false
+        s.tell(i, .Turn, mut ear)
+        s.settle(i, limit, mut ear)
+    }
+}
+
+/// How long there is nothing to do but listen.
+priv fn Shard.patience(s: Shard, limit: Limiter, longest_ns: u64) -> u64 needs { std.sys.Clock } {
+    let wait = longest_ns
+    // Our own dials wake us when they are done.
+    if !s.wishes.is_empty() && s.flying < limit.max { wait = std.num.min(wait, RETRY_NS) }
+    let .Some(due) = s.timers.next() else { return wait }
+    std.num.min(wait, std.u64.saturating_sub(due.saturating_mul(1_000_000), std.sys.Clock.now()))
+}
+
+priv fn Shard.on_event<E: session.Ear>(mut s: Shard, e: std.sys.PollEvent, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    let i = e.token.raw
+    if s.slots[i].phase is .Dialing { return s.on_dialed(i, limit, mut ear) }
+    if e.writable && !s.slots[i].unsent.is_empty() && !s.drain(i) { return s.lose(i, limit, mut ear) }
+    if e.readable || e.hangup || e.error { s.read(i, limit, mut ear) }
+}
+
+/// A session's deadline has come.
+fn Shard.on_due<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    // After a stall the poller brings sockets a batch at a time, and this one may be in a later
+    // batch. What has arrived counts, or a busy shard would take its servers for silent.
+    if s.slots[i].phase is .Up { s.read(i, limit, mut ear) }
+    // This does nothing if the deadline has moved.
+    s.tell(i, .Due, mut ear)
+    s.settle(i, limit, mut ear)
+}
+
+priv fn Shard.on_dialed<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    let done = if s.slots[i].fd is .Some(fd) { try std.sys.Net.connect_finish(fd) } else { return }
+    match done {
+        .Ok(_) => if s.watch(i, .Readable) { s.up(i, limit, mut ear) } else { s.lose(i, limit, mut ear) },
+        .Err(e) => {
+            if e.kind is .WouldBlock { return }
+            s.slots[i].trouble = .Io { kind: e.kind }
+            s.lose(i, limit, mut ear)
+        },
+    }
+}
+
+priv fn Shard.up<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    s.slots[i].phase = .Up
+    s.tell(i, .Up, mut ear)
+    s.settle(i, limit, mut ear)
+}
+
+/// One read. What the buffer can't hold stays in the socket, which is then ready again at once.
+priv fn Shard.read<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    s.buf.clear()
+    let got = if s.slots[i].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut s.buf, s.config.read_bytes) } else { return }
+    s.reads = s.reads.wrapping_add(1)
+    match got {
+        .Ok(0) => {
+            s.slots[i].trouble = .HungUp
+            s.lose(i, limit, mut ear)
+        },
+        .Ok(_) => {
+            // The server has answered, so it has caught up with this dial.
+            s.landed(i, limit)
+            s.tell(i, .Bytes, mut ear)
+            // Whatever is due as well goes out in the same send.
+            if s.out.want is .Nothing && s.slots[i].session.view().due() is .Some(at) && at <= s.now_ms {
+                s.tell(i, .Due, mut ear)
+            }
+            s.settle(i, limit, mut ear)
+            // Once is enough: what this session just took on is less than the largest one holds.
+            if s.unfinished > s.config.max_unfinished { s.shed(limit, mut ear) }
+        },
+        .Err(e) => {
+            // Nothing had arrived.
+            if e.kind is .WouldBlock { return }
+            s.slots[i].trouble = .Io { kind: e.kind }
+            s.lose(i, limit, mut ear)
+        },
+    }
+}
+
+/// Calls the session. What it answers is in `Shard.out`, for `settle`.
+priv fn Shard.tell<E: session.Ear>(mut s: Shard, i: u64, news: News, mut ear: E) {
+    let one = s.slots[i].session.view_of_mut()
+    match news {
+        .Due => {
+            session.Session.timer(mut one[0], s.now_ms, mut s.out)
+            session.Session.turn(mut one[0], i, s.now_ms, mut s.out, mut ear)
+        },
+        .Turn => session.Session.turn(mut one[0], i, s.now_ms, mut s.out, mut ear),
+        .Dialing => session.Session.dialing(mut one[0], s.now_ms),
+        .Up => session.Session.connected(mut one[0], s.now_ms, mut s.out),
+        .Bytes => {
+            session.Session.bytes_for(mut one[0], i, s.buf.view_of(), s.now_ms, mut s.out, mut ear)
+            session.Session.turn(mut one[0], i, s.now_ms, mut s.out, mut ear)
+        },
+        .Lost => session.Session.lost(mut one[0], s.now_ms, mut s.out),
+        .Leave => session.Session.logout(mut one[0], s.now_ms, mut s.out),
+    }
+}
+
+/// The connection is gone, for the reason in `Slot.trouble`.
+priv fn Shard.lose<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    s.hang_up(i, limit)
+    s.tell(i, .Lost, mut ear)
+    s.settle(i, limit, mut ear)
+}
+
+/// Ends the connection that holds the most of an unfinished packet. The one that has just grown may
+/// be a good one, with a server that has nothing to do with the others'.
+priv fn Shard.shed<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    let most: u64 = 0
+    for i in 1u64..s.len() { if s.slots[i].unfinished > s.slots[most].unfinished { most = i } }
+    s.slots[most].trouble = .TooMuch
+    s.lose(most, limit, mut ear)
+}
+
+/// Does what the session wants after a call.
+fn Shard.settle<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let sent = s.send(i)
+        let want = std.mem.replace(mut s.out.want, .Nothing)
+        s.out.clear()
+        match move want {
+            .Nothing => {
+                if sent { break }
+                s.hang_up(i, limit)
+            },
+            .Close { .. } => {
+                s.hang_up(i, limit)
+                ear.left(i)
+                break
+            },
+            .Dial { host, port } => {
+                s.hang_up(i, limit)
+                match place(host, port, s.config.reach) {
+                    .Ok(to) => {
+                        s.slots[i].phase = .Waiting
+                        s.wishes.push_back(Wish { slot: i.to_u32(), to })
+                        break
+                    },
+                    .Err(t) => s.slots[i].trouble = t,
+                }
+            },
+        }
+        // It has to hear that its connection is gone, and may want something else then.
+        s.tell(i, .Lost, mut ear)
+    }
+    s.count(i, mut ear)
+}
+
+/// Sets the session's next deadline, and counts it if it has come into the world or left, or holds
+/// more or less than before.
+priv fn Shard.count<E: session.Ear>(mut s: Shard, i: u64, mut ear: E) {
+    let due = s.slots[i].session.view().due()
+    if ear.due(i) is .Some(at) { due = .Some(std.num.min(due ?? at, at)) }
+    let stage = s.slots[i].session.view().stage()
+    // A dial's own deadline starts when the dial does. And whatever a session says, it is due once a
+    // turn at most, so it can't hold up the others.
+    s.timers.set(i, if s.slots[i].phase is .Waiting { .None } else { due.map { move at => std.num.max(at, s.now_ms + 1) } })
+    if stage != s.slots[i].stage {
+        s.slots[i].stage = stage
+        if !s.slots[i].moved { s.moved.push(i) }
+        s.slots[i].moved = true
+    }
+    let there = stage is .InWorld
+    if there != s.slots[i].there {
+        s.slots[i].there = there
+        s.in_world = if there { s.in_world + 1 } else { s.in_world - 1 }
+    }
+    if stage is .Closed && !s.slots[i].over {
+        s.slots[i].over = true
+        s.over = s.over + 1
+    }
+    let unfinished = std.u64.saturating_sub(s.slots[i].session.view().unfinished(), s.config.read_bytes)
+    s.unfinished = s.unfinished - s.slots[i].unfinished + unfinished
+    s.slots[i].unfinished = unfinished
+}
+
+/// Sends what the session wrote. False when the connection is beyond use.
+priv fn Shard.send(mut s: Shard, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if s.out.tx.is_empty() || !(s.slots[i].phase is .Up) { return true }
+    let taken: u64 = 0
+    // Once some bytes wait, all later ones wait behind them for the socket to be ready.
+    let waiting = !s.slots[i].unsent.is_empty()
+    if !waiting {
+        let .Some(n) = s.push(i, false) else { return false }
+        taken = n
+        if taken == s.out.tx.len() { return true }
+    }
+    if s.slots[i].unsent.len() + s.out.tx.len() - taken > s.config.max_unsent {
+        s.slots[i].trouble = .NotReading
+        return false
+    }
+    s.slots[i].unsent.push_bytes(s.out.tx.view_of()[taken..])
+    waiting || s.watch(i, .Writable)
+}
+
+/// The socket takes bytes again. False when the connection is beyond use.
+priv fn Shard.drain(mut s: Shard, i: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(n) = s.push(i, true) else { return false }
+    if n < s.slots[i].unsent.len() {
+        s.slots[i].unsent.consume(n)
+        return true
+    }
+    s.slots[i].unsent = std.bytes.Bytes.new()
+    s.watch(i, .Readable)
+}
+
+/// Offers the socket what waited, or else what the session has just written. Returns how much it
+/// took, or `.None` when the connection is beyond use.
+priv fn Shard.push(mut s: Shard, i: u64, waited: bool) -> Option<u64> needs { std.sys.Net } {
+    let .Some(fd) = s.slots[i].fd else { return .None }
+    s.sends = s.sends.wrapping_add(1)
+    match try std.sys.Net.send_from(fd, if waited { s.slots[i].unsent } else { s.out.tx }, 0) {
+        .Ok(n) => .Some(n),
+        .Err(e) => {
+            if e.kind is .WouldBlock { return .Some(0) }
+            s.slots[i].trouble = .Io { kind: e.kind }
+            .None
+        },
+    }
+}
+
+/// Tells the poller what to wait for: always data, and room to send only while bytes wait. False
+/// when it refuses the socket.
+priv fn Shard.watch(mut s: Shard, i: u64, what: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let .Some(fd) = s.slots[i].fd else { return false }
+    match try std.sys.Poll.modify_fd(mut s.poller, fd.borrow(), .{ raw: i }, std.sys.Interest.of(.Readable).with(what)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            s.slots[i].trouble = .Io { kind: e.kind }
+            false
+        },
+    }
+}
+
+/// Ends the session's connection, or its wish for one.
+priv fn Shard.hang_up(mut s: Shard, i: u64, limit: Limiter) needs { std.sys.Net, std.sys.Poll } {
+    s.landed(i, limit)
+    if std.mem.take(mut s.slots[i].fd) is .Some(fd) {
+        // The poller remembers sockets by number, and the next one may get this number.
+        let _ = try std.sys.Poll.deregister_fd(mut s.poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.slots[i].unsent = std.bytes.Bytes.new()
+    s.slots[i].phase = .Idle
+}
+
+/// The dial is no longer in flight.
+priv fn Shard.landed(mut s: Shard, i: u64, limit: Limiter) {
+    if !s.slots[i].flying { return }
+    s.slots[i].flying = false
+    s.flying = s.flying - 1
+    limit.leave()
+}
+
+/// Begins as many of the waiting dials as the limiter allows.
+priv fn Shard.start_dials<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    while !s.wishes.is_empty() {
+        if !limit.enter() { return }
+        let .Some(w) = s.wishes.pop_front() else { return limit.leave() }
+        let i = w.slot.to_u64()
+        // The session was logged out meanwhile.
+        if !(s.slots[i].phase is .Waiting) {
+            limit.leave()
+            continue
+        }
+        s.slots[i].flying = true
+        s.flying = s.flying + 1
+        s.dial(i, w.to, limit, mut ear)
+    }
+}
+
+priv fn Shard.dial<E: session.Ear>(mut s: Shard, i: u64, to: std.sys.SocketAddr, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    s.slots[i].phase = .Dialing
+    s.slots[i].trouble = .None
+    s.tell(i, .Dialing, mut ear)
+    s.count(i, mut ear)
+    let up = false
+    let (fd, interest) = match try std.sys.Net.connect_start(to) {
+        .Ok(.Connected { fd }) => {
+            up = true
+            (move fd, std.sys.Interest.of(.Readable))
+        },
+        .Ok(.InProgress { fd }) => (move fd, std.sys.Interest.of(.Writable)),
+        .Err(e) => {
+            s.slots[i].trouble = .Io { kind: e.kind }
+            return s.lose(i, limit, mut ear)
+        },
+    }
+    let watched = try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), .{ raw: i }, interest)
+    // `hang_up` has emptied this place, but only we know that.
+    if std.mem.replace(mut s.slots[i].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    if watched is .Err(e) {
+        s.slots[i].trouble = .Io { kind: e.kind }
+        return s.lose(i, limit, mut ear)
+    }
+    if up { s.up(i, limit, mut ear) }
+}
+
+/// The address to dial, if this shard may.
+fn place(host: str, port: u16, reach: Reach) -> Result<std.sys.SocketAddr, Trouble> {
+    let name = if std.bytes.eq_ignore_ascii_case(host, 0, host.len(), "localhost") { "127.0.0.1" } else { host }
+    let .Ok(to) = try std.sys.SocketAddr.parse_ip(name, port) else { return .Err(.NoAddress) }
+    if reach is .Loopback && !is_loopback(to) { return .Err(.NotLoopback) }
+    .Ok(to)
+}
+
+/// Whether this `host` or `host:port` is this machine.
+pub fn is_local(address: str) -> bool { place(wire.host_port(address, 0).0, 0, .Loopback).is_ok() }
+
+/// 127.0.0.0/8 or ::1.
+pub fn is_loopback(a: std.sys.SocketAddr) -> bool {
+    match a.ip() {
+        .V4(ip) => ip.octets()[0] == 127u8,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}

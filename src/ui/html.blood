@@ -1,0 +1,296 @@
+/// SimpleHTML: books, letters and help pages. A text with `<HTML><BODY>` around it becomes one font
+/// string for each paragraph and one texture for each picture.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/simplehtml/*.rs. Its four fonts, for P and H1 to
+/// H3, are `Font` widgets of no name here, so that their methods are those of any font. Left out: the
+/// warnings about elements it doesn't know.
+namespace ui
+
+/// What one has. Its place in `Ui.pages` is `Thing.state`.
+pub struct Page {
+    /// P, H1, H2, H3.
+    fonts: [Id; 4],
+    spacing: [f32; 4],
+    format: std.bytes.Bytes,
+    pub blocks: Vec<Id>,
+    pub links: bool,
+}
+
+const ELEMENTS: [str; 4] = ["P", "H1", "H2", "H3"]
+
+priv fn stock_format() -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str("|H%s|h%s|h"); b }
+
+fn Ui.page_of(mut u: Ui, it: Id) -> u32 {
+    if u.store.thing(it).state == 0 {
+        let n = u.parts.pages.take(move Page { fonts: [NONE, NONE, NONE, NONE], spacing: [0.0, 0.0, 0.0, 0.0], format: stock_format(), blocks: [], links: true })
+        let t = u.store.edit(it)
+        t[0].state = n
+    }
+    u.store.thing(it).state
+}
+
+/// The font of an element, by number, made when it's first asked for.
+pub fn Ui.page_font(mut u: Ui, vm: luavm.Vm, it: Id, k: u64) -> Id needs { luavm.Lua } {
+    let n = u.page_of(it)
+    let f = { let p = u.parts.pages.look(n); p[0].fonts[k] }
+    if f != NONE { return f }
+    f = u.make(vm, .Font, NONE)
+    if f != NONE { let e = u.parts.pages.edit(n); e[0].fonts[k] = f }
+    f
+}
+
+/// The number of an element that comes before the other arguments, which it's taken from. P when
+/// there is none.
+priv fn take_element(vm: luavm.Vm) -> u64 needs { luavm.Lua } {
+    if vm.kind(2) != .Text { return 0 }
+    let .Some(k) = place_of(ELEMENTS, bytes_at(vm, 2)) else { return 0 }
+    vm.remove(2)
+    k
+}
+
+fn page_face(f: FaceFn, mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let k = take_element(vm)
+    let font = u.page_font(vm, it, k)
+    if f is .SetFontObject {
+        let from = if vm.kind(2) is .Nil | .None { NONE } else {
+            match u.want_font(stock, vm, 2, "SetFontObject") { .Ok(x) => x, .Err(e) => return vm.fail(e) }
+        }
+        u.wear(font, from)
+        return 0
+    }
+    let n = f.call(mut u, stock, vm, it, font)
+    // What the page itself has said stays when it gets another font.
+    let own: u8 = if n < 0 { 0 } else {
+        match f { .SetFont => HAS_FACE | HAS_HEIGHT | HAS_OUTLINE, .SetTextColor => HAS_COLOR, .SetShadowColor | .SetShadowOffset => HAS_SHADOW, .SetJustifyH => HAS_ACROSS, .SetJustifyV => HAS_UP, _ => 0 }
+    }
+    if own != 0 { let l = u.edit_line(font); l[0].own = l[0].own | own }
+    n
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum HtmlFn { SetText, SetSpacing, GetSpacing, SetHyperlinkFormat, GetHyperlinkFormat, SetHyperlinksEnabled, GetHyperlinksEnabled }
+
+fn HtmlFn.call(f: HtmlFn, mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let n = u.page_of(it)
+    match f {
+        .SetText => if u.write_page(stock, vm, it, bytes_at(vm, 2)) { 0 } else { vm.fail("not enough memory") },
+        .SetSpacing => {
+            let k = take_element(vm)
+            if vm.num(2) is .None { return u.usage(vm, it, "SetSpacing(spacing)") }
+            let e = u.parts.pages.edit(n)
+            e[0].spacing[k] = most(number(vm, 2), 0.0)
+            0
+        }
+        .GetSpacing => { let k = take_element(vm); let p = u.parts.pages.look(n); answer(vm, p[0].spacing[k].to_f64()) }
+        .SetHyperlinkFormat => {
+            if vm.kind(2) != .Text { return vm.fail("Usage: <SimpleHTML>:SetHyperlinkFormat(\"format\")") }
+            let to = bytes_at(vm, 2)
+            if to.len() > 1000 { return 0 }
+            let e = u.parts.pages.edit(n)
+            e[0].format = move to
+            0
+        }
+        .GetHyperlinkFormat => { let p = u.parts.pages.look(n); vm.push_bytes(p[0].format); 1 }
+        .SetHyperlinksEnabled => { let on = switch(vm, 2, true); let e = u.parts.pages.edit(n); e[0].links = on; 0 }
+        .GetHyperlinksEnabled => { let p = u.parts.pages.look(n); flag(vm, p[0].links) }
+    }
+}
+
+// ---- reading ----
+
+/// One piece of a page.
+enum Block {
+    Words { text: std.bytes.Bytes, element: u64, align: u64 }
+    /// `beside`: what comes next isn't moved down by it.
+    Picture { file: std.bytes.Bytes, width: f32, height: f32, align: u64, beside: bool }
+}
+
+@derive(Copy, Eq)
+priv enum Role { Other, Html, Body, Words(u64), Break, Link, Picture }
+
+/// The pieces of a text. One that isn't such a page is one paragraph, just as it is.
+fn page_blocks(text: [u8], format: [u8]) -> Vec<Block> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(text)
+    let x = Xml.new(raw.clone())
+    let out: Vec<Block> = []
+    let roles: Vec<Role> = []
+    let name = std.bytes.Bytes.new()
+    let (words, inner) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (href, file) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (align, beside, had_align) = (0u64, false, false)
+    let (width, height) = (0.0f32, 0.0f32)
+    let page = false
+    loop {
+        let role = if roles.is_empty() { Role.Other } else { roles[roles.len() - 1] }
+        match x.next() {
+            .Bad => { page = false; break }
+            .End => break,
+            .Opened => {}
+            .Open => {
+                name.clear()
+                name.push_bytes(x.name())
+                let is_break = same_letters("BR", name)
+                let next = if roles.is_empty() { if same_letters("HTML", name) { Role.Html } else { Role.Other } } else {
+                    match role {
+                        // Only the first BODY counts.
+                        .Html => if !page && same_letters("BODY", name) { page = true; Role.Body } else { Role.Other },
+                        .Body => if place_of(ELEMENTS, name) is .Some(k) { Role.Words(k) } else if is_break { Role.Break } else if same_letters("IMG", name) { Role.Picture } else { Role.Other },
+                        .Words(_) => if is_break { words.push_str("|n"); Role.Other } else if same_letters("A", name) { Role.Link } else { Role.Other },
+                        _ => Role.Other,
+                    }
+                }
+                match next {
+                    .Words(_) => { words.clear(); align = 0; had_align = false }
+                    .Picture => { file.clear(); align = 0; beside = false; had_align = false; width = 0.0; height = 0.0 }
+                    .Link => { href.clear(); inner.clear() }
+                    _ => {}
+                }
+                roles.push(next)
+            }
+            .Attr => {
+                let shows = role is .Words(_) || role == .Picture
+                if shows && !had_align && same_letters("align", x.name()) && !x.value.is_empty() {
+                    had_align = true
+                    if place_of(["LEFT", "CENTER", "RIGHT"], x.value) is .Some(k) { align = k } else if place_of(["TOP", "MIDDLE", "BOTTOM"], x.value) is .Some(_) { align = 3 }
+                    beside = align == 0 || align == 2
+                }
+                if role == .Picture {
+                    if same_letters("src", x.name()) { file.clear(); file.push_bytes(x.value) }
+                    if same_letters("width", x.name()) { width = leading_number(x.value) }
+                    if same_letters("height", x.name()) { height = leading_number(x.value) }
+                }
+                if role == .Link && same_letters("href", x.name()) { href.clear(); href.push_bytes(x.value) }
+            }
+            .Text => { if role is .Words(_) { words.push_bytes(x.value) } else if role == .Link { inner.push_bytes(x.value) } }
+            .Close => {
+                let _ = roles.try_pop()
+                match role {
+                    .Words(k) => out.push(.Words { text: one_spaced(words), element: k, align }),
+                    .Break => { let t = std.bytes.Bytes.new(); t.push_str("\n"); out.push(.Words { text: move t, element: 0, align: 0 }) }
+                    .Picture => out.push(.Picture { file: file.clone(), width, height, align, beside }),
+                    .Link => if !href.is_empty() && !inner.is_empty() { put_two(mut words, format, href, inner) },
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !page { return move [.Words { text: move raw, element: 0, align: 0 }] }
+    out
+}
+
+/// Two texts in the places of the first two `%s`.
+priv fn put_two(mut out: std.bytes.Bytes, format: [u8], a: [u8], b: [u8]) {
+    let used: u32 = 0
+    let k: u64 = 0
+    while k < format.len() {
+        let c = format[k]
+        let next = if k + 1 < format.len() { format[k + 1] } else { 0u8 }
+        k += 1
+        if c != 0x25u8 || (next != 0x25u8 && next != 0x73u8) { out.push_byte(c); continue }
+        k += 1
+        if next == 0x25u8 { out.push_byte(c); continue }
+        if used == 0 { out.push_bytes(a) } else if used == 1 { out.push_bytes(b) }
+        used += 1
+    }
+}
+
+/// The number at the start of a text, as C's atof: 0 for none.
+priv fn leading_number(s: [u8]) -> f32 {
+    let k: u64 = 0
+    while k < s.len() && (s[k] == 0x20u8 || (s[k] >= 9u8 && s[k] <= 13u8)) { k += 1 }
+    let minus = k < s.len() && s[k] == 0x2du8
+    if k < s.len() && (s[k] == 0x2du8 || s[k] == 0x2bu8) { k += 1 }
+    let (n, unit) = (0.0f64, 1.0f64)
+    let behind = false
+    while k < s.len() {
+        if s[k] == 0x2eu8 && !behind { behind = true } else if s[k] >= 0x30u8 && s[k] <= 0x39u8 {
+            n = n * 10.0 + (s[k] - 0x30u8).to_f64()
+            if behind { unit *= 10.0 }
+        } else { break }
+        k += 1
+    }
+    let v = (if minus { 0.0 - n } else { n } / unit).to_f32()
+    if std.f32.is_finite(v) { v } else { 0.0 }
+}
+
+/// Runs of spaces and line ends become one space, and none stays beside a `|n` or at an end.
+priv fn one_spaced(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let (space, fresh) = (false, true)
+    let k: u64 = 0
+    while k < s.len() {
+        if s[k] == 0x7cu8 && k + 1 < s.len() && s[k + 1] == 0x6eu8 { out.push_str("|n"); space = false; fresh = true; k += 2; continue }
+        if s[k] == 0x20u8 || s[k] == 9u8 || s[k] == 10u8 || s[k] == 13u8 { space = !fresh }
+        else { if space { out.push_byte(0x20u8) }; space = false; fresh = false; out.push_byte(s[k]) }
+        k += 1
+    }
+    out
+}
+
+// ---- its pieces as regions ----
+
+/// SetText: the regions of the text before are gone.
+pub fn Ui.write_page(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, text: [u8]) -> bool needs { luavm.Lua } {
+    let n = u.page_of(it)
+    let old = { let e = u.parts.pages.edit(n); std.mem.take(mut e[0].blocks) }
+    for b in old { u.drop_region(vm, b) }
+    let blocks = { let p = u.parts.pages.look(n); page_blocks(text, p[0].format) }
+    u.work += text.len() / 4
+    // As wide as was said, not as it lies.
+    let wide = u.store.thing(it).width
+    let last = NONE
+    let y: f32 = 0.0
+    let made: Vec<Id> = []
+    let good = true
+    for b in blocks {
+        match b {
+            .Words { text, element, align } => {
+                let line = u.make(vm, .FontString, it)
+                if line == NONE { good = false; break }
+                made.push(line)
+                let k = element
+                let f = u.page_font(vm, it, k)
+                if u.style(f).face == NO_WORD { k = 0; f = u.page_font(vm, it, 0) }
+                u.look_like(line, f)
+                let _ = u.set_justify(line, ["LEFT", "CENTER", "RIGHT", "TOP"][align], false)
+                if !u.set_text(line, text) { good = false }
+                u.hang_block(it, last, line, 0, y)
+                u.set_size(line, .Some(wide), .Some(0.0))
+                last = line
+                y = 0.0 - { let p = u.parts.pages.look(n); p[0].spacing[k] }
+            }
+            .Picture { file, width, height, align, beside } => {
+                let t = u.make(vm, .Texture, it)
+                if t == NONE { good = false; break }
+                made.push(t)
+                let path = u.words.keep(file)
+                u.show_picture(t, path)
+                u.set_size(t, .Some(width), .Some(height))
+                if align < 3 { u.hang_block(it, last, t, align, y) }
+                if !beside { y -= if height == 0.0 { u.size(stock, t)[1] } else { height } }
+            }
+        }
+    }
+    let e = u.parts.pages.edit(n)
+    e[0].blocks = move made
+    good
+}
+
+/// Under the text before, or at the top: 0 at the left, 1 in the middle, 2 at the right.
+priv fn Ui.hang_block(mut u: Ui, it: Id, last: Id, part: Id, side: u64, y: f32) {
+    let top = [Point.TopLeft, .Top, .TopRight][side]
+    if last == NONE { u.set_point(part, Anchor { point: top, to_point: top, to: it }); return }
+    u.set_point(part, Anchor { point: top, to_point: [Point.BottomLeft, .Bottom, .BottomRight][side], to: last, x: 0.0, y })
+}
+
+/// A font string gets the looks of a font as they are now, and doesn't follow it.
+fn Ui.look_like(mut u: Ui, line: Id, font: Id) {
+    let s = u.style(font)
+    let from = { let n = u.store.thing(font).state; if n == 0 { NONE } else { let l = u.lines.look(n); l[0].font } }
+    let l = u.edit_line(line)
+    l[0].style = s
+    l[0].own = 0xff
+    l[0].font = from
+    u.restyled(line)
+}

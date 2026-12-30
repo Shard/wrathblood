@@ -1,0 +1,111 @@
+/// Tests of what cameras share. Those that draw need WOW_DATA and a graphics card.
+namespace cameras
+
+test "cameras near each other share a patch, whose middle and reach fit them all" {
+    let (at, far) = middle([[100.0, 200.0, 5.0]])
+    assert at == [100.0, 200.0, 5.0] && far == FAR
+    let (at, far) = middle([[0.0, 0.0, 0.0], [600.0, 0.0, 40.0], [300.0, 80.0, 0.0]])
+    assert at == [300.0, 40.0, 20.0] && far > FAR + 300.0 && far < FAR + 304.0
+}
+
+test "of a dungeon's seats only those are together who see one another, also through a third" {
+    // 1 sees 2, 3 sees 2, 4 and 5 see each other.
+    let sees = [(1u64, 2u64), (3, 2), (4, 5), (5, 4)]
+    assert together([1, 5, 3, 2, 4], { a, b => sees.any({ s => s == (a, b) }) }) == [1, 2, 3]
+    assert together([4, 1, 2, 3, 5], { a, b => sees.any({ s => s == (a, b) }) }) == [4, 5]
+    assert together([], { a, b => a == b }).is_empty()
+}
+
+test "a camera hops to another place and back, and nothing is loaded twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu } {
+        let data = std.sys.Env.var("WOW_DATA") ?? ""
+        if data.is_empty() { std.sys.Stdio.eprintln("skipped: WOW_DATA isn't set"); return }
+        let chain = own_chain(data)?
+        defer archive.Chain.close(move chain)
+        let made: Result<Stage, gfx.Failed> = try Stage.open(chain, 320, 180, 1)
+        let stage = match move made { .Ok(s) => move s, .Err(e) => { std.sys.Stdio.eprintln("skipped, no graphics card: ${e.text()}"); return } }
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let up = p.waker(.{ raw: 1 })?
+        defer std.sys.Waker.release(move up)
+        let blit = Blit.open(stage.dev)?
+        let hosts = Hosts.new([])
+        let tapes = Tapes.new()
+        let land = ground.Land.new()
+        let asks = std.sync.Channel.new<Ask>(0)
+        defer std.sync.Channel.release(move asks)
+        let news = std.sync.Channel.new<News>(0)
+        defer std.sync.Channel.release(move news)
+        let plots = std.sync.Channel.new<Plot>(0)
+        defer std.sync.Channel.release(move plots)
+        let loans = std.sync.Channel.new<Loan>(0)
+        defer end_loans(move loans)
+        let events: Vec<std.sys.PollEvent> = []
+        let shop: Option<Shop> = .None
+        let seen: Vec<(str, u32, u64)> = []
+        let r: Result<(), gfx.Failed> = .Ok(())
+        let camera = Camera.new(Spec { name: "one", views: [], w: 320, h: 180 }, 1, false)
+        scope {
+            let world = fork { bring_world(data, asks, news, up) }
+            let solid = fork { bring_ground(data, plots, loans, up) }
+            r = try {
+                for (n, place) in [("a", "{\"eye\":[-8913,-133,95],\"map\":0,\"yaw\":60}"), ("b", "{\"eye\":[-618,-4251,60],\"map\":1,\"yaw\":60}"), ("a again", "{\"eye\":[-8913,-133,95],\"map\":0,\"yaw\":60}"), ("near a", "{\"eye\":[-8900,-120,95],\"map\":0,\"yaw\":60}")] {
+                    let to: Option<Spec> = try read_spec(std.bytes.of_str(place), camera.spec)
+                    let now = clock()
+                    if to is .Some(x) { if camera.is_resting() { camera.spec = x.clone() } else { camera.change(x, false, [], mut stage, chain, mut hosts, mut tapes, now)? } }
+                    let old = camera.drawn
+                    let end = std.sys.Clock.now() + 20_000 * MS
+                    camera.wants = [Wanted { how: feed.Still.of(b"format=png"), whom: .File(n.clone()), since: now.seconds }]
+                    while std.sys.Clock.now() < end {
+                        let now = clock()
+                        let _ = stage.arrive(mut land, news, loans, now.seconds)?
+                        let _ = camera.draw([], false, false, mut stage, chain, blit, mut hosts, mut tapes, mut land, now)?
+                        stage.settle(mut land, now.seconds)
+                        stage.post(asks, plots)
+                        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(2 * MS))
+                        if camera.harvest()? is .Some((wants, _, q)) {
+                            // How much there is to see: a picture of nothing has one colour.
+                            let shades: Vec<u8> = []
+                            for i in 0u64..q.pixels.len() / 4 { if !shades.contains(q.pixels[i * 4 + 1]) { shades.push(q.pixels[i * 4 + 1]) } }
+                            assert wants.len() == 1 && wants[0].whom == Whom.File(n.clone()) && q.w == 320 && q.h == 180
+                            seen.push((n.clone(), stage.turns, shades.len()))
+                            break
+                        }
+                    }
+                    assert camera.drawn > old
+                }
+                // Whatever a host says of where somebody is: there is nothing, and nothing breaks.
+                for at in [[39_000.0f32, -39_000.0, 40_000.0], [-39_999.0, 39_999.0, -40_000.0], [17_066.6, 17_066.6, 0.0]] {
+                    let to = camera.spec.clone()
+                    to.views[0].look = .Eye { map: 0, at }
+                    camera.change(to, false, [], mut stage, chain, mut hosts, mut tapes, clock())?
+                    for _ in 0u32..100 {
+                        let now = clock()
+                        let _ = stage.arrive(mut land, news, loans, now.seconds)?
+                        let _ = camera.draw([], true, false, mut stage, chain, blit, mut hosts, mut tapes, mut land, now)?
+                        stage.settle(mut land, now.seconds)
+                        stage.post(asks, plots)
+                        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(2 * MS))
+                        let _ = camera.harvest()?
+                    }
+                    assert camera.coming.is_empty()
+                }
+            }
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(plots)
+            if move std.tasks.Task.join(move world) is .Ok(x) { shop = .Some(move x) }
+            std.tasks.Task.join_ok(move solid)
+        }
+        camera.close(mut stage, mut hosts, mut tapes)
+        let skies = stage.free_skies.len()
+        blit.close()
+        ground.Land.close(move land)
+        hosts.close()
+        if move shop is .Some(x) { stage.close(move x) }
+        r?
+        // Two journeys for four pictures, and at most two views at a time.
+        assert seen.len() == 4 && seen[0].1 == 1 && seen[1].1 == 2 && seen[2].1 == 2 && seen[3].1 == 2 && skies <= 2
+        assert seen.all({ s => s.2 > 60 })
+    }
+}
+priv fn clock() -> Now needs { std.sys.Clock } { let ns = std.sys.Clock.now(); Now { seconds: FIRST_SECOND + (ns % 1_000_000_000_000).to_f64() / 1000000000.0, ms: ns / MS, ns } }

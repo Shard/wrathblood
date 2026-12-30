@@ -1,0 +1,365 @@
+/// The game's liquids without a card: what the tables say of each, their surfaces as meshes, and
+/// their moving pictures. water_draw.blood draws them.
+///
+/// From wrathplus-world/src/liquid/{wrath_surface,wrath_inputs,surface}.rs, the meshes of
+/// wrathplus-formats/src/{wrath_liquid,wrath_liquid_surface,liquid}.rs and models/wmo/group.rs, and
+/// parts of wrathplus-assets/src/{wmo,world_assets/images}.rs. Left out: the grids for swimming,
+/// which ground has.
+namespace scene
+
+/// How a kind of liquid looks: a row of LiquidType with its LiquidMaterial.
+pub struct WaterLook {
+    /// Its pictures, with one `%d` for 1 to 30, or a single one.
+    pub picture: str
+    /// Magma and slime: opaque, and as bright as their picture at any hour.
+    pub glows: bool
+    /// It takes the sea's two colours and not those of rivers.
+    pub sea: bool
+    /// Which of the two ways it gets from depth to colour.
+    priv ramp: u32
+}
+
+/// All kinds, by their row of LiquidType.
+pub struct WaterLooks {
+    priv rows: Map<u32, WaterLook>
+    /// Tables that were missing or broken. Their liquids aren't drawn.
+    pub missing: Vec<str>
+}
+
+/// Reads the two tables with `read`, which answers whether it found the file and fills its bytes in.
+pub fn WaterLooks.read(read: (str, mut Vec<u8>) -> bool) -> WaterLooks {
+    let missing: Vec<str> = []
+    let bytes: Vec<Vec<u8>> = []
+    let indices: Vec<gamedata.Index> = []
+    for (name, fields) in [("LiquidType", 45u32), ("LiquidMaterial", 3)] {
+        let b: Vec<u8> = []
+        let there = read("DBFilesClient\\$name.dbc", mut b)
+        let ix: Result<gamedata.Index, gamedata.TableError> = try gamedata.Index.of(b, fields)
+        match move ix {
+            .Ok(i) if there => { bytes.push(move b); indices.push(move i) },
+            _ => { bytes.push([]); indices.push(gamedata.Index.empty()); missing.push(name.clone()) },
+        }
+    }
+    let types = gamedata.Table.of(bytes[0], indices[0], 0)
+    let materials = gamedata.Table.of(bytes[1], indices[1], 0)
+    let shaders: Map<u32, u32> = Map.new()
+    for i in 0u64..materials.len() { if materials.at(i) is .Some(m) { shaders.insert(m.id(), m.u32(1)) } }
+    let rows: Map<u32, WaterLook> = Map.new()
+    for i in 0u64..types.len() {
+        let .Some(t) = types.at(i) else { continue }
+        // Which program draws it is the material's word. The type's own kind says nothing of that.
+        let shader = shaders.lookup(t.u32(14)) ?? 99
+        let picture = std.text.from_utf8_lossy(t.text(15))
+        if shader > 1 || t.u32(41) > 1 || frame_names(picture).is_empty() { continue }
+        let colours = std.text.ascii_lower_str(std.text.from_utf8_lossy(t.text(16)))
+        rows.insert(t.id(), WaterLook { picture: move picture, glows: shader == 1, sea: shader == 0 && colours == "proceduraloceandepthtex", ramp: t.u32(41) })
+    }
+    WaterLooks { rows: move rows, missing: move missing }
+}
+
+/// `.None` for a kind that can't be drawn.
+pub fn WaterLooks.of(l: WaterLooks, kind: u32) -> Option<WaterLook> { l.rows.lookup(kind) }
+
+/// The files behind a name, in their order: the name itself, or with 1 to 30 for its one `%d`.
+/// Empty for a name with any other percent sign.
+priv fn frame_names(name: str) -> Vec<str> {
+    if name.is_empty() || name.len() > 1023 || name.contains("\0") { return [] }
+    let parts = name.split("%")
+    if parts.len() == 1 { return [name.clone()] }
+    if parts.len() != 2 || !parts[1].starts_with("d") { return [] }
+    let (head, tail) = (parts[0].clone(), parts[1][1..].clone())
+    ["$head$i$tail" for i in 1u32..=30]
+}
+
+/// From the byte a file has for depth to how far a colour goes from shallow to deep.
+priv fn depth_share(ramp: u32, byte: u8) -> f32 {
+    let i = byte.to_f64()
+    if ramp != 0 { return (i * 0.5833333f32.to_f64() * (1.0 / (255.0 * 0.5833333f32.to_f64()))).to_f32() }
+    let yards = i * std.f32.from_bits(0x3de3_8e39).to_f64()
+    if yards > 4.6666665f32.to_f64() { 1.0 } else { (yards * 0.21428572f32.to_f64()).to_f32() }
+}
+
+/// Which of the client's ways to draw water.
+@derive(Copy, Eq, Hash, Show)
+pub enum WaterPlace {
+    /// Part of the ground.
+    Open
+    /// In a part of a building under the sky.
+    Outside
+    /// In a room.
+    Inside
+}
+
+/// Liquid of one kind, at about one height: one draw.
+@derive(Copy, Show)
+pub struct WaterSheet {
+    /// A row of LiquidType.
+    pub kind: u32
+    pub place: WaterPlace
+    /// Its picture moves along: some lava and slime in buildings.
+    pub flows: bool
+    /// The group of the building it belongs to.
+    pub group: u32
+    pub first: u32
+    pub count: u32
+    /// A box round it, in the axes of the mesh.
+    pub lo: [f32; 3]
+    pub hi: [f32; 3]
+}
+
+/// Surfaces of a tile or a building, ready for the card. Places are the file's own: the world's for
+/// a tile, the model's for a building.
+pub struct WaterMesh {
+    /// `WATER_POINT` bytes each.
+    pub words: Vec<u32>
+    pub indices: Vec<u32>
+    pub sheets: Vec<WaterSheet>
+    /// Cells that two groups of a building have, and one of them draws.
+    priv taken: Set<(i32, i32)>
+}
+
+/// Place (3 floats), normal, texture coordinate (2 floats), depth, colour.
+pub const WATER_POINT: u64 = 32
+
+pub fn WaterMesh.new() -> WaterMesh { WaterMesh { words: [], indices: [], sheets: [], taken: Set.new() } }
+pub fn WaterMesh.is_empty(m: WaterMesh) -> bool { m.sheets.is_empty() }
+
+priv const WHITE: u32 = 0xFFFF_FFFF
+
+priv fn WaterMesh.point(mut m: WaterMesh, at: [f32; 3], uv: [f32; 2], depth: f32, colour: u32) {
+    for v in at { m.words.push(v.to_bits()) }
+    // Straight up, as three signed bytes.
+    m.words.push(0x007F_0000)
+    m.words.push(uv[0].to_bits())
+    m.words.push(uv[1].to_bits())
+    m.words.push((depth.clamp(0.0, 1.0) * 65535.0).round().to_u32())
+    m.words.push(colour)
+}
+
+/// Ends a sheet: everything since `first` in `indices` belongs to it.
+priv fn WaterMesh.close(mut m: WaterMesh, sheet: WaterSheet) {
+    let first: u64 = sheet.first.to_u64()
+    if first >= m.indices.len() { return }
+    let s = WaterSheet { count: (m.indices.len() - first).to_u32(), lo: [std.f32.INFINITY; 3], hi: [-std.f32.INFINITY; 3], ..sheet }
+    for i in m.indices[first..] {
+        for k in 0u64..3 {
+            let v = std.f32.from_bits(m.words[i.to_u64() * 8 + k])
+            s.lo[k] = s.lo[k].min(v)
+            s.hi[k] = s.hi[k].max(v)
+        }
+    }
+    m.sheets.push(s)
+}
+
+/// A layer of a chunk on its way into the mesh.
+@derive(Copy)
+priv struct WaterLayer { order: u64, chunk: u64, layer: u64, kind: u32, old: bool }
+
+/// Texture coordinates of water a yard: 16 to a chunk's 266 and two thirds.
+priv const WATER_UV: u32 = 0x3d75_c290
+/// How fast old files' depth of rivers grows: bytes a yard, as WrathPlus counted.
+priv const OLD_DEPTH: f32 = 8.96
+
+/// The water of a tile. Sheets have the same kind and lie within the same 4 by 4 chunks.
+pub fn WaterMesh.of_tile(looks: WaterLooks, a: ground.Adt) -> WaterMesh {
+    let layers: Vec<WaterLayer> = []
+    for i in 0u64..a.chunk_count() {
+        let .Some(c) = a.chunk(i) else { continue }
+        if !(c.at[0].is_finite() && c.at[1].is_finite()) { continue }
+        let count = a.water_count(c.x, c.y)
+        for k in 0u64..count {
+            let .Some(w) = a.water(c.x, c.y, k) else { continue }
+            layers.push(WaterLayer { order: layer_order(c, w.kind, w.height(0, 0)), chunk: i, layer: k, kind: w.kind, old: false })
+        }
+        // Files have the one or the other.
+        if count > 0 { continue }
+        for k in 0u64..4 {
+            let .Some(w) = c.old_water(k) else { break }
+            let kind: u32 = match w.kind { .Water => 1u32, .Ocean => 2, .Magma => 3, .Slime => 4 }
+            layers.push(WaterLayer { order: layer_order(c, kind, w.lo), chunk: i, layer: k, kind, old: true })
+        }
+    }
+    layers.sort_by({ (a: WaterLayer, b: WaterLayer) -> std.Ordering => a.order.cmp(b.order) })
+    let m = WaterMesh.new()
+    let open: Option<(u64, WaterSheet)> = .None
+    for l in layers {
+        let .Some(look) = looks.of(l.kind) else { continue }
+        let .Some(c) = a.chunk(l.chunk) else { continue }
+        let group: u64 = l.order >> 32
+        if open is .Some((g, s)) && g != group { m.close(s); open = .None }
+        if open is .None { open = .Some((group, WaterSheet { kind: l.kind, place: .Open, flows: false, group: 0, first: m.indices.len().to_u32(), count: 0, lo: [0.0; 3], hi: [0.0; 3] })) }
+        if l.old { m.add_old(look, c, l.layer) } else if a.water(c.x, c.y, l.layer) is .Some(w) { m.add_layer(look, c, w) }
+    }
+    if open is .Some((_, s)) { m.close(s) }
+    move m
+}
+
+/// Sheets first by where they are, then by kind. Within one, low water comes before high, as the eye
+/// mostly looks down on both.
+priv fn layer_order(c: ground.Chunk, kind: u32, z: f32) -> u64 {
+    let block: u64 = (std.num.min(c.y, 15) / 4 * 4 + std.num.min(c.x, 15) / 4).to_u64()
+    let height: f32 = if z.is_finite() { z.clamp(-20000.0, 20000.0) } else { 0.0 }
+    block << 48 | (kind & 0xFFFF).to_u64() << 32 | ((height + 20000.0) * 64.0).to_u64()
+}
+
+priv fn WaterMesh.add_layer(mut m: WaterMesh, look: WaterLook, c: ground.Chunk, w: ground.Water) {
+    let base = (m.words.len() / 8).to_u32()
+    let k = std.f32.from_bits(WATER_UV)
+    for row in 0u64..=w.deep {
+        for col in 0u64..=w.wide {
+            let at = [c.at[0] - (w.y + row).to_f32() * ground.UNIT, c.at[1] - (w.x + col).to_f32() * ground.UNIT, w.height(col, row)]
+            // Lava has coordinates where water has its depth.
+            if w.uv(col, row) is .Some((u, v)) {
+                m.point(at, [u.to_f32() * 0.01171875, v.to_f32() * 0.01171875], 0.0, WHITE)
+            } else {
+                m.point(at, [at[0] * k, at[1] * k], if look.glows { 0.0 } else { depth_share(look.ramp, w.depth(col, row)) }, WHITE)
+            }
+        }
+    }
+    for row in 0u64..w.deep { for col in 0u64..w.wide { if w.is_wet(col, row) { m.cell(base, w.wide + 1, col, row) } } }
+}
+
+priv fn WaterMesh.add_old(mut m: WaterMesh, look: WaterLook, c: ground.Chunk, layer: u64) {
+    let .Some(w) = c.old_water(layer) else { return }
+    let base = (m.words.len() / 8).to_u32()
+    for row in 0u64..9 {
+        for col in 0u64..9 {
+            let z = w.height(col, row)
+            if !(z.abs() < 1.0e9) { z = w.lo }
+            let at = [c.at[0] - row.to_f32() * ground.UNIT, c.at[1] - col.to_f32() * ground.UNIT, z]
+            // How deep it looks follows the ground, since ground doesn't hand out these files' bytes.
+            let deep: f32 = if look.glows || !c.has_ground() { 0.0 } else { (z - c.height(row * 17 + col)) * OLD_DEPTH }
+            let share = if look.glows { 0.0 } else { depth_share(look.ramp, deep.clamp(0.0, 255.0).to_u8()) }
+            m.point(at, [col.to_f32() * 0.25, row.to_f32() * 0.25], share, WHITE)
+        }
+    }
+    for row in 0u64..8 { for col in 0u64..8 { if w.is_wet(col, row) { m.cell(base, 9, col, row) } } }
+}
+
+/// The two triangles of a cell. Points lie in rows of `wide`.
+priv fn WaterMesh.cell(mut m: WaterMesh, base: u32, wide: u64, col: u64, row: u64) {
+    let a: u32 = base + (row * wide + col).to_u32()
+    let b: u32 = a + wide.to_u32()
+    for i in [a, b, b + 1, a, b + 1, a + 1] { m.indices.push(i) }
+}
+
+/// Adds the pool of a group. Call it for the groups of a building in their order, since the first of
+/// two that share a cell draws it.
+pub fn WaterMesh.add_group(mut m: WaterMesh, looks: WaterLooks, b: models.Building, g: models.Group, number: u32) {
+    let l = g.liquid
+    let .Some(look) = looks.of(l.kind) else { return }
+    if l.columns < 2 || l.rows < 2 { return }
+    let (wide, deep): (u64, u64) = (l.columns.to_u64(), l.rows.to_u64())
+    if l.points.len() < wide * deep * models.LIQUID_POINT || l.tiles.len() < (wide - 1) * (deep - 1) { return }
+    let place: WaterPlace = if g.is_inside() { .Inside } else { .Outside }
+    let colour = WHITE
+    if place == .Inside && !look.glows && l.surface.to_u64() < b.surfaces.len() { colour = b.surfaces[l.surface.to_u64()].colour | 0xFF00_0000 }
+    let base = (m.words.len() / 8).to_u32()
+    let first = m.indices.len().to_u32()
+    for i in 0u64..wide * deep {
+        let at = i * models.LIQUID_POINT
+        let p = [real_of(l.points, at), real_of(l.points, at + 4), real_of(l.points, at + 8)]
+        if look.glows {
+            m.point(p, [signed(l.points, at + 12) / 256.0, signed(l.points, at + 14) / 256.0], 0.0, colour)
+        } else {
+            m.point(p, [p[0] / models.LIQUID_STEP, p[1] / models.LIQUID_STEP], l.points[at + 12].to_f32() / 255.0, colour)
+        }
+    }
+    for row in 0u64..deep - 1 {
+        for col in 0u64..wide - 1 {
+            let t = l.tiles[row * (wide - 1) + col]
+            if t & 1 == 0 { continue }
+            if t & 2 != 0 {
+                let at = (row * wide + col) * models.LIQUID_POINT
+                let half = models.LIQUID_STEP * 0.5
+                let key = (((real_of(l.points, at) + half) * 100.0).round().to_i32(), ((real_of(l.points, at + 4) + half) * 100.0).round().to_i32())
+                if !m.taken.insert(key) { continue }
+            }
+            m.cell(base, wide, col, row)
+        }
+    }
+    let flows = look.glows && (l.flow == 6 || l.flow == 7)
+    m.close(WaterSheet { kind: l.kind, place, flows, group: number, first, count: 0, lo: [0.0; 3], hi: [0.0; 3] })
+}
+
+priv fn signed(b: [u8], at: u64) -> f32 {
+    let v = std.bytes.load_u16_le(b, at).to_i32()
+    (if v >= 32768 { v - 65536 } else { v }).to_f32()
+}
+priv fn real_of(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+// ---- its pictures ----
+
+/// The pictures of a kind, one after another, for each size from the largest to one texel.
+priv struct Frames { side: u32, count: u32, levels: Vec<Vec<u8>> }
+
+/// Stops at the first picture that isn't there, isn't square or has another size. `calm` evens out
+/// how bright they are.
+priv fn frames_of(pictures: [models.Image], calm: bool) -> Option<Frames> {
+    if pictures.is_empty() || pictures[0].width != pictures[0].height || pictures[0].width == 0 { return .None }
+    let side = pictures[0].width
+    let count: u64 = 0
+    while count < pictures.len() && pictures[count].width == side && pictures[count].height == side { count += 1 }
+    let f = Frames { side, count: count.to_u32(), levels: [] }
+    let s = side
+    while true {
+        let level: Vec<u8> = []
+        for p in pictures[0..count] { add_level(mut level, p, s) }
+        if level.len() != count * (s * s * 4).to_u64() { return .None }
+        if calm { even_out(mut level, count) }
+        f.levels.push(move level)
+        if s == 1 { break }
+        s = s / 2
+    }
+    .Some(move f)
+}
+
+/// A picture at a side of `s`: its own smaller one, or the nearest there is.
+priv fn add_level(mut out: Vec<u8>, p: models.Image, s: u32) {
+    let i: u64 = 0
+    while i + 1 < p.levels.len() && p.levels[i].width > s { i += 1 }
+    let pixels: Vec<u8> = []
+    if !p.pixels(i, mut pixels) { return }
+    let (w, h) = (p.levels[i].width, p.levels[i].height)
+    if w == s && h == s { out.push_bytes(pixels); return }
+    for y in 0u32..s {
+        for x in 0u32..s {
+            let at: u64 = ((y * h / s) * w + x * w / s).to_u64() * 4
+            out.push_bytes(pixels[at..at + 4])
+        }
+    }
+}
+
+/// Moves every picture's average to that of all, for each of the four channels. The game's own
+/// pictures differ a little, and far water, which is all average, would brighten and dim with them
+/// every 1.25 s. The client does show that; WrathPlus evens it out, and so do we.
+priv fn even_out(mut data: Vec<u8>, count: u64) {
+    if count < 2 { return }
+    let n: u64 = data.len() / 4 / count
+    let step: u64 = if n % 7 == 0 { 1 } else { 7 }
+    for c in 0u64..4 {
+        let sums: Vec<u64> = []
+        let all: u64 = 0
+        for f in 0u64..count {
+            let sum: u64 = 0
+            for i in 0u64..n { sum += data[(f * n + i) * 4 + c].to_u64() }
+            sums.push(sum)
+            all += sum
+        }
+        let want: u64 = all / count
+        for f in 0u64..count {
+            let left: i64 = want.to_i64() - sums[f].to_i64()
+            let moved = true
+            // By one a texel in each round, scattered, so that no pattern shows.
+            while left != 0 && moved {
+                moved = false
+                for k in 0u64..n {
+                    if left == 0 { break }
+                    let at = (f * n + k * step % n) * 4 + c
+                    if left > 0 && data[at] < 255 { data[at] += 1; left -= 1; moved = true }
+                    else if left < 0 && data[at] > 0 { data[at] -= 1; left += 1; moved = true }
+                }
+            }
+        }
+    }
+}

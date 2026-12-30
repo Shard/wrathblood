@@ -1,0 +1,449 @@
+/// Our guild's bank: money, tabs, what lies in them, the logs and the notes of the tabs.
+///
+/// From WrathPlus's wrathplus-app-ui/src/ui_guild_bank.rs, ui_static_popup.rs (buying a tab) and
+/// wrathplus-ui/src/script/wrath_guild_bank.rs. A client opens the bank by asking a chest, and it is
+/// open once the first list comes. Differences:
+/// - Everything is forgotten when the bank closes. A server sends each change to every member who may
+///   see the tab, wherever they are; who hasn't the bank open doesn't pay for that. WrathPlus keeps it
+///   and shows none of it.
+/// - It closes when we walk away, as a mailbox does. WrathPlus says that it lacks that.
+/// - The guild's events of new money, names and tabs change what is here. WrathPlus waits for the
+///   next list of a tab.
+/// - A log is told once the names in it are known.
+/// - A gem is kept by the number of its socket. WrathPlus takes them in the order they come.
+/// Left out: the cursor that carries an item, and the icons' names in the client's files.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum BankNote {
+    /// GUILDBANKFRAME_OPENED, GUILDBANKFRAME_CLOSED.
+    Opened { chest: u64 }, Closed,
+    /// GUILDBANK_UPDATE_TABS: their names, icons or number.
+    Tabs,
+    /// GUILDBANK_UPDATE_MONEY, and GUILDBANK_UPDATE_WITHDRAWMONEY for what we may still take today.
+    Money, MoneyLeft,
+    /// GUILDBANKBAGSLOTS_CHANGED: something in this tab.
+    Places { tab: u8 },
+    /// GUILDBANK_UPDATE_TEXT: the note of a tab is here.
+    Text { tab: u8 },
+    /// GUILDBANK_TEXT_CHANGED: somebody wrote another note. Ask for it. Told even if the bank isn't open.
+    TextChanged { tab: u8 },
+    /// GUILDBANKLOG_UPDATE. Tab 6 is the money's.
+    Log { tab: u8 },
+}
+
+pub struct GuildBank { book: Vec<BankBook> }
+
+pub struct BankBook {
+    /// The chest that we asked.
+    pub chest: u64,
+    /// It answered.
+    pub open: bool,
+    /// How many tabs were bought.
+    pub tab_count: u8,
+    /// Copper.
+    pub money: u64,
+    /// What we may still take today, in copper: negative for no limit, and `.None` until asked for.
+    pub money_left: Option<i32>,
+    pub tabs: Vec<BankTab>,
+    /// In the order of tabs and places.
+    pub places: Vec<BankPlace>,
+    logs: Vec<BankLog>,
+}
+
+pub struct BankTab {
+    pub name: str,
+    pub icon: str,
+    /// How many stacks we may still take today, as the last list said: negative for no limit.
+    pub left: Option<i32>,
+    /// `.None` until asked for.
+    pub text: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BankPlace {
+    pub tab: u8,
+    pub place: u8,
+    pub charges: u8,
+    pub item: u32,
+    pub count: u32,
+    pub flags: u32,
+    pub property: i32,
+    pub seed: u32,
+    pub enchant: u32,
+    pub gems: [u32; 3],
+}
+
+/// A log as it came, and whether names in it are still to come.
+priv struct BankLog { tab: u8, owed: bool, raw: Vec<u8>, at_ms: u64 }
+
+pub fn GuildBank.new() -> GuildBank { GuildBank { book: [] } }
+
+/// Everything about the bank. `.None` unless we asked a chest.
+pub fn GuildBank.page(b: GuildBank) -> Option<view BankBook> { if b.book.is_empty() { .None } else { .Some(b.book[0]) } }
+
+pub fn GuildBank.is_open(b: GuildBank) -> bool { !b.book.is_empty() && b.book[0].open }
+
+/// The chest we deal with, or 0.
+pub fn GuildBank.chest(b: GuildBank) -> u64 { if b.book.is_empty() { 0 } else { b.book[0].chest } }
+
+/// What lies there. `.None` for an empty place.
+pub fn GuildBank.at(b: GuildBank, tab: u8, place: u8) -> Option<BankPlace> {
+    if b.book.is_empty() { return .None }
+    let (i, there) = b.book[0].find(tab, place)
+    if there { .Some(b.book[0].places[i]) } else { .None }
+}
+
+/// Where it is in `places`, or would be.
+priv fn BankBook.find(b: BankBook, tab: u8, place: u8) -> (u64, bool) {
+    let key = tab.to_u32() * 256 + place.to_u32()
+    let low: u64 = 0
+    let high = b.places.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let at = b.places[mid].tab.to_u32() * 256 + b.places[mid].place.to_u32()
+        if at == key { return (mid, true) }
+        if at < key { low = mid + 1 } else { high = mid }
+    }
+    (low, false)
+}
+
+/// A log, the oldest first, and how many seconds ago it came: add them to each `ago`.
+pub fn GuildBank.log(b: GuildBank, tab: u8, now_ms: u64) -> Option<(proto.npc.Rows<proto.guild_bank.Deed>, u64)> {
+    if b.book.is_empty() { return .None }
+    let i = b.book[0].logs.find_index({ l => l.tab == tab })?
+    .Some((proto.guild_bank.log(b.book[0].logs[i].raw)?.all, now_ms.saturating_sub(b.book[0].logs[i].at_ms) / 1000))
+}
+
+pub fn GuildBank.packet(mut b: GuildBank, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_GUILD_BANK_LIST => {
+            let .Some(c) = proto.guild_bank.contents(body) else { return notes.spoiled() }
+            b.fill(c, now_ms, mut notes, see, mut shared)
+        },
+        wire.MSG_GUILD_PERMISSIONS => {
+            let .Some(r) = proto.guild_bank.rights(body) else { return notes.spoiled() }
+            if !b.book.is_empty() { b.count_tabs(r.tabs, mut notes) }
+        },
+        wire.MSG_GUILD_BANK_MONEY_WITHDRAWN => {
+            let .Some(left) = proto.guild_bank.money_left(body) else { return notes.spoiled() }
+            if b.is_open() {
+                b.book[0].money_left = .Some(left)
+                notes.add(.GuildBank(.MoneyLeft))
+            }
+        },
+        wire.MSG_GUILD_BANK_LOG_QUERY => {
+            let .Some(l) = proto.guild_bank.log(body) else { return notes.spoiled() }
+            if !b.is_open() || l.tab > proto.guild_bank.MONEY_LOG { return true }
+            let all = l.all
+            while all.next() is .Some(d) {
+                if d.who != 0 { let _ = shared.ask(.Player, d.who, 0, see.who, now_ms, mut notes.tx) }
+                if d.item != 0u32 { let _ = shared.ask(.Item, d.item.to_u64(), 0, see.who, now_ms, mut notes.tx) }
+            }
+            b.book[0].logs.retain({ x => x.tab != l.tab })
+            b.book[0].logs.push(BankLog { tab: l.tab, owed: true, raw: body.to_vec(), at_ms: now_ms })
+            b.named(shared, mut notes)
+        },
+        wire.MSG_QUERY_GUILD_BANK_TEXT => {
+            let .Some(n) = proto.guild_bank.note(body) else { return notes.spoiled() }
+            if !b.is_open() || n.tab.to_u64() >= b.book[0].tabs.len() { return true }
+            b.book[0].tabs[n.tab.to_u64()].text = .Some(kept(n.text, TEXT_KEPT))
+            notes.add(.GuildBank(.Text { tab: n.tab }))
+        },
+        wire.SMSG_GUILD_EVENT => {
+            // The guild read it before us, and counted a bad one.
+            let .Some(e) = proto.guild.event(body) else { return true }
+            let words = e.words
+            let first: [u8] = if words.next() is .Some(w) { w.text } else { [] }
+            match e.what {
+                proto.guild.TAB_TEXT_CHANGED => if proto.guild.number(first) is .Some(n) && n < 6 { notes.add(.GuildBank(.TextChanged { tab: n.to_u8() })) },
+                proto.guild.MONEY_SET => if b.is_open() && proto.guild.copper(first) is .Some(n) && n != b.book[0].money {
+                    b.book[0].money = n
+                    notes.add(.GuildBank(.Money))
+                },
+                proto.guild.TAB_NAMED => {
+                    let .Some(n) = proto.guild.number(first) else { return true }
+                    if !b.is_open() || n.to_u64() >= b.book[0].tabs.len() || e.words.len() != 3 { return true }
+                    if words.next() is .Some(w) { b.book[0].tabs[n.to_u64()].name = kept(w.text, NAME_KEPT) }
+                    if words.next() is .Some(w) { b.book[0].tabs[n.to_u64()].icon = kept(w.text, NAME_KEPT) }
+                    notes.add(.GuildBank(.Tabs))
+                },
+                // It doesn't say how many there are now. The answer about our rights does.
+                proto.guild.TAB_BOUGHT => if b.is_open() { send_empty(mut notes.tx, wire.MSG_GUILD_PERMISSIONS.to_u32()) },
+                _ => (),
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn GuildBank.count_tabs(mut b: GuildBank, count: u8, mut notes: Notes) {
+    let n = std.num.min(count, proto.guild_bank.TABS)
+    if n == b.book[0].tab_count { return }
+    b.book[0].tab_count = n
+    while b.book[0].tabs.len() < n.to_u64() { b.book[0].tabs.push(BankTab { name: "", icon: "", left: .None, text: .None }) }
+    if b.book[0].open { notes.add(.GuildBank(.Tabs)) }
+}
+
+priv fn GuildBank.fill(mut b: GuildBank, c: proto.guild_bank.Contents, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    // Somebody changed something, and we aren't looking.
+    if b.book.is_empty() { return }
+    if !b.book[0].open {
+        b.book[0].open = true
+        notes.add(.GuildBank(.Opened { chest: b.book[0].chest }))
+        notes.add(.GuildBank(.Money))
+    } else if b.book[0].money != c.money { notes.add(.GuildBank(.Money)) }
+    b.book[0].money = c.money
+    if c.has_tabs {
+        let n = std.num.min(c.tabs.len(), proto.guild_bank.TABS.to_u64())
+        let all = c.tabs
+        while b.book[0].tabs.len() < n { b.book[0].tabs.push(BankTab { name: "", icon: "", left: .None, text: .None }) }
+        for i in 0u64..n {
+            let .Some(t) = all.next() else { break }
+            b.book[0].tabs[i].name = kept(t.name, NAME_KEPT)
+            b.book[0].tabs[i].icon = kept(t.icon, NAME_KEPT)
+        }
+        b.book[0].tab_count = n.to_u8()
+        notes.add(.GuildBank(.Tabs))
+    }
+    if c.tab >= proto.guild_bank.TABS { return }
+    if c.tab.to_u64() < b.book[0].tabs.len() { b.book[0].tabs[c.tab.to_u64()].left = .Some(c.left) }
+    if c.whole { b.book[0].places.retain({ p => p.tab != c.tab }) }
+    let all = c.places
+    while all.next() is .Some(p) {
+        if p.place >= proto.guild_bank.PLACES { continue }
+        let (i, there) = b.book[0].find(c.tab, p.place)
+        if p.item == 0u32 {
+            if there { let _ = try b.book[0].places.remove(i) }
+            continue
+        }
+        let _ = shared.ask(.Item, p.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+        let gems: [u32; 3] = [0u32; 3]
+        let set = p.gems
+        while set.next() is .Some(g) { if g.socket < 3u8 { gems[g.socket.to_u64()] = g.enchant } }
+        let new = BankPlace {
+            tab: c.tab, place: p.place, charges: p.charges, item: p.item, count: p.count, flags: p.flags, property: p.property, seed: p.seed,
+            enchant: p.enchant, gems,
+        }
+        if there { b.book[0].places[i] = new } else { let _ = try b.book[0].places.insert(i, new) }
+    }
+    notes.add(.GuildBank(.Places { tab: c.tab }))
+}
+
+/// A name came. Tells of every log that waited for no other.
+fn GuildBank.named(mut b: GuildBank, shared: Shared, mut notes: Notes) {
+    if b.book.is_empty() { return }
+    for i in 0u64..b.book[0].logs.len() {
+        if !b.book[0].logs[i].owed { continue }
+        let .Some(l) = proto.guild_bank.log(b.book[0].logs[i].raw) else { continue }
+        let all = l.all
+        let owed = false
+        while all.next() is .Some(d) { if d.who != 0 && !shared.settled(.Player, d.who) { owed = true } }
+        if owed { continue }
+        b.book[0].logs[i].owed = false
+        notes.add(.GuildBank(.Log { tab: l.tab }))
+    }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks a chest for everything. The bank is open once it answers, and it doesn't if we are too far
+/// away or have no guild.
+pub fn GuildBank.ask(mut b: GuildBank, chest: u64, guild: Guild, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if chest == 0 { return .Some(.NoSuch) }
+    if guild.id == 0 { return .Some(.NoGuild) }
+    b.book = Vec.with_capacity(1)
+    b.book.push(BankBook { chest, open: false, tab_count: 0, money: 0, money_left: .None, tabs: [], places: [], logs: [] })
+    let at = begin(mut tx, wire.CMSG_GUILD_BANKER_ACTIVATE)
+    proto.guild_bank.put_open(mut tx, chest)
+    end(mut tx, at)
+    .None
+}
+
+/// Closing sends nothing.
+pub fn GuildBank.close(mut b: GuildBank, mut notes: Notes) {
+    if b.is_open() { notes.add(.GuildBank(.Closed)) }
+    b.book = []
+}
+
+/// `.None` if the bank is open and has this tab.
+priv fn GuildBank.no_tab(b: GuildBank, tab: u8) -> Option<GuildRefusal> {
+    if !b.is_open() { return .Some(.NotOpen) }
+    if tab >= b.book[0].tab_count { return .Some(.NoSuch) }
+    .None
+}
+
+/// Asks what lies in a tab.
+pub fn GuildBank.ask_tab(b: GuildBank, tab: u8, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_QUERY_TAB)
+    proto.guild_bank.put_ask_tab(mut tx, b.chest(), tab)
+    end(mut tx, at)
+    .None
+}
+
+fn send_byte(op: u16, x: u8, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, op.to_u32())
+    tx.push_byte(x)
+    end(mut tx, at)
+}
+
+/// Asks for the note of a tab.
+pub fn GuildBank.ask_text(b: GuildBank, tab: u8, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    send_byte(wire.MSG_QUERY_GUILD_BANK_TEXT, tab, mut tx)
+    .None
+}
+
+/// Asks for a tab's log, or for the money's: `proto.guild_bank.MONEY_LOG`.
+pub fn GuildBank.ask_log(b: GuildBank, tab: u8, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if tab != proto.guild_bank.MONEY_LOG && b.no_tab(tab) is .Some(x) { return .Some(x) }
+    if !b.is_open() { return .Some(.NotOpen) }
+    send_byte(wire.MSG_GUILD_BANK_LOG_QUERY, tab, mut tx)
+    .None
+}
+
+/// Asks how much money we may still take today.
+pub fn GuildBank.ask_money_left(b: GuildBank, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !b.is_open() { return .Some(.NotOpen) }
+    send_empty(mut tx, wire.MSG_GUILD_BANK_MONEY_WITHDRAWN.to_u32())
+    .None
+}
+
+/// Changes a tab's note. The server allows it to a rank with `proto.guild.MAY_EDIT_TAB`.
+pub fn GuildBank.set_text(b: GuildBank, tab: u8, text: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    if !fits(text, 500) { return .Some(.BadText) }
+    let at = begin(mut tx, wire.CMSG_SET_GUILD_BANK_TEXT)
+    proto.guild_bank.put_note(mut tx, tab, text)
+    end(mut tx, at)
+    .None
+}
+
+/// Gives a tab a name and an icon, which is a file's name without its folder.
+pub fn GuildBank.name_tab(b: GuildBank, tab: u8, name: [u8], icon: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    if name.is_empty() || icon.is_empty() || !fits(name, 16) || !fits(icon, 100) { return .Some(.BadText) }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_UPDATE_TAB)
+    proto.guild_bank.put_tab(mut tx, b.chest(), tab, name, icon)
+    end(mut tx, at)
+    .None
+}
+
+/// What the next tab costs, in copper. `.None` when all are bought.
+pub fn GuildBank.next_tab_cost(b: GuildBank) -> Option<u32> {
+    if b.book.is_empty() || b.book[0].tab_count >= proto.guild_bank.TABS { return .None }
+    .Some(proto.guild_bank.TAB_COSTS[b.book[0].tab_count.to_u64()])
+}
+
+/// Buys the next tab. The game looks at the bank's money and ours together, and the server takes it
+/// all from us.
+pub fn GuildBank.buy_tab(b: GuildBank, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !b.is_open() { return .Some(.NotOpen) }
+    let .Some(cost) = b.next_tab_cost() else { return .Some(.AtLimit) }
+    if b.book[0].money.saturating_add(see.field(see.me(), fields.PLAYER_COINAGE).to_u64()) < cost.to_u64() { return .Some(.Says(.BankNoMoney)) }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_BUY_TAB)
+    proto.guild_bank.put_buy_tab(mut tx, b.chest(), b.book[0].tab_count)
+    end(mut tx, at)
+    .None
+}
+
+priv fn GuildBank.money_order(b: GuildBank, op: u32, copper: u32, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, op)
+    proto.guild_bank.put_money(mut tx, b.chest(), copper)
+    end(mut tx, at)
+}
+
+pub fn GuildBank.pay_in(b: GuildBank, copper: u32, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !b.is_open() { return .Some(.NotOpen) }
+    if copper == 0u32 { return .Some(.BadValue) }
+    if copper > see.field(see.me(), fields.PLAYER_COINAGE) { return .Some(.Says(.NoMoney)) }
+    b.money_order(wire.CMSG_GUILD_BANK_DEPOSIT_MONEY, copper, mut tx)
+    .None
+}
+
+/// Whether the window lets our rank take money at all.
+pub fn may_take_money(guild: Guild) -> bool {
+    if !guild.may(proto.guild.MAY_TAKE_GOLD) { return false }
+    guild.page() is .Some(p) && p.ranks[guild.rank.to_u64()].money != 0u32
+}
+
+pub fn GuildBank.take_money(b: GuildBank, copper: u32, guild: Guild, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !b.is_open() { return .Some(.NotOpen) }
+    if copper == 0u32 { return .Some(.BadValue) }
+    if guild.rights() is .Some(_) && !may_take_money(guild) { return .Some(.NotAllowed) }
+    if copper.to_u64() > b.book[0].money { return .Some(.BadValue) }
+    b.money_order(wire.CMSG_GUILD_BANK_WITHDRAW_MONEY, copper, mut tx)
+    .None
+}
+
+/// Whether our rank may put things into a tab. It may as long as we don't know our rights.
+priv fn may_put(guild: Guild, tab: u8) -> bool {
+    if guild.rights() is .None { return true }
+    guild.page() is .Some(p) && (p.ranks[guild.rank.to_u64()].tabs[tab.to_u64()].rights & proto.guild.MAY_PUT) != 0u32
+}
+
+priv fn GuildBank.spot(b: GuildBank, tab: u8, place: u8) -> proto.guild_bank.Spot {
+    proto.guild_bank.Spot { tab, place, item: if b.at(tab, place) is .Some(p) { p.item } else { 0u32 } }
+}
+
+/// Moves a stack inside the bank, or `count` of it. 0 is all of it. Two full places swap.
+pub fn GuildBank.move_item(
+    b: GuildBank, tab: u8, place: u8, to_tab: u8, to_place: u8, count: u32, guild: Guild, mut tx: std.bytes.Bytes,
+) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    if b.no_tab(to_tab) is .Some(x) { return .Some(x) }
+    let .Some(p) = b.at(tab, place) else { return .Some(.NoSuch) }
+    if to_place >= proto.guild_bank.PLACES { return .Some(.NoSuch) }
+    if tab == to_tab && place == to_place { return .Some(.Same) }
+    if count > p.count { return .Some(.BadValue) }
+    if tab != to_tab && !may_put(guild, to_tab) { return .Some(.Says(.NotAllowed)) }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_SWAP_ITEMS)
+    proto.guild_bank.put_move(mut tx, b.chest(), b.spot(to_tab, to_place), b.spot(tab, place), if count == p.count { 0u32 } else { count })
+    end(mut tx, at)
+    .None
+}
+
+/// Puts an item of ours into a tab: into this place, or with `.None` where the server finds room.
+/// `count` splits the stack, and 0 is all of it.
+pub fn GuildBank.put_item(
+    b: GuildBank, from: At, tab: u8, place: Option<u8>, count: u32, guild: Guild, see: See, mut tx: std.bytes.Bytes,
+) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    let item = see.item_at(from)
+    if item == 0 || (place is .Some(n) && n >= proto.guild_bank.PLACES) { return .Some(.NoSuch) }
+    let have = see.stack(item)
+    if count > have { return .Some(.BadValue) }
+    if !may_put(guild, tab) { return .Some(.Says(.NotAllowed)) }
+    let to = if place is .Some(n) { b.spot(tab, n) } else { proto.guild_bank.Spot { tab, place: 255, item: 0 } }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_SWAP_ITEMS)
+    proto.guild_bank.put_carry(mut tx, b.chest(), to, from.bag, from.slot, false, if count == have { 0u32 } else { count })
+    end(mut tx, at)
+    .None
+}
+
+/// Takes a stack, or `count` of it: to a place of ours, or with `.None` where the server finds room.
+/// Then it is always the whole stack.
+pub fn GuildBank.take_item(b: GuildBank, tab: u8, place: u8, to: Option<At>, count: u32, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if b.no_tab(tab) is .Some(x) { return .Some(x) }
+    let .Some(p) = b.at(tab, place) else { return .Some(.NoSuch) }
+    if count > p.count || (to is .None && count != 0u32 && count != p.count) { return .Some(.BadValue) }
+    let at = begin(mut tx, wire.CMSG_GUILD_BANK_SWAP_ITEMS)
+    if to is .Some(a) {
+        proto.guild_bank.put_carry(mut tx, b.chest(), b.spot(tab, place), a.bag, a.slot, true, if count == p.count { 0u32 } else { count })
+    } else { proto.guild_bank.put_store(mut tx, b.chest(), b.spot(tab, place), p.count) }
+    end(mut tx, at)
+    .None
+}
+
+/// Bytes on the heap.
+pub fn GuildBank.heap(b: GuildBank) -> u64 {
+    let n = b.book.cap() * std.mem.size_of<BankBook>()
+    for k in b.book {
+        n += k.places.cap() * std.mem.size_of<BankPlace>() + k.tabs.cap() * std.mem.size_of<BankTab>() + k.logs.cap() * std.mem.size_of<BankLog>()
+        for t in k.tabs { n += t.name.len() + t.icon.len() + (if t.text is .Some(x) { x.len() } else { 0u64 }) }
+        for l in k.logs { n += l.raw.cap() }
+    }
+    n
+}

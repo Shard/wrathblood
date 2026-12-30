@@ -1,0 +1,143 @@
+namespace port
+
+/// A request as its parts: method, path, query, token, contract, flags and body length.
+priv fn head(raw: str) -> str {
+    let d = std.bytes.of_str(raw)
+    let s = Search.new()
+    match s.run(d) {
+        .More => "more",
+        .Bad { why } => "${why.status()} ${why.why()}",
+        .Here { from, to, next } => match parse_head(d[from..to]) {
+            .Err(why) => "${why.status()} ${why.why()}",
+            .Ok(h) => {
+                let h0 = d[from..to]
+                let contract = match h.contract {
+                    .Some(c) => std.text.from_utf8_lossy(c.of(h0)),
+                    .None => "-",
+                }
+                let body = match h.body.announced() {
+                    .Some(n) => "$n",
+                    .None => "chunked",
+                }
+                "${h.method} ${std.text.from_utf8_lossy(h.path.of(h0))} ${std.text.from_utf8_lossy(h.query.of(h0))} [${std.text.from_utf8_lossy(h.auth.of(h0))}] $contract ${h.close} ${h.expect} $body ${d.len() - next}"
+            },
+        },
+    }
+}
+
+/// What a body in `raw` comes to, fed `step` bytes at a time.
+priv fn body(raw: [u8], step: u64) -> str {
+    let f = Framing { mode: .Size, left: 0, digits: 0, fuss: 0 }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < raw.len() {
+        let d = raw[from..std.num.min(from + step, raw.len())]
+        let at: u64 = 0
+        while true {
+            match f.next(d, mut at) {
+                .More => break,
+                .Bad => return "bad",
+                .Done => return "${std.text.from_utf8_lossy(out)} +${raw.len() - from - at}",
+                .Data { from: a, to: b } => out.push_bytes(d[a..b]),
+            }
+        }
+        from = from + step
+    }
+    if f.done() { "${std.text.from_utf8_lossy(out)} +0" } else { "more" }
+}
+
+test "a request of agents/mcp is read whole" {
+    let raw = "POST /s/alice/lua?budget=5000 HTTP/1.1\r\nAuthorization: Bearer test-token-0123456789\r\nContent-Type: text/plain; charset=utf-8\r\nX-Agent-Contract: wrathbench\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nAccept: */*\r\nHost: 127.0.0.1:64130\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: 25\r\n\r\nreturn UnitName(\"player\")"
+    assert head(raw) == "Method.Post /s/alice/lua budget=5000 [Bearer test-token-0123456789] wrathbench false false 25 25"
+    // Cut anywhere before the empty line, it is unfinished and nothing else.
+    let whole = std.bytes.of_str(raw)
+    for n in 0u64..whole.len() - 25 {
+        let s = Search.new()
+        assert s.run(whole[0..n]) is .More
+        assert s.run(whole) is .Here { .. }
+    }
+}
+
+test "heads keep what counts" {
+    assert head("GET /a HTTP/1.1\r\n\r\n") == "Method.Get /a  [] - false false 0 0"
+    assert head("\r\n\r\nGET /a?b?c HTTP/1.1\r\nhost:x\r\n\r\nrest") == "Method.Get /a b?c [] - false false 0 4"
+    assert head("GET /a HTTP/1.0\r\nX: \r\n\r\n") == "Method.Get /a  [] - true false 0 0"
+    assert head("PATCH * HTTP/1.1\r\nconnection: Keep-Alive ,\tCLOSE\r\nEXPECT: 100-Continue\r\n\r\n") == "Method.Other *  [] - true true 0 0"
+    assert head("PUT /a HTTP/1.1\r\nTransfer-Encoding: Chunked\r\nX-Agent-Contract: \t a \t\r\nX-Agent-Contract: b\r\n\r\n") == "Method.Put /a  [] a false false chunked 0"
+    assert head("PUT /a HTTP/1.1\r\nContent-Length: 7\r\nContent-Length: 007\r\n\r\n") == "Method.Put /a  [] - false false 7 0"
+    assert head("GET /a HTTP/1.1\r\nConnection: closed\r\nExpect: tea\r\n\r\n") == "Method.Get /a  [] - false false 0 0"
+}
+
+test "malformed heads are refused, each with its reason" {
+    let line = "400 malformed request line"
+    for raw in ["hello there\r\n\r\n", "GET /a\r\n\r\n", "GET  /a HTTP/1.1\r\n\r\n", " /a HTTP/1.1\r\n\r\n", "GET /a HTTP/1.1 \r\n\r\n", "GET /\u{e9} HTTP/1.1\r\n\r\n", "GET /a\u{7f} HTTP/1.1\r\n\r\n",
+        "G\"T /a HTTP/1.1\r\n\r\n", "GET /a FTP/1.1\r\n\r\n", "GET /a HTTP/1.1\n\n", "\n", "GET /a HTTP/1.1\r\nA: b\n\r\n"] {
+        assert head(raw) == line
+    }
+    let header = "400 malformed header"
+    for h in ["Host x", ": x", "Ho st: x", "Host : x", " folded: x", "\tfolded", "A: \u{0}", "A: b\rc", "A: \u{7f}", "\u{e9}: x"] {
+        assert head("GET /a HTTP/1.1\r\nB: c\r\n$h\r\n\r\n") == header
+    }
+    let length = "400 malformed or ambiguous body length"
+    for h in ["Content-Length: ", "Content-Length: -1", "Content-Length: +1", "Content-Length: 1, 1", "Content-Length: 0x1", "Content-Length: 18446744073709551616", "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: 1\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked\r\nContent-Length: 1", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked"] {
+        assert head("PUT /a HTTP/1.1\r\n$h\r\n\r\n") == length
+    }
+    assert head("PUT /a HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") == length
+    assert head("PUT /a HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == "501 bodies come plain or chunked, in no other encoding"
+    assert head("GET /a HTTP/2.0\r\n\r\n") == "505 this port speaks HTTP/1.1"
+    assert head("GET /a HTTP/1.1\r\nAuthorization: a\r\nauthorization: a\r\n\r\n") == "400 more than one Authorization header"
+}
+
+test "a head has its limit" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /a HTTP/1.1\r\nX: ")
+    while raw.len() < HEAD_MAX - 4 { raw.push_byte('x') }
+    raw.push_str("\r\n\r\n")
+    assert raw.len() == HEAD_MAX && head(raw.to_str()?) == "Method.Get /a  [] - false false 0 0"
+    raw.clear()
+    while raw.len() < HEAD_MAX - 1 { raw.push_byte('x') }
+    let s = Search.new()
+    assert s.run(raw) is .More
+    raw.push_byte('x')
+    assert s.run(raw) is .Bad { why: .Long }
+}
+
+test "chunked bodies read the same however they are cut" {
+    for step in 1u64..=60u64 {
+        assert body(b"6\r\nreturn\r\n3\r\n 42\r\n0\r\n\r\n", step) == "return 42 +0"
+        assert body(b"000A;name=\"v\"\r\n0123456789\r\n0;x\r\nTrailer: a\r\nOther: b\r\n\r\nGET", step).starts_with("0123456789 +")
+        for bad in ["\r\n", "g\r\n", "1\n", "1 \r\n", "1\r\nab\r\n", "1\r\na\n", "1;a\nb", "123456789\r\n", "0\r\n\rx", "0\r\na\nb", "0\r\n\n"] {
+            assert body(std.bytes.of_str(bad), step) == "bad"
+        }
+    }
+    assert body(b"0\r\n\r\nGET", 60) == " +3"
+    let whole = b"4\r\nabcd\r\n0\r\n\r\n"
+    for n in 0u64..whole.len() { assert body(whole[0..n], 60) == "more" }
+}
+
+test "extensions and trailers have a limit" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("1;")
+    for _i in 0u64..FUSS_MAX.to_u64() { raw.push_byte('x') }
+    raw.push_str("\r\na\r\n0\r\n\r\n")
+    assert body(raw, 999) == "a +0"
+    raw.truncate(raw.len() - 2)
+    raw.push_str("T\r\n\r\n")
+    assert body(raw, 999) == "bad"
+}
+
+test "junk heads and bodies never trap" (seed: u64) {
+    let s = seed + 77
+    let seen = 0u64
+    let pieces = ["GET ", "/", "?", "a=b&", " HTTP/1.1", "\r\n", "\r\n\r\n", "\r", "\n", ":", "Content-Length: ", "9", "Transfer-Encoding: chunked", "Authorization: Bearer x", "\u{0}", "\u{ff}", ";", "0", "F", " "]
+    for _round in 0u64..4000u64 {
+        let raw = ""
+        for _i in 0u64..roll(mut s) % 14 { raw.push(pieces[roll(mut s) % pieces.len()]) }
+        if head(raw) != "more" { seen = seen + 1 }
+        let bytes = [roll(mut s).to_u8() for _i in 0u64..roll(mut s) % 40]
+        let _ = body(bytes, 1 + roll(mut s) % 9)
+        let _ = body(std.bytes.of_str(raw), 1 + roll(mut s) % 9)
+    }
+    assert seen > 500
+}

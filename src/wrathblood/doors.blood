@@ -1,0 +1,225 @@
+/// The sockets of the control ports. They wait in the same place as the game's: `Shard.watch_guest`.
+///
+/// This replaces the tiny_http server of wrathplus-agent/src/server.rs. What is said on them is
+/// `port.Hub`'s business. All of them listen on 127.0.0.1 and nowhere else.
+namespace wrathblood
+
+priv linear struct Door {
+    fd: Option<std.os.Fd>,
+    /// The session it belongs to, or `port.FLEET`.
+    room: u64,
+}
+
+priv linear struct Sock {
+    fd: Option<std.os.Fd>,
+    conn: u64,
+    /// What the client hasn't taken yet.
+    unsent: std.bytes.Bytes,
+    /// Close it once that is out.
+    ending: bool,
+}
+
+linear struct Doors {
+    doors: Vec<Door>,
+    free_doors: Vec<u64>,
+    socks: Vec<Sock>,
+    free_socks: Vec<u64>,
+    by_conn: Map<u64, u64>,
+    buf: std.bytes.Bytes,
+    /// Doors that nobody can come in through just now, since the process has too many files open, and
+    /// when to look again.
+    shut: Vec<u64>,
+    again_ms: u64,
+    /// Something came on the program's own connection, which waits under the number `LINK`.
+    called: bool,
+}
+
+/// The number of the one socket that isn't a door's.
+const LINK: u64 = 1 << 40
+
+/// How long to leave a door shut after a failed accept.
+const RECOVER_MS: u64 = 250
+
+fn Doors.new() -> Doors {
+    Doors {
+        doors: Vec.new_linear(), free_doors: [], socks: Vec.new_linear(), free_socks: [], by_conn: Map.new(),
+        buf: std.bytes.Bytes.with_capacity(65_536), shut: [], again_ms: 0, called: false,
+    }
+}
+
+/// Opens a port for a session. 0 takes any that is free. Returns the door's number and the port.
+fn Doors.open(mut d: Doors, mut s: shard.Shard, room: u64, wanted: u16) -> (u64, u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(wanted), .{ backlog: 128 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.sys.Net.local_port(fd)?
+    let i = d.free_doors.try_pop() ?? d.doors.len_linear()
+    s.watch_guest(fd, i * 2)?
+    if i == d.doors.len_linear() { d.doors.push_linear(Door { fd: .Some(move fd), room }) } else {
+        d.doors[i].room = room
+        if std.mem.replace(mut d.doors[i].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+    }
+    (i, got)
+}
+
+/// Says whose door it is. Do that before anybody can have come in, which is before the next `serve`.
+fn Doors.give(mut d: Doors, i: u64, room: u64) { d.doors[i].room = room }
+
+/// Closes a door. Connections that came through it are the hub's to end.
+fn Doors.close_door(mut d: Doors, mut s: shard.Shard, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut d.doors[i].fd, .None) is .Some(fd) {
+        s.drop_guest(fd)
+        std.sys.Net.close_quiet(move fd)
+        d.free_doors.push(i)
+    }
+    d.shut.retain({ x => x != i })
+}
+
+fn Doors.close(move d: Doors) needs { std.sys.Net } {
+    let Doors { doors, socks, .. } = move d
+    Vec.drain_with(move doors) { move x =>
+        let Door { fd, .. } = move x
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    Vec.drain_with(move socks) { move x =>
+        let Sock { fd, .. } = move x
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+}
+
+/// When it wants a turn without any event.
+fn Doors.due(d: Doors) -> Option<u64> { if d.shut.is_empty() { .None } else { .Some(d.again_ms) } }
+
+/// Hands the hub what has come in.
+fn Doors.serve(mut d: Doors, mut s: shard.Shard, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
+    if !d.shut.is_empty() && now_ms >= d.again_ms {
+        for i in std.mem.take(mut d.shut) {
+            let bad = if d.doors[i].fd is .Some(fd) { (try s.watch_guest(fd, i * 2)) is .Err(_) } else { false }
+            if bad { d.shut_for_now(i, now_ms) }
+        }
+    }
+    for e in s.take_guests() {
+        if e.token.raw == LINK {
+            d.called = true
+            continue()
+        }
+        let i = e.token.raw / 2
+        if e.token.raw % 2 == 0 { d.welcome(mut s, i, mut h, now_ms, mut out) } else {
+            if i >= d.socks.len_linear() || !(d.socks[i].fd is .Some(_)) { continue() }
+            if e.writable && !d.socks[i].unsent.is_empty() && !d.drain(mut s, i, mut h, x, now_ms, mut out) { continue() }
+            d.read(mut s, i, mut h, x, now_ms, mut out)
+        }
+    }
+}
+
+priv fn Doors.shut_for_now(mut d: Doors, i: u64, now_ms: u64) {
+    d.shut.push(i)
+    d.again_ms = now_ms + RECOVER_MS
+}
+
+priv fn Doors.welcome(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
+    while i < d.doors.len_linear() {
+        let came = if d.doors[i].fd is .Some(fd) { try std.sys.Net.accept_nonblocking(fd) } else { return }
+        let fd = match move came {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                // The client may just have gone. If it is us, the door would be ready again at once, for ever.
+                if d.doors[i].fd is .Some(door) { s.drop_guest(door) }
+                d.shut_for_now(i, now_ms)
+                return
+            },
+        }
+        let .Some(conn) = h.open(d.doors[i].room, now_ms, mut out) else {
+            std.sys.Net.close_quiet(move fd)
+            continue()
+        }
+        let k = d.free_socks.try_pop() ?? d.socks.len_linear()
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        if (try s.watch_guest(fd, k * 2 + 1)) is .Err(_) {
+            h.lost(conn)
+            d.free_socks.push(k)
+            if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .None, conn: 0, unsent: std.bytes.Bytes.new(), ending: false }) }
+            std.sys.Net.close_quiet(move fd)
+            continue()
+        }
+        if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .Some(move fd), conn, unsent: std.bytes.Bytes.new(), ending: false }) } else {
+            d.socks[k].conn = conn
+            d.socks[k].ending = false
+            if std.mem.replace(mut d.socks[k].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        }
+        d.by_conn.insert(conn, k)
+    }
+}
+
+priv fn Doors.read(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
+    d.buf.clear()
+    let got = if d.socks[i].fd is .Some(fd) { try std.sys.Net.recv_upto(fd, mut d.buf, 65_536) } else { return }
+    match got {
+        .Ok(0) => d.end(mut s, i, mut h),
+        // What comes after the last answer is nobody's.
+        .Ok(_) => if !d.socks[i].ending { h.bytes(x, d.socks[i].conn, d.buf, now_ms, mut out) },
+        .Err(e) => if !(e.kind is .WouldBlock) { d.end(mut s, i, mut h) },
+    }
+}
+
+/// The client is gone, or we are done with it.
+priv fn Doors.end(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut d.socks[i].fd, .None) is .Some(fd) {
+        s.drop_guest(fd)
+        std.sys.Net.close_quiet(move fd)
+        h.lost(d.socks[i].conn)
+        let _ = d.by_conn.remove(d.socks[i].conn)
+        d.socks[i].unsent = std.bytes.Bytes.new()
+        d.free_socks.push(i)
+    }
+}
+
+/// Sends what the hub wrote. `was` is the hub's last `Out`; what it wants now goes into `out`.
+fn Doors.send(mut d: Doors, mut s: shard.Shard, was: port.Out, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
+    for w in was.sends {
+        let .Some(i) = d.by_conn.lookup(w.conn) else { continue() }
+        if w.close { d.socks[i].ending = true }
+        let taken = w.from
+        if d.socks[i].unsent.is_empty() {
+            let gone = false
+            while taken < w.to {
+                let r = if d.socks[i].fd is .Some(fd) { try std.sys.Net.send_vectored2(fd, was.tx.view_of()[taken..w.to], b"") } else { break }
+                match r {
+                    .Ok(n) => taken = taken + n,
+                    .Err(e) => {
+                        gone = !(e.kind is .WouldBlock)
+                        break
+                    },
+                }
+            }
+            if gone {
+                d.end(mut s, i, mut h)
+                continue()
+            }
+        }
+        if taken < w.to {
+            d.socks[i].unsent.push_bytes(was.tx.view_of()[taken..w.to])
+            if d.socks[i].fd is .Some(fd) { let _ = try s.guest_sends(fd, i * 2 + 1, true) }
+        } else { d.all_out(mut s, i, mut h, x, now_ms, mut out) }
+    }
+}
+
+/// Everything for this connection is with the kernel.
+priv fn Doors.all_out(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
+    if d.socks[i].ending { d.end(mut s, i, mut h) } else { h.sent(x, d.socks[i].conn, now_ms, mut out) }
+}
+
+/// The client takes bytes again. False when the connection is gone.
+priv fn Doors.drain(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let r = if d.socks[i].fd is .Some(fd) { try std.sys.Net.send_from(fd, d.socks[i].unsent, 0) } else { return false }
+    match r {
+        .Ok(n) => if n < d.socks[i].unsent.len() { d.socks[i].unsent.consume(n) } else {
+            d.socks[i].unsent = std.bytes.Bytes.new()
+            if d.socks[i].fd is .Some(fd) { let _ = try s.guest_sends(fd, i * 2 + 1, false) }
+            d.all_out(mut s, i, mut h, x, now_ms, mut out)
+        },
+        .Err(e) => if !(e.kind is .WouldBlock) { d.end(mut s, i, mut h) },
+    }
+    d.socks[i].fd is .Some(_)
+}

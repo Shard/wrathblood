@@ -1,0 +1,206 @@
+namespace session
+
+test "a whole login, in any split" (seed: u64) {
+    for piece in [1u64, 2, 7, 40, 1460, 65536] {
+        let p = play(login(seed), Script {})
+        p.piece = piece
+        p.dice.s = seed
+        assert p.s.stage() == .Waiting && p.s.due() == .Some(0)
+        p.wait(0)
+        assert p.s.stage() == .InWorld && p.ends.is_empty()
+        assert p.dials.len() == 2
+        assert p.dials[0].0 == "127.0.0.1" && p.dials[0].1 == 3724u16
+        assert p.dials[1].0 == "10.0.0.7" && p.dials[1].1 == 8085u16
+        assert [g.op for g in p.server.got] == [wire.CMSG_AUTH_SESSION, wire.CMSG_CHAR_ENUM, wire.CMSG_PLAYER_LOGIN]
+        assert p.server.got[2].body.view_of() == wire.whole_guid(ME)
+        assert p.s.guid() == ME && p.s.map() == 571
+        assert p.s.world.objects.me() == ME && p.s.world.objects.field(ME, fields.UNIT_HEALTH) == 100
+        let n = p.s.stats()
+        assert n.received == 8 && n.sent == 3 && n.bad == 0 && n.skipped == 3 && n.logons == 1 && n.entered == 1
+        // Nothing is kept once it is in.
+        assert p.s.held.is_empty() && p.s.proof is .None && p.s.whole_by == NEVER
+    }
+}
+
+test "it answers nobody but the server it dialled" {
+    let p = play(login(1), Script {})
+    // Before it is due, and for a connection it doesn't have.
+    p.s.connected(p.now, mut p.out)
+    p.s.bytes([1u8, 2u8, 3u8], p.now, mut p.out)
+    p.s.lost(p.now, mut p.out)
+    assert p.out.tx.is_empty() && p.out.want is .Nothing && p.s.stage() == .Waiting
+    p.wait(0)
+    // Called too early, the timer does nothing.
+    p.s.timer(p.now, mut p.out)
+    p.s.connected(p.now, mut p.out)
+    p.s.bytes([], p.now, mut p.out)
+    assert p.out.tx.is_empty() && p.out.want is .Nothing && p.s.stage() == .InWorld
+}
+
+test "the logon server may have a port of its own" {
+    let l = login(1)
+    l.logon = "logon.example:3725"
+    let p = play(move l, Script { down: true })
+    p.wait(0)
+    assert p.dials.len() == 1 && p.dials[0].0 == "logon.example" && p.dials[0].1 == 3725u16
+    assert p.last() == .Some(.Lost { stage: .LogonDial })
+}
+
+test "a secret is drawn until servers agree on the proof" {
+    // About one login in 50 needs it, and each of these is checked by the server.
+    let again: u64 = 0
+    for seed in 0u64..300u64 {
+        let p = entered(login(seed), Script {})
+        // One draw is the world login's seed.
+        if p.s.draws > 2 { again = again + 1 }
+    }
+    assert again > 0 && again < 30
+}
+
+test "refusals end it, whatever the login says" {
+    for unattended in [false, true] {
+        let l = login(3)
+        l.unattended = unattended
+        // srp and the server find the password wrong by themselves.
+        let wrong = play(l.clone(), Script { password: "OTHER" })
+        wrong.wait(3_600_000)
+        assert wrong.last() == .Some(.LogonRefused { code: 5 })
+        let unknown = play(l.clone(), Script { refuse_hello: 4 })
+        unknown.wait(3_600_000)
+        assert unknown.last() == .Some(.LogonRefused { code: 4 })
+        let fake = play(l.clone(), Script { impostor: true })
+        fake.wait(3_600_000)
+        assert fake.last() == .Some(.Impostor)
+        let full = play(l.clone(), Script { refuse_world: 0x15 })
+        full.wait(3_600_000)
+        assert full.last() == .Some(.WorldRefused { code: 0x15 })
+        let locked = play(l.clone(), Script { mute: [wire.CMSG_PLAYER_LOGIN] })
+        locked.wait(0)
+        assert locked.s.stage() == .Entering
+        locked.say(wire.SMSG_CHARACTER_LOGIN_FAILED, [0x3cu8])
+        locked.wait(3_600_000)
+        assert locked.last() == .Some(.LoginRefused { code: 0x3c })
+        for p in [wrong, unknown, fake, full, locked] {
+            assert p.ends.len() == 1 && p.s.stage() == .Closed && p.s.due() is .None && p.s.why() == p.last()
+            assert p.s.stats().logons == 1
+        }
+    }
+}
+
+test "a challenge we can't trust ends it" {
+    let good = std.bytes.Bytes.new()
+    let m = srp.prime()
+    let key = srp.Server.new(m, b"ALICE", srp.verifier(m, b"ALICE", b"SECRET", SALT), SALT, [5u8; 32]).public()
+    wire.put_challenge(mut good, key, SALT, [0u8; 16])
+    // A PIN is asked for, another generator, and a public key of zero.
+    for (at, x, why) in [(118u64, 1u8, Why.Security { flags: 1 }), (36u64, 3u8, Why.OtherGroup), (0u64, 9u8, Why.Broken { stage: .Challenge })] {
+        let bad = good.view_of().to_vec()
+        bad[at] = x
+        let p = play(login(1), Script {})
+        p.s.timer(p.now, mut p.out)
+        p.s.connected(p.now, mut p.out)
+        p.s.bytes(bad, p.now, mut p.out)
+        assert p.s.why() == .Some(why)
+    }
+    let zero = std.bytes.Bytes.new()
+    wire.put_challenge(mut zero, [0u8; 32], SALT, [0u8; 16])
+    let p = play(login(1), Script {})
+    p.s.timer(p.now, mut p.out)
+    p.s.connected(p.now, mut p.out)
+    p.s.bytes(zero, p.now, mut p.out)
+    assert p.s.why() == .Some(.Broken { stage: .Challenge }) && p.s.draws == 0
+}
+
+test "names that can't be right are never sent" {
+    for (account, password) in [("", "secret"), ("alice", ""), ("abcdefghijklmnopq", "secret"), ("alice", "abcdefghijklmnopq"), ("al\nice", "secret")] {
+        let l = login(1)
+        l.account = account.clone()
+        l.password = password.clone()
+        l.unattended = true
+        let p = play(move l, Script {})
+        p.wait(3_600_000)
+        assert p.dials.is_empty() && p.last() == .Some(.BadLogin) && p.s.stage() == .Closed
+    }
+}
+
+test "the realm is chosen by name" {
+    let three = Script { realms: [("Sleeping", wire.REALM_OFFLINE), ("Icecrown", 0u8), ("Frostmourne", 0u8)] }
+    for (name, port) in [("frostmourne", 8087u16), ("Icecrown", 8086u16), ("", 8086u16)] {
+        let l = login(1)
+        l.realm = name.clone()
+        let p = entered(move l, three.clone())
+        assert p.dials[1].1 == port
+    }
+    for (name, why) in [("Sleeping", Why.RealmOffline), ("Frost", Why.NoRealm)] {
+        let l = login(1)
+        l.realm = name.clone()
+        let p = play(move l, three.clone())
+        p.wait(0)
+        assert p.last() == .Some(why) && p.dials.len() == 1
+    }
+    let none = play(login(1), Script { realms: [] })
+    none.wait(0)
+    assert none.last() == .Some(.NoRealm)
+}
+
+test "the character is chosen by name" {
+    for (name, guid) in [("Jaina", OTHER), ("jAINA", OTHER), ("", ME)] {
+        let l = login(1)
+        l.character = name.clone()
+        let p = entered(move l, Script {})
+        assert p.s.guid() == guid && p.s.world.objects.me() == guid
+    }
+    for unattended in [false, true] {
+        let l = login(1)
+        l.unattended = unattended
+        l.character = "Thrall"
+        let missing = play(move l, Script {})
+        missing.wait(3_600_000)
+        assert missing.last() == .Some(.NoCharacter { listed: 2 }) && missing.ends.len() == 1
+    }
+    let empty = play(login(1), Script { characters: [] })
+    empty.wait(0)
+    assert empty.last() == .Some(.NoCharacter { listed: 0 })
+}
+
+test "a queue may last as long as the server keeps in touch" {
+    let p = play(login(1), Script { queue: 900 })
+    p.wait(0)
+    assert p.s.stage() == .Queued
+    // Hours of answered pings and no news.
+    p.wait(7_200_000)
+    assert p.s.stage() == .Queued && p.count(wire.CMSG_PING) == 240
+    p.say(wire.SMSG_AUTH_RESPONSE, wire.auth_queue_short(3))
+    assert p.s.stage() == .Queued
+    p.say(wire.SMSG_AUTH_RESPONSE, wire.auth_ok(2))
+    assert p.s.stage() == .InWorld && p.ends.is_empty()
+    // News without pongs will do as well, and neither will not.
+    let q = play(login(1), Script { queue: 900, mute: [wire.CMSG_PING] })
+    q.wait(0)
+    for i in 0u32..100u32 {
+        q.wait(50_000)
+        q.say(wire.SMSG_AUTH_RESPONSE, wire.auth_queue_short(900 - i))
+    }
+    assert q.s.stage() == .Queued
+    q.wait(59_999)
+    assert q.s.stage() == .Queued
+    q.wait(1)
+    assert q.last() == .Some(.Silent { stage: .Queued })
+}
+
+test "warden ends it at every stage" {
+    for (op, stage) in [(wire.CMSG_AUTH_SESSION, Stage.Admission), (wire.CMSG_CHAR_ENUM, Stage.Characters), (wire.CMSG_PLAYER_LOGIN, Stage.Entering), (0u32, Stage.InWorld)] {
+        let l = login(1)
+        l.unattended = true
+        let p = play(move l, Script { mute: [op] })
+        p.wait(0)
+        assert p.s.stage() == stage
+        p.say(wire.SMSG_WARDEN_DATA, [1u8; 37])
+        p.wait(3_600_000)
+        assert p.ends.len() == 1 && p.last() == .Some(.Warden) && p.s.stage() == .Closed
+    }
+    let p = play(login(1), Script { queue: 5 })
+    p.wait(0)
+    p.say(wire.SMSG_WARDEN_DATA, [])
+    assert p.last() == .Some(.Warden)
+}

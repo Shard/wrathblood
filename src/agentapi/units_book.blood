@@ -1,0 +1,423 @@
+/// The spell book, ours and our pet's, and how a function's arguments name a spell in it.
+///
+/// From wrathplus-ui/src/script/{spellbook,wrath_spellbook,spell_arg,wrath_spell_queries}.rs and
+/// wrathplus-app-ui/src/{ui_spellbook,ui_pet_book}.rs, and `SkillLineCatalog` of wrathplus-formats. The server only sends which spells we know. Their
+/// order in the book is made when somebody asks, and kept until the spells change.
+///
+/// Left out: icons of the weapon in hand for Attack and Shoot, which need the icons of items
+/// (family b has them), and picking a spell up with the cursor.
+namespace agentapi
+
+/// A tab: its skill line, 0 for "General", and its spells in `Book.spells`.
+@derive(Copy)
+struct Tab { line: u32, from: u32, count: u32, best: u32 }
+
+/// Our book as Lua sees it. A session that never asks has an empty one.
+struct Book {
+    /// What it was made from, so that a change is noticed.
+    key: u64 = 0,
+    /// The spells in their order. The top bit marks one whose next rank we know too.
+    spells: Vec<u32> = [],
+    tabs: Vec<Tab> = [],
+}
+
+const OUTRANKED: u32 = 0x8000_0000
+const SPELL_BITS: u32 = 0x00ff_ffff
+
+@overflow(wrap)
+priv fn book_key(c: game.Call) -> u64 {
+    let k: u64 = 0xcbf2_9ce4_8422_2325
+    for id in c.game.play.spells.all() { k = (k ^ id.to_u64()) * 0x100_0000_01b3 }
+    let me = c.see.me()
+    (k ^ (c.see.race(me) << 8 | c.see.class(me)).to_u64()) * 0x100_0000_01b3
+}
+
+/// Whether a spell is in the book: not one that the game hides, nor a recipe.
+priv fn is_in_book(s: gamedata.Spell) -> bool { s.attributes(0) & 0xa0 == 0 }
+
+/// The tab of a skill line for our race and class. A line that isn't ours, or that is a mere list, puts
+/// its spells into "General".
+priv fn tab_of(c: game.Call, line: u32) -> u32 {
+    let me = c.see.me()
+    if skill_row(c, line, c.see.race(me), c.see.class(me)) is .Some(r) && r.u32(4) & 0x80 == 0 { line } else { 0 }
+}
+
+/// The first row of SkillRaceClassInfo that lets a race and a class have a skill line.
+fn skill_row(c: game.Call, line: u32, race: u32, class: u32) -> Option<gamedata.Row> {
+    if line == 0 || race == 0 || race > 32 || class == 0 || class > 32 { return .None }
+    let t = c.see.tables.table(.SkillClasses)
+    for i in 0u64..t.len() {
+        if t.at(i) is .Some(r) && r.u32(1) == line && (r.u32(2) == 0 || r.u32(2) & (1u32 << (race - 1)) != 0) && (r.u32(3) == 0 || r.u32(3) & (1u32 << (class - 1)) != 0) { return .Some(r) }
+    }
+    .None
+}
+
+/// The first number in a rank such as "Rank 12", or 0.
+@overflow(wrap)
+fn rank_number(rank: [u8]) -> u32 {
+    let (n, any) = (0u32, false)
+    for ch in rank {
+        let digit = ch >= 0x30u8 && ch <= 0x39u8
+        if any && !digit { break }
+        if digit {
+            any = true
+            n = n * 10 + (ch - 0x30u8).to_u32()
+        }
+    }
+    n
+}
+
+priv fn text_order(a: [u8], b: [u8]) -> i32 {
+    for i in 0u64..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+/// Whether spell `a` stands before `b` within a tab: by name, then by rank.
+priv fn goes_before(c: game.Call, a: u32, b: u32) -> bool {
+    let (.Some(x), .Some(y)) = (c.see.spell(a), c.see.spell(b)) else { return a < b }
+    let by_name = text_order(x.name(), y.name())
+    if by_name != 0 { return by_name < 0 }
+    let (n, k) = (rank_number(x.rank()), rank_number(y.rank()))
+    if n != k { return n < k }
+    let by_rank = text_order(x.rank(), y.rank())
+    if by_rank != 0 { by_rank < 0 } else { a < b }
+}
+
+/// Makes the book if the spells have changed since the last time.
+fn open_book(mut m: Mind, c: game.Call) {
+    let key = book_key(c)
+    if m.units.book.key == key { return }
+    // Each spell with its line and its next rank, by one walk through the table.
+    let known = c.game.play.spells.all()
+    let lines: Vec<u32> = [0u32 for _ in known]
+    let nexts: Vec<u32> = [0u32 for _ in known]
+    let t = c.see.tables.table(.SkillAbilities)
+    for i in 0u64..t.len() {
+        let .Some(r) = t.at(i) else { continue }
+        if at_spell(known, r.u32(2)) is .Some(k) && lines[k] == 0 {
+            lines[k] = r.u32(1)
+            nexts[k] = r.u32(8)
+        }
+    }
+    let rows: Vec<(u32, u32)> = []
+    let tabs: Vec<Tab> = [Tab { line: 0, from: 0, count: 0, best: 0 }]
+    for k in 0u64..known.len() {
+        let .Some(s) = c.see.spell(known[k]) else { continue }
+        if !is_in_book(s) { continue }
+        let line = tab_of(c, lines[k])
+        if !tabs.any({ x => x.line == line }) { tabs.push(Tab { line, from: 0, count: 0, best: 0 }) }
+        rows.push((line, known[k] | (if outranked(known, nexts[k], t) { OUTRANKED } else { 0u32 })))
+    }
+    // "General" first, then by name.
+    for i in 1u64..tabs.len() {
+        let k = i
+        while k > 1 && text_order(line_name(c, tabs[k].line), line_name(c, tabs[k - 1].line)) < 0 {
+            let x = tabs[k]
+            tabs[k] = tabs[k - 1]
+            tabs[k - 1] = x
+            k -= 1
+        }
+    }
+    let spells: Vec<u32> = Vec.with_capacity(rows.len())
+    for n in 0u64..tabs.len() {
+        let from = spells.len()
+        for (line, w) in rows {
+            if line != tabs[n].line { continue }
+            spells.push(w)
+            let k = spells.len() - 1
+            while k > from && goes_before(c, w & SPELL_BITS, spells[k - 1] & SPELL_BITS) {
+                spells[k] = spells[k - 1]
+                k -= 1
+            }
+            spells[k] = w
+        }
+        let best: u32 = 0
+        for k in from..spells.len() { if spells[k] & OUTRANKED == 0 { best += 1 } }
+        tabs[n] = Tab { line: tabs[n].line, from: from.to_u32(), count: (spells.len() - from).to_u32(), best }
+    }
+    tabs.retain({ x => x.count > 0 })
+    m.units.book = Book { key, spells: move spells, tabs: move tabs }
+}
+
+/// Where a spell is in an ascending list.
+priv fn at_spell(list: [u32], spell: u32) -> Option<u64> {
+    let (from, to) = (0u64, list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if list[mid] < spell { from = mid + 1 } else { to = mid }
+    }
+    if from < list.len() && list[from] == spell { .Some(from) } else { .None }
+}
+
+/// Whether we know a higher rank. `next` is the one after it.
+priv fn outranked(known: [u32], next: u32, t: gamedata.Table) -> bool {
+    let at = next
+    for _ in 0u64..20u64 {
+        if at == 0 { return false }
+        if at_spell(known, at) is .Some(_) { return true }
+        let after: u32 = 0
+        for i in 0u64..t.len() { if t.at(i) is .Some(r) && r.u32(2) == at { after = r.u32(8); break } }
+        at = after
+    }
+    false
+}
+
+fn line_name(c: game.Call, line: u32) -> [u8] { if c.see.tables.data.skill(line) is .Some(s) { s.name() } else { b"General" } }
+
+// --- Naming a spell -----------------------------------------------------------------------------
+
+/// The spell in slot `n` from 0 of our book or the pet's, 0 for an empty one.
+fn book_spell(c: game.Call, m: Mind, n: u64, pet: bool) -> u32 {
+    if !pet { return if n < m.units.book.spells.len() { m.units.book.spells[n] & SPELL_BITS } else { 0 } }
+    let list = pet_book(c)
+    if n < list.len() { list[n] & SPELL_BITS } else { 0 }
+}
+
+/// The words of the pet's book: all but the hidden ones, in the order of ours.
+fn pet_book(c: game.Call) -> Vec<u32> {
+    let list: Vec<u32> = []
+    for b in c.game.play.pets.bar() {
+        for w in b.spells {
+            let .Some(s) = c.see.spell(w & SPELL_BITS) else { continue }
+            if s.attributes(0) & 0x80 != 0 { continue }
+            list.push(w)
+            let k = list.len() - 1
+            while k > 0 && goes_before(c, w & SPELL_BITS, list[k - 1] & SPELL_BITS) {
+                list[k] = list[k - 1]
+                k -= 1
+            }
+            list[k] = w
+        }
+    }
+    list
+}
+
+/// What the arguments of a spell function name.
+@derive(Copy)
+struct BookSpell {
+    spell: u32,
+    pet: bool,
+    /// Which argument comes after the spell.
+    next: i32,
+}
+
+@derive(Copy)
+enum SpellArg {
+    /// Neither a slot nor a name.
+    Wrong,
+    /// A name that no spell in the book has.
+    Unknown,
+    Spell(BookSpell),
+}
+
+/// Reads a spell as the game does: a slot and a book, or a name, or a name and a rank.
+fn spell_arg(c: game.Call, mut m: Mind, vm: luavm.Vm, named: bool) -> SpellArg needs { luavm.Lua } {
+    open_book(mut m, c)
+    let second = vm.bytes(2)
+    if vm.num(1) is .Some(n) && second is .Some(book) {
+        let i = whole(.Some(n - 1.0)) ?? -1
+        if i < 0 || i >= 1024 { return .Wrong }
+        let pet = same_text(book, std.bytes.of_str("pet"))
+        return .Spell(BookSpell { spell: book_spell(c, m, i.to_u64(), pet), pet, next: 3 })
+    }
+    if !named { return .Wrong }
+    let .Some(name) = vm.bytes(1) else { return .Wrong }
+    // A second text that is a unit is no rank.
+    if second is .Some(rank) && !resolve(c, m, rank).ok {
+        return if look_up(c, m, name, rank) is .Some((spell, pet)) { .Spell(BookSpell { spell, pet, next: 3 }) } else { .Unknown }
+    }
+    if by_text(c, m, name) is .Some((spell, pet)) { .Spell(BookSpell { spell, pet, next: 2 }) } else { .Unknown }
+}
+
+/// "Fireball" or "Fireball(Rank 2)", with or without a "!" before it.
+priv fn by_text(c: game.Call, m: Mind, text: [u8]) -> Option<(u32, bool)> {
+    let s = if !text.is_empty() && text[0] == 0x21u8 { text[1..] } else { text }
+    if look_up(c, m, s, []) is .Some(x) { return .Some(x) }
+    let open: u64 = 0
+    while open < s.len() && s[open] != 0x28u8 { open += 1 }
+    if open == s.len() { return .None }
+    let close = open + 1
+    while close < s.len() && s[close] != 0x29u8 { close += 1 }
+    look_up(c, m, s[..open], s[open + 1..close])
+}
+
+/// A spell by its name and its rank. Without a rank the highest. Ours before the pet's.
+fn look_up(c: game.Call, m: Mind, name: [u8], rank: [u8]) -> Option<(u32, bool)> {
+    if name.is_empty() { return .None }
+    let best: Option<(u32, u32)> = .None
+    for w in m.units.book.spells {
+        let .Some(s) = c.see.spell(w & SPELL_BITS) else { continue }
+        if !same_text(s.name(), name) { continue }
+        if !rank.is_empty() && !same_text(s.rank(), rank) { continue }
+        let n = rank_number(s.rank())
+        if best is .None || (best is .Some(b) && n > b.1) { best = .Some((w & SPELL_BITS, n)) }
+    }
+    if best is .Some(b) { return .Some((b.0, false)) }
+    for w in pet_book(c) {
+        if c.see.spell(w & SPELL_BITS) is .Some(s) && same_text(s.name(), name) && (rank.is_empty() || same_text(s.rank(), rank)) { return .Some((w & SPELL_BITS, true)) }
+    }
+    .None
+}
+
+/// Reads the arguments for `f`. `.Err` holds what the native returns at once.
+fn the_spell(c: game.Call, mut m: Mind, vm: luavm.Vm, f: str) -> Result<BookSpell, i32> needs { luavm.Lua } {
+    match spell_arg(c, mut m, vm, true) {
+        .Wrong => .Err(vm.fail("$f(): Invalid spell slot")),
+        .Unknown => .Err(0),
+        .Spell(x) => .Ok(x),
+    }
+}
+
+/// The same for functions to which a lone number is a spell's id.
+fn the_spell_or_id(c: game.Call, mut m: Mind, vm: luavm.Vm, f: str, rounds: bool) -> Result<BookSpell, i32> needs { luavm.Lua } {
+    if vm.count() == 1 && vm.num(1) is .Some(n) {
+        let id = if rounds { nearest_whole(.Some(n)) ?? 0 } else { whole(.Some(n)) ?? 0 }
+        return .Ok(BookSpell { spell: if id > 0 { id.to_u32() } else { 0 }, pet: false, next: 2 })
+    }
+    the_spell(c, mut m, vm, f)
+}
+
+// --- The book's functions -----------------------------------------------------------------------
+
+fn get_num_spell_tabs(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    open_book(mut m, c)
+    number(vm, m.units.book.tabs.len().to_f64())
+}
+
+/// `GetSpellTabInfo(tab) -> name, texture, offset, count, best offset, best count`. The last two count
+/// only the highest rank of each spell.
+fn get_spell_tab_info(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetSpellTabInfo(index)") }
+    open_book(mut m, c)
+    if n < 1 || n.to_u64() > m.units.book.tabs.len() {
+        vm.push_nil()
+        vm.push_nil()
+        for _ in 0u64..4u64 { vm.push(0.0) }
+        return 6
+    }
+    let t = m.units.book.tabs[n.to_u64() - 1]
+    let before: u32 = 0
+    for i in 0u64..n.to_u64() - 1 { before += m.units.book.tabs[i].best }
+    if t.line == 0 {
+        vm.push_text("General")
+        vm.push_text("Interface\\Icons\\Ability_Kick")
+    } else {
+        vm.push_bytes(line_name(c, t.line))
+        if c.see.tables.data.skill(t.line) is .Some(s) { put_icon(c, vm, s.icon()) } else { vm.push_nil() }
+    }
+    vm.push(t.from.to_f64())
+    vm.push(t.count.to_f64())
+    vm.push(before.to_f64())
+    vm.push(t.best.to_f64())
+    6
+}
+
+/// `GetKnownSlotFromHighestRankSlot(slot) -> slot`, 0 for none.
+fn slot_from_best(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    open_book(mut m, c)
+    let left = if vm.kind(1) is .Num { whole(vm.num(1)) ?? 0 } else { 0i64 }
+    if left > 0 {
+        for i in 0u64..m.units.book.spells.len() {
+            if m.units.book.spells[i] & OUTRANKED == 0 {
+                left -= 1
+                if left == 0 { return number(vm, (i + 1).to_f64()) }
+            }
+        }
+    }
+    number(vm, 0.0)
+}
+
+/// `GetSpellName(slot, book) -> name, rank`. nil, nil past the last spell, which is how loops end.
+fn get_spell_name(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "GetSpellName") { .Ok(x) => x, .Err(n) => { return n } }
+    if c.see.spell(x.spell) is .Some(s) {
+        vm.push_bytes(s.name())
+        vm.push_bytes(s.rank())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    2
+}
+
+fn get_spell_texture(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "GetSpellTexture") { .Ok(x) => x, .Err(n) => { return n } }
+    put_spell_icon(mut c, goods, vm, x.spell)
+    1
+}
+
+/// `FindSpellBookSlotByID(id[, pet]) -> slot | nil`, counted from 0 as the game does here alone.
+fn find_spell_slot(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let id = nearest_whole(vm.num(1)) ?? 0
+    if id <= 0 { return usage(vm, "FindSpellBookSlotByID(spellID[, isPet])") }
+    open_book(mut m, c)
+    let pet = switch(vm, 2, false)
+    let n = if pet { pet_book(c).len() } else { m.units.book.spells.len() }
+    while n > 0 {
+        n -= 1
+        if book_spell(c, m, n, pet).to_i64() == id { return number(vm, n.to_f64()) }
+    }
+    vm.push_nil()
+    1
+}
+
+/// `IsSpellKnown(id[, pet]) -> true | false`
+fn is_spell_known(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let id = whole(vm.num(1)) ?? 0
+    if id <= 0 { return usage(vm, "IsSpellKnown(spellID[, isPet])") }
+    let spell = id.to_u32()
+    if !switch(vm, 2, false) {
+        vm.push_bool(c.game.play.spells.has(spell))
+        return 1
+    }
+    let known = false
+    for b in c.game.play.pets.bar() {
+        if b.spells.any({ w => w & SPELL_BITS == spell }) { known = true }
+        for w in b.words {
+            let kind = (w >> 24) & 0x3f
+            if (kind == 1 || (kind >= 8 && kind < 18)) && w & SPELL_BITS == spell { known = true }
+        }
+    }
+    vm.push_bool(known)
+    1
+}
+
+/// `HasPetSpells() -> count, "PET" | "DEMON"`, or nil, nil.
+fn has_pet_spells(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = pet_book(c).len()
+    if n == 0 {
+        vm.push_nil()
+        vm.push_nil()
+        return 2
+    }
+    vm.push(n.to_f64())
+    let token = if c.see.tables.data.class(c.see.class(c.see.me())) is .Some(k) { k.pet_token() } else { b"" }
+    if token.is_empty() { vm.push_text("PET") } else { vm.push_bytes(token) }
+    2
+}
+
+/// `GetSpellAutocast(slot, book) -> allowed, on`, 1 or nil each. Only spells of a pet have it.
+fn get_spell_autocast(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "GetSpellAutocast") { .Ok(x) => x, .Err(n) => { return n } }
+    let w = if x.pet { pet_word(c, x.spell) } else { 0u32 }
+    put_flag(vm, w & 0x8000_0000 != 0)
+    put_flag(vm, w & 0x4000_0000 != 0)
+    2
+}
+
+/// How the server lists a spell of the pet's: the top two bits say that it can cast it by itself, and does.
+fn pet_word(c: game.Call, spell: u32) -> u32 {
+    for b in c.game.play.pets.bar() { for w in b.spells { if w & SPELL_BITS == spell { return w } } }
+    0
+}
+
+/// `ToggleSpellAutocast`, `EnableSpellAutocast`, `DisableSpellAutocast`
+fn set_spell_autocast(mut c: game.Call, mut m: Mind, vm: luavm.Vm, f: str, to: Option<bool>) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, f) { .Ok(x) => x, .Err(n) => { return n } }
+    let w = if x.pet { pet_word(c, x.spell) } else { 0u32 }
+    if w & 0x8000_0000 == 0 { return 0 }
+    let on = w & 0x4000_0000 != 0
+    let want = to ?? !on
+    if want != on { let _ = c.game.play.pets.set_auto(x.spell, want, c.see, mut c.kit.notes, mut c.kit.tx) }
+    0
+}

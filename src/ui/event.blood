@@ -1,0 +1,331 @@
+/// Events, ticks, and what happens when frames come into view, go out of it or change their parent.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/{event,tick,wrath_frame_queries}.rs. The rules are
+/// its rules, which it took from the game: who hears an event first asked for it first, OnUpdate goes
+/// by the order frames were made in, and a frame's OnShow and OnHide come after its children's. Left
+/// out: its queue of events until the next tick, since luavm tells a native's events as soon as the
+/// native has returned.
+namespace ui
+
+/// One frame that hears one event, or all of them when `event` is none.
+@derive(Copy)
+priv struct Ear {
+    frame: Id,
+    event: Word,
+    /// Its neighbours among those of the event. The first one's `prev` is the last.
+    prev: u32 = 0,
+    next: u32 = 0,
+    /// The next of the same frame.
+    more: u32 = 0,
+}
+
+/// `every` is the first of those who hear all events.
+pub struct Hears { all: Pool<Ear>, every: u32 }
+
+pub fn Hears.new() -> Hears { Hears { all: Pool.new(), every: 0 } }
+
+/// What a tick needs to remember.
+pub struct Ticking {
+    /// Seconds since the last, and since the session began.
+    pub elapsed: f64 = 0.0,
+    pub now: f64 = 0.0,
+    /// Those whose OnUpdate runs in this tick.
+    due: Vec<Id> = [],
+    /// The first who had no turn in the last one, because all budgets were gone.
+    late: Id = NONE,
+}
+
+// ---- who hears what ----
+
+priv fn Ui.ears(u: Ui, event: Word) -> u32 { if event == NO_WORD { u.hears.every } else { u.words.ears(event) } }
+priv fn Ui.set_ears(mut u: Ui, event: Word, first: u32) {
+    if event == NO_WORD { u.hears.every = first } else { u.words.set_ears(event, first) }
+}
+
+/// The ear a frame has for an event, 0 for none. A frame hears some ten events, or a hundred.
+priv fn Ui.ear(u: Ui, it: Id, event: Word) -> u32 {
+    let n = u.store.body(it).hears
+    while n != 0 {
+        let e = u.hears.all.at(n)
+        if e.event == event { return n }
+        n = e.more
+    }
+    0
+}
+
+/// Does a frame hear an event? `NO_WORD` asks whether it hears all.
+pub fn Ui.hears_event(u: Ui, it: Id, event: Word) -> bool { u.ear(it, event) != 0 }
+
+/// The frame hears the event from now on, after those who do already. `NO_WORD` for every event.
+pub fn Ui.hear(mut u: Ui, it: Id, event: Word) {
+    if u.ear(it, event) != 0 { return }
+    // Whoever hears thousands pays for looking through them.
+    u.work += u.store.body(it).ears.to_u64() / 4
+    let first = u.ears(event)
+    let last = if first == 0 { 0u32 } else { u.hears.all.at(first).prev }
+    let n = u.hears.all.take(move Ear { frame: it, event, prev: last, more: u.store.body(it).hears })
+    if first == 0 {
+        u.set_ears(event, n)
+        let e = u.hears.all.edit(n)
+        e[0].prev = n
+    } else {
+        let l = u.hears.all.edit(last)
+        l[0].next = n
+        let f = u.hears.all.edit(first)
+        f[0].prev = n
+    }
+    let b = u.store.edit_body(it)
+    b[0].hears = n
+    b[0].ears += 1
+}
+
+pub fn Ui.unhear(mut u: Ui, it: Id, event: Word) {
+    let n = u.ear(it, event)
+    if n == 0 { return }
+    let e = u.hears.all.at(n)
+    u.work += u.store.body(it).ears.to_u64() / 4
+    // Out of the event's list.
+    let first = u.ears(event)
+    if n == first { u.set_ears(event, e.next) } else { let p = u.hears.all.edit(e.prev); p[0].next = e.next }
+    if e.next != 0 { let x = u.hears.all.edit(e.next); x[0].prev = e.prev }
+    else if n != first { let f = u.hears.all.edit(first); f[0].prev = e.prev }
+    // And out of the frame's.
+    let at = u.store.body(it).hears
+    let b = u.store.edit_body(it)
+    b[0].ears -= 1
+    if at == n { b[0].hears = e.more }
+    while at != n {
+        let x = u.hears.all.edit(at)
+        at = x[0].more
+        if at == n { x[0].more = e.more }
+    }
+    // A step that waits for this ear finds that nobody has it.
+    let gone = u.hears.all.edit(n)
+    gone[0].frame = NONE
+    u.hears.all.drop(n)
+}
+
+pub fn Ui.unhear_all(mut u: Ui, it: Id) {
+    while u.store.body(it).hears != 0 {
+        u.work += 1
+        let event = u.hears.all.at(u.store.body(it).hears).event
+        u.unhear(it, event)
+    }
+}
+
+/// Gives the frames that hear an event, those who hear it by name first.
+fn Ui.each_ear(u: Ui, event: Word, on: Id -> ()) {
+    let n = if event == NO_WORD { 0u32 } else { u.ears(event) }
+    while n != 0 { let e = u.hears.all.at(n); on(e.frame); n = e.next }
+    n = u.hears.every
+    while n != 0 {
+        let e = u.hears.all.at(n)
+        if event == NO_WORD || u.ear(e.frame, event) == 0 { on(e.frame) }
+        n = e.next
+    }
+}
+
+// ---- telling an event ----
+
+/// Answers `luavm.UI_EVENT` and `UI_RAISED`: the event's name is argument 1.
+fn Ui.event(mut u: Ui, vm: luavm.Vm) needs { luavm.Lua } {
+    let event = u.word_at(vm, 1)
+    if event != NO_WORD && u.words.ears(event) != 0 {
+        let ear = u.words.ears(event)
+        u.then(.Tell { event, to: u.hears.all.at(ear).frame, ear })
+    }
+    if u.hears.every != 0 && vm.len(1) > 0 { u.then(.TellAll { event, to: NONE }) }
+}
+
+/// Tells `to`, if it still hears the event: else the walk ends here, as the game's does, which holds
+/// on to a link that has gone. Who comes after it is looked up before its handler runs.
+fn Ui.tell(mut u: Ui, stock: Stock, vm: luavm.Vm, event: Word, to: Id, ear: u32) -> i32 needs { luavm.Lua } {
+    let e = u.hears.all.at(ear)
+    if e.frame != to || e.event != event {
+        let n = u.ear(to, event)
+        if n == 0 { return 0 }
+        e = u.hears.all.at(n)
+    }
+    if e.next != 0 { u.then(.Tell { event, to: u.hears.all.at(e.next).frame, ear: e.next }) }
+    u.call_event(stock, vm, to)
+}
+
+/// The same for those who hear everything, without those who heard this one by its name. `NONE` is
+/// the start: who is first is only known when the others are through.
+fn Ui.tell_all(mut u: Ui, stock: Stock, vm: luavm.Vm, event: Word, to: Id) -> i32 needs { luavm.Lua } {
+    let n = if to == NONE { u.hears.every } else { u.ear(to, NO_WORD) }
+    if n == 0 { return 0 }
+    let e = u.hears.all.at(n)
+    if e.next != 0 { u.then(.TellAll { event, to: u.hears.all.at(e.next).frame }) }
+    if event != NO_WORD && u.ear(e.frame, event) != 0 { return 0 }
+    u.call_event(stock, vm, e.frame)
+}
+
+/// The event's own arguments come by themselves.
+priv fn Ui.call_event(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let h = u.handler(it, .OnEvent)
+    if h == 0 { return 0 }
+    let place = u.place(vm, h)
+    u.call_handler(stock, vm, it, place, luavm.CALL_EVENT)
+    2
+}
+
+// ---- a tick ----
+
+/// Answers `luavm.UI_TICK`: the seconds are argument 1. Animations move first, then every OnUpdate
+/// runs, then what the other parts do with time.
+fn Ui.tick(mut u: Ui, vm: luavm.Vm) needs { luavm.Lua } {
+    u.ticking.elapsed = vm.num(1) ?? 0.0
+    u.ticking.now = u.ticking.now + u.ticking.elapsed
+    u.before_updates()
+    if !u.scripts.updates.is_empty() || !u.parts.boxes.is_empty() { u.then(.Updates) }
+    u.after_updates()
+    u.tell_sizes()
+}
+
+/// Who gets an OnUpdate is settled before the first runs: one that is hidden meanwhile still gets it.
+fn Ui.settle_updates(mut u: Ui) {
+    let late = u.ticking.late
+    u.ticking.late = NONE
+    u.ticking.due.clear()
+    for it in u.scripts.updates { if it.index() >= late.index() && u.store.has(it, VISIBLE) { u.ticking.due.push(it) } }
+    if late != NONE {
+        for it in u.scripts.updates { if it.index() < late.index() && u.store.has(it, VISIBLE) { u.ticking.due.push(it) } }
+    }
+    u.join_boxes(late)
+    u.work += u.scripts.updates.len() / 4
+    if !u.ticking.due.is_empty() { u.then(.Update(0)) }
+}
+
+fn Ui.update(mut u: Ui, stock: Stock, vm: luavm.Vm, at: u32) -> i32 needs { luavm.Lua } {
+    // A tick from within a tick can't be, but a list that became shorter would trap.
+    if at.to_u64() >= u.ticking.due.len() { return 0 }
+    let it = u.ticking.due[at.to_u64()]
+    if u.store.kind(it) == .EditBox { u.then(.Methods(.TickBox(it))) }
+    if at.to_u64() + 1 < u.ticking.due.len() { u.then(.Update(at + 1)) }
+    let h = u.handler(it, .OnUpdate)
+    if h == 0 { return 0 }
+    let place = u.place(vm, h)
+    u.call_handler(stock, vm, it, place)
+    vm.push(u.ticking.elapsed)
+    3
+}
+
+// ---- into view and out of it ----
+
+/// Show or hide a frame.
+pub fn Ui.set_shown(mut u: Ui, it: Id, on: bool) {
+    u.store.set(it, SHOWN, on)
+    if on { if !u.store.has(it, VISIBLE) { u.then(.Show(it)) } }
+    else if u.store.has(it, VISIBLE) { u.then(.Hide(it)) }
+}
+
+/// It comes into view if it's shown in something visible, and goes on top of its level.
+fn Ui.show_walk(mut u: Ui, it: Id) {
+    let t = u.store.thing(it)
+    if t.flags & (SHOWN | VISIBLE) != SHOWN || (t.parent != NONE && !u.store.has(t.parent, VISIBLE)) { return }
+    u.store.set(it, VISIBLE, true)
+    u.store.to_top(it)
+    u.touch(it, .View)
+    if u.store.first(it) != NONE { u.then(.ShowIn { it, last: NONE, links: u.store.links }) }
+    u.then(.Shown(it))
+}
+
+/// The child after `last`. When a handler has moved frames about meanwhile, the walk starts over with
+/// the first, and passes those that are visible already.
+fn Ui.show_next(mut u: Ui, it: Id, last: Id, links: u32) {
+    let kid = if last == NONE || links != u.store.links { u.store.first(it) } else { u.store.next(last) }
+    // The children that have nothing to do take no step of their own.
+    while kid != NONE && (u.store.thing(kid).flags & (SHOWN | VISIBLE) != SHOWN) { u.work += 1; kid = u.store.next(kid) }
+    if kid == NONE { return }
+    u.then(.Show(kid))
+    u.then(.ShowIn { it, last: kid, links: u.store.links })
+}
+
+/// After its children: a window goes above the others, and OnShow runs.
+fn Ui.shown(mut u: Ui, stock: Stock, it: Id) {
+    if u.store.has(it, TOPLEVEL) { u.raise(stock, it) }
+    u.fire(it, .OnShow)
+    u.came_into_view(it)
+}
+
+fn Ui.hide_walk(mut u: Ui, it: Id) {
+    if !u.store.has(it, VISIBLE) { return }
+    u.store.set(it, VISIBLE, false)
+    u.touch(it, .View)
+    u.going_out_of_view(it)
+    if u.store.first(it) != NONE { u.then(.HideIn { it, last: NONE, links: u.store.links }) }
+    u.then(.Hidden(it))
+}
+
+fn Ui.hide_next(mut u: Ui, it: Id, last: Id, links: u32) {
+    let kid = if last == NONE || links != u.store.links { u.store.first(it) } else { u.store.next(last) }
+    while kid != NONE && !u.store.has(kid, VISIBLE) { u.work += 1; kid = u.store.next(kid) }
+    if kid == NONE { return }
+    u.then(.Hide(kid))
+    u.then(.HideIn { it, last: kid, links: u.store.links })
+}
+
+fn Ui.hidden(mut u: Ui, _stock: Stock, it: Id) {
+    u.before_on_hide(it)
+    u.fire(it, .OnHide)
+    u.went_out_of_view(it)
+}
+
+// ---- another parent ----
+
+/// Puts a frame into another, or into none. It goes out of view where it was, and comes into view
+/// where it is then. The caller has made sure that `to` isn't inside it.
+pub fn Ui.set_parent(mut u: Ui, it: Id, to: Id) {
+    if u.store.thing(it).parent == to { return }
+    if u.store.has(it, VISIBLE) { u.then(.Hide(it)) }
+    u.then(.Move { it, to })
+    u.then(.Show(it))
+}
+
+/// It takes on its parent's strata, the level above it, its scale and its alpha.
+fn Ui.move_frame(mut u: Ui, it: Id, to: Id) {
+    // An OnHide may have moved them.
+    if to == it || (to != NONE && (u.store.is_inside(to, it) || !u.store.is_frame(to))) { return }
+    if !u.store.guards.is_empty() { u.store.guards_old = true }
+    u.store.unlink(it)
+    if to != NONE { u.store.link(it, to) }
+    let p = if to == NONE { Body {} } else { u.store.body(to) }
+    u.store.set_strata(it, p.strata)
+    u.store.set_level(it, if to == NONE { 0u16 } else { std.num.min(p.level.to_u32() + 1, 0xffff).to_u16() }, true)
+    let _ = u.store.spread_scale(it)
+    u.store.spread_alpha(it)
+    u.touch(it, .Tree)
+}
+
+// ---- to the front ----
+
+/// `Raise`: the window a frame is in goes above every other of its strata that covers it. A window is
+/// a frame with `SetToplevel`. The strata stays.
+pub fn Ui.raise(mut u: Ui, stock: Stock, it: Id) {
+    let top = it
+    while top != NONE && !u.store.has(top, TOPLEVEL) { top = u.store.thing(top).parent }
+    if top == NONE || !u.is_covered(stock, top) { return }
+    let strata = u.store.body(top).strata
+    let level = u.store.pack_levels(strata)
+    u.store.set_level(top, level, true)
+    u.touch(top, .Order)
+}
+
+/// Whether a visible frame of its strata, at its level or above and not in it, shares some of its
+/// area.
+priv fn Ui.is_covered(mut u: Ui, stock: Stock, top: Id) -> bool {
+    let .Some(own) = u.rect(stock, top) else { return false }
+    let b = u.store.body(top)
+    u.work += u.store.count().to_u64() / 2
+    for n in 1..=u.store.count() {
+        let it = u.store.frame(n)
+        if it == NONE || !u.store.has(it, VISIBLE) { continue }
+        let o = u.store.body(it)
+        if o.strata != b.strata || o.level < b.level || it == top || u.store.is_inside(it, top) { continue }
+        if u.rect(stock, it) is .Some(r) {
+            if std.f32.min(r.right, own.right) > std.f32.max(r.left, own.left) && std.f32.min(r.top, own.top) > std.f32.max(r.bottom, own.bottom) { return true }
+        }
+    }
+    false
+}

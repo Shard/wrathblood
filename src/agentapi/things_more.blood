@@ -1,0 +1,319 @@
+/// What this family does when the game tells something, and small functions that fit nowhere else: the
+/// cursor, ready checks, roles, and the numbers of an item.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{cursor,cursor/money,wrath_ready_check,wrath_game_queries,
+/// wrath_group,wrath_player_names,wrath_friends_frame,item_stat_table}.rs. `GetItemStats` can't do
+/// heirlooms, which need two more tables, and says so.
+namespace agentapi
+
+/// Keeps what Lua may ask for later, and asks for the templates of what a window shows as soon as it
+/// opens: whoever looks at it reads their names next. `Agent.hear` calls it before events are made of
+/// the news.
+fn things_heard(news: game.News, mut c: game.Call, mut m: Mind) {
+    match news {
+        .Play(note) => match note {
+            .Bags(.Bank { banker }) => { m.things.banker = banker },
+            .Loot(.Opened { .. }) => {
+                m.things.coins = c.game.play.loot.copper != 0
+                for i in 0u64..c.game.play.loot.rows.len() { let _ = has_template(mut c, c.game.play.loot.rows[i].item) }
+            },
+            .Shop(.Opened) => for i in 0u64..c.game.play.shop.wares.len() { let _ = has_template(mut c, c.game.play.shop.wares[i].item) },
+            .Letters(.Changed) => {
+                m.things.papers_due = true
+                for i in 0u64..c.game.play.letters.all.len() {
+                    for k in 0u64..c.game.play.letters.all[i].items.len() { let _ = has_template(mut c, c.game.play.letters.all[i].items[k].item) }
+                }
+            },
+            .Letters(.Waiting) => for i in 0u64..c.game.play.letters.senders.len() {
+                let s = c.game.play.letters.senders[i]
+                if s.who != 0 { let _ = c.ask(.Player, s.who, 0) } else if s.from == proto.mail.FROM_CREATURE.to_u32() { let _ = c.ask(.Creature, s.entry.to_u64(), 0) }
+            },
+            .Talk(.Quest(_)) => for kind in ["required", "choice", "reward"] {
+                let ids: Vec<u32> = []
+                if quest_items(c, kind) is .Some(all) {
+                    let rows = all
+                    while rows.next() is .Some(x) { ids.push(x.item) }
+                }
+                for id in ids { let _ = has_template(mut c, id) }
+            },
+            .Training(.Opened) => { m.things.lessons = Lessons { kinds: m.things.lessons.kinds } },
+            .Training(.Closed) => { m.things.lessons = Lessons { kinds: m.things.lessons.kinds } },
+            .Training(_) => { m.things.lessons.made = 0 },
+            .Casting(.Done { unit: who, spell, .. }) => if who == c.see.me() { craft_done(mut c, mut m, spell, true) },
+            .Casting(.Failed { unit: who, spell, .. }) => if who == c.see.me() { craft_done(mut c, mut m, spell, false) },
+            .Casting(.Refused { spell, .. }) => craft_done(mut c, mut m, spell, false),
+            .Party(.ReadyCheck { who, ours: _ }) => begin_check(c, mut m, who),
+            .Party(.Ready { who, ready }) => {
+                for x in mut m.things.checkers { if x.0 == who { x.1 = if ready { 1u8 } else { 2u8 } } }
+            },
+            .Party(.ReadyOver) => { end_check(mut m) },
+            _ => {},
+        },
+        .Left => {
+            let was = std.mem.replace(mut m.things, ThingsMind {})
+            m.things.watched = move was.watched
+        },
+        .Leaving { .. } => { m.things.banker = 0 },
+        _ => {},
+    }
+}
+
+/// Before events go out: what had to wait for the client's texts.
+fn things_due(mut c: game.Call, mut m: Mind, goods: Goods) {
+    if m.things.papers_due {
+        m.things.papers_due = false
+        for i in 0u64..c.game.play.letters.all.len() { for p in goods.papers { if p.id == c.game.play.letters.all[i].stationery { let _ = has_template(mut c, p.item) } } }
+    }
+    let spell = m.things.crafts.wants
+    if spell == 0 { return }
+    m.things.crafts.wants = 0
+    open_craft(mut c, mut m, goods, spell)
+}
+
+// --- Ready checks -------------------------------------------------------------------------------
+
+/// How long everybody has for the answer.
+const CHECK_MS: u64 = 30_000
+
+/// Whoever asks is ready. The others are waited for.
+priv fn begin_check(c: game.Call, mut m: Mind, who: u64) {
+    m.things.check_ends = c.now.saturating_add(CHECK_MS)
+    m.things.checkers = [(who, 1u8)]
+    if who != c.see.me() { m.things.checkers.push((c.see.me(), 0u8)) }
+    for x in c.game.play.party.members { if x.who != who { m.things.checkers.push((x.who, 0u8)) } }
+}
+
+priv fn end_check(mut m: Mind) {
+    m.things.check_ends = 0
+    m.things.checkers = []
+}
+
+fn get_ready_check_status(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = unit_at(c, m, vm, 1)
+    let word: str = ""
+    for x in m.things.checkers { if x.0 == who && who != 0 { word = match x.1 { 1 => "ready", 2 => "notready", _ => "waiting" } } }
+    if word.is_empty() { vm.push_nil() } else { vm.push_text(word) }
+    1
+}
+
+fn get_ready_check_time_left(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if c.game.play.party.grouped() { (m.things.check_ends.saturating_sub(c.now) / 1000).to_f64() } else { 0.0 })
+    1
+}
+
+/// For what the game's own window calls and that has nothing to do here.
+fn nothing_to_do() -> i32 { 0 }
+
+fn is_raid_leader(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    push_flag(vm, c.game.play.party.is_raid() && c.game.play.party.leader == c.see.me())
+    1
+}
+
+/// isTank, isHealer, isDamage.
+fn unit_group_roles_assigned(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = unit_at(c, m, vm, 1)
+    let roles = 0u8
+    if who != 0 && who == c.see.me() { roles = c.game.play.party.roles }
+    for x in c.game.play.party.members { if x.who == who { roles = x.roles } }
+    vm.push_bool(roles & 2 != 0)
+    vm.push_bool(roles & 4 != 0)
+    vm.push_bool(roles & 8 != 0)
+    3
+}
+
+/// class, CLASS, race, RACE, sex, name, "" of a player whose name we know. Nothing for others.
+fn get_player_info_by_guid(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = guid_of(vm.text(1) ?? "")
+    if who == 0 { return vm.fail("Usage: GetPlayerInfoByGUID(\"playerGUID\")") }
+    if !(wire.kind_of(who) is .Some(k) && k == .Player) || !c.ask(.Player, who, 0) { return 0 }
+    let .Some(p) = c.kit.shared.player(who) else { return 0 }
+    if c.see.tables.data.class(p.class.to_u32()) is .Some(x) {
+        vm.push_bytes(x.name())
+        vm.push_bytes(x.file_name())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    if c.see.tables.data.race(p.race.to_u32()) is .Some(x) {
+        vm.push_bytes(x.name())
+        vm.push_bytes(x.file_name())
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    vm.push(match p.gender { 0 => 2.0, 1 => 3.0, _ => 1.0 })
+    vm.push_bytes(p.name)
+    vm.push_text("")
+    7
+}
+
+// --- The cursor ---------------------------------------------------------------------------------
+
+@derive(Copy)
+enum Carried { Item, Money, Spell }
+
+fn cursor_has(m: Mind, vm: luavm.Vm, what: Carried) -> i32 needs { luavm.Lua } {
+    match what {
+        .Item => push_flag(vm, m.things.held is .Item { .. } || m.things.held is .Entry(_)),
+        .Money => push_flag(vm, m.things.held is .Money(_)),
+        .Spell => vm.push_bool(m.things.held is .Spell { .. }),
+    }
+    1
+}
+
+fn clear_cursor(mut c: game.Call, mut m: Mind) -> i32 {
+    drop_held(mut m, c.now)
+    0
+}
+
+fn get_cursor_money(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if m.things.held is .Money(n) { n.to_f64() } else { 0.0 })
+    1
+}
+
+/// GetCoinText(copper [, between]) -> "12 Gold, 3 Silver"
+fn get_coin_text(goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(x) = vm.num(1) else { return vm.fail("Usage: GetCoinText(amount [,separator])") }
+    let n = if x >= 1.0 && x < 9.0e15 { x.to_i64() } else { 0 }
+    let between = vm.bytes(2) ?? copy_bytes(b", ")
+    let out = std.bytes.Bytes.new()
+    for (key, part) in [("GOLD_AMOUNT", n / 10_000), ("SILVER_AMOUNT", n / 100 % 100), ("COPPER_AMOUNT", n % 100)] {
+        if part == 0 && !(key == "COPPER_AMOUNT" && out.is_empty()) { continue }
+        if !out.is_empty() { out.push_bytes(between.view_of()) }
+        out.push_bytes(fill_text(goods.text(key), [.Num(part)]).view_of())
+    }
+    vm.push_bytes(out.view_of())
+    1
+}
+
+/// What a step before this one would be. No lesson of this version has one.
+fn get_trainer_service_step_req(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return vm.fail("Usage: GetTrainerServiceStepReq(index)") }
+    vm.push_nil()
+    vm.push_nil()
+    2
+}
+
+// --- The numbers of an item ---------------------------------------------------------------------
+
+/// Armor and the six schools, then the stats from 11 on, then what a socket or a shield adds.
+const SUMS: u64 = 73
+
+struct ItemSums { dps: f32, all: Vec<i32> }
+
+/// Which sums stand for others: the first takes the place of the rest while those are all equal.
+const FOLDS: [(u64, u64, u64, u64); 8] = [(56, 53, 52, 0), (42, 27, 28, 29), (43, 30, 31, 32), (44, 33, 34, 35), (45, 36, 37, 38), (47, 39, 40, 41), (61, 54, 0, 0), (7, 8, 9, 0)]
+
+@overflow(wrap)
+priv fn add_stat(mut all: Vec<i32>, kind: u32, value: i32) {
+    if kind < 62 { all[kind.to_u64() + 11] += value }
+    if kind == 38 { all[8] += value }
+    if kind == 38 || kind == 39 { all[9] += value }
+}
+
+@overflow(wrap)
+priv fn fold_sums(mut all: Vec<i32>) {
+    if all[8] == all[10] { all[10] = 0 }
+    for (to, a, b, c) in FOLDS {
+        let n = all[to]
+        let equal = true
+        let last = a
+        for p in [a, b, c] {
+            if p == 0 { continue }
+            all[p] += n
+            if all[p] != all[last] { equal = false }
+            last = p
+        }
+        all[to] = if equal { all[a] } else { 0 }
+        if equal { for p in [a, b, c] { if p != 0 { all[p] = 0 } } }
+    }
+}
+
+/// What the item in a link gives. `.Err` when it is an heirloom, `.Ok(.None)` while it isn't known.
+priv fn sums_of(mut c: game.Call, link: [u8]) -> Result<Option<ItemSums>, bool> {
+    let from: u64 = 0
+    while from + 5 <= link.len() && link[from..from + 5] != b"item:" { from += 1 }
+    if from + 5 > link.len() { return .Ok(.None) }
+    let id = read_digits(link[from + 5..])
+    if id < 1 || id > 0x7fff_ffff || !has_template(mut c, id.to_u32()) { return .Ok(.None) }
+    let .Some(t) = template_of(c, id.to_u32()) else { return .Ok(.None) }
+    if t.scaling != 0 { return .Err(true) }
+    let s = ItemSums { dps: 0.0, all: Vec.with_capacity(SUMS) }
+    for _ in 0u64..SUMS { s.all.push(0) }
+    for i in 0u64..std.num.min(t.stat_count.to_u64(), 10) { add_stat(mut s.all, t.stats[i].kind, t.stats[i].value) }
+    s.all[0] = std.num.min(t.armor, 0x7fff_ffffu32).to_i32()
+    for i in 0u64..6 { s.all[i + 1] = t.resistances[i] }
+    for x in t.sockets { for k in 0u64..4 { if x.color & (1u32 << k.to_u32()) != 0 { s.all[69 + k] += 1 } } }
+    s.all[60] = std.num.min(t.block, 0x7fff_ffffu32).to_i32()
+    if t.delay_ms != 0 { for x in t.damage { s.dps += (x.min + x.max) * 0.5 / (t.delay_ms.to_f32() * 0.001) } }
+    fold_sums(mut s.all)
+    .Ok(.Some(s))
+}
+
+priv fn stat_word(kind: u64) -> str {
+    match kind {
+        0 => "MANA", 1 => "HEALTH", 3 => "AGILITY", 4 => "STRENGTH", 5 => "INTELLECT", 6 => "SPIRIT", 7 => "STAMINA", 12 => "DEFENSE_SKILL_RATING",
+        13 => "DODGE_RATING", 14 => "PARRY_RATING", 15 => "BLOCK_RATING", 16 => "HIT_MELEE_RATING", 17 => "HIT_RANGED_RATING", 18 => "HIT_SPELL_RATING",
+        19 => "CRIT_MELEE_RATING", 20 => "CRIT_RANGED_RATING", 21 => "CRIT_SPELL_RATING", 22 => "HIT_TAKEN_MELEE_RATING", 23 => "HIT_TAKEN_RANGED_RATING",
+        24 => "HIT_TAKEN_SPELL_RATING", 25 => "CRIT_TAKEN_MELEE_RATING", 26 => "CRIT_TAKEN_RANGED_RATING", 27 => "CRIT_TAKEN_SPELL_RATING",
+        28 => "HASTE_MELEE_RATING", 29 => "HASTE_RANGED_RATING", 30 => "HASTE_SPELL_RATING", 31 => "HIT_RATING", 32 => "CRIT_RATING", 33 => "HIT_TAKEN_RATING",
+        34 => "CRIT_TAKEN_RATING", 35 => "RESILIENCE_RATING", 36 => "HASTE_RATING", 37 => "EXPERTISE_RATING", 38 => "ATTACK_POWER", 39 => "RANGED_ATTACK_POWER",
+        41 => "SPELL_HEALING_DONE", 42 => "SPELL_DAMAGE_DONE", 43 => "MANA_REGENERATION", 44 => "ARMOR_PENETRATION_RATING", 45 => "SPELL_POWER", 46 => "HEALTH_REGEN",
+        47 => "SPELL_PENETRATION", 48 => "BLOCK_VALUE", _ => "",
+    }
+}
+
+/// The name of a text of the client that says what a sum is.
+priv fn sum_word(i: u64) -> str {
+    if i <= 6 { return "RESISTANCE${i}_NAME" }
+    match i {
+        7 => "ITEM_MOD_ATTACK_POWER_SHORT", 8 => "ITEM_MOD_MELEE_ATTACK_POWER_SHORT", 9 => "ITEM_MOD_RANGED_ATTACK_POWER_SHORT", 10 => "ITEM_MOD_FERAL_ATTACK_POWER_SHORT",
+        60 => "ITEM_MOD_BLOCK_VALUE_SHORT", 68 => "ITEM_MOD_HEALTH_REGEN_SHORT", 69 => "EMPTY_SOCKET_META", 70 => "EMPTY_SOCKET_RED", 71 => "EMPTY_SOCKET_YELLOW", 72 => "EMPTY_SOCKET_BLUE",
+        _ => {
+            if i > 60 { "ITEM_MOD_POWER_REGEN${i - 61}_SHORT" } else {
+                let word = stat_word(i - 11)
+                if word.is_empty() { "_SHORT" } else { "ITEM_MOD_${word}_SHORT" }
+            }
+        },
+    }
+}
+
+/// Into the table of argument `at`, or a new one.
+priv fn push_sums(vm: luavm.Vm, s: ItemSums, at: i32) -> i32 needs { luavm.Lua } {
+    if vm.kind(at) is .Table { vm.push_copy(at) } else { vm.push_table(0, 8) }
+    if s.dps.abs() > 1.1920929e-7f32 { field_num(vm, "ITEM_MOD_DAMAGE_PER_SECOND_SHORT", s.dps.to_f64()) }
+    for i in 0u64..SUMS { if s.all[i] != 0 && i != 49 && i != 50 { field_num(vm, sum_word(i), s.all[i].to_f64()) } }
+    1
+}
+
+const NO_HEIRLOOMS: str = "GetItemStats: wrathblood can't work out the numbers of an heirloom"
+
+/// GetItemStats(link [, table]) -> table with the numbers by the names of their texts. Nothing until the
+/// item is known. Like WrathPlus's it leaves out what an enchantment, a suffix or a spell adds.
+fn get_item_stats(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let link = vm.bytes(1)
+    if link is .None || !(vm.kind(2) is .None || vm.kind(2) is .Nil || vm.kind(2) is .Table) { return vm.fail("Usage: GetItemStats(itemLink[, statTable])") }
+    let .Ok(found) = sums_of(mut c, (link ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Some(s) = found else { return 0 }
+    push_sums(vm, s, 2)
+}
+
+fn get_item_stat_delta(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (a, b) = (vm.bytes(1), vm.bytes(2))
+    if a is .None || b is .None || !(vm.kind(3) is .None || vm.kind(3) is .Nil || vm.kind(3) is .Table) { return vm.fail("Usage: GetItemStatSummary(itemLink1, itemLink2[, statTable])") }
+    let .Ok(one) = sums_of(mut c, (a ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Ok(two) = sums_of(mut c, (b ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Some(x) = one else { return 0 }
+    let .Some(y) = two else { return 0 }
+    push_sums(vm, less(x, y), 3)
+}
+
+@overflow(wrap)
+priv fn less(x: ItemSums, y: ItemSums) -> ItemSums {
+    let d = ItemSums { dps: x.dps - y.dps, all: [x.all[i] - y.all[i] for i in 0u64..SUMS] }
+    fold_sums(mut d.all)
+    d
+}
+
+/// For every function that isn't there yet.
+fn not_there(vm: luavm.Vm, name: str) -> i32 needs { luavm.Lua } { vm.fail("$name: wrathblood doesn't have this function yet") }

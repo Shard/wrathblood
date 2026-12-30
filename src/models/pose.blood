@@ -1,0 +1,219 @@
+/// Poses: from the keys of a model to a matrix for each bone.
+///
+/// From wrathplus-world/src/rig_anim/{pose,compose,global_seq}.rs, wrathplus-world/src/billboard.rs
+/// and wrathplus-assets/src/model.rs. WrathPlus bakes each sequence into curves of its own and keeps
+/// an entity for each bone. Here a pose is sampled from the file's keys into a few reused rows.
+namespace models
+
+/// Parts of a body that can move on their own: everything from the waist or the head up, the arms
+/// from the shoulder down, and the fingers.
+pub const UPPER: u8 = 1
+pub const RIGHT_ARM: u8 = 2
+pub const LEFT_ARM: u8 = 4
+pub const RIGHT_FINGERS: u8 = 8
+pub const LEFT_FINGERS: u8 = 16
+
+/// Which way the camera looks, as directions of length 1 in the axes of the model.
+@derive(Copy)
+pub struct Facing { pub forward: Vec3, pub right: Vec3, pub up: Vec3 }
+
+/// The bones of one model at one moment. One of these serves any number of models, one by one:
+/// `start`, `add` once for each sequence that plays, `finish`.
+pub struct Pose {
+    priv joints: Vec<Joint>,
+    /// Where each bone takes the points of the model at rest.
+    priv palette: Vec<Mat>,
+}
+
+@derive(Copy)
+priv struct Joint {
+    shift: Vec3,
+    turn: Quat,
+    size: Vec3,
+    /// The sum of the weights so far.
+    share: f32,
+    /// False while the bone stands as it does at rest.
+    moved: bool,
+}
+
+priv const AT_REST: Joint = Joint { shift: ZERO, turn: STILL, size: ONE, share: 0.0, moved: false }
+
+pub fn Pose.new() -> Pose { Pose { joints: [], palette: [] } }
+
+/// Begins with the model at rest.
+pub fn Pose.start(mut p: Pose, m: Model) {
+    p.joints.clear()
+    p.joints.reserve(m.bones.len())
+    for _ in 0u64..m.bones.len() { p.joints.push(AT_REST) }
+}
+
+/// Mixes in a sequence. `keys` are what `Model.anim` read for it, and don't matter if its keys are
+/// inside the model. Weights count against the sum of those before: 0.3 and then 0.7 gives 30 to 70,
+/// and 1 and then 1 gives halves. `only` picks parts of the body, 0 all of it.
+pub fn Pose.add(mut p: Pose, m: Model, keys: Keys, now: Moment, weight: f32, only: u8) {
+    if !(weight > 0.0) || p.joints.len() != m.bones.len() || now.sequence.to_u64() >= m.sequences.len() { return }
+    if m.sequences[now.sequence.to_u64()].is_inside() { p.mix(m, m.keys, now, weight, only) } else { p.mix(m, keys, now, weight, only) }
+}
+
+priv fn Pose.mix(mut p: Pose, m: Model, keys: Keys, now: Moment, weight: f32, only: u8) {
+    let runs = runs_of(keys, now.sequence)
+    let next = 0u64
+    for bone in 0u64..p.joints.len() {
+        let j = AT_REST
+        // Runs are in the order of the bones, so this walks along them once.
+        while next < runs.len() && runs[next].track.to_u64() < bone * 3 + 3 {
+            let r = runs[next]
+            j = j.keyed(m, keys, r, now.ms)
+            next += 1
+        }
+        if only != 0 && m.groups[bone] & only == 0 { continue }
+        let old = p.joints[bone]
+        j.share = old.share + weight
+        if old.share > 0.0 {
+            j.moved = j.moved || old.moved
+            if j.moved {
+                let t: f32 = weight / j.share
+                j.shift = old.shift.mix(j.shift, t)
+                j.turn = old.turn.mix(j.turn, t)
+                j.size = old.size.mix(j.size, t)
+            }
+        }
+        p.joints[bone] = j
+    }
+}
+
+/// The same joint with what one track says.
+@inline
+priv fn Joint.keyed(j: Joint, m: Model, keys: Keys, r: Run, ms: f32) -> Joint {
+    let mode = m.tracks[r.track.to_u64()].mode
+    match r.track % 3 {
+        0 => Joint { shift: point_in(keys, r, mode, ms), moved: true, ..j },
+        1 => Joint { turn: turn_in(keys, r, mode, ms), moved: true, ..j },
+        _ => Joint { size: point_in(keys, r, mode, ms), moved: true, ..j },
+    }
+}
+
+/// Ends the pose and adds it to `out`, `ROWS` floats for each bone: a matrix of three rows and four
+/// columns that takes a point of the model at rest to where it is now. Without `facing`, bones that
+/// turn to the camera stay as they are.
+pub fn Pose.finish(mut p: Pose, m: Model, scene_ms: f64, facing: Option<Facing>, mut out: Vec<f32>) {
+    if p.joints.len() != m.bones.len() { return }
+    // What runs on a clock of the scene does so over everything else.
+    for r in runs_of(m.keys, m.sequences.len().to_u32()) {
+        if r.track.to_u64() >= m.bones.len() * 3 { break }
+        let bone: u64 = r.track.to_u64() / 3
+        let j = p.joints[bone]
+        p.joints[bone] = j.keyed(m, m.keys, r, clock_ms(m, m.tracks[r.track.to_u64()].clock, scene_ms))
+    }
+    p.palette.clear()
+    p.palette.reserve(m.bones.len())
+    out.reserve(m.bones.len() * ROWS)
+    for i in 0u64..m.bones.len() {
+        let b = m.bones[i]
+        let j = p.joints[i]
+        let parent: Mat = if b.parent < 0 { UNMOVED } else { p.palette[b.parent.to_u64()] }
+        let turned = b.faces_camera() && facing is .Some(_)
+        let mat: Mat = if b.flags & 7 == 0 && !turned {
+            if !j.moved { parent } else {
+                let own = Mat.of(j.size, j.turn, ZERO)
+                parent.after(Mat { x: own.x, y: own.y, z: own.z, at: b.pivot.add(j.shift).sub(own.turn(b.pivot)) })
+            }
+        } else {
+            let own = Mat.of(j.size, j.turn, ZERO)
+            let hip = m.hip(b, parent, j.shift)
+            let axes = Mat { x: hip.turn(own.x), y: hip.turn(own.y), z: hip.turn(own.z), at: ZERO }
+            if turned && facing is .Some(f) { axes = face(b, axes, f) }
+            Mat { x: axes.x, y: axes.y, z: axes.z, at: hip.at.sub(axes.turn(b.pivot)) }
+        }
+        p.palette.push(mat)
+        for v in [mat.x.x, mat.y.x, mat.z.x, mat.at.x, mat.x.y, mat.y.y, mat.z.y, mat.at.y, mat.x.z, mat.y.z, mat.z.z, mat.at.z] { out.push(v) }
+    }
+}
+
+/// Floats for each bone.
+pub const ROWS: u64 = 12
+
+/// Where a bone takes the points of the model at rest, after `finish`. For what hangs on it: an
+/// attachment sits at `pose.bone(a.bone).point(a.at)`, and an item there turns with the same matrix.
+pub fn Pose.bone(p: Pose, bone: u64) -> Mat { if bone < p.palette.len() { p.palette[bone] } else { UNMOVED } }
+
+/// The frame a bone moves in, with the place of its pivot. Its flags leave out what the parent does:
+/// 0x1 its place, 0x2 its size, 0x4 its turn. Without 0x1 the pivot stays where the parent has it.
+priv fn Model.hip(m: Model, b: Bone, parent: Mat, shift: Vec3) -> Mat {
+    let k = parent
+    if b.flags & 6 == 2 {
+        k = Mat { x: parent.x.unit_or(parent.x), y: parent.y.unit_or(parent.y), z: parent.z.unit_or(parent.z), at: ZERO }
+    } else if b.flags & 6 == 4 {
+        k = Mat { x: UNMOVED.x.times(parent.x.length()), y: UNMOVED.y.times(parent.y.length()), z: UNMOVED.z.times(parent.z.length()), at: ZERO }
+    } else if b.flags & 6 == 6 { k = UNMOVED }
+    let from: Vec3 = if b.parent < 0 { ZERO } else { m.bones[b.parent.to_u64()].pivot }
+    k.at = if b.flags & 1 != 0 { k.turn(b.pivot.sub(from).add(shift)) } else { parent.point(b.pivot).add(k.turn(shift)) }
+    k
+}
+
+/// Turns a bone to the camera and keeps its size: x towards the eye, y to the right, z up. With 0x10,
+/// 0x20 or 0x40 it keeps its own x, y or z axis and turns only about that.
+priv fn face(b: Bone, m: Mat, f: Facing) -> Mat {
+    // A mirrored bone keeps its mirror, on the axis on which glam leaves it.
+    let mirror: f32 = if m.x.dot(m.y.cross(m.z)) < 0.0 { -1.0 } else { 1.0 }
+    let x = f.forward.times(-1.0)
+    let y = f.right
+    let z = f.up
+    if b.flags & 0x08 != 0 {
+        // All three.
+    } else if b.flags & 0x10 != 0 {
+        x = m.x.unit_or(x)
+        z = f.forward.cross(x).unit_or(f.up)
+        y = z.cross(x)
+    } else if b.flags & 0x20 != 0 {
+        y = m.y.times(mirror).unit_or(y)
+        x = f.forward.cross(y).unit_or(f.forward.times(-1.0))
+        z = x.cross(y)
+    } else {
+        z = m.z.unit_or(z)
+        y = f.forward.cross(z).unit_or(f.right)
+        x = y.cross(z)
+    }
+    Mat { x: x.times(m.x.length()), y: y.times(m.y.length() * mirror), z: z.times(m.z.length()), at: ZERO }
+}
+
+priv fn groups_of(m: Model) -> Vec<u8> {
+    let out = Vec.filled<u8>(m.bones.len(), 0)
+    let waist = m.named(4)
+    if waist < 0 { waist = m.named(6) }
+    let right = m.shoulder(1)
+    let left = m.shoulder(2)
+    for i in 0u64..m.bones.len() {
+        let b = m.bones[i]
+        // Parents come first, so what they belong to is known.
+        let g: u8 = if b.parent < 0 { 0 } else { out[b.parent.to_u64()] }
+        if i.to_i64() == waist { g |= UPPER }
+        // One arm alone would leave the model lopsided.
+        if right >= 0 && left >= 0 {
+            if i.to_i64() == right { g |= RIGHT_ARM }
+            if i.to_i64() == left { g |= LEFT_ARM }
+        }
+        if b.key >= 8 && b.key <= 12 { g |= RIGHT_FINGERS }
+        if b.key >= 13 && b.key <= 17 { g |= LEFT_FINGERS }
+        out[i] = g
+    }
+    move out
+}
+
+/// The first bone the game knows by this number, or -1.
+priv fn Model.named(m: Model, key: i16) -> i64 {
+    for i in 0u64..m.bones.len() { if m.bones[i].key == key { return i.to_i64() } }
+    -1
+}
+
+/// The shoulder above the hand that an attachment sits in, or -1.
+priv fn Model.shoulder(m: Model, hand: u16) -> i64 {
+    let .Some(a) = m.attachment(hand) else { return -1 }
+    let bone: i64 = a.bone.to_i64()
+    while bone >= 0 {
+        let b = m.bones[bone.to_u64()]
+        if b.key == 2 || b.key == 3 { return bone }
+        bone = b.parent.to_i64()
+    }
+    -1
+}

@@ -1,0 +1,428 @@
+/// One connection to the world server.
+///
+/// New code. What a server sends and when comes from the client's side of it in
+/// wrathplus-protocol/src/wrath_world.rs and wrath_events.rs, and from the earlier Rust fake realm.
+/// The limits on pings, sizes and opcodes are those that real servers enforce.
+namespace realm
+
+/// Servers count a ping within this time of the last one against the client.
+const PING_MIN_MS: u64 = 27_000
+/// Clients ping every 30 seconds. This leaves room for a busy machine.
+const PING_MAX_MS: u64 = 45_000
+const UNFINISHED_MS: u64 = 10_000
+/// How far the two clocks may drift apart between two time syncs. Mostly room for a busy machine.
+const CLOCK_MS: u32 = 10_000
+/// How long packets may still be on their way after Warden has started.
+const WARDEN_MS: u64 = 1000
+/// The longest packet, opcode included, that real servers take from a client.
+const PACKET_MAX: u64 = 10_240
+
+const AUTH_FAILED: u8 = 0x0d
+const AUTH_UNKNOWN_ACCOUNT: u8 = 0x15
+/// What the account has bought: the second expansion.
+const WRATH: u8 = 2
+const CREATE_DISABLED: u8 = 0x33
+const DELETE_FAILED: u8 = 0x48
+
+struct Client {
+    frames: wire.ServerFrames,
+    stage: Stage,
+    /// Never answer again.
+    mute: bool,
+    greeted: bool,
+    listed: bool,
+    /// A packet has begun and isn't finished.
+    begun: bool,
+    /// A time sync waits for its answer.
+    asked: bool,
+    /// It has answered one.
+    settled: bool,
+    account: u32,
+    seed: u32,
+    /// The last queue place sent.
+    place: u32,
+    begun_ms: u64,
+    since_ms: u64,
+    pings: u32,
+    pinged_ms: u64,
+    syncs: u32,
+    sync_ms: u64,
+    /// The client's clock and ours at its last answer.
+    its_clock: u32,
+    our_clock: u64,
+    /// When Warden started.
+    warden_ms: Option<u64>,
+    /// Packets sent since the realm last counted them.
+    sent: u64,
+}
+
+fn Client.new() -> Client {
+    Client {
+        frames: wire.ServerFrames.new(), stage: .Fresh, mute: false, greeted: false, listed: false, begun: false,
+        asked: false, settled: false, account: 0, seed: 0, place: 0, begun_ms: 0, since_ms: 0, pings: 0,
+        pinged_ms: 0, syncs: 0, sync_ms: 0, its_clock: 0, our_clock: 0, warden_ms: .None, sent: 0,
+    }
+}
+
+fn Client.bytes(mut c: Client, mut s: Shared, d: [u8], mut to: std.bytes.Bytes) -> After {
+    if !c.greeted && c.greet(mut s, mut to) == .Close { return .Close }
+    let at: u64 = 0
+    while true {
+        let from = at
+        match c.frames.next(d, mut at) {
+            .Err(_) => {
+                s.fault(.Unframed)
+                return .Close
+            },
+            .Ok(.More) => {
+                if from < d.len() && !c.begun {
+                    c.begun = true
+                    c.begun_ms = s.now_ms
+                }
+                return .Keep
+            },
+            .Ok(.Here { op, from: start, to: end }) => {
+                if c.packet(mut s, op, d[start..end], mut to) == .Close { return .Close }
+            },
+            .Ok(.Kept { op }) => {
+                let body = c.frames.take()
+                if c.packet(mut s, op, body, mut to) == .Close { return .Close }
+            },
+        }
+        c.begun = false
+    }
+    .Keep
+}
+
+/// Sends what is due by now.
+fn Client.tick(mut c: Client, mut s: Shared, mut to: std.bytes.Bytes) -> After {
+    if !c.greeted { return c.greet(mut s, mut to) }
+    if c.mute { return .Keep }
+    if c.begun && s.now_ms.saturating_sub(c.begun_ms) > UNFINISHED_MS {
+        s.fault(.Unfinished)
+        return .Close
+    }
+    match c.stage {
+        .Fresh | .Screen => (),
+        .Queue => {
+            let passed = s.now_ms.saturating_sub(c.since_ms) / std.num.max(s.script.queue_step_ms, 1).to_u64()
+            let place = s.script.queue.to_u64().saturating_sub(passed).to_u32()
+            if place == 0 { c.admit(mut s, mut to) } else if place != c.place {
+                c.place = place
+                if s.script.queue_terse {
+                    c.send(mut to, wire.SMSG_AUTH_RESPONSE, wire.auth_queue_short(place))
+                } else { c.send(mut to, wire.SMSG_AUTH_RESPONSE, wire.auth_queue(place, WRATH)) }
+            }
+        },
+        .World => {
+            for i in 0u64..s.scene.marks.len() {
+                let m = s.scene.marks[i]
+                c.send(mut to, m.op, s.scene.news.view_range(m.from, m.to))
+            }
+            c.ask_time(mut s, mut to)
+            if s.now_ms.saturating_sub(c.pinged_ms) > PING_MAX_MS {
+                s.fault(.NoPing)
+                c.pinged_ms = s.now_ms
+            }
+        },
+    }
+    .Keep
+}
+
+priv fn Client.send(mut c: Client, mut to: std.bytes.Bytes, op: u16, body: [u8]) {
+    if c.frames.seal(mut to, op, body) { c.sent = c.sent + 1 }
+}
+
+/// The world server speaks first.
+priv fn Client.greet(mut c: Client, mut s: Shared, mut to: std.bytes.Bytes) -> After {
+    c.greeted = true
+    c.seed = s.rng.next().to_u32()
+    if s.refusal(.Greeting) is .Some(_) { return .Close }
+    let mark = to.len()
+    let hello = wire.auth_challenge(c.seed, s.rng.bytes32())
+    c.send(mut to, wire.SMSG_AUTH_CHALLENGE, hello)
+    spoil(s.trick(.Greeting), mark, mut to, mut c.mute)
+}
+
+priv fn Client.packet(mut c: Client, mut s: Shared, op: u32, body: [u8], mut to: std.bytes.Bytes) -> After {
+    s.stats.packets_in = s.stats.packets_in + 1
+    if c.mute { return .Keep }
+    if !from_client(op) {
+        // Real servers hang up too: after one wrong header the rest is noise.
+        s.fault(if op > wire.LAST_OPCODE.to_u32() { .Unframed } else { .UnknownOpcode { op } })
+        return .Close
+    }
+    if body.len() + 4 > PACKET_MAX {
+        s.fault(.TooLong { op, size: body.len() })
+        return .Close
+    }
+    if c.warden_ms is .Some(from) && s.now_ms.saturating_sub(from) > WARDEN_MS {
+        s.fault(.IgnoredWarden)
+        return .Close
+    }
+    // An answer may cross our yes to a logout.
+    let late = c.asked && op == wire.CMSG_TIME_SYNC_RESP
+    if !allowed(c.stage, op) && !late {
+        s.fault(.NotAllowed { op, stage: c.stage })
+        return if c.stage == .Fresh { After.Close } else { After.Keep }
+    }
+    let mark = to.len()
+    match op {
+        wire.CMSG_AUTH_SESSION => {
+            if c.auth(mut s, body, mut to) == .Close { return .Close }
+            return c.end(mut s, .Auth, mark, mut to)
+        },
+        wire.CMSG_PING => c.ping(mut s, body, mut to),
+        wire.CMSG_CHAR_ENUM => {
+            if !body.is_empty() { s.fault(.Malformed { op }) }
+            c.characters(mut s, mut to)
+            return c.end(mut s, .Characters, mark, mut to)
+        },
+        wire.CMSG_PLAYER_LOGIN => {
+            c.login(mut s, body, mut to)
+            return c.end(mut s, .Login, mark, mut to)
+        },
+        wire.CMSG_TIME_SYNC_RESP => return c.time(mut s, body, mut to),
+        // This realm makes and deletes nothing.
+        wire.CMSG_CHAR_CREATE => c.send(mut to, wire.SMSG_CHAR_CREATE, [CREATE_DISABLED]),
+        wire.CMSG_CHAR_DELETE => c.send(mut to, wire.SMSG_CHAR_DELETE, [DELETE_FAILED]),
+        wire.CMSG_LOGOUT_REQUEST => {
+            c.send(mut to, wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 0, instant: true }))
+            c.send(mut to, wire.SMSG_LOGOUT_COMPLETE, [])
+            c.leave_world(mut s)
+        },
+        _ => (),
+    }
+    .Keep
+}
+
+/// Plays the script's trick on the answer that begins at `mark`.
+priv fn Client.end(mut c: Client, mut s: Shared, step: Step, mark: u64, mut to: std.bytes.Bytes) -> After {
+    let trick = s.trick(step)
+    // The body is noise to anybody but Warden itself.
+    if trick == .Warden {
+        c.warden_ms = .Some(s.now_ms)
+        let noise = s.rng.bytes32()
+        c.send(mut to, wire.SMSG_WARDEN_DATA, noise)
+    }
+    spoil(trick, mark, mut to, mut c.mute)
+}
+
+/// Whether a client has any business sending this opcode.
+priv fn from_client(op: u32) -> bool {
+    let .Some(name) = wire.opcode_name(op) else { return false }
+    !name.starts_with("SMSG_") && !name.starts_with("UMSG_")
+}
+
+priv fn allowed(stage: Stage, op: u32) -> bool {
+    let screen = match op {
+        wire.CMSG_CHAR_ENUM | wire.CMSG_PLAYER_LOGIN | wire.CMSG_CHAR_CREATE | wire.CMSG_CHAR_DELETE => true,
+        wire.CMSG_CHAR_RENAME | wire.CMSG_CHAR_CUSTOMIZE => true,
+        wire.CMSG_CHAR_RACE_CHANGE | wire.CMSG_CHAR_FACTION_CHANGE => true,
+        _ => false,
+    }
+    // Either on the character screen or in the world.
+    let both = match op {
+        wire.CMSG_PING | wire.CMSG_KEEP_ALIVE | wire.CMSG_REALM_SPLIT => true,
+        wire.CMSG_READY_FOR_ACCOUNT_DATA_TIMES => true,
+        wire.CMSG_REQUEST_ACCOUNT_DATA | wire.CMSG_UPDATE_ACCOUNT_DATA => true,
+        _ => false,
+    }
+    match stage {
+        .Fresh => op == wire.CMSG_AUTH_SESSION,
+        .Queue => op == wire.CMSG_PING,
+        .Screen => screen || both,
+        // The Mac client has no Warden, so it never answers one.
+        .World => !screen && op != wire.CMSG_AUTH_SESSION && op != wire.CMSG_WARDEN_DATA,
+    }
+}
+
+priv fn Client.auth(mut c: Client, mut s: Shared, body: [u8], mut to: std.bytes.Bytes) -> After {
+    // Looked at first, because a broken addon block makes the whole packet unreadable.
+    if !s.addons_ok(body) { s.fault(.WrongAddons) }
+    let .Some(a) = wire.read_auth_session(body) else {
+        s.fault(.BadAuth)
+        return .Close
+    }
+    if a.build != wire.BUILD.to_u32() { s.fault(.WrongBuild { build: a.build }) }
+    if a.realm != s.script.id.to_u32() { s.fault(.WrongRealm { id: a.realm }) }
+    c.account = s.account(a.account)
+    let .Some(key) = s.accounts[c.account.to_u64()].key else {
+        s.fault(.NoLogon)
+        c.send(mut to, wire.SMSG_AUTH_RESPONSE, [AUTH_UNKNOWN_ACCOUNT])
+        return .Close
+    }
+    // From here on every header is encrypted, a refusal's too.
+    c.frames.encrypt(srp.client_in(key), srp.client_out(key))
+    if !a.proof_ok(c.seed, key) {
+        s.fault(.WrongWorldProof)
+        c.send(mut to, wire.SMSG_AUTH_RESPONSE, [AUTH_FAILED])
+        return .Close
+    }
+    if s.refusal(.Auth) is .Some(code) {
+        c.send(mut to, wire.SMSG_AUTH_RESPONSE, [code])
+        return .Close
+    }
+    c.since_ms = s.now_ms
+    if s.script.queue == 0 {
+        c.admit(mut s, mut to)
+    } else {
+        c.stage = .Queue
+        c.place = s.script.queue
+        c.send(mut to, wire.SMSG_AUTH_RESPONSE, wire.auth_queue(c.place, WRATH))
+    }
+    .Keep
+}
+
+priv fn Client.admit(mut c: Client, mut s: Shared, mut to: std.bytes.Bytes) {
+    if c.stage == .Queue && s.script.queue_terse {
+        c.send(mut to, wire.SMSG_AUTH_RESPONSE, wire.auth_ok(WRATH)[0..1])
+    } else { c.send(mut to, wire.SMSG_AUTH_RESPONSE, wire.auth_ok(WRATH)) }
+    c.stage = .Screen
+    s.work.clear()
+    wire.put_addon_info(mut s.work)
+    c.send(mut to, wire.SMSG_ADDON_INFO, s.work.view_of())
+    c.send(mut to, wire.SMSG_CLIENTCACHE_VERSION, wire.cache_version(3))
+    c.send(mut to, wire.SMSG_TUTORIAL_FLAGS, [0xffu8; 32])
+}
+
+priv fn Client.characters(mut c: Client, mut s: Shared, mut to: std.bytes.Bytes) {
+    c.listed = true
+    let list: Vec<wire.Character> = []
+    if s.refusal(.Characters) is .None {
+        let guid = guid_of(c.account)
+        if s.script.decoys { list.push(character(guid | DECOY, "Decoy")) }
+        list.push(character(guid, s.script.character))
+    }
+    s.work.clear()
+    let _ = wire.put_characters(mut s.work, list)
+    c.send(mut to, wire.SMSG_CHAR_ENUM, s.work.view_of())
+}
+
+/// Marks the GUID of a character that nobody should choose.
+const DECOY: u64 = 0x2000_0000
+
+priv fn character(guid: u64, name: str) -> wire.Character {
+    wire.Character {
+        guid, name: name.clone(), race: 1, class: 1, gender: 0, skin: 1, face: 1, hair: 1, hair_color: 1, beard: 1,
+        level: 1, zone: 12, map: 0, x: HOME.x, y: HOME.y, z: HOME.z, guild: 0, flags: 0, customise: 0,
+        first_login: false, pet_display: 0, pet_level: 0, pet_family: 0,
+        gear: [wire.Gear { display: 0, slot: 0, glow: 0 }; 23],
+    }
+}
+
+priv fn Client.login(mut c: Client, mut s: Shared, body: [u8], mut to: std.bytes.Bytes) {
+    if !c.listed {
+        s.fault(.NotAllowed { op: wire.CMSG_PLAYER_LOGIN, stage: c.stage })
+        return
+    }
+    let .Some(guid) = wire.read_whole_guid(body) else {
+        s.fault(.Malformed { op: wire.CMSG_PLAYER_LOGIN })
+        return
+    }
+    if guid != guid_of(c.account) { s.fault(.WrongCharacter { guid }) }
+    let no = s.refusal(.Login)
+    if guid | DECOY != guid_of(c.account) | DECOY && no is .None { no = .Some(0u8) }
+    if no is .Some(code) {
+        c.send(mut to, wire.SMSG_CHARACTER_LOGIN_FAILED, [code])
+        return
+    }
+    if s.stats.in_world == 0 { s.scene.rest(s.now_ms) }
+    s.stats.in_world = s.stats.in_world + 1
+    s.stats.logins = s.stats.logins + 1
+    c.stage = .World
+    c.asked = false
+    c.settled = false
+    c.syncs = 0
+    c.sync_ms = s.now_ms
+    // Pings count from here if there was none yet.
+    if c.pings == 0 { c.pinged_ms = s.now_ms }
+
+    let clock = s.now_ms.to_u32()
+    c.send(mut to, wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: 0, x: HOME.x, y: HOME.y, z: HOME.z, o: HOME.facing }))
+    s.work.clear()
+    wire.put_account_times(mut s.work, 0x6000_0000, 0xeau8)
+    c.send(mut to, wire.SMSG_ACCOUNT_DATA_TIMES, s.work.view_of())
+    // One line of text, in a packet that a client may skip.
+    s.work.clear()
+    s.work.push_u32_le(1)
+    wire.put_text(mut s.work, "Welcome to the test realm.")
+    c.send(mut to, wire.SMSG_MOTD, s.work.view_of())
+    // Game time runs as fast as real time.
+    c.send(mut to, wire.SMSG_LOGIN_SETTIMESPEED, wire.time_speed(wire.GameTime { packed: 0x0c5d_0b40, speed: 0.01666667 }))
+    s.work.clear()
+    put_self(mut s.work, guid, purse(guid), clock)
+    c.send(mut to, wire.SMSG_UPDATE_OBJECT, s.work.view_of())
+    s.scene.refresh(clock)
+    if !s.scene.plain.is_empty() { c.send(mut to, wire.SMSG_UPDATE_OBJECT, s.scene.plain.view_of()) }
+    if !s.scene.packed.is_empty() { c.send(mut to, wire.SMSG_COMPRESSED_UPDATE_OBJECT, s.scene.packed.view_of()) }
+    c.ask_time(mut s, mut to)
+}
+
+/// The client is in the world no more, by logout or because its connection ended.
+fn Client.leave_world(mut c: Client, mut s: Shared) {
+    if c.stage != .World { return }
+    c.stage = .Screen
+    s.stats.in_world = s.stats.in_world - 1
+}
+
+priv fn Client.ping(mut c: Client, mut s: Shared, body: [u8], mut to: std.bytes.Bytes) {
+    let .Some(p) = wire.read_ping(body) else {
+        s.fault(.Malformed { op: wire.CMSG_PING })
+        return
+    }
+    let after = s.now_ms.saturating_sub(c.pinged_ms)
+    if c.pings != 0 && after < PING_MIN_MS { s.fault(.EarlyPing { after_ms: after }) }
+    let want = c.pings.wrapping_add(1)
+    if p.sequence != want { s.fault(.PingOrder { got: p.sequence, want }) }
+    c.pings = p.sequence
+    c.pinged_ms = s.now_ms
+    s.stats.pings = s.stats.pings + 1
+    c.send(mut to, wire.SMSG_PONG, wire.pong(p.sequence))
+}
+
+priv fn Client.ask_time(mut c: Client, mut s: Shared, mut to: std.bytes.Bytes) {
+    if s.script.sync_ms == 0 || s.now_ms < c.sync_ms { return }
+    if c.asked { s.fault(.NoSync { counter: c.syncs.wrapping_sub(1) }) }
+    c.send(mut to, wire.SMSG_TIME_SYNC_REQ, wire.time_sync_ask(c.syncs))
+    c.syncs = c.syncs.wrapping_add(1)
+    c.asked = true
+    c.sync_ms = s.now_ms + s.script.sync_ms.to_u64()
+}
+
+priv fn Client.time(mut c: Client, mut s: Shared, body: [u8], mut to: std.bytes.Bytes) -> After {
+    let .Some(t) = wire.read_time_sync_reply(body) else {
+        s.fault(.Malformed { op: wire.CMSG_TIME_SYNC_RESP })
+        return .Keep
+    }
+    if !c.asked {
+        s.fault(.ExtraSync { counter: t.counter })
+        return .Keep
+    }
+    let want = c.syncs.wrapping_sub(1)
+    if t.counter != want {
+        s.fault(.WrongSync { got: t.counter, want })
+        return .Keep
+    }
+    c.asked = false
+    s.stats.syncs = s.stats.syncs + 1
+    let first = !c.settled
+    if !first {
+        let its = t.client_ms.wrapping_sub(c.its_clock)
+        let ours = s.now_ms.saturating_sub(c.our_clock)
+        // Wrapping, so that a clock which passes 2^32 milliseconds is fine and one that runs back isn't.
+        let ahead = its.wrapping_sub(ours.to_u32())
+        if ahead.wrapping_add(CLOCK_MS) > 2 * CLOCK_MS { s.fault(.Clock { client_ms: its, our_ms: ours }) }
+    }
+    c.settled = true
+    c.its_clock = t.client_ms
+    c.our_clock = s.now_ms
+    if !first || c.stage != .World { return .Keep }
+    let mark = to.len()
+    if s.script.long {
+        s.scene.write_long(guid_of(c.account))
+        c.send(mut to, wire.SMSG_UPDATE_OBJECT, s.scene.work.view_of())
+    }
+    let refused = s.refusal(.World) is .Some(_)
+    if c.end(mut s, .World, mark, mut to) == .Close || refused { .Close } else { .Keep }
+}

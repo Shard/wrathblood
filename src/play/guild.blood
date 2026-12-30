@@ -1,0 +1,636 @@
+/// Our guild: the message of the day, members and their notes, ranks and rights, invitations, the log
+/// and the emblem.
+///
+/// From WrathPlus's wrathplus-app-world/src/guild/mod.rs, wrathplus-app-ui/src/ui_guild/ and
+/// ui_tabard.rs, and wrathplus-ui/src/script/guild.rs. The bank and charters have files of their own,
+/// and guild_roster.blood sorts the members. Differences:
+/// - Who a guild is stays in `Shared`, once for all sessions. A new rank name or emblem lets it be
+///   asked for again, and `Note.Answered` tells when it is there; WrathPlus writes the new name into
+///   its own copy.
+/// - The list of members is kept as its packet, so a changed note shows with the next list.
+/// - Every answer and event of the server is also told by its number, since an agent wants to know how
+///   its request went even where the game says nothing.
+/// - Events that only 3.3.5 has say nothing. WrathPlus prints 1.12's "Internal guild error" for them.
+/// - What the bank refuses has lines of its own: 25, 26 and 28. WrathPlus is silent there.
+/// - Texts longer than a server takes are refused here: some servers throw out who sends them.
+/// - Names and texts of others are kept up to a length, see `kept`, and a list longer than `LIST_KEPT` is a
+///   bad packet. WrathPlus keeps whatever comes. This goes for all parts about guilds.
+/// Left out: which member is selected, and the staging of a rank window's checkboxes.
+///
+/// Somebody without a guild pays for the empty struct and nothing else.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum GuildNote {
+    /// The game says this. `words` is the number of its words for `Guild.words`, or 0.
+    Says { line: GuildSay, words: u32 },
+    /// PLAYER_GUILD_UPDATE: we are in another guild than before, or in none; or only our rank changed.
+    Ours, OurRank,
+    /// GUILD_ROSTER_UPDATE. `stale` when the server should be asked for the list again.
+    Roster { stale: bool },
+    /// GUILD_MOTD.
+    Motd,
+    /// GUILD_INVITE_REQUEST. See `Guild.invitation`.
+    Invited,
+    /// The answer to `ask_facts`.
+    Facts,
+    /// GUILD_EVENT_LOG_UPDATE: the log is here, and so are the names in it.
+    Log,
+    /// What our own rank may do changed or was asked for.
+    Rights,
+    /// `proto.guild.Event.what`. `who` for those who came, went, joined or left.
+    Event { what: u8, who: u64 },
+    /// How a request went: `proto.guild.Outcome`, 0 for well.
+    Answer { asked: u32, result: u32 },
+    /// OPEN_TABARD_FRAME, CLOSE_TABARD_FRAME, TABARD_SAVE_PENDING and GUILDTABARD_UPDATE.
+    TabardOpened, TabardClosed, TabardSaving, TabardSaved,
+}
+
+pub struct Guild {
+    /// Our guild, and our rank from 0, the guild master. As our own fields say. 0 for none.
+    pub id: u32,
+    pub rank: u32,
+    /// Lines for members who come and go. The game's own setting, off by default.
+    pub tell_presence: bool,
+    /// None or one: there is one once a guild has anything to say.
+    book: Vec<GuildBook>,
+}
+
+pub struct GuildBook {
+    pub motd: str,
+    /// Who invites us, and into which guild. Empty when nobody does.
+    pub inviter: str,
+    pub invited_to: str,
+    /// The last lists of members and deeds, as they came.
+    priv roster: Vec<u8>,
+    priv log: Vec<u8>,
+    priv log_at_ms: u64,
+    /// Names in the log are still to come, and then it will be told.
+    priv log_owed: bool,
+    pub ranks: Vec<proto.guild.Rank>,
+    /// The ranks are from a list. Before it only our own is known, and those above it are blank.
+    priv listed: bool,
+    /// The answer to `ask_facts`: the guild's name, the packed date of its founding, members, accounts.
+    pub facts_of: str,
+    pub facts: [u32; 3],
+    /// No list is asked for before.
+    priv roster_at_ms: u64,
+    /// Whose window for the emblem is open, or 0.
+    pub designer: u64,
+    priv saving: bool,
+    priv said: Sayings,
+}
+
+pub fn Guild.new() -> Guild { Guild { id: 0, rank: 0, tell_presence: false, book: [] } }
+
+priv fn GuildBook.new() -> GuildBook {
+    GuildBook {
+        motd: "", inviter: "", invited_to: "", roster: [], log: [], log_at_ms: 0, log_owed: false, ranks: [], listed: false, facts_of: "", facts: [0u32; 3],
+        roster_at_ms: 0, designer: 0, saving: false, said: Sayings.new(),
+    }
+}
+
+/// The game asks for the list no more often.
+const ROSTER_MS: u64 = 10_000
+
+priv fn Guild.start(mut g: Guild) {
+    if !g.book.is_empty() { return }
+    // A first push would make room for four.
+    g.book = Vec.with_capacity(1)
+    g.book.push(GuildBook.new())
+}
+
+/// All that is known of our guild beside its identity. `.None` while nothing is.
+pub fn Guild.page(g: Guild) -> Option<view GuildBook> { if g.book.is_empty() { .None } else { .Some(g.book[0]) } }
+
+/// The words of a line, by the number in its note.
+pub fn Guild.words(g: Guild, number: u32) -> Option<view Saying> { if g.book.is_empty() { .None } else { g.book[0].said.of(number) } }
+
+/// The last list. `.None` until there is one.
+pub fn Guild.roster(g: Guild) -> Option<proto.guild.Roster> { if g.book.is_empty() { .None } else { proto.guild.roster(g.book[0].roster) } }
+
+/// The guild's log, the oldest first, and how many seconds ago it came: add them to each `ago`.
+pub fn Guild.log(g: Guild, now_ms: u64) -> Option<(proto.npc.Rows<proto.guild.Deed>, u64)> {
+    if g.book.is_empty() { return .None }
+    let all = proto.guild.log(g.book[0].log)?
+    .Some((all, now_ms.saturating_sub(g.book[0].log_at_ms) / 1000))
+}
+
+/// What our rank may do, `proto.guild.MAY_*`. `.None` before the first list.
+pub fn Guild.rights(g: Guild) -> Option<u32> {
+    if g.id == 0 || g.book.is_empty() || g.rank.to_u64() >= g.book[0].ranks.len() { return .None }
+    .Some(g.book[0].ranks[g.rank.to_u64()].rights)
+}
+
+/// Whether our rank may do this. False as long as nobody knows, as in the game.
+pub fn Guild.may(g: Guild, right: u32) -> bool { g.rights() is .Some(r) && (r & right) != 0u32 }
+
+pub fn Guild.member(g: Guild, who: u64) -> Option<proto.guild.Member> {
+    if g.book.is_empty() { return .None }
+    proto.guild.find_member(g.book[0].roster, { m => m.who == who })
+}
+
+pub fn Guild.member_named(g: Guild, name: [u8]) -> Option<proto.guild.Member> {
+    if g.book.is_empty() { return .None }
+    proto.guild.find_member(g.book[0].roster, { m => same_name(m.name, name) })
+}
+
+/// Who a guild is. `.None` until it was asked for, and when there is no such guild.
+pub fn Shared.guild(s: Shared, id: u32) -> Option<proto.guild.Identity> { proto.guild.identity(s.answer(.Guild, id.to_u64())?) }
+
+/// The guild of a player in view, and their rank in it. Asks for it if nobody has: `Note.Answered`
+/// follows.
+pub fn guild_of(who: u64, now_ms: u64, see: See, mut shared: Shared, mut tx: std.bytes.Bytes) -> Option<(u32, u32)> {
+    let id = see.field(who, fields.PLAYER_GUILDID)
+    if id == 0 || !see.is_player(who) || !shared.ask(.Guild, id.to_u64(), 0, see.who, now_ms, mut tx) { return .None }
+    if shared.guild(id) is .None { return .None }
+    .Some((id, see.field(who, fields.PLAYER_GUILDRANK)))
+}
+
+/// What is known of it is old. Whoever asks next gets it anew.
+fn Shared.outdate(mut s: Shared, what: What, key: u64) {
+    let k = slot_key(what, key)
+    if !s.awaited.contains(k) { let _ = s.entries.remove(k) }
+}
+
+/// Nothing more is to come about it: it is known, or known not to be.
+fn Shared.settled(s: Shared, what: What, key: u64) -> bool { !s.awaited.contains(slot_key(what, key)) }
+
+pub fn Guild.packet(mut g: Guild, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared, friends: Friends) -> bool {
+    match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => {
+            g.look(now_ms, mut notes, see, mut shared)
+            // Others read these too.
+            return false
+        },
+        wire.SMSG_GUILD_ROSTER => {
+            if body.len() > LIST_KEPT { return notes.spoiled() }
+            let .Some(r) = proto.guild.roster(body) else { return notes.spoiled() }
+            g.start()
+            let b: Vec<proto.guild.Rank> = Vec.with_capacity(std.num.min(r.ranks.len(), proto.guild.RANKS_MAX))
+            let ranks = r.ranks
+            while ranks.next() is .Some(k) { if b.len() < proto.guild.RANKS_MAX { b.push(k) } }
+            g.book[0].ranks = move b
+            g.book[0].listed = true
+            g.book[0].roster = body.to_vec()
+            notes.add(.Guild(.Roster { stale: false }))
+            g.set_motd(r.motd, mut notes)
+        },
+        wire.SMSG_GUILD_EVENT => {
+            let .Some(e) = proto.guild.event(body) else { return notes.spoiled() }
+            g.event(e, now_ms, mut notes, see, mut shared, friends)
+            // The bank wants to know of its own.
+            return false
+        },
+        wire.SMSG_GUILD_COMMAND_RESULT => {
+            let .Some(o) = proto.guild.outcome(body) else { return notes.spoiled() }
+            g.start()
+            if (o.result == 0u32 && (o.asked == 19u32 || o.asked == 20u32)) || (o.result == 20u32 && o.asked == 5u32) { g.stale(mut notes) }
+            if outcome_words(o) is .Some(line) { g.say_with(line, [o.name], mut notes) }
+            notes.add(.Guild(.Answer { asked: o.asked, result: o.result }))
+        },
+        wire.SMSG_GUILD_INVITE => {
+            let .Some(i) = proto.guild.invitation(body) else { return notes.spoiled() }
+            g.start()
+            g.book[0].inviter = kept(i.from, NAME_KEPT)
+            g.book[0].invited_to = kept(i.guild, NAME_KEPT)
+            // The name stands for the link and for what it shows.
+            g.say_with(.InvitedBy, [i.from, i.from, i.guild], mut notes)
+            notes.add(.Guild(.Invited))
+        },
+        wire.SMSG_GUILD_DECLINE => {
+            let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
+            g.start()
+            g.say_with(.Declined, [name], mut notes)
+        },
+        wire.SMSG_GUILD_INFO => {
+            let .Some(i) = proto.guild.info(body) else { return notes.spoiled() }
+            g.start()
+            g.book[0].facts_of = kept(i.name, NAME_KEPT)
+            g.book[0].facts = [i.founded, i.members, i.accounts]
+            notes.add(.Guild(.Facts))
+        },
+        wire.MSG_GUILD_EVENT_LOG_QUERY => {
+            let .Some(all) = proto.guild.log(body) else { return notes.spoiled() }
+            g.start()
+            while all.next() is .Some(d) {
+                for who in [d.who, d.other] { if who != 0 { let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx) } }
+            }
+            g.book[0].log = body.to_vec()
+            g.book[0].log_at_ms = now_ms
+            g.book[0].log_owed = true
+            g.named(shared, mut notes)
+        },
+        wire.MSG_GUILD_PERMISSIONS => {
+            // The bank reads it after us and counts a bad one.
+            let .Some(r) = proto.guild_bank.rights(body) else { return false }
+            g.set_rights(r, mut notes)
+            return false
+        },
+        wire.MSG_TABARDVENDOR_ACTIVATE => {
+            let .Some(npc) = proto.npc.only_guid(body) else { return notes.spoiled() }
+            g.start()
+            g.book[0].designer = npc
+            notes.add(.Guild(.TabardOpened))
+        },
+        wire.MSG_SAVE_GUILD_EMBLEM => {
+            let .Some(result) = proto.npc.only_u32(body) else { return notes.spoiled() }
+            g.emblem_answer(result, now_ms, mut notes, see, mut shared)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Follows our own fields. Between two maps we have none, and that is no reason to forget a guild.
+priv fn Guild.look(mut g: Guild, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    let me = see.me()
+    let id = see.field(me, fields.PLAYER_GUILDID)
+    if id == 0 && g.id == 0 { return }
+    let rank = see.field(me, fields.PLAYER_GUILDRANK)
+    if (id == g.id && rank == g.rank) || !see.known(me) { return }
+    let (was, was_rank) = (g.id, g.rank)
+    g.id = id
+    g.rank = rank
+    if id != was {
+        // At login the message of the day comes before our fields: to learn of our guild is not to
+        // leave another.
+        if was != 0 { g.forget() }
+        if id != 0 { let _ = shared.ask(.Guild, id.to_u64(), 0, see.who, now_ms, mut notes.tx) }
+        notes.add(.Guild(.Ours))
+        notes.add(.Guild(.Roster { stale: false }))
+    }
+    if rank != was_rank { notes.add(.Guild(.OurRank)) }
+}
+
+/// Drops what was known of a guild we are no longer in. An invitation, a window and the words of lines
+/// that were just told stay.
+priv fn Guild.forget(mut g: Guild) {
+    if g.book.is_empty() { return }
+    g.book[0].motd = ""
+    g.book[0].roster = []
+    g.book[0].log = []
+    g.book[0].log_owed = false
+    g.book[0].ranks = []
+    g.book[0].listed = false
+    g.book[0].facts_of = ""
+    g.book[0].roster_at_ms = 0
+}
+
+/// Drops the lists of members and deeds, which are long for a big guild, once they are read.
+pub fn Guild.forget_lists(mut g: Guild) {
+    if g.book.is_empty() { return }
+    g.book[0].roster = []
+    g.book[0].log = []
+    g.book[0].log_owed = false
+}
+
+priv fn Guild.stale(mut g: Guild, mut notes: Notes) {
+    if !g.book.is_empty() { g.book[0].roster_at_ms = 0 }
+    notes.add(.Guild(.Roster { stale: true }))
+}
+
+priv fn Guild.set_motd(mut g: Guild, motd: [u8], mut notes: Notes) {
+    let text = kept(motd, TEXT_KEPT)
+    if g.book[0].motd == text { return }
+    g.book[0].motd = move text
+    notes.add(.Guild(.Motd))
+}
+
+priv fn Guild.say_with(mut g: Guild, line: GuildSay, words: [[u8]], mut notes: Notes) {
+    let n = if line.takes_words() { g.book[0].said.keep(words) } else { 0u32 }
+    notes.add(.Guild(.Says { line, words: n }))
+}
+
+/// Whether the key ends with places for words, as `_S` or `_SS`.
+priv fn GuildSay.takes_words(s: GuildSay) -> bool { s.key().ends_with("_S") || s.key().ends_with("_SS") || s.key().ends_with("_SSS") }
+
+priv fn Guild.event(mut g: Guild, e: proto.guild.Event, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared, friends: Friends) {
+    g.start()
+    let words = e.words
+    let first: [u8] = if words.next() is .Some(w) { w.text } else { [] }
+    match e.what {
+        proto.guild.MOTD => g.set_motd(first, mut notes),
+        proto.guild.RANK_NAMED => {
+            let name: [u8] = if words.next() is .Some(w) { w.text } else { [] }
+            // The first of many sessions asks for it anew. The others see the new name already.
+            let known = proto.guild.number(first) is .Some(n) && n < 10 && shared.guild(g.id) is .Some(i) && i.rank_names[n.to_u64()] == name
+            if !known { g.ask_anew(now_ms, mut notes, see, mut shared) }
+        },
+        proto.guild.EMBLEM_CHANGED => g.ask_anew(now_ms, mut notes, see, mut shared),
+        _ => (),
+    }
+    let line: Option<GuildSay> = match e.what {
+        proto.guild.PROMOTED => .Some(.Promoted),
+        proto.guild.DEMOTED => .Some(.Demoted),
+        proto.guild.JOINED => .Some(.Joined),
+        proto.guild.LEFT => .Some(.Left),
+        proto.guild.REMOVED => .Some(.Removed),
+        proto.guild.LEADER_IS => .Some(.LeaderIs),
+        proto.guild.LEADER_CHANGED => .Some(.LeaderChanged),
+        proto.guild.DISBANDED => .Some(.Disbanded),
+        proto.guild.CAME_ONLINE => if g.tells(first, e, see, shared, friends) { .Some(.Online) } else { .None },
+        proto.guild.WENT_OFFLINE => if g.tells(first, e, see, shared, friends) { .Some(.Offline) } else { .None },
+        _ => .None,
+    }
+    if line is .Some(x) {
+        let n = if x == .Disbanded { 0u32 } else if x == .Online { g.book[0].said.keep([first, first]) } else { g.book[0].said.keep_event(e.words) }
+        notes.add(.Guild(.Says { line: x, words: n }))
+    }
+    notes.add(.Guild(.Event { what: e.what, who: e.who }))
+    if e.what <= proto.guild.ROSTER_CHANGED { g.stale(mut notes) }
+}
+
+/// Whether the game says that a member came or went: only if we want that, not about ourselves, and
+/// not about a friend, of whom the friends' list says the same.
+priv fn Guild.tells(g: Guild, name: [u8], e: proto.guild.Event, see: See, shared: Shared, friends: Friends) -> bool {
+    g.tell_presence && e.words.len() > 0 && shared.player(see.me()) is .Some(me) && me.name != name && !friends.has(e.who)
+}
+
+priv fn Guild.ask_anew(g: Guild, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    if g.id == 0 { return }
+    shared.outdate(.Guild, g.id.to_u64())
+    let _ = shared.ask(.Guild, g.id.to_u64(), 0, see.who, now_ms, mut notes.tx)
+}
+
+/// What the answer to a request says, if anything.
+priv fn outcome_words(o: proto.guild.Outcome) -> Option<GuildSay> {
+    .Some(match o.result {
+        0 => match o.asked {
+            proto.guild.ASKED_CREATE => .Created,
+            proto.guild.ASKED_INVITE => .Invited,
+            proto.guild.ASKED_QUIT => .Quit,
+            proto.guild.ASKED_FOUND => .Founded,
+            _ => return .None,
+        },
+        1 => .Internal,
+        2 => .WeHaveGuild,
+        3 => .HasGuild,
+        4 => .WeAreInvited,
+        5 => .IsInvited,
+        6 => .NameBad,
+        7 => .NameTaken,
+        8 => if o.asked == proto.guild.ASKED_QUIT { .LeaderCantLeave } else { .NotAllowed },
+        9 => .WeHaveNone,
+        10 => .NotInOurs,
+        11 => .NotFound,
+        12 => .WrongFaction,
+        13 => .RankTooHigh,
+        14 => .RankTooLow,
+        17 => .RanksLocked,
+        18 => .RankInUse,
+        19 => .IgnoresUs,
+        // Of the bank. WrathPlus says nothing here.
+        25 => .TakeLess,
+        26 => .BankLacksMoney,
+        28 => .BankFull,
+        _ => return .None,
+    })
+}
+
+/// Our own rank as it is now, which counts over the list's.
+priv fn Guild.set_rights(mut g: Guild, r: proto.guild_bank.Rights, mut notes: Notes) {
+    if r.rank.to_u64() >= proto.guild.RANKS_MAX { return }
+    g.start()
+    while g.book[0].ranks.len() <= r.rank.to_u64() { g.book[0].ranks.push(proto.guild.NO_RANK) }
+    g.book[0].ranks[r.rank.to_u64()] = r.now
+    notes.add(.Guild(.Rights))
+}
+
+/// A name came. Tells of the log if that was the last one it waited for.
+fn Guild.named(mut g: Guild, shared: Shared, mut notes: Notes) {
+    if g.book.is_empty() || !g.book[0].log_owed { return }
+    let .Some(all) = proto.guild.log(g.book[0].log) else { return }
+    while all.next() is .Some(d) { if !shared.settled(.Player, d.who) || !shared.settled(.Player, d.other) { return } }
+    g.book[0].log_owed = false
+    notes.add(.Guild(.Log))
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+// The server decides who may do what, and says so. We refuse only what the game refuses, and texts
+// that no server takes.
+
+/// Asks for the members. The game does so at most every 10 seconds, or once `Roster { stale }` came.
+pub fn Guild.ask_roster(mut g: Guild, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    g.start()
+    if now_ms < g.book[0].roster_at_ms { return .Some(.TooSoon) }
+    g.book[0].roster_at_ms = later(now_ms, ROSTER_MS)
+    send_empty(mut tx, wire.CMSG_GUILD_ROSTER)
+    .None
+}
+
+/// Asks when the guild was founded and how many are in it.
+pub fn Guild.ask_facts(_g: Guild, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GUILD_INFO) }
+pub fn Guild.ask_log(_g: Guild, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.MSG_GUILD_EVENT_LOG_QUERY.to_u32()) }
+/// Asks what our rank may do, and how much it may still take from the bank today.
+pub fn Guild.ask_rights(_g: Guild, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.MSG_GUILD_PERMISSIONS.to_u32()) }
+
+priv fn send_name(op: u32, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !names_somebody(name) { return .Some(.BadText) }
+    send_text(mut tx, op, name)
+    .None
+}
+
+pub fn Guild.invite(_g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { send_name(wire.CMSG_GUILD_INVITE, name, mut tx) }
+pub fn Guild.remove(_g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { send_name(wire.CMSG_GUILD_REMOVE, name, mut tx) }
+pub fn Guild.promote(_g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { send_name(wire.CMSG_GUILD_PROMOTE, name, mut tx) }
+pub fn Guild.demote(_g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { send_name(wire.CMSG_GUILD_DEMOTE, name, mut tx) }
+/// Makes somebody else the guild master.
+pub fn Guild.hand_over(_g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { send_name(wire.CMSG_GUILD_LEADER, name, mut tx) }
+
+pub fn Guild.accept(mut g: Guild, mut tx: std.bytes.Bytes) { g.answer(wire.CMSG_GUILD_ACCEPT, mut tx) }
+pub fn Guild.decline(mut g: Guild, mut tx: std.bytes.Bytes) { g.answer(wire.CMSG_GUILD_DECLINE, mut tx) }
+
+priv fn Guild.answer(mut g: Guild, op: u32, mut tx: std.bytes.Bytes) {
+    send_empty(mut tx, op)
+    if g.book.is_empty() { return }
+    g.book[0].inviter = ""
+    g.book[0].invited_to = ""
+}
+
+pub fn Guild.quit(_g: Guild, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GUILD_LEAVE) }
+/// Ends the guild, for good and for everybody.
+pub fn Guild.disband(_g: Guild, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GUILD_DISBAND) }
+
+/// An empty text clears it.
+pub fn Guild.post_motd(_g: Guild, text: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !fits(text, proto.guild.MOTD_MAX) { return .Some(.BadText) }
+    send_text(mut tx, wire.CMSG_GUILD_MOTD, text)
+    .None
+}
+
+/// The text of the guild's own window.
+pub fn Guild.post_info(_g: Guild, text: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !fits(text, proto.guild.INFO_MAX) { return .Some(.BadText) }
+    send_text(mut tx, wire.CMSG_GUILD_INFO_TEXT, text)
+    .None
+}
+
+/// Writes a member's note, which all see, or the one for officers. Nothing goes out when it says so
+/// already.
+pub fn Guild.set_note(g: Guild, who: u64, officers: bool, text: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if !fits(text, proto.guild.NOTE_MAX) { return .Some(.BadText) }
+    let .Some(m) = g.member(who) else { return .Some(.NoSuch) }
+    if (if officers { m.officer_note } else { m.note }) == text { return .Some(.Same) }
+    let at = begin(mut tx, if officers { wire.CMSG_GUILD_SET_OFFICER_NOTE } else { wire.CMSG_GUILD_SET_PUBLIC_NOTE })
+    proto.guild.put_note(mut tx, m.name, text)
+    end(mut tx, at)
+    .None
+}
+
+/// A rank's name as the game sends it: no `|`, nothing behind the end of a line, and 15 characters.
+pub fn clean_rank_name(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let chars: u64 = 0
+    for i in 0u64..name.len() {
+        let c = name[i]
+        if c == 0u8 || c == 10u8 || c == 13u8 || out.len() >= 63 { break }
+        // A backslash and an n end a line too. The `|` between them doesn't count.
+        if c == '|' { continue }
+        if c == 'n' && !out.is_empty() && out[out.len() - 1] == 92u8 {
+            let _ = out.try_pop()
+            break
+        }
+        if c & 0xc0u8 != 0x80u8 {
+            chars = chars + 1
+            if chars > proto.guild.RANK_NAME_MAX { break }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Sets all about a rank: its name, rights, copper a day, and the bank's tabs. Start from `page().ranks[rank]`. Bits of the rights that no window shows stay as they are.
+pub fn Guild.save_rank(g: Guild, rank: u32, name: [u8], k: proto.guild.Rank, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if rank.to_u64() >= g.rank_count() { return .Some(.NoSuch) }
+    let clean = clean_rank_name(name)
+    if clean.is_empty() || !std.bytes.is_valid_utf8(clean) { return .Some(.BadText) }
+    let shown: u32 = 0
+    for bit in proto.guild.RIGHTS { shown = shown | bit }
+    let new = k
+    new.rights = (k.rights & shown) | (g.book[0].ranks[rank.to_u64()].rights & (0xffff_ffff ^ shown))
+    let at = begin(mut tx, wire.CMSG_GUILD_RANK)
+    proto.guild.put_rank(mut tx, rank, clean, new)
+    end(mut tx, at)
+    .None
+}
+
+/// Adds a rank below all others.
+pub fn Guild.add_rank(g: Guild, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let clean = clean_rank_name(name)
+    if clean.is_empty() || !std.bytes.is_valid_utf8(clean) { return .Some(.BadText) }
+    if g.rank_count() >= proto.guild.RANKS_MAX { return .Some(.AtLimit) }
+    send_text(mut tx, wire.CMSG_GUILD_ADD_RANK, clean)
+    .None
+}
+
+/// Removes the lowest rank.
+pub fn Guild.drop_rank(g: Guild, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if g.rank_count() <= proto.guild.RANKS_MIN { return .Some(.AtLimit) }
+    send_empty(mut tx, wire.CMSG_GUILD_DEL_RANK)
+    .None
+}
+
+/// 0 before the first list.
+pub fn Guild.rank_count(g: Guild) -> u64 { if g.book.is_empty() || !g.book[0].listed { 0 } else { g.book[0].ranks.len() } }
+
+/// Says something to the guild, or to its officers. A server drops without a word what our rank may
+/// not say, so that is refused here if we know it.
+pub fn Guild.say(g: Guild, text: [u8], officers: bool, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if g.id == 0 { return .Some(.NoGuild) }
+    let right = if officers { proto.guild.MAY_SPEAK_OFFICERS } else { proto.guild.MAY_SPEAK }
+    if g.rights() is .Some(r) && (r & right) == 0u32 { return .Some(.NotAllowed) }
+    if say(if officers { proto.chat.OFFICER } else { proto.chat.GUILD }, .None, [], text, see, mut tx) is .Some(_) { return .Some(.BadText) }
+    .None
+}
+
+// --- The emblem ---------------------------------------------------------------------------------
+
+/// How many there are of each: emblems, their colours, borders, their colours, and backgrounds.
+pub const EMBLEM_COUNTS: [u32; 5] = [170, 17, 6, 17, 51]
+/// What a new one costs, in copper.
+pub const EMBLEM_COST: u32 = 100_000
+
+/// Closing sends nothing.
+pub fn Guild.close_designer(mut g: Guild, mut notes: Notes) {
+    if g.designer() == 0 { return }
+    g.book[0].designer = 0
+    notes.add(.Guild(.TabardClosed))
+}
+
+/// Whose window for the emblem is open, or 0.
+pub fn Guild.designer(g: Guild) -> u64 { if g.book.is_empty() { 0 } else { g.book[0].designer } }
+
+/// Opens the designer's window, by a talk with the NPC. Not while we have another shape.
+pub fn Guild.open_designer(g: Guild, npc: u64, see: See, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if npc == 0 { return .Some(.NoSuch) }
+    if g.designer() == npc { return .Some(.Same) }
+    if see.field(see.me(), fields.UNIT_DISPLAY_ID) != see.field(see.me(), fields.UNIT_NATIVE_DISPLAY_ID) { return .Some(.Says(.EmblemShape)) }
+    send_guid(mut tx, wire.MSG_TABARDVENDOR_ACTIVATE.to_u32(), npc)
+    .None
+}
+
+/// Saves a new emblem, in the order of `EMBLEM_COUNTS`. The checks are the game's, in its order.
+pub fn Guild.save_emblem(mut g: Guild, emblem: [u32; 5], see: See, shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if g.designer() == 0 { return .Some(.NotOpen) }
+    for i in 0u64..5u64 { if emblem[i] >= EMBLEM_COUNTS[i] { return .Some(.Says(.EmblemColors)) } }
+    let .Some(own) = shared.guild(g.id) else { return .Some(.Says(.EmblemNoGuild)) }
+    if own.emblem == emblem { return .Some(.Says(.EmblemSame)) }
+    if g.rank != 0 { return .Some(.Says(.EmblemNotMaster)) }
+    if see.field(see.me(), fields.PLAYER_COINAGE) < EMBLEM_COST { return .Some(.Says(.NoMoney)) }
+    let at = begin(mut tx, wire.MSG_SAVE_GUILD_EMBLEM.to_u32())
+    proto.guild.put_emblem(mut tx, g.designer(), emblem)
+    end(mut tx, at)
+    g.book[0].saving = true
+    notes.add(.Guild(.TabardSaving))
+    .None
+}
+
+/// An emblem was sent and the server hasn't answered.
+pub fn Guild.is_saving(g: Guild) -> bool { !g.book.is_empty() && g.book[0].saving }
+
+priv fn Guild.emblem_answer(mut g: Guild, result: u32, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    let line: Option<GuildSay> = match result {
+        proto.guild.EMBLEM_SAVED => .Some(.EmblemSaved),
+        proto.guild.EMBLEM_BAD_COLORS => .Some(.EmblemColors),
+        proto.guild.EMBLEM_NO_GUILD => .Some(.EmblemNoGuild),
+        proto.guild.EMBLEM_NOT_MASTER => .Some(.EmblemNotMaster),
+        proto.guild.EMBLEM_NO_MONEY => .Some(.EmblemNoMoney),
+        proto.guild.EMBLEM_BAD_VENDOR => .None,
+        _ => return,
+    }
+    if !g.book.is_empty() { g.book[0].saving = false }
+    if line is .Some(x) { notes.add(.Guild(.Says { line: x, words: 0 })) }
+    if result != proto.guild.EMBLEM_SAVED {
+        notes.add(.Guild(.TabardSaving))
+        return
+    }
+    g.ask_anew(now_ms, mut notes, see, mut shared)
+    notes.add(.Guild(.TabardSaved))
+}
+
+/// Bytes on the heap.
+pub fn Guild.heap(g: Guild) -> u64 {
+    let n = g.book.cap() * std.mem.size_of<GuildBook>()
+    for b in g.book {
+        n += b.motd.len() + b.inviter.len() + b.invited_to.len() + b.facts_of.len() + b.roster.cap() + b.log.cap() + b.said.heap()
+        n += b.ranks.cap() * std.mem.size_of<proto.guild.Rank>()
+    }
+    n
+}
+
+/// A name was answered: what waited for it goes on.
+pub fn Play.guild_named(mut p: Play, shared: Shared, mut notes: Notes) {
+    p.guild.named(shared, mut notes)
+    p.bank.named(shared, mut notes)
+    p.charters.named(shared, mut notes)
+}
+
+/// Closes the windows of those that `far` says are.
+pub fn Play.guild_windows(mut p: Play, far: u64 -> bool, mut notes: Notes) {
+    if p.guild.designer() != 0 && far(p.guild.designer()) { p.guild.close_designer(mut notes) }
+    if p.bank.chest() != 0 && far(p.bank.chest()) { p.bank.close(mut notes) }
+    // A charter itself stays open: we carry ours with us, and the game leaves those of others open too.
+    if p.charters.registrar() != 0 && far(p.charters.registrar()) { p.charters.close_registrar(mut notes) }
+    if p.charters.vendor() != 0 && far(p.charters.vendor()) { p.charters.close_vendor(mut notes) }
+}

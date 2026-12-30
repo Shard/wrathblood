@@ -1,0 +1,119 @@
+/// A crew whose sessions can be recorded and watched: it hears everything first and passes it on.
+///
+/// `reels` has the recordings. `door` is where programs with cameras come in: see `view.Door`. The host
+/// holds its sockets and calls `tend` after each step. A session that is neither recorded nor watched pays
+/// two looks at a list for each packet.
+namespace record
+
+pub struct Taped { pub crew: game.Crew, pub reels: Reels, pub door: view.Door }
+
+pub fn Taped.new(move crew: game.Crew) -> Taped { Taped { crew: move crew, reels: Reels.new(), door: view.Door.new() } }
+
+impl session.Ear for Taped {
+    fn hear(mut e: Self, who: u64, op: u16, body: [u8], mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) -> bool {
+        if op == wire.SMSG_LOGIN_SETTIMESPEED || op == wire.SMSG_WEATHER { e.reels.sky(op, body, e.zone(who), now_ms) }
+        if e.door.is_on(who) { e.door.hear(who, op, body, now_ms) }
+        if !e.reels.is_on(who) { return e.crew.hear(who, op, body, mut w, now_ms, mut tx) }
+        let first = e.crew.mates.game(who).is_empty()
+        e.reels.heard(who, op, body, first, now_ms)
+        let from = tx.len()
+        let ok = e.crew.hear(who, op, body, mut w, now_ms, mut tx)
+        e.reels.said(who, tx.view_of()[from..], now_ms)
+        e.reels.is_us(who, w.objects.me())
+        ok
+    }
+
+    fn turn(mut e: Self, who: u64, mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) {
+        let from = tx.len()
+        e.crew.turn(who, mut w, now_ms, mut tx)
+        if e.door.is_on(who) { e.show(who, mut w, now_ms, mut tx) }
+        if !e.reels.is_on(who) { return }
+        if e.reels.is_waiting(who) && e.here(who) { e.join(who, mut w, now_ms) }
+        e.reels.look(who, w, mut e.crew.mates.kit.shared, now_ms, mut tx)
+        e.reels.said(who, tx.view_of()[from..], now_ms)
+        e.reels.done(who, now_ms)
+    }
+
+    fn due(e: Self, who: u64) -> Option<u64> {
+        let own = e.crew.due(who)
+        let .Some(at) = e.door.due(who) else { return own }
+        // Outside of a world there is nothing to show.
+        if e.here(who) { .Some(std.num.min(own ?? at, at)) } else { own }
+    }
+
+    fn left(mut e: Self, who: u64) {
+        e.door.left(who)
+        e.reels.left(who)
+        e.crew.left(who)
+    }
+
+    fn stirred(mut e: Self) -> Option<u64> {
+        // One who has just been given a recorder gets a turn at once, and begins there.
+        if e.reels.fresh.try_pop() is .Some(who) { return .Some(who) }
+        if e.door.stirred() is .Some(who) { return .Some(who) }
+        e.crew.stirred()
+    }
+}
+
+priv fn Taped.zone(t: Taped, who: u64) -> u32 {
+    let g = t.crew.mates.game(who)
+    if g.is_empty() { 0 } else { g[0].zone }
+}
+
+priv fn Taped.here(t: Taped, who: u64) -> bool {
+    let g = t.crew.mates.game(who)
+    !g.is_empty() && g[0].is_here()
+}
+
+priv fn Taped.join(mut t: Taped, who: u64, mut w: world.World, now_ms: u64) {
+    // Blood won't lend a game out of `t` while `t.reels` changes.
+    let reels = std.mem.replace(mut t.reels, Reels.new())
+    let g = t.crew.mates.game(who)
+    if !g.is_empty() { reels.catch_up(who, g[0], mut w, now_ms) }
+    t.reels = move reels
+}
+
+/// Writes a watched session if it is time.
+priv fn Taped.show(mut t: Taped, who: u64, mut w: world.World, now_ms: u64, mut tx: std.bytes.Bytes) {
+    if t.door.due(who) is .Some(at) && at > now_ms || !t.here(who) { return }
+    w.objects.clock(now_ms)
+    let zone = t.zone(who)
+    let air = view.Air {}
+    if t.reels.hour is .Some((h, at)) { air.hear_hour(h, at) }
+    if t.reels.skies.find_index({ s => s.0 == zone }) is .Some(i) { air.hear(wire.SMSG_WEATHER, t.reels.skies[i].1, now_ms) }
+    // Blood won't lend a game out of `t` while `t.door` changes.
+    let door = std.mem.replace(mut t.door, view.Door.new())
+    let g = t.crew.mates.game(who)
+    let own: Option<view.Own> = if g[0].body.is_here() { .Some(view.Own { info: g[0].body.at(now_ms), speeds: g[0].body.speeds }) } else { .None }
+    door.write(who, view.Source { see: play.See { who: who.to_u32(), objects: w.objects, tables: t.crew.tables }, play: g[0].play, shared: t.crew.mates.kit.shared, map: g[0].map, own, air }, now_ms)
+    // Tabards that nobody has asked about yet.
+    for guild in door.guilds(who) { let _ = t.crew.mates.kit.shared.ask(.Guild, guild.to_u64(), 0, who.to_u32(), now_ms, mut tx) }
+    for entry in door.breeds(who) { let _ = t.crew.mates.kit.shared.ask(.Creature, entry.to_u64(), 0, who.to_u32(), now_ms, mut tx) }
+    t.door = move door
+}
+
+/// Call it after each step of the shard, before the door's sockets are served. Mostly there is nothing to do.
+pub fn Taped.tend(mut t: Taped, now_ms: u64) {
+    if !t.door.surveys(now_ms) { return }
+    let all: Vec<view.Place> = []
+    for x in t.door.guests() {
+        let g = t.crew.mates.game(x.who.to_u64())
+        if g.is_empty() || !g[0].is_here() { continue }
+        let i = g[0].body.at(now_ms)
+        all.push(view.Place { who: x.who, map: g[0].map, at: [i.x, i.y, i.z] })
+    }
+    t.door.survey(all, now_ms)
+}
+
+/// `Crew.lend`, and what the orders send is written down. Catch a result in a variable.
+pub fn Taped.lend(mut t: Taped, who: u64, mut s: session.Session, now_ms: u64, mut out: session.Out, on: |mut game.Call| -> ()) {
+    if !t.reels.is_on(who) { return t.crew.lend(who, mut s, now_ms, mut out, on) }
+    let tx = std.bytes.Bytes.new()
+    t.crew.lend(who, mut s, now_ms, mut out, { mut c =>
+        on(mut c)
+        // In the order in which they go out.
+        tx.push_bytes(c.kit.notes.tx)
+        tx.push_bytes(c.kit.tx)
+    })
+    t.reels.said(who, tx, now_ms)
+}

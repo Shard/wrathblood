@@ -1,0 +1,147 @@
+/// The stable master's window: the pets we left there, and the places we bought.
+///
+/// From wrathplus-app-ui/src/ui_stable/{mod,net,wrath}.rs and the drag rules of
+/// wrathplus-ui/src/script/stable.rs. Left out: the model in the window, and which pet is selected
+/// in it.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum StableNote {
+    /// A list came: PET_STABLE_SHOW. It opens the window, and comes again after each change.
+    Shown { master: u64 },
+    /// PET_STABLE_CLOSED.
+    Closed,
+    /// ERR_NOT_ENOUGH_MONEY.
+    TooPoor,
+    /// PETTAME_CANTCONTROLEXOTIC: only beast masters take such a pet along.
+    TooExotic,
+    /// The server did nothing, and the game says nothing.
+    Refused { reason: u8 },
+}
+
+/// Its places: 0 for the pet that is with us, then up to four in the stable.
+pub const STABLE_PLACES: u64 = 5
+
+pub struct Stable {
+    /// `MSG_LIST_STABLED_PETS` as it came. Empty while the window is closed.
+    list: Vec<u8>,
+}
+
+pub fn Stable.new() -> Stable { Stable { list: [] } }
+
+/// The open window, `.None` when there is none.
+pub fn Stable.shown(s: Stable) -> Option<proto.stable.Stabled> { if s.list.is_empty() { .None } else { proto.stable.read_stabled(s.list) } }
+
+/// With whom we deal, or 0.
+pub fn Stable.master(s: Stable) -> u64 { if s.shown() is .Some(x) { x.master } else { 0 } }
+
+pub fn Stable.close(mut s: Stable, mut notes: Notes) {
+    if s.list.is_empty() { return }
+    s.list = []
+    notes.add(.Stable(.Closed))
+}
+
+/// The number of the pet in a place, 0 when it is empty. The server doesn't say in which place a pet
+/// is, so those in the stable stand side by side.
+pub fn Stable.pet_at(s: Stable, place: u64) -> u32 {
+    let found = 0u32
+    let next = 1u64
+    let .Some(list) = s.shown() else { return 0 }
+    list.each({ p =>
+        let at = if p.flags == proto.stable.WITH_US { 0u64 } else { next }
+        if at == place { found = p.number }
+        if at != 0 { next += 1 }
+    })
+    found
+}
+
+/// What the next place costs, 0 when we have them all.
+pub fn Stable.next_price(s: Stable, see: See) -> u32 {
+    let .Some(list) = s.shown() else { return 0 }
+    if see.tables.table(.StablePrices).find(list.places.to_u32() + 1) is .Some(r) { r.u32(1) } else { 0 }
+}
+
+/// Whether a list makes sense: one pet with us at most, no more in the stable than there are places,
+/// and nobody twice. The client keeps what it has when one doesn't.
+priv fn is_sound(list: proto.stable.Stabled) -> bool {
+    let sound = true
+    let numbers: Vec<u32> = []
+    let (with_us, stabled) = (0u32, 0u32)
+    list.each({ p =>
+        if numbers.contains(p.number) { sound = false }
+        numbers.push(p.number)
+        match p.flags {
+            proto.stable.WITH_US => { with_us += 1 },
+            proto.stable.STABLED => { stabled += 1 },
+            _ => { sound = false },
+        }
+    })
+    sound && with_us <= 1 && stabled <= list.places.to_u32()
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Leaves the pet that is with us in the stable. The server finds the place.
+pub fn Stable.leave_pet(s: Stable, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(list) = s.shown() else { return .Some(.NotOpen) }
+    let room = false
+    for place in 1u64..list.places.to_u64() + 1 { if s.pet_at(place) == 0 { room = true } }
+    if s.pet_at(0) == 0 || !room { return .Some(.NoSuch) }
+    send_guid(mut tx, wire.CMSG_STABLE_PET, list.master)
+    .None
+}
+
+/// Takes a pet out of the stable. The one that is with us goes in for it. `out` says whether it is
+/// really at our side, as `Pets.guid` knows it, and not only ours to call.
+pub fn Stable.take_pet(s: Stable, number: u32, out: bool, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(list) = s.shown() else { return .Some(.NotOpen) }
+    let there = false
+    list.each({ p => if p.number == number && p.flags == proto.stable.STABLED { there = true } })
+    if !there { return .Some(.NoSuch) }
+    let at = begin(mut tx, if out || s.pet_at(0) != 0 { wire.CMSG_STABLE_SWAP_PET } else { wire.CMSG_UNSTABLE_PET })
+    proto.stable.put_pet(mut tx, list.master, number)
+    end(mut tx, at)
+    .None
+}
+
+/// Buys the next place.
+pub fn Stable.buy_place(s: Stable, see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(list) = s.shown() else { return .Some(.NotOpen) }
+    if s.next_price(see) == 0 { return .Some(.NoSuch) }
+    send_guid(mut tx, wire.CMSG_BUY_STABLE_SLOT, list.master)
+    .None
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// What the server says when a pet was left, taken or swapped, or a place bought.
+priv fn stable_did(result: u8) -> bool { result >= 8u8 && result <= 10u8 }
+
+pub fn Stable.packet(mut s: Stable, op: u16, body: [u8], mut notes: Notes, see: See, mut shared: Shared, now_ms: u64) -> bool {
+    match op {
+        wire.MSG_LIST_STABLED_PETS => {
+            let .Some(list) = proto.stable.read_stabled(body) else { return notes.spoiled() }
+            if !is_sound(list) { return true }
+            list.each({ p =>
+                // Their families, and with them icons and food, are in the templates.
+                if p.entry != 0 { let _ = shared.ask(.Creature, p.entry.to_u64(), 0, see.who, now_ms, mut notes.tx) }
+            })
+            s.list = body.to_vec()
+            notes.add(.Stable(.Shown { master: list.master }))
+        },
+        wire.SMSG_STABLE_RESULT => {
+            let .Some(result) = proto.stable.read_result(body) else { return notes.spoiled() }
+            // Nothing that succeeds brings the new list with it.
+            if stable_did(result) {
+                if s.master() != 0 { send_guid(mut notes.tx, wire.MSG_LIST_STABLED_PETS.to_u32(), s.master()) }
+            } else {
+                notes.add(.Stable(match result { 1 => .TooPoor, 12 => .TooExotic, _ => .Refused { reason: result } }))
+            }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Stable.heap(s: Stable) -> u64 { s.list.cap() }

@@ -1,0 +1,118 @@
+/// Files for a camera that moves, read by two threads of their own: one brings land, models and
+/// water to the card, the other the solid world that `ground` answers from. The thread that draws
+/// asks, and takes in what came when it likes.
+///
+/// Each thread has an archive chain of its own, since a chain can't be lent to a fork.
+namespace viewer
+
+/// What the thread that draws asks for.
+enum Ask {
+    /// All that a place needs, in one parcel, as after a jump. `turn` comes back with it.
+    Jump { want: scene.Want, turn: u32 }
+    /// The camera moved on. Tiles come one at a time.
+    Move(scene.Want)
+    Water(scene.WaterWant)
+}
+
+enum News {
+    /// `turn` is that of the jump it belongs to, or 0.
+    World { parcel: scene.Parcel, turn: u32, ms: f64 }
+    Water(scene.WaterNews)
+    Trouble(gfx.Failed)
+}
+
+/// Tiles of the solid world.
+struct Plot { map: u32, folder: str, tiles: Vec<ground.TileName> }
+linear struct Loan { name: ground.TileName, lease: ground.Lease }
+
+/// What the loading thread works with. It is made on the thread that draws, and travels.
+struct Kit { land: scene.Loader, water: scene.WaterLoader }
+
+/// What the drawing thread is about to ask for. It gathers here, and `send` posts it.
+struct Post { asks: Vec<Ask>, plots: Vec<Plot> }
+
+fn Post.send(mut p: Post, asks: std.sync.Channel<Ask>, plots: std.sync.Channel<Plot>) {
+    let (a, q) = (std.mem.replace(mut p.asks, []), std.mem.replace(mut p.plots, []))
+    for x in move a { let _ = asks.try_send(move x) }
+    for x in move q { let _ = plots.try_send(move x) }
+}
+
+/// The end of the loans, with what nobody took.
+fn end_loans(move loans: std.sync.Channel<Loan>) {
+    std.sync.Channel.close_drain(move loans) { move l => let Loan { lease, .. } = move l; ground.Lease.release(move lease) }
+}
+
+/// Loads land, models and water until the asks end, and gives its tools back. A failure of the card
+/// goes to the thread that draws, as news.
+fn bring_world(data: str, kits: std.sync.Channel<Kit>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> Option<Kit> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, gfx.Gpu } {
+    let .Ok(k) = try kits.recv() else { return .None }
+    let r: Result<(), gfx.Failed> = try bring(data, mut k, asks, news)
+    if move r is .Err(e) { let _ = news.try_send(.Trouble(move e)) }
+    .Some(move k)
+}
+
+priv fn bring(data: str, mut k: Kit, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let c = own_chain(data)?
+    defer archive.Chain.close(move c)
+    let goal: Option<scene.Want> = .None
+    let (turn, whole) = (0u32, false)
+    while true {
+        if goal is .None { match try asks.recv() { .Ok(a) => take(mut k, c, move a, news, mut goal, mut turn, mut whole)?, .Err(_) => return } }
+        // Of several places only the last counts.
+        while true { match asks.try_recv() { .Ok(a) => take(mut k, c, move a, news, mut goal, mut turn, mut whole)?, .Err(e) => { if e is .Closed { return }; break } } }
+        if goal is .None { continue }
+        let t0 = std.perf.now_ns()
+        let left = 0u64
+        if goal is .Some(want) {
+            let q = k.land.load(c, want, if whole { std.u64.MAX } else { 1 })?
+            left = q.left
+            let _ = news.try_send(.World { parcel: move q, turn, ms: ms_since(t0) })
+        }
+        turn = 0
+        whole = false
+        if left == 0 { goal = .None }
+    }
+}
+
+priv fn take(mut k: Kit, c: archive.Chain, move a: Ask, news: std.sync.Channel<News>, mut goal: Option<scene.Want>, mut turn: u32, mut whole: bool) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    match move a {
+        .Jump { want, turn: t } => { goal = .Some(move want); turn = t; whole = true },
+        .Move(want) => { goal = .Some(move want) },
+        .Water(want) => { let _ = news.try_send(.Water(k.water.load(c, want)?)) },
+    }
+}
+
+fn own_chain(data: str) -> archive.Chain needs { std.sys.Fs } fails { gfx.Failed } {
+    try { archive.Chain.open(archive.Plan.read(data, archive.Mount.stock("enUS"))?)? } catch { _ => fail gfx.Failed { call: "open", label: data.clone(), why: "the archives can't be read" } }
+}
+
+/// How much of the solid world is kept, lent or not.
+const SOLID_BYTES: u64 = 400_000_000
+
+/// Reads tiles of the solid world until the plots end.
+fn bring_ground(data: str, plots: std.sync.Channel<Plot>, loans: std.sync.Channel<Loan>) needs { std.sys.Fs } {
+    let opened: Result<archive.Chain, gfx.Failed> = try own_chain(data)
+    let .Ok(c) = move opened else { return }
+    defer archive.Chain.close(move c)
+    let store = ground.Store.open(SOLID_BYTES, liquids(c))
+    defer ground.Store.close(move store)
+    while true {
+        let .Ok(p) = try plots.recv() else { break }
+        for t in p.tiles {
+            let lease = store.tile(p.map, p.folder, t.x, t.y, { name, mut out => scene.read_file(c, name, mut out) })
+            match loans.try_send(Loan { name: t, lease: move lease }) {
+                .Ok(_) => {},
+                .Err(.Full { item }) | .Err(.Closed { item }) => { let Loan { lease, .. } = move item; ground.Lease.release(move lease) },
+            }
+        }
+    }
+}
+
+priv fn liquids(c: archive.Chain) -> ground.Liquids {
+    let b: Vec<u8> = []
+    if scene.read_file(c, "DBFilesClient\\LiquidType.dbc", mut b) {
+        let r: Result<ground.Liquids, gamedata.TableError> = try ground.Liquids.read(b)
+        if move r is .Ok(l) { return move l }
+    }
+    ground.Liquids.stock()
+}

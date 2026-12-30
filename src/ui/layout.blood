@@ -1,0 +1,689 @@
+/// Where widgets lie. A rectangle is worked out when somebody asks for it or it is drawn, and stays
+/// until something it hangs on changes.
+///
+/// Ported from WrathPlus's crates/wrathplus-ui/src/layout.rs (the arithmetic, bit for bit) and
+/// script/{layout,clip,scrollframe}.rs, region/layout.rs. WrathPlus works out all frames, then all
+/// regions, and again until nothing changes. Here each widget knows which others are tied to it, so a
+/// change marks just those, and asking follows the anchors to what is known. Left out: its cache of
+/// fingerprints, and `SetClampRectInsets`, which it stores without using it too.
+///
+/// Different from WrathPlus:
+/// - What hangs on a circle of anchors without being in it lies where the circle says. There, frames
+///   made before the circle's do not see it.
+/// - OnSizeChanged runs once a tick, with the size the frame has then. There it also runs for sizes in
+///   between, if a script has asked for them.
+namespace ui
+
+/// On the screen, in units of it: the origin is the lower left corner, up is more.
+@derive(Copy, Eq)
+pub struct Rect { pub left: f32, pub bottom: f32, pub right: f32, pub top: f32 }
+
+/// The smallest around both.
+pub fn Rect.with(a: Rect, b: Rect) -> Rect {
+    Rect { left: std.f32.min(a.left, b.left), bottom: std.f32.min(a.bottom, b.bottom), right: std.f32.max(a.right, b.right), top: std.f32.max(a.top, b.top) }
+}
+
+/// What is in both. When they don't meet, its right is left of its left or its top below its bottom.
+pub fn Rect.within(a: Rect, b: Rect) -> Rect {
+    Rect { left: std.f32.max(a.left, b.left), bottom: std.f32.max(a.bottom, b.bottom), right: std.f32.min(a.right, b.right), top: std.f32.min(a.top, b.top) }
+}
+
+pub fn Rect.width(r: Rect) -> f32 { r.right - r.left }
+pub fn Rect.height(r: Rect) -> f32 { r.top - r.bottom }
+
+const NOWHERE: Rect = Rect { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }
+
+/// What changed about a widget. Everything that changes one says so here, once it has.
+@derive(Copy, Eq)
+pub enum Touch {
+    /// Its size or its anchors.
+    Place
+    /// Its parent or its scale, with all that is in it. Also a widget that is new.
+    Tree
+    /// It came into view or went out of it.
+    View
+    /// Its strata, level or layer.
+    Order
+    /// What it shows: picture, colour, text.
+    Look
+    /// The alpha of a frame, with all that is in it.
+    Fade
+}
+
+/// What is known about a widget's place. It takes no memory until somebody asks where one of its 128
+/// neighbours is, so windows that nobody opens cost nothing here.
+@derive(Copy)
+priv struct Spot {
+    rect: Rect = NOWHERE,
+    /// While its place is being worked out, when that began.
+    mark: u32 = 0,
+    /// How many quads of a frame are in the list, see order.blood.
+    quads: u32 = 0,
+    state: u16 = 0,
+}
+
+// Spot.state
+/// `rect` is up to date, or that there is none. When it isn't, neither is anything tied to it.
+const KNOWN: u16 = 0x1
+/// It lies somewhere.
+const PLACED: u16 = 0x2
+/// It waits in `Drawn.queue`, `Layout.sized` or `Layout.ranges`.
+const QUEUED: u16 = 0x4
+const LISTED: u16 = 0x8
+const DUE: u16 = 0x10
+/// It waits in `Layout.asked`.
+const ASKED: u16 = 0x20
+
+/// What layout remembers for a session.
+pub struct Layout {
+    /// By index, in blocks like a `Pool`'s, which are empty until they are needed.
+    spots: Vec<Vec<Spot>>,
+    /// For the walks below, so that they don't take new memory each time.
+    todo: Vec<Id>,
+    path: Vec<Visit>,
+    open: Vec<Id>,
+    /// Frames with an OnSizeChanged that may have another size now, and the rectangle they had.
+    sized: Vec<(Id, Rect)>,
+    /// Scroll frames whose child may be larger or smaller now.
+    ranges: Vec<Id>,
+    /// Textures that need the size of a picture nobody has said.
+    asked: Vec<Id>,
+    /// How many places were worked out, for whoever measures.
+    pub solved: u64,
+}
+
+pub fn Layout.new() -> Layout { Layout { spots: [], todo: [], path: [], open: [], sized: [], ranges: [], asked: [], solved: 0 } }
+
+fn Layout.spot(l: Layout, it: Id) -> Spot {
+    let i = (it.index() - 1).to_u64()
+    let b = i / BLOCK.to_u64()
+    if b >= l.spots.len() || l.spots[b].is_empty() { Spot {} } else { l.spots[b][i % BLOCK.to_u64()] }
+}
+
+fn Layout.edit(mut l: Layout, it: Id) -> [Spot] {
+    let i = (it.index() - 1).to_u64()
+    let b = i / BLOCK.to_u64()
+    let k = i % BLOCK.to_u64()
+    if l.spots.len() <= b { l.spots.reserve(b + 1 - l.spots.len()); while l.spots.len() <= b { l.spots.push([]) } }
+    if l.spots[b].is_empty() { l.spots[b] = Vec.filled(BLOCK.to_u64(), Spot {}) }
+    l.spots[b].slice_mut(k, k + 1)
+}
+
+fn Layout.is(l: Layout, it: Id, state: u16) -> bool { l.spot(it).state & state != 0 }
+fn Layout.set(mut l: Layout, it: Id, state: u16, on: bool) {
+    let s = l.edit(it)
+    s[0].state = if on { s[0].state | state } else { s[0].state & (state ^ 0xffff) }
+}
+
+// ---- something changed ----
+
+/// Every function that changes a widget calls this, once it has. It costs little: what hangs on the
+/// widget is marked, and nothing is worked out.
+pub fn Ui.touch(mut u: Ui, it: Id, what: Touch) {
+    if it == NONE || u.store.kind(it).number() > 24 { return }
+    match what {
+        .Place => u.unsettle(it),
+        .Tree => {
+            if u.store.is_frame(it) { u.touch_tree(it) } else { u.unsettle(it); u.queue(it) }
+        }
+        .View => { u.queue(it); u.range_due(it) }
+        .Look => u.queue(it),
+        .Order | .Fade => u.queue_tree(it),
+    }
+}
+
+/// The frame a widget is drawn with: itself, or the one a region is in.
+fn Ui.frame_of(u: Ui, it: Id) -> Id { if u.store.is_frame(it) { it } else { u.store.thing(it).parent } }
+
+/// Its place isn't known any more, nor that of anything tied to it, however far.
+priv fn Ui.unsettle(mut u: Ui, it: Id) {
+    u.layout.todo.push(it)
+    while u.layout.todo.try_pop() is .Some(at) {
+        let s = u.layout.spot(at)
+        // What is tied to it isn't known either then.
+        if s.state & KNOWN == 0 { continue }
+        u.layout.set(at, KNOWN, false)
+        u.work += 1
+        let t = u.store.thing(at)
+        if t.flags & SIZED != 0 { u.watch(at, s) }
+        if t.kind == .ScrollFrame {
+            let child = u.store.extra(at).holds
+            if child != NONE {
+                u.layout.todo.push(child)
+                // What is in it may lie as before, and show less or more.
+                u.queue_tree(child)
+                u.due(at)
+            }
+        }
+        u.queue(at)
+        u.range_due(at)
+        let n = t.hung
+        while n != 0 {
+            let a = u.store.anchors.at(n)
+            u.layout.todo.push(a.owner)
+            n = a.hung_next
+        }
+    }
+}
+
+/// The same for all that is in a frame, whose scale or parent is another.
+priv fn Ui.touch_tree(mut u: Ui, it: Id) {
+    let at = it
+    while at != NONE {
+        u.work += 1
+        let t = u.store.thing(at)
+        let inside = t.flags & HELD != 0 || (t.parent != NONE && u.store.has(t.parent, INSIDE))
+        if inside != (t.flags & INSIDE != 0) { u.store.set(at, INSIDE, inside) }
+        u.unsettle(at)
+        u.queue(at)
+        let r = u.store.first_region(at)
+        while r != NONE { u.work += 1; u.unsettle(r); r = u.store.next(r) }
+        at = u.store.after(it, at)
+    }
+    u.range_due(it)
+}
+
+/// A widget was just made. It has no place and shows nothing yet, so nothing else has to be said.
+fn Ui.arrived(mut u: Ui, it: Id) {
+    let t = u.store.thing(it)
+    if !t.kind.is_frame() {
+        // What was known about the region that had this index before.
+        if u.layout.spot(it).state != 0 { let s = u.layout.edit(it); s[0] = Spot {} }
+        return
+    }
+    if t.parent != NONE && u.store.has(t.parent, INSIDE) { u.store.set(it, INSIDE, true); u.range_due(it) }
+    if t.kind != .Frame { u.queue(it) }
+}
+
+/// All places are to be worked out anew: the screen has another size, or its pixels have.
+fn Ui.unsettle_all(mut u: Ui) {
+    for n in 1..=u.store.count() {
+        let it = u.store.any(n)
+        if it != NONE && u.store.kind(it).number() < 25 { u.unsettle(it); if u.store.is_frame(it) { u.queue(it) } }
+    }
+}
+
+// ---- working it out ----
+
+/// Where a widget lies, `.None` while its anchors don't say. This is what GetLeft and all others
+/// read, and what is drawn.
+pub fn Ui.rect(mut u: Ui, stock: Stock, it: Id) -> Option<Rect> {
+    let s = u.layout.spot(it)
+    if s.state & KNOWN == 0 {
+        if u.store.kind(it).number() > 24 { return .None }
+        u.settle(stock, it)
+        s = u.layout.spot(it)
+    }
+    if s.state & PLACED != 0 { .Some(s.rect) } else { .None }
+}
+
+/// One widget on the way from the one that was asked for to what is known.
+@derive(Copy)
+priv struct Visit {
+    it: Id,
+    /// The next of its anchors to look at, or `SCROLL`.
+    at: u32,
+    /// The earliest mark that is reached from it.
+    low: u32,
+}
+
+/// The one tie of a scroll frame's child.
+const SCROLL: u32 = 0xffff_ffff
+
+priv fn Ui.visit(mut u: Ui, it: Id) {
+    let t = u.store.thing(it)
+    // Its place in `open`, from 1. Marks are only good within one call of `settle`.
+    let mark = (u.layout.open.len() + 1).to_u32()
+    let s = u.layout.edit(it)
+    s[0].mark = mark
+    // Where it was is forgotten now: one that hangs on itself must not see it.
+    s[0].state = s[0].state & (PLACED ^ 0xffff)
+    u.layout.open.push(it)
+    u.layout.path.push(Visit { it, at: if t.flags & HELD != 0 { SCROLL } else { t.anchors }, low: mark })
+}
+
+/// Works out the place of a widget and of all it hangs on that isn't known, those first that nothing
+/// is missing for. This is Tarjan's way to find what goes round in circles, without recursion: a
+/// chain may be thousands long.
+priv fn Ui.settle(mut u: Ui, stock: Stock, it: Id) {
+    u.visit(it)
+    while !u.layout.path.is_empty() {
+        let top = u.layout.path.len() - 1
+        let v = u.layout.path[top]
+        if v.at != 0 {
+            let to = NONE
+            if v.at == SCROLL { to = u.store.extra(v.it).held; u.layout.path[top].at = 0 }
+            else { let a = u.store.anchors.at(v.at); to = a.to; u.layout.path[top].at = a.next }
+            if to == NONE || u.store.find(to.raw) == NONE { continue }
+            let s = u.layout.spot(to)
+            if s.state & KNOWN != 0 { continue }
+            if s.mark == 0 { u.visit(to) } else if s.mark < v.low { u.layout.path[top].low = s.mark }
+            continue
+        }
+        let _ = u.layout.path.try_pop()
+        if top > 0 && v.low < u.layout.path[top - 1].low { u.layout.path[top - 1].low = v.low }
+        if v.low != u.layout.spot(v.it).mark { continue }
+        // It and what was opened after it go round in a circle, or it is alone.
+        if u.layout.open.len() == v.low.to_u64() {
+            let _ = u.layout.open.try_pop()
+            let r = u.lie(stock, v.it)
+            u.lay(v.it, r)
+        } else { u.settle_circle(stock, v.low.to_u64() - 1) }
+    }
+}
+
+/// Writes down where a widget lies.
+priv fn Ui.lay(mut u: Ui, it: Id, r: Option<Rect>) {
+    u.work += 1
+    u.layout.solved += 1
+    let s = u.layout.edit(it)
+    s[0].mark = 0
+    match r {
+        .Some(rect) => { s[0].rect = rect; s[0].state = s[0].state | KNOWN | PLACED }
+        .None => s[0].state = (s[0].state | KNOWN) & (PLACED ^ 0xffff),
+    }
+}
+
+/// Rounds after which a circle that never settles is left as it is.
+const ROUNDS: u64 = 100
+
+/// Those from `from` on in `open` hang on each other. In each round the frames find their places from
+/// nothing, in the order they were made, and then the regions do from where they were, until a round
+/// changes nothing. Which of them was asked for makes no difference.
+priv fn Ui.settle_circle(mut u: Ui, stock: Stock, from: u64) {
+    let all: Vec<Id> = []
+    while u.layout.open.len() > from { if u.layout.open.try_pop() is .Some(it) { all.push(it) } }
+    all.sort_unstable_by { (a: Id, b: Id) -> std.Ordering =>
+        let x = !u.store.is_frame(a)
+        let y = !u.store.is_frame(b)
+        if x == y { a.index().cmp(b.index()) } else { x.cmp(y) }
+    }
+    // A circle of a hundred thousand gets fewer rounds.
+    let rounds = std.num.clamp(1_000_000 / all.len(), 3, ROUNDS)
+    let was: Vec<Option<Rect>> = Vec.filled(all.len(), Option<Rect>.None)
+    for _ in 0u64..rounds {
+        let changed = false
+        for it in all { if u.store.is_frame(it) { u.layout.set(it, PLACED, false) } }
+        for i in 0u64..all.len() {
+            let r = u.lie(stock, all[i])
+            u.work += 1
+            if r == was[i] { if r is .None { continue } } else { changed = true; was[i] = r }
+            let s = u.layout.edit(all[i])
+            match r {
+                .Some(rect) => { s[0].rect = rect; s[0].state = s[0].state | PLACED }
+                .None => s[0].state = s[0].state & (PLACED ^ 0xffff),
+            }
+        }
+        if !changed { break }
+    }
+    for i in 0u64..all.len() { u.lay(all[i], was[i]) }
+}
+
+/// No anchor says anything about this edge.
+const UNSET: f64 = std.f64.INFINITY
+
+/// Where a widget's own anchors and size put it, as far as its targets have a place.
+priv fn Ui.lie(mut u: Ui, stock: Stock, it: Id) -> Option<Rect> {
+    let t = u.store.thing(it)
+    let frame = t.kind.is_frame()
+    let s = u.store.body(if frame { it } else { t.parent }).effective.to_f64()
+    // Left, middle and right, and top, middle and bottom. Of several anchors for one of them the
+    // first point in the order of `Point` counts, not the one that was set first.
+    let x: [f64; 3] = [UNSET, UNSET, UNSET]
+    let y: [f64; 3] = [UNSET, UNSET, UNSET]
+    let row: [u32; 3] = [3, 3, 3]
+    let col: [u32; 3] = [3, 3, 3]
+    let n = t.anchors
+    if t.flags & HELD != 0 {
+        // A scroll frame's child has the one tie to its frame, whatever its anchors say.
+        n = 0
+        let by = u.store.extra(it).held
+        let r = u.layout.spot(by)
+        if r.state & PLACED == 0 { return .None }
+        let o = u.scrolled(by)
+        x[0] = s * o[0].to_f64() + r.rect.left.to_f64()
+        y[0] = s * o[1].to_f64() + r.rect.top.to_f64()
+    }
+    while n != 0 {
+        let a = u.store.anchors.at(n)
+        n = a.next
+        let to = NOWHERE
+        if a.to == NONE {
+            // The screen is there for frames only.
+            if !frame { continue }
+            to.right = u.screen[0]
+            to.top = u.screen[1]
+        } else {
+            if u.store.find(a.to.raw) == NONE { continue }
+            let r = u.layout.spot(a.to)
+            if r.state & PLACED == 0 { continue }
+            to = r.rect
+        }
+        let p = a.point.number()
+        let q = a.to_point.number()
+        let (c, r) = (p % 3, p / 3)
+        if r < row[c.to_u64()] {
+            row[c.to_u64()] = r
+            let (l, k) = (to.left.to_f64(), to.right.to_f64())
+            let o = s * a.x.to_f64()
+            x[c.to_u64()] = match q % 3 { 0 => o + l, 1 => (k + l) * 0.5 + o, _ => o + k }
+        }
+        if c < col[r.to_u64()] {
+            col[r.to_u64()] = c
+            let (b, h) = (to.bottom.to_f64(), to.top.to_f64())
+            let o = s * a.y.to_f64()
+            y[r.to_u64()] = match q / 3 { 0 => o + h, 1 => (h + b) * 0.5 + o, _ => o + b }
+        }
+    }
+    let size = [t.width, t.height]
+    if !frame {
+        if x[0] != UNSET && x[2] != UNSET && y[0] != UNSET && y[2] != UNSET { size = [0.0, 0.0] } else { size = u.extent(stock, it, false) }
+    }
+    let (left, right) = ends(x[0], x[1], x[2], size[0], s)?
+    let (bottom, top) = ends(y[2], y[1], y[0], size[1], s)?
+    if t.flags & CLAMPED != 0 && frame {
+        let (l, r) = clamped(left, right, u.screen[0])
+        let (b, h) = clamped(bottom, top, u.screen[1])
+        return .Some(Rect { left: l, bottom: b, right: r, top: h })
+    }
+    .Some(Rect { left, bottom, right, top })
+}
+
+/// The two ends of an axis. An end without an anchor follows from the other one and the size, then
+/// from the middle and the size, then from the other one and the middle.
+priv fn ends(low: f64, middle: f64, high: f64, size: f32, scale: f64) -> Option<(f32, f32)> {
+    let span = (size.to_f64() * scale).to_f32()
+    let l = low.to_f32()
+    let m = middle.to_f32()
+    let h = high.to_f32()
+    let a = if low != UNSET { l } else { other_end(m, h, -span) }
+    let b = if high != UNSET { h } else { other_end(m, l, span) }
+    // Neither missing, nor beyond what numbers can say.
+    if std.f32.is_finite(a) && std.f32.is_finite(b) { .Some((a, b)) } else { .None }
+}
+
+priv fn other_end(middle: f32, other: f32, span: f32) -> f32 {
+    let (m, o, s) = (middle.to_f64(), other.to_f64(), span.to_f64())
+    if o != UNSET && s != 0.0 { return (o + s).to_f32() }
+    if m == UNSET { return std.f32.INFINITY }
+    if s != 0.0 { return ((-s * 0.5 + m).to_f32().to_f64() + s).to_f32() }
+    if o != UNSET { ((m - o) + m).to_f32() } else { std.f32.INFINITY }
+}
+
+/// Moved back onto the screen, its lower end first.
+priv fn clamped(low: f32, high: f32, most: f32) -> (f32, f32) {
+    let l = low
+    let h = high
+    if l < 0.0 { h = (h.to_f64() - l.to_f64()).to_f32(); l = 0.0 }
+    if h > most { l = (l.to_f64() - (h.to_f64() - most.to_f64())).to_f32(); h = most }
+    (l, h)
+}
+
+/// The least a font string measures, even without a text.
+const LEAST_TEXT: f32 = 1.0
+/// A plain colour is a picture of 8 by 8.
+const PLAIN: f32 = 8.0
+
+/// How large a region is in its own units: as it was given, else as large as its text or its picture.
+/// With `whole`, a text's width is that of its longest line before any wrapping: what GetWidth says.
+fn Ui.extent(mut u: Ui, stock: Stock, it: Id, whole: bool) -> [f32; 2] {
+    let t = u.store.thing(it)
+    let z = [t.width, t.height]
+    if z[0] != 0.0 && z[1] != 0.0 && t.kind != .FontString { return z }
+    if t.kind == .FontString {
+        if z[0] == 0.0 || z[1] == 0.0 {
+            let m = u.measure(stock, it)
+            if z[0] == 0.0 { z[0] = if whole { m.natural } else { m.width } }
+            if z[1] == 0.0 { z[1] = m.height }
+        }
+        return [std.f32.max(z[0], LEAST_TEXT), std.f32.max(z[1], LEAST_TEXT)]
+    }
+    if t.kind == .Texture && t.state != 0 {
+        let a = u.arts.at(t.state)
+        let own: [f32; 2] = if a.fill is .Some(_) { [PLAIN, PLAIN] } else if a.file != NO_WORD { u.picture_size(stock, it, a.file) } else { [0.0, 0.0] }
+        if z[0] == 0.0 { z[0] = own[0] }
+        if z[1] == 0.0 { z[1] = own[1] }
+    }
+    z
+}
+
+/// How large pictures are, in texels: what a texture measures that got no size. It's the same for all
+/// sessions of a process. The host fills it, either all at once or with what `Ui.sizes_wanted` says.
+pub struct Sizes { known: Map<str, [u16; 2]> }
+
+pub fn Sizes.new() -> Sizes { Sizes { known: Map.new() } }
+
+/// The path as scripts write it: any case, either slash, with or without its ending. Zeros for a
+/// picture that isn't there.
+pub fn Sizes.add(mut s: Sizes, path: str, width: u16, height: u16) { let _ = s.known.insert(bare_path(std.bytes.of_str(path)), [width, height]) }
+
+pub fn Sizes.count(s: Sizes) -> u64 { s.known.len() }
+
+/// `.None` while the host hasn't said.
+pub fn Sizes.of(s: Sizes, path: [u8]) -> Option<[f32; 2]> {
+    if s.known.len() == 0 || path.len() > LONG_PATH { return .None }
+    let z = s.known.lookup(bare_path(path))?
+    .Some([z[0].to_f32(), z[1].to_f32()])
+}
+
+const LONG_PATH: u64 = 300
+/// So many textures at once wait for the size of their picture. The rest asks again.
+const MOST_ASKED: u64 = 10_000
+
+priv fn Ui.picture_size(mut u: Ui, stock: Stock, it: Id, file: Word) -> [f32; 2] {
+    if stock.sizes.of(u.words.bytes(file)) is .Some(z) { return z }
+    if u.layout.asked.len() < MOST_ASKED && !u.layout.is(it, ASKED) { u.layout.set(it, ASKED, true); u.layout.asked.push(it) }
+    [0.0, 0.0]
+}
+
+/// The pictures whose sizes this session needs and `stock.sizes` hasn't got, each once. They come up
+/// when somebody asks for the place of a texture without a size, or it is to be drawn. Give them to
+/// `Sizes.add` and call `sizes_came`.
+pub fn Ui.sizes_wanted(u: Ui, stock: Stock) -> Vec<str> {
+    let out: Vec<str> = []
+    if u.layout.asked.is_empty() { return out }
+    let seen: Set<str> = Set.new()
+    for it in u.layout.asked {
+        let .Some(w) = u.asked_for(it) else { continue }
+        let path = u.words.bytes(w)
+        if path.len() > LONG_PATH || stock.sizes.of(path) is .Some(_) { continue }
+        if seen.insert(bare_path(path)) { out.push(u.words.text(w)) }
+    }
+    out
+}
+
+/// Textures that were waiting lie elsewhere now, if their pictures' sizes are known.
+pub fn Ui.sizes_came(mut u: Ui, stock: Stock) {
+    if u.layout.asked.is_empty() { return }
+    let asked = std.mem.take(mut u.layout.asked)
+    for it in asked {
+        let w = u.asked_for(it)
+        if w is .Some(file) && stock.sizes.of(u.words.bytes(file)) is .None && u.words.bytes(file).len() <= LONG_PATH { u.layout.asked.push(it); continue }
+        if u.store.find(it.raw) == NONE { continue }
+        u.layout.set(it, ASKED, false)
+        if w is .Some(_) { u.touch(it, .Place) }
+    }
+}
+
+priv fn Ui.asked_for(u: Ui, it: Id) -> Option<Word> {
+    if u.store.find(it.raw) == NONE { return .None }
+    let t = u.store.thing(it)
+    if t.kind != .Texture || t.state == 0 { return .None }
+    let a = u.arts.at(t.state)
+    if a.file == NO_WORD || a.fill is .Some(_) { .None } else { .Some(a.file) }
+}
+
+/// In small letters, with backslashes, without `.blp` or `.tga`.
+priv fn bare_path(path: [u8]) -> str {
+    let end = path.len()
+    if end > 4 && (same_letters(".blp", path[end - 4..end]) || same_letters(".tga", path[end - 4..end])) { end -= 4 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for c in path[0..end] { out.push_byte(if c == 0x2f { 0x5c } else { lower(c) }) }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- the screen ----
+
+/// Another size of the screen: `width` by `height` units, of which one is `pixels` pixels of the
+/// picture. `dense` is how many of those the system counts as one point, 2 on a Retina display.
+/// Texts are measured in whole pixels, so they come out differently too. True when something changed.
+pub fn Ui.resize(mut u: Ui, width: f32, height: f32, pixels: f32, dense: f32 = 1.0) -> bool {
+    if u.screen == [width, height] && u.pixels == pixels && u.dense == dense { return false }
+    for n in [width, height, pixels, dense] { if !std.f32.is_finite(n) || n <= 0.0 { return false } }
+    u.screen = [width, height]
+    u.pixels = pixels
+    u.dense = dense
+    u.forget_measures()
+    u.unsettle_all()
+    true
+}
+
+// ---- scroll frames ----
+
+/// Puts a frame into a scroll frame as what it scrolls, instead of the one it had; `NONE` for none.
+/// From then on it lies at the scroll frame's upper left corner, moved by what is scrolled, and
+/// nothing in it is seen outside of the scroll frame. Its own anchors wait until it is let go.
+pub fn Ui.hold_child(mut u: Ui, scroll: Id, child: Id) {
+    let old = if u.store.body(scroll).extra == 0 { NONE } else { u.store.extra(scroll).holds }
+    if old == child { return }
+    if old != NONE { u.let_go(old) }
+    if child != NONE {
+        let other = if u.store.has(child, HELD) { u.store.extra(child).held } else { NONE }
+        if other != NONE { let e = u.store.edit_extra(other); e[0].holds = NONE }
+        let e = u.store.edit_extra(child)
+        e[0].held = scroll
+        u.store.set(child, HELD, true)
+    }
+    let e = u.store.edit_extra(scroll)
+    e[0].holds = child
+    if child != NONE { u.touch(child, .Tree) }
+    u.due(scroll)
+}
+
+priv fn Ui.let_go(mut u: Ui, child: Id) {
+    let e = u.store.edit_extra(child)
+    e[0].held = NONE
+    u.store.set(child, HELD, false)
+    u.touch(child, .Tree)
+}
+
+/// The part of the screen in which a frame, and what is in it, can be seen and hit: that of all the
+/// scroll frames around it. `.None` for all of it. When nothing is left the rectangle is turned
+/// inside out.
+pub fn Ui.clip(mut u: Ui, stock: Stock, it: Id) -> Option<Rect> {
+    let at = u.frame_of(it)
+    let out: Option<Rect> = .None
+    while at != NONE && u.store.has(at, INSIDE) {
+        if u.store.has(at, HELD) {
+            let by = u.store.extra(at).held
+            if by != NONE && u.rect(stock, by) is .Some(r) { out = .Some(if out is .Some(o) { o.within(r) } else { r }) }
+        }
+        at = u.store.thing(at).parent
+    }
+    out
+}
+
+/// GetHorizontalScrollRange and GetVerticalScrollRange: how much further than its scroll frame the
+/// child reaches with all that is shown in it, in the frame's own units.
+pub fn Ui.scroll_range(mut u: Ui, stock: Stock, scroll: Id) -> [f32; 2] {
+    let child = u.store.extra(scroll).holds
+    if child == NONE { return [0.0, 0.0] }
+    let .Some(own) = u.rect(stock, scroll) else { return [0.0, 0.0] }
+    let all: Option<Rect> = u.rect(stock, child)
+    let at = child
+    while at != NONE {
+        u.work += 1
+        let seen = at == child || u.store.has(at, VISIBLE)
+        if seen {
+            if u.rect(stock, at) is .Some(r) { all = .Some(if all is .Some(a) { a.with(r) } else { r }) }
+            let g = u.store.first_region(at)
+            while g != NONE {
+                u.work += 1
+                let t = u.store.thing(g)
+                if t.flags & (SHOWN | DETACHED) == SHOWN && u.rect(stock, g) is .Some(r) { all = .Some(if all is .Some(a) { a.with(r) } else { r }) }
+                g = t.next
+            }
+        }
+        at = u.store.after(child, at, seen)
+    }
+    let .Some(a) = all else { return [0.0, 0.0] }
+    let s = u.scale(child)
+    let k = u.scale(scroll)
+    [std.f32.max(a.width() / s - own.width() / k, 0.0), std.f32.max(a.height() / s - own.height() / k, 0.0)]
+}
+
+/// The scroll frames around a widget may scroll further now, or less far.
+priv fn Ui.range_due(mut u: Ui, it: Id) {
+    let at = u.frame_of(it)
+    while at != NONE && u.store.has(at, INSIDE) {
+        if u.store.has(at, HELD) {
+            let by = u.store.extra(at).held
+            // Then those further out are in the list too.
+            if u.layout.is(by, DUE) { return }
+            u.due(by)
+        }
+        at = u.store.thing(at).parent
+    }
+}
+
+priv fn Ui.due(mut u: Ui, scroll: Id) {
+    if u.layout.is(scroll, DUE) { return }
+    u.layout.set(scroll, DUE, true)
+    u.layout.ranges.push(scroll)
+}
+
+// ---- telling frames that they have another size ----
+
+/// A frame got an OnSizeChanged, or lost it.
+fn Ui.watch_size(mut u: Ui, it: Id, on: bool) {
+    u.store.set(it, SIZED, on)
+    // It has no size yet, or another than when it was last seen, so this will be news.
+    let s = u.layout.spot(it)
+    if on && s.state & KNOWN == 0 { u.watch(it, s) }
+}
+
+/// Remembers how large it was, to compare at the end of the tick.
+priv fn Ui.watch(mut u: Ui, it: Id, s: Spot) {
+    if s.state & LISTED != 0 { return }
+    u.layout.set(it, LISTED, true)
+    u.layout.sized.push((it, if s.state & PLACED != 0 { s.rect } else { NOWHERE }))
+}
+
+/// Things layout does between two handlers.
+@derive(Copy)
+pub enum LayoutStep {
+    /// At the end of a tick: OnSizeChanged and OnScrollRangeChanged for those that have changed.
+    Told
+}
+
+/// Says at the end of a tick that some may have to be told, or will be once every OnUpdate has run.
+fn Ui.tell_sizes(mut u: Ui) { if !u.layout.sized.is_empty() || !u.layout.ranges.is_empty() || !u.scripts.updates.is_empty() { u.then(.Layout(.Told)) } }
+
+/// A change smaller than this isn't told.
+const SIZE_STEP: f64 = 0.0000002384185791015625
+
+fn Ui.layout_step(mut u: Ui, stock: Stock, _vm: luavm.Vm, s: LayoutStep) -> i32 needs { luavm.Lua } {
+    match s { .Told => {} }
+    // What the handlers change is told at the end of the next tick, or one that grows would never end.
+    let sized = std.mem.take(mut u.layout.sized)
+    sized.sort_unstable_by { (a: (Id, Rect), b: (Id, Rect)) -> std.Ordering => a.0.index().cmp(b.0.index()) }
+    for (it, _) in sized { u.layout.set(it, LISTED, false) }
+    for (it, old) in sized {
+        let .Some(r) = u.rect(stock, it) else { continue }
+        let w = (r.right.to_f64() - r.left.to_f64()) - (old.right.to_f64() - old.left.to_f64())
+        let h = (r.top.to_f64() - r.bottom.to_f64()) - (old.top.to_f64() - old.bottom.to_f64())
+        // As WrathPlus has it: in units of the screen.
+        if std.f64.abs(w) >= SIZE_STEP || std.f64.abs(h) >= SIZE_STEP { u.fire(it, .OnSizeChanged, move [.Num(r.width().to_f64()), .Num(r.height().to_f64())]) }
+    }
+    let ranges = std.mem.take(mut u.layout.ranges)
+    ranges.sort_unstable_by { (a: Id, b: Id) -> std.Ordering => a.index().cmp(b.index()) }
+    for it in ranges { u.layout.set(it, DUE, false) }
+    for it in ranges {
+        let now = u.scroll_range(stock, it)
+        if now == u.store.extra(it).told { continue }
+        let e = u.store.edit_extra(it)
+        e[0].told = now
+        u.fire(it, .OnScrollRangeChanged, move [.Num(now[0].to_f64()), .Num(now[1].to_f64())])
+    }
+    0
+}

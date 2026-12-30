@@ -1,0 +1,334 @@
+/// The window in which we trade with another player.
+///
+/// From WrathPlus's ui_trade/{mod,net,initiate}.rs. The server shows each side only what the other
+/// puts in, so our own side is kept here. A request needs no yes from the player: the game answers
+/// it by itself. Left out: money held by the cursor, and the text for an inventory error with which
+/// a trade closes (WrathPlus has none either).
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TradeNote {
+    /// The game says this. An `_S` in it is the name of `who`.
+    Says { line: Say, who: u64 },
+    /// TRADE_SHOW and TRADE_CLOSED.
+    Opened, Closed,
+    /// TRADE_REQUEST_CANCEL.
+    Cancelled,
+    /// A slot from 0 to 6 changed. Slot 6 is only worked on and not traded.
+    OurItem { slot: u8 }, TheirItem { slot: u8 },
+    OurGold, TheirGold,
+    /// TRADE_UPDATE.
+    Changed,
+    /// Who accepts now.
+    Accepts { ours: bool, theirs: bool },
+}
+
+pub struct TradeSide {
+    pub gold: u32 = 0,
+    /// What will be cast on the item in slot 6.
+    pub spell: u32 = 0,
+    /// Only the slots that hold something, in any order.
+    pub items: Vec<proto.trade.Item> = [],
+}
+
+pub struct Trading {
+    /// With whom, also before the window opens.
+    pub partner: u64,
+    pub open: bool,
+    pub ours: TradeSide,
+    pub theirs: TradeSide,
+    pub we_accept: bool,
+    pub they_accept: bool,
+    /// The player's setting "Block Trades".
+    pub blocked: bool,
+    /// The player can't trade now: a cinematic runs, something else steers the character or the
+    /// auction house is open. Whoever knows says so here.
+    pub busy: bool,
+    /// We asked for this trade.
+    priv asked: bool,
+    /// Our money when we last looked, while the window is open.
+    priv purse: u32,
+    priv ignored: Ignored,
+}
+
+pub fn Trading.new() -> Trading {
+    Trading {
+        partner: 0, open: false, ours: TradeSide {}, theirs: TradeSide {}, we_accept: false, they_accept: false, blocked: false,
+        busy: false, asked: false, purse: 0, ignored: Ignored.new(),
+    }
+}
+
+/// The trade is over or a new one begins. What the player has set stays.
+priv fn Trading.reset(mut t: Trading) {
+    t.partner = 0
+    t.open = false
+    t.ours = TradeSide {}
+    t.theirs = TradeSide {}
+    t.we_accept = false
+    t.they_accept = false
+    t.asked = false
+}
+
+priv fn Trading.close_window(mut t: Trading, mut notes: Notes) {
+    if t.open { notes.add(.Trading(.Closed)) }
+    t.reset()
+}
+
+/// What is in one of our slots, or theirs.
+pub fn TradeSide.at(s: TradeSide, slot: u8) -> Option<proto.trade.Item> { .Some(s.items[s.items.find_index({ x => x.slot == slot })?]) }
+
+pub fn Trading.packet(mut t: Trading, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_TRADE_STATUS => {
+            let .Some(s) = proto.trade.status(body) else { return notes.spoiled() }
+            t.status(s, now_ms, mut notes, see, mut shared)
+            true
+        },
+        wire.SMSG_TRADE_STATUS_EXTENDED => {
+            let .Some(o) = proto.trade.offer(body) else { return notes.spoiled() }
+            t.offer(o, mut notes)
+            true
+        },
+        wire.SMSG_CONTACT_LIST | wire.SMSG_FRIEND_STATUS => {
+            // Chat and the friends' window have read it already.
+            t.ignored.packet(op, body)
+            true
+        },
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => {
+            if t.open { t.watch_purse(see, mut notes) }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn Trading.status(mut t: Trading, s: proto.trade.Status, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    if status_line(s.what) is .Some(line) {
+        // Only whoever asked hears of a refusal by name, and only while the other can be seen.
+        if !line.names_someone() { notes.add(.Trading(.Says { line, who: 0 })) }
+        else if t.asked && see.is_player(t.partner) {
+            let _ = shared.ask(.Player, t.partner, 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Trading(.Says { line, who: t.partner }))
+        }
+    }
+    let before = (t.we_accept, t.they_accept)
+    match s.what {
+        1 => t.answer(s.who, now_ms, mut notes, see, mut shared),
+        2 => if !t.open {
+            t.open = true
+            t.purse = see.objects.field(see.me(), fields.PLAYER_COINAGE)
+            notes.add(.Trading(.Opened))
+        },
+        3 => {
+            notes.add(.Trading(.Cancelled))
+            t.close_window(mut notes)
+            return
+        },
+        4 => { t.they_accept = true },
+        7 => {
+            if t.we_accept { send_empty(mut notes.tx, wire.CMSG_UNACCEPT_TRADE) }
+            t.we_accept = false
+            t.they_accept = false
+        },
+        8 | 12 => {
+            t.close_window(mut notes)
+            return
+        },
+        9 => { t.they_accept = false },
+        // Not the window, only what we put into one slot is refused. 255 means the money.
+        22 => if s.slot == 0xffu8 {
+            if t.ours.gold != 0u32 {
+                t.ours.gold = 0
+                notes.add(.Trading(.OurGold))
+            }
+        } else { t.take_out(s.slot, mut notes) },
+        0 | 5 | 6 | 10 | 11 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 => {
+            t.asked = false
+            if !t.open { t.partner = 0 }
+        },
+        _ => (),
+    }
+    t.tell_accepts(before, mut notes)
+}
+
+priv fn Trading.tell_accepts(t: Trading, before: (bool, bool), mut notes: Notes) {
+    if t.open && (t.we_accept, t.they_accept) != before { notes.add(.Trading(.Accepts { ours: t.we_accept, theirs: t.they_accept })) }
+}
+
+priv fn status_line(what: u32) -> Option<Say> {
+    .Some(match what {
+        0 | 5 => .PlayerBusy,
+        3 => .TradeCancelled,
+        6 => .GenericNoTarget,
+        8 => .TradeComplete,
+        10 => .TradeTooFar,
+        11 => .WrongFaction,
+        14 => .IgnoresYou,
+        15 => .Stunned,
+        16 => .TargetStunned,
+        17 => .PlayerDead,
+        18 => .TradeTargetDead,
+        19 => .LoggingOut,
+        20 => .TargetLoggingOut,
+        21 => .RestrictedAccount,
+        22 => .TradeWrongRealm,
+        _ => return .None,
+    })
+}
+
+/// Somebody asks for a trade. The order of the checks is the game's, but for who can't be seen,
+/// which WrathPlus asks before who is ignored.
+priv fn Trading.answer(mut t: Trading, who: u64, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) {
+    if t.asked || !see.is_player(who) { return }
+    if t.ignored.has(who) { send_empty(mut notes.tx, wire.CMSG_IGNORE_TRADE) }
+    else if see.is_dead_or_ghost(who) || t.busy { send_empty(mut notes.tx, wire.CMSG_BUSY_TRADE) }
+    else if t.blocked {
+        send_empty(mut notes.tx, wire.CMSG_BUSY_TRADE)
+        let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx)
+        notes.add(.Trading(.Says { line: .TradeBlocked, who }))
+    } else {
+        t.close_window(mut notes)
+        t.partner = who
+        send_empty(mut notes.tx, wire.CMSG_BEGIN_TRADE)
+    }
+}
+
+/// One side anew.
+priv fn Trading.offer(mut t: Trading, o: proto.trade.Offer, mut notes: Notes) {
+    let theirs = o.theirs != 0u8
+    let side = TradeSide { gold: o.gold, spell: o.spell }
+    let rows = o.items
+    // A server sends all seven rows. In an empty one there is only the slot.
+    while rows.next() is .Some(x) { if x.item != 0u32 && x.slot <= proto.trade.SLOT_NOT_TRADED && side.at(x.slot) is .None { side.items.push(x) } }
+    let before = (t.we_accept, t.they_accept)
+    t.we_accept = false
+    t.they_accept = false
+    if theirs { std.mem.swap(mut t.theirs, mut side) } else { std.mem.swap(mut t.ours, mut side) }
+    if !t.open { return }
+    // `side` is the old one now.
+    let changed = false
+    for slot in 0u8..7u8 {
+        let is = if theirs { t.theirs.at(slot) } else { t.ours.at(slot) }
+        if is == side.at(slot) { continue }
+        changed = true
+        notes.add(.Trading(if theirs { .TheirItem { slot } } else { .OurItem { slot } }))
+    }
+    let gold = side.gold != o.gold
+    if changed || gold { notes.add(.Trading(.Changed)) }
+    t.tell_accepts(before, mut notes)
+    if gold { notes.add(.Trading(if theirs { .TheirGold } else { .OurGold })) }
+}
+
+priv fn Trading.take_out(mut t: Trading, slot: u8, mut notes: Notes) {
+    if t.ours.at(slot) is .None { return }
+    t.ours.items.retain({ x => x.slot != slot })
+    notes.add(.Trading(.OurItem { slot }))
+    notes.add(.Trading(.Changed))
+}
+
+/// Nobody can offer more than they have: when our money shrinks, so does the offer.
+priv fn Trading.watch_purse(mut t: Trading, see: See, mut notes: Notes) {
+    let money = see.objects.field(see.me(), fields.PLAYER_COINAGE)
+    if money == t.purse { return }
+    t.purse = money
+    if t.ours.gold > money { t.give_gold(money, mut notes) }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks somebody for a trade.
+pub fn Trading.ask(mut t: Trading, who: u64, now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> Option<Refusal> {
+    let me = see.me()
+    if who == 0 || me == 0 || (who != me && !see.is_player(who)) { return .Some(.NoSuch) }
+    if see.is_dead_or_ghost(me) { return .Some(.Says(.PlayerDead)) }
+    if who == me { return .Some(.Says(.TradeSelf)) }
+    t.close_window(mut notes)
+    t.partner = who
+    t.asked = true
+    let _ = shared.ask(.Player, who, 0, see.who, now_ms, mut notes.tx)
+    notes.add(.Trading(.Says { line: .TradeStarted, who }))
+    send_guid(mut notes.tx, wire.CMSG_INITIATE_TRADE, who)
+    .None
+}
+
+/// Offers this much copper, all in all.
+pub fn Trading.offer_gold(mut t: Trading, copper: u32, mut notes: Notes) -> Option<Refusal> {
+    if !t.open { return .Some(.NotOpen) }
+    t.give_gold(copper, mut notes)
+    .None
+}
+
+priv fn Trading.give_gold(mut t: Trading, copper: u32, mut notes: Notes) {
+    let before = (t.we_accept, t.they_accept)
+    let moved = t.ours.gold != copper
+    t.ours.gold = copper
+    t.we_accept = false
+    t.they_accept = false
+    send_u32(mut notes.tx, wire.CMSG_SET_TRADE_GOLD, copper)
+    if moved { notes.add(.Trading(.Changed)) }
+    t.tell_accepts(before, mut notes)
+    if moved { notes.add(.Trading(.OurGold)) }
+}
+
+/// Puts an item of ours into slot 0 to 6. `bag` and `at` are where it lies, as the server counts;
+/// `item` is its GUID.
+pub fn Trading.put(mut t: Trading, slot: u8, bag: u8, at: u8, item: u64, see: See, mut notes: Notes) -> Option<Refusal> {
+    if !t.open { return .Some(.NotOpen) }
+    if slot > proto.trade.SLOT_NOT_TRADED { return .Some(.NoSuch) }
+    let start = begin(mut notes.tx, wire.CMSG_SET_TRADE_ITEM)
+    proto.trade.put_item(mut notes.tx, slot, bag, at)
+    end(mut notes.tx, start)
+    if see.objects.kind(item) is .None { return .None }
+    let before = (t.we_accept, t.they_accept)
+    t.ours.items.retain({ x => x.slot != slot })
+    let o = see.objects
+    t.ours.items.push(proto.trade.Item {
+        slot, item: o.field(item, fields.OBJECT_ENTRY), display: 0, count: std.num.max(o.field(item, fields.ITEM_STACK_COUNT), 1u32),
+        wrapped: 0, gift_from: 0, enchant: 0, gems: [0, 0, 0], made_by: 0, charges: 0, suffix: 0, random_property: 0, lock: 0,
+        max_durability: o.field(item, fields.ITEM_MAXDURABILITY), durability: o.field(item, fields.ITEM_DURABILITY),
+    })
+    t.we_accept = false
+    t.they_accept = false
+    notes.add(.Trading(.OurItem { slot }))
+    notes.add(.Trading(.Changed))
+    t.tell_accepts(before, mut notes)
+    .None
+}
+
+/// The first slot of ours that is free and traded, for a click on something in a bag.
+pub fn Trading.free_slot(t: Trading) -> Option<u8> {
+    for slot in 0u8..proto.trade.SLOT_NOT_TRADED { if t.ours.at(slot) is .None { return .Some(slot) } }
+    .None
+}
+
+pub fn Trading.take_back(mut t: Trading, slot: u8, mut notes: Notes) -> Option<Refusal> {
+    if !t.open { return .Some(.NotOpen) }
+    if slot > proto.trade.SLOT_NOT_TRADED { return .Some(.NoSuch) }
+    let at = begin(mut notes.tx, wire.CMSG_CLEAR_TRADE_ITEM)
+    notes.tx.push_byte(slot)
+    end(mut notes.tx, at)
+    let before = (t.we_accept, t.they_accept)
+    t.we_accept = false
+    t.they_accept = false
+    t.take_out(slot, mut notes)
+    t.tell_accepts(before, mut notes)
+    .None
+}
+
+/// Accepts what lies in the window, or takes that back.
+pub fn Trading.accept(mut t: Trading, yes: bool, mut notes: Notes) -> Option<Refusal> {
+    if !t.open { return .Some(.NotOpen) }
+    let before = (t.we_accept, t.they_accept)
+    t.we_accept = yes
+    if yes { send_u32(mut notes.tx, wire.CMSG_ACCEPT_TRADE, 1) } else { send_empty(mut notes.tx, wire.CMSG_UNACCEPT_TRADE) }
+    t.tell_accepts(before, mut notes)
+    .None
+}
+
+/// Ends the trade, open or only asked for. The game says so to the server either way.
+pub fn Trading.cancel(mut t: Trading, mut notes: Notes) {
+    send_empty(mut notes.tx, wire.CMSG_CANCEL_TRADE)
+    t.close_window(mut notes)
+}
+
+pub fn Trading.heap(t: Trading) -> u64 { (t.ours.items.cap() + t.theirs.items.cap()) * std.mem.size_of<proto.trade.Item>() + t.ignored.who.cap() * 8 }

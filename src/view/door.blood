@@ -1,0 +1,408 @@
+/// The wire between a host that plays characters and a program that draws them: a local socket, one
+/// for each shard. `Door` is the host's end and `Line` the other. Both are pure: whoever has the
+/// socket hands in what came and sends what is to go.
+///
+/// A program with cameras calls, hears which characters there are, and names those it wants to watch.
+/// Only for them does the host write a view, ten times a second. While nobody calls, a door has
+/// nothing but the list of names.
+///
+/// ```blood
+/// // The host. `record.Taped` has a door and does the rest: packets, views, places.
+/// door.admit(view.Guest { who, name, token, contract, opened_ms })     // when a session begins
+/// door.dismiss(who)                                                    // when it is removed
+/// let c = door.open()                                                  // somebody connected
+/// if !door.take(c, bytes) { .. }                                       // hang up, and door.close(c)
+/// send(door.unsent(c)); door.sent(c, n)                                // after each step of the shard
+/// ```
+///
+/// A frame is the length of the rest in 4 bytes, what it is in one, and the rest. All numbers are
+/// little-endian. The socket belongs to one user (mode 0600), so there is no token.
+namespace view
+
+const LINK: u8 = 1
+
+// What a host says.
+const HELLO: u8 = 1
+/// A character: number, name, token, contract, age of its control port.
+const GUEST: u8 = 2
+/// It is gone for good.
+const PARTED: u8 = 3
+/// Where everyone is.
+const PLACES: u8 = 4
+/// A message of a `Writer`.
+const VIEW: u8 = 5
+/// It is watched, and in no world now.
+const AWAY: u8 = 6
+/// A single picture is wanted.
+const STILL: u8 = 7
+
+// What a program with cameras says. HELLO has the port of its streams, STILL the picture.
+const WATCH: u8 = 11
+const LEAVE: u8 = 12
+const AGAIN: u8 = 13
+const SURVEY: u8 = 14
+
+/// The longest frame. A picture of 4K as PNG has some 15 MB.
+const FRAME_MAX: u64 = 67_108_864
+/// A caller that has so much unread is hung up on.
+const UNREAD_MAX: u64 = 8_388_608
+
+/// How often a watched session is written, and how often places are, in milliseconds.
+const VIEW_MS: u64 = 100
+const PLACES_MS: u64 = 1000
+
+/// A session that may be watched.
+@derive(Eq, Show)
+pub struct Guest {
+    /// Its number in the shard.
+    pub who: u32
+    /// The name of its control port, or of its character.
+    pub name: str
+    /// The token and contract of its control port, for those who follow `GET /stream` from there.
+    pub token: str = ""
+    pub contract: str = ""
+    /// When that port opened, on the host's clock.
+    pub opened_ms: u64 = 0
+}
+
+/// Where a session's character is.
+@derive(Copy, Eq, Show)
+pub struct Place { pub who: u32, pub map: u32, pub at: [f32; 3] }
+
+/// What a control port's `GET /screenshot` answers with.
+pub struct Still { pub mime: str, pub w: u32, pub h: u32, pub bytes: Vec<u8> }
+
+priv struct Caller {
+    here: bool = false
+    /// It has said hello.
+    known: bool = false
+    /// The port of its streams, or 0.
+    port: u16 = 0
+    /// It wants to know where everyone is.
+    surveys: bool = false
+    came: std.bytes.Bytes
+    goes: std.bytes.Bytes
+}
+
+/// A session that somebody watches.
+priv struct Seat { who: u64, writer: Writer, due_ms: u64, by: Vec<u64> }
+
+pub struct Door {
+    guests: Vec<Guest>
+    callers: Vec<Caller>
+    seats: Vec<Seat>
+    /// By session, its place in `seats` plus one, or 0. Empty while nobody is watched.
+    places: Vec<u32>
+    /// Sessions that want a turn, since somebody has begun to watch them.
+    fresh: Vec<u64>
+    surveyed_ms: u64
+    tickets: u32
+    /// Questions for a picture, by ticket and caller, and the answers.
+    asked: Vec<(u32, u64)>
+    stills: Vec<(u32, Option<Still>)>
+    room: std.bytes.Bytes
+}
+
+pub fn Door.new() -> Door { Door { guests: [], callers: [], seats: [], places: [], fresh: [], surveyed_ms: 0, tickets: 0, asked: [], stills: [], room: std.bytes.Bytes.new() } }
+
+// ---- the host's side ----
+
+/// Lets a session be watched under a name. One with the same number goes first.
+pub fn Door.admit(mut d: Door, move g: Guest, now_ms: u64) {
+    d.dismiss(g.who.to_u64())
+    for i in 0u64..d.callers.len() { if d.callers[i].known { put_guest(mut d.callers[i].goes, g, now_ms) } }
+    d.guests.push(move g)
+}
+
+/// A session is no more.
+pub fn Door.dismiss(mut d: Door, who: u64) {
+    let .Some(i) = d.guests.find_index({ g => g.who.to_u64() == who }) else { return }
+    let _ = try d.guests.remove(i)
+    if d.seat(who) is .Some(s) { d.drop_seat(s) }
+    for k in 0u64..d.callers.len() { if d.callers[k].known { put_who(mut d.callers[k].goes, PARTED, who) } }
+}
+
+/// Somebody has connected. Returns the number of the connection.
+pub fn Door.open(mut d: Door) -> u64 {
+    let c = Caller { here: true, came: std.bytes.Bytes.new(), goes: std.bytes.Bytes.new() }
+    let i = d.callers.find_index({ x => !x.here }) ?? d.callers.len()
+    if i == d.callers.len() { d.callers.push(move c) } else { d.callers[i] = move c }
+    i
+}
+
+/// The connection is gone. Whom only it watched nobody watches now.
+pub fn Door.close(mut d: Door, c: u64) {
+    if c >= d.callers.len() || !d.callers[c].here { return }
+    d.callers[c] = Caller { came: std.bytes.Bytes.new(), goes: std.bytes.Bytes.new() }
+    let i = d.seats.len()
+    while i > 0 { i -= 1; d.rise(i, c) }
+    // Nobody will answer these.
+    for (ticket, by) in d.asked { if by == c { d.stills.push((ticket, .None)) } }
+    d.asked.retain({ a => a.1 != c })
+    if !d.callers.any({ x => x.here }) { d.callers = [] }
+}
+
+/// Takes bytes that came. False when they make no sense or it has long read nothing: hang up.
+pub fn Door.take(mut d: Door, c: u64, data: [u8], now_ms: u64) -> bool {
+    if c >= d.callers.len() || !d.callers[c].here { return false }
+    let b = std.mem.replace(mut d.callers[c].came, std.bytes.Bytes.new())
+    b.push_bytes(data)
+    let at = 0u64
+    let ok = true
+    while ok {
+        match next_frame(b, at) {
+            .Later => break,
+            .Broken => ok = false,
+            .Whole { kind, from, to } => {
+                at = to
+                ok = d.said(c, kind, b.view_of()[from..to], now_ms)
+            },
+        }
+    }
+    b.consume(at)
+    d.callers[c].came = move b
+    ok && d.callers[c].goes.len() <= UNREAD_MAX
+}
+
+/// What waits to be sent. `sent` says how much of it went.
+pub fn Door.unsent(d: Door, c: u64) -> [u8] from { d } { d.callers[c].goes.view_of() }
+pub fn Door.sent(mut d: Door, c: u64, n: u64) {
+    d.callers[c].goes.consume(std.num.min(n, d.callers[c].goes.len()))
+    // A first view of a crowd is large, and the next ones are small.
+    if d.callers[c].goes.is_empty() && d.callers[c].goes.cap() > 65536 { d.callers[c].goes = std.bytes.Bytes.new() }
+}
+/// It has long read nothing: hang up.
+pub fn Door.is_stuck(d: Door, c: u64) -> bool { d.callers[c].goes.len() > UNREAD_MAX }
+
+/// Connections, whether open or not: numbers from 0 on.
+pub fn Door.len(d: Door) -> u64 { d.callers.len() }
+/// Whether anybody is connected at all.
+@inline
+pub fn Door.is_open(d: Door) -> bool { !d.callers.is_empty() }
+
+/// The address of a session's live stream, for `GET /stream` on its control port: status 307 with this
+/// as `Location`. `query` is what stood behind the `?`. `.None` while no program with cameras is there.
+pub fn Door.stream(d: Door, name: str, query: str) -> Option<str> {
+    let whom = ""
+    std.enc.push_percent(mut whom, name, .Component)
+    for c in d.callers { if c.port != 0 { return .Some("http://127.0.0.1:${c.port}/s/$whom/stream${if query.is_empty() { "" } else { "?" }}$query") } }
+    .None
+}
+
+/// Asks for a picture of a session, for `GET /screenshot`. Returns a ticket for `take_stills`, or
+/// `.None` while no program with cameras is there.
+pub fn Door.still(mut d: Door, who: u64, query: str) -> Option<u32> {
+    let c = d.callers.find_index({ x => x.port != 0 })?
+    d.tickets = d.tickets.wrapping_add(1)
+    let at = begin(mut d.callers[c].goes, STILL)
+    d.callers[c].goes.push_u32_le(d.tickets)
+    d.callers[c].goes.push_u32_le(who.to_u32())
+    put_text(mut d.callers[c].goes, query)
+    end(mut d.callers[c].goes, at)
+    d.asked.push((d.tickets, c))
+    .Some(d.tickets)
+}
+/// Pictures that have come, by their tickets. `.None` for one that nobody can draw now.
+pub fn Door.take_stills(mut d: Door) -> Vec<(u32, Option<Still>)> { std.mem.take(mut d.stills) }
+
+// ---- what a listener does for it: see record.Taped ----
+
+/// Whether somebody watches this session.
+@inline
+pub fn Door.is_on(d: Door, who: u64) -> bool { who < d.places.len() && d.places[who] != 0 }
+
+/// A packet of a watched session.
+pub fn Door.hear(mut d: Door, who: u64, op: u16, body: [u8], now_ms: u64) { if d.seat(who) is .Some(s) { d.seats[s].writer.hear(op, body, now_ms) } }
+
+/// When a watched session is to be written.
+pub fn Door.due(d: Door, who: u64) -> Option<u64> { if d.seat(who) is .Some(s) { .Some(d.seats[s].due_ms) } else { .None } }
+
+/// Writes a watched session, for all who watch it.
+pub fn Door.write(mut d: Door, who: u64, s: Source, now_ms: u64) {
+    let .Some(i) = d.seat(who) else { return }
+    d.seats[i].due_ms = now_ms + VIEW_MS
+    d.room.clear()
+    let at = begin(mut d.room, VIEW)
+    d.room.push_u32_le(who.to_u32())
+    d.seats[i].writer.write(s, now_ms, mut d.room)
+    end(mut d.room, at)
+    d.tell(i)
+}
+
+/// Creatures whose template a watched session has to ask for. See `Writer.breeds`.
+pub fn Door.breeds(d: Door, who: u64) -> [u32] from { d } { if d.seat(who) is .Some(i) { d.seats[i].writer.breeds.view_of() } else { d.places.view_of()[0..0] } }
+/// Guilds whose emblem a watched session has to ask for. See `Writer.guilds`.
+pub fn Door.guilds(d: Door, who: u64) -> [u32] from { d } { if d.seat(who) is .Some(i) { d.seats[i].writer.guilds.view_of() } else { d.places.view_of()[0..0] } }
+
+/// A watched session has left its world. It may come back.
+pub fn Door.left(mut d: Door, who: u64) {
+    let .Some(i) = d.seat(who) else { return }
+    d.seats[i].writer.again()
+    // Back in a world, it is shown at once.
+    d.seats[i].due_ms = 0
+    d.room.clear()
+    put_who(mut d.room, AWAY, who)
+    d.tell(i)
+}
+
+/// A session that wants a turn, since somebody has just begun to watch it.
+pub fn Door.stirred(mut d: Door) -> Option<u64> { d.fresh.try_pop() }
+
+/// Whether it is time to say where everyone is.
+pub fn Door.surveys(d: Door, now_ms: u64) -> bool { !d.callers.is_empty() && now_ms >= d.surveyed_ms + PLACES_MS && d.callers.any({ c => c.surveys }) }
+pub fn Door.survey(mut d: Door, all: [Place], now_ms: u64) {
+    d.surveyed_ms = now_ms
+    d.room.clear()
+    let at = begin(mut d.room, PLACES)
+    for p in all {
+        d.room.push_u32_le(p.who)
+        d.room.push_u32_le(p.map)
+        put_place(mut d.room, p.at)
+    }
+    end(mut d.room, at)
+    for i in 0u64..d.callers.len() { if d.callers[i].surveys { d.callers[i].goes.push_bytes(d.room) } }
+}
+/// The sessions there are, by their numbers.
+pub fn Door.guests(d: Door) -> [Guest] from { d } { d.guests.view_of() }
+
+// ---- inside ----
+
+priv fn Door.seat(d: Door, who: u64) -> Option<u64> { if d.is_on(who) { .Some(d.places[who].to_u64() - 1) } else { .None } }
+
+/// Sends `room` to all who watch seat `i`.
+priv fn Door.tell(mut d: Door, i: u64) {
+    for k in 0u64..d.seats[i].by.len() {
+        let c = d.seats[i].by[k]
+        d.callers[c].goes.push_bytes(d.room)
+    }
+}
+
+priv fn Door.said(mut d: Door, c: u64, kind: u8, body: [u8], now_ms: u64) -> bool {
+    let r = std.bytes.Reader.new(body)
+    if kind == HELLO {
+        let (Some(version), Some(port)) = (r.u8(), r.u16_le()) else { return false }
+        if version != LINK || d.callers[c].known { return false }
+        d.callers[c].known = true
+        d.callers[c].port = port
+        let at = begin(mut d.callers[c].goes, HELLO)
+        d.callers[c].goes.push_byte(LINK)
+        end(mut d.callers[c].goes, at)
+        for g in d.guests { put_guest(mut d.callers[c].goes, g, now_ms) }
+        return true
+    }
+    if !d.callers[c].known { return false }
+    if kind == SURVEY {
+        d.callers[c].surveys = (r.u8() ?? 0) != 0
+        // The first comes at once.
+        d.surveyed_ms = 0
+        return true
+    }
+    if kind == STILL {
+        let .Some(ticket) = r.u32_le() else { return false }
+        let .Some(i) = d.asked.find_index({ a => a.0 == ticket && a.1 == c }) else { return true }
+        let _ = try d.asked.swap_remove(i)
+        d.stills.push((ticket, read_still(mut r)))
+        return true
+    }
+    let .Some(who) = r.u32_le() else { return false }
+    let who = who.to_u64()
+    match kind {
+        WATCH => {
+            // It may have gone just now.
+            if !d.guests.any({ g => g.who.to_u64() == who }) { return true }
+            let i = d.seat(who) ?? {
+                while d.places.len() <= who { d.places.push(0) }
+                d.seats.push(Seat { who, writer: Writer.new(), due_ms: 0, by: [] })
+                d.places[who] = d.seats.len().to_u32()
+                d.seats.len() - 1
+            }
+            if !d.seats[i].by.contains(c) { d.seats[i].by.push(c) }
+            d.from_the_start(i)
+        },
+        AGAIN => { if d.seat(who) is .Some(i) { d.from_the_start(i) } },
+        LEAVE => { if d.seat(who) is .Some(i) { d.rise(i, c) } },
+        _ => return false,
+    }
+    true
+}
+
+/// The next message has everything, and comes at once.
+priv fn Door.from_the_start(mut d: Door, i: u64) {
+    d.seats[i].writer.again()
+    d.seats[i].due_ms = 0
+    let who = d.seats[i].who
+    if !d.fresh.contains(who) { d.fresh.push(who) }
+}
+
+/// Caller `c` no longer watches seat `i`.
+priv fn Door.rise(mut d: Door, i: u64, c: u64) {
+    d.seats[i].by.retain({ x => x != c })
+    if d.seats[i].by.is_empty() { d.drop_seat(i) }
+}
+priv fn Door.drop_seat(mut d: Door, i: u64) {
+    let who = d.seats[i].who
+    d.places[who] = 0
+    d.fresh.retain({ x => x != who })
+    let _ = try d.seats.swap_remove(i)
+    if i < d.seats.len() { d.places[d.seats[i].who] = (i + 1).to_u32() }
+    if d.seats.is_empty() { d.places = []; d.seats = []; d.room = std.bytes.Bytes.new() }
+}
+
+priv fn put_guest(mut b: std.bytes.Bytes, g: Guest, now_ms: u64) {
+    let at = begin(mut b, GUEST)
+    b.push_u32_le(g.who)
+    // The other end may have another clock.
+    b.push_u64_le(now_ms.saturating_sub(g.opened_ms))
+    put_text(mut b, g.name)
+    put_text(mut b, g.token)
+    put_text(mut b, g.contract)
+    end(mut b, at)
+}
+priv fn put_who(mut b: std.bytes.Bytes, kind: u8, who: u64) {
+    let at = begin(mut b, kind)
+    b.push_u32_le(who.to_u32())
+    end(mut b, at)
+}
+
+// ---- frames ----
+
+fn begin(mut b: std.bytes.Bytes, kind: u8) -> u64 {
+    let at = b.len()
+    b.push_u32_le(0)
+    b.push_byte(kind)
+    at
+}
+fn end(mut b: std.bytes.Bytes, at: u64) { let n = (b.len() - at - 4).to_u32(); b.put_u32_le(at, n) }
+
+fn put_text(mut b: std.bytes.Bytes, text: str) { put_n(mut b, text.len()); b.push_str(text) }
+fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = read_n(mut r)?
+    .Some(std.text.from_utf8_lossy(r.take(n)?))
+}
+
+fn put_still(mut b: std.bytes.Bytes, s: Still) {
+    put_text(mut b, s.mime)
+    b.push_u32_le(s.w)
+    b.push_u32_le(s.h)
+    b.push_bytes(s.bytes)
+}
+fn read_still(mut r: std.bytes.Reader) -> Option<Still> {
+    let mime = read_text(mut r)?
+    let (w, h) = (r.u32_le()?, r.u32_le()?)
+    .Some(Still { mime, w, h, bytes: r.take(r.remaining())?.to_vec() })
+}
+
+@derive(Copy)
+enum Frame {
+    /// Not all of it is there.
+    Later
+    Broken
+    Whole { kind: u8, from: u64, to: u64 }
+}
+fn next_frame(b: std.bytes.Bytes, at: u64) -> Frame {
+    if b.len() - at < 5 { return .Later }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    if n == 0 || n > FRAME_MAX { return .Broken }
+    if b.len() - at - 4 < n { return .Later }
+    .Whole { kind: b.view_of()[at + 4], from: at + 5, to: at + 4 + n }
+}

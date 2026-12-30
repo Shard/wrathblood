@@ -1,0 +1,486 @@
+/// Brings the world to the card: tiles near the eye, and the models and buildings that stand on them.
+///
+/// A `Loader` knows what is there and what a place needs. `load` reads files on all threads, copies
+/// them to the card, and returns a `Parcel` that a `World` takes in, on the thread that draws. So a
+/// program can load on one thread while another draws: the two only share parcels, which must be
+/// taken in the order they were made. The loader's thread opens an `archive.Chain` of its own.
+/// Nothing is on the card twice: files are counted, and those that no tile needs any more go with
+/// the parcel that says so.
+///
+/// From wrathplus-world/src/terrain_stream.rs with terrain_stream/{window,furnish}.rs. A file that is
+/// missing or broken is left out of the world and named in `Parcel.bad`.
+namespace scene
+
+/// News for a `World`, in the order in which it takes them: first what goes, then what comes.
+pub struct Parcel {
+    /// The map changed: all goes.
+    priv fresh: bool
+    priv gone_tiles: Vec<(u32, u32)>
+    priv gone_sites: Vec<u32>
+    priv gone_houses: Vec<u32>
+    priv gone_things: Vec<u32>
+    priv gone_textures: Vec<gfx.Texture>
+    priv things: Vec<(u32, ThingArt)>
+    priv houses: Vec<(u32, HouseArt)>
+    /// Each with the number of its building.
+    priv sites: Vec<(u32, SitePlan)>
+    priv tiles: Vec<TileNews>
+    priv far: Option<FarArt>
+    priv tufts: Vec<(u32, TuftArt)>
+    priv gone_tufts: Vec<u32>
+    /// Files that could not be used.
+    pub bad: Vec<str>
+    /// Tiles that are still missing.
+    pub left: u64
+}
+
+/// Where a program wants to look at the world from.
+pub struct Want {
+    pub map: u32
+    /// The map's folder: `Directory` in Map.dbc.
+    pub folder: str
+    pub at: [f32; 3]
+    /// The last wall, as `Eye.far`.
+    pub far: f32
+}
+
+/// A file that is on the card, how many others need it, and how large it is there.
+@derive(Copy)
+priv struct Use { row: u32, count: u32, bytes: u64 }
+
+/// What a tile needs, to give it back later.
+priv struct TileUse { things: Vec<str>, sites: Vec<u32>, bytes: u64, plants: Vec<u16> }
+priv struct SiteUse { count: u32, file: str }
+
+/// Files of one kind: a number for each that stays until it goes.
+priv struct Shelf { by: Map<str, Use>, free: Vec<u32>, rows: u32 }
+priv fn no_shelf() -> Shelf { Shelf { by: Map.new(), free: [], rows: 0 } }
+
+/// One more needs it. True when it isn't there yet and has to be read.
+priv fn shelf_take(mut s: Shelf, name: str) -> (u32, bool) {
+    if s.by.lookup(name) is .Some(u) { s.by.insert(name.clone(), Use { count: u.count + 1, ..u }); return (u.row, false) }
+    let row = s.free.pop() ?? { s.rows += 1; s.rows - 1 }
+    s.by.insert(name.clone(), Use { row, count: 1, bytes: 0 })
+    (row, true)
+}
+
+/// Notes how large it is, once that is known.
+priv fn shelf_weigh(mut s: Shelf, name: str, bytes: u64) { if s.by.lookup(name) is .Some(u) { s.by.insert(name.clone(), Use { bytes, ..u }) } }
+
+/// One fewer does. What it was when that was the last.
+priv fn shelf_give(mut s: Shelf, name: str) -> Option<Use> {
+    let .Some(u) = s.by.lookup(name) else { return .None }
+    if u.count > 1 { s.by.insert(name.clone(), Use { count: u.count - 1, ..u }); return .None }
+    let _ = s.by.remove(name)
+    s.free.push(u.row)
+    .Some(u)
+}
+
+pub struct Loader {
+    priv dev: gfx.Device
+    priv land: LandKit
+    priv kit: ModelKit
+    priv far_look: Look
+    priv map: Option<u32>
+    priv folder: str
+    priv big_alpha: bool
+    /// Tiles the map has, by row and column.
+    priv has: Vec<bool>
+    /// A map that is one building.
+    priv only: Option<SitePlan>
+    priv tiles: Map<(u32, u32), TileUse>
+    priv sites: Map<u32, SiteUse>
+    priv textures: Shelf
+    priv things: Shelf
+    priv houses: Shelf
+    /// What a file on a shelf needs in turn.
+    priv thing_needs: Map<str, Vec<str>>
+    priv house_needs: Map<str, HouseNeeds>
+    /// By number.
+    priv texture_rows: Vec<Option<gfx.Texture>>
+    /// Bytes on the card.
+    pub bytes: u64
+    /// How many cells of a chunk are planted, for tiles that come from now on: `COVER_MIDDLE`, or 0
+    /// for bare ground.
+    pub cover: u32
+    /// The tables of plants, once a tile needs them, and how many tiles have each plant.
+    priv kinds: Option<CoverKinds>
+    priv planted: Vec<u32>
+    priv cover_material: gfx.Buffer
+}
+
+/// Compiles what the ground needs. Models have their looks from the painter.
+pub fn Loader.open(mut p: Painter) -> Loader needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let land = LandKit.open(mut p)?
+    p.learn([far_style()])?
+    let cover_material = p.dev.buffer_of_words("cover", gfx.material([1.0, 1.0, 1.0, 1.0], .Mask(COVER_KEY), true, true), gfx.UNIFORM)?
+    Loader {
+        dev: p.dev, land, kit: p.model_kit(), far_look: p.look("wdl")?, map: .None, folder: "", big_alpha: false, has: [], only: .None, tiles: Map.new(), sites: Map.new(),
+        textures: no_shelf(), things: no_shelf(), houses: no_shelf(), thing_needs: Map.new(), house_needs: Map.new(), texture_rows: [], bytes: 0,
+        cover: COVER_MIDDLE, kinds: .None, planted: [], cover_material,
+    }
+}
+
+/// What a tile's file says, with its ground on the card already.
+priv struct TileNews {
+    x: u32, y: u32, ground: Option<GroundArt>, shade: Vec<u64>,
+    /// Models and where they stand. The numbers of their files come later.
+    files: Vec<str>, places: Vec<(u32, models.Mat)>, sites: Vec<SitePlan>, bad: Vec<str>, cover: Cover,
+}
+
+/// Reads what a place needs and isn't there, at most `limit` tiles, the nearest first, and lets go
+/// of what is too far away. It blocks until all is on the card.
+pub fn Loader.load(mut l: Loader, c: archive.Chain, w: Want, limit: u64) -> Parcel needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let out = Parcel {
+        fresh: false, gone_tiles: [], gone_sites: [], gone_houses: [], gone_things: [], gone_textures: [], things: [], houses: [], sites: [], tiles: [], far: .None, tufts: [], gone_tufts: [], bad: [], left: 0,
+    }
+    let first_site: Option<SitePlan> = .None
+    if l.map != .Some(w.map) || l.folder != w.folder { l.change_map(c, w, mut out)?; first_site = l.only.take() }
+    let window = Window.at(w.at[0], w.at[1], w.far)
+    // Gone first, so that its room is free for the rest.
+    let old: Vec<(u32, u32)> = []
+    for t in l.tiles.keys() { if !window.keeps(t.0, t.1) { old.push(t) } }
+    for t in old { l.drop_tile(t, mut out) }
+
+    let names: Vec<(u32, u32)> = []
+    for t in window.tiles() {
+        if !l.has[(t.1 * 64 + t.0).to_u64()] || l.tiles.contains(t) { continue }
+        if names.len() < limit { names.push(t) } else { out.left += 1 }
+    }
+    let (land, folder, big, cells) = (l.land, l.folder.clone(), l.big_alpha, l.cover)
+    let kinds = l.kinds.take() ?? CoverKinds.read({ name, mut out => read_file(c, name, mut out) })
+    let read: Vec<Result<TileNews, gfx.Failed>> = std.tasks.par_map_dynamic(names, 1, { t => try read_tile(land, c, folder, t, big, kinds, cells) })
+    for r in move read { match move r { .Ok(n) => out.tiles.push(move n), .Err(e) => fail e } }
+
+    l.read_tufts(c, kinds, mut out)?
+    l.kinds = .Some(move kinds)
+
+    // A building that several tiles name stands there once.
+    let plans: Vec<SitePlan> = []
+    if move first_site is .Some(s) { l.sites.insert(s.id, SiteUse { count: 1, file: s.file.clone() }); plans.push(move s) }
+    for n in out.tiles {
+        l.bytes += ground_bytes(n)
+        for s in n.sites {
+            if l.sites.index_of_opt(s.id) is .Some(i) { l.sites.with_value_mut(i, { mut u => u.count += 1 }); continue }
+            l.sites.insert(s.id, SiteUse { count: 1, file: s.file.clone() })
+            plans.push(SitePlan { id: s.id, file: s.file.clone(), at: s.at, doodad_set: s.doodad_set, name_set: s.name_set })
+        }
+    }
+    let houses = l.read_houses(c, plans, mut out)?
+    let things = l.read_things(c, houses, mut out)?
+    l.read_textures(c, mut things, mut houses, mut out)?
+    l.finish(move things, move houses, mut out)?
+    for i in 0u64..out.tiles.len() {
+        let use = TileUse { things: out.tiles[i].files.clone(), sites: [s.id for s in out.tiles[i].sites], bytes: ground_bytes(out.tiles[i]), plants: out.tiles[i].cover.kinds.clone() }
+        l.tiles.insert((out.tiles[i].x, out.tiles[i].y), move use)
+        // From here on a place has the number of its model, not a row of the tile's own list.
+        for k in 0u64..out.tiles[i].places.len() {
+            let (row, m) = out.tiles[i].places[k]
+            out.tiles[i].places[k] = (shelf_row(l.things, out.tiles[i].files[row.to_u64()]), m)
+        }
+        for b in out.tiles[i].bad { out.bad.push(b.clone()) }
+    }
+    out
+}
+
+priv fn ground_bytes(n: TileNews) -> u64 { if n.ground is .Some(g) { g.bytes } else { 0 } }
+
+priv fn shelf_row(s: Shelf, name: str) -> u32 { if s.by.lookup(name) is .Some(u) { u.row } else { NOWHERE } }
+/// The number of nothing.
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// Another map: everything goes, and the tables of the new one are read.
+priv fn Loader.change_map(mut l: Loader, c: archive.Chain, w: Want, mut out: Parcel) needs { gfx.Gpu } fails { gfx.Failed } {
+    out.fresh = true
+    for r in l.texture_rows { if r is .Some(t) { out.gone_textures.push(t) } }
+    l.tiles = Map.new()
+    l.sites = Map.new()
+    l.textures = no_shelf()
+    l.things = no_shelf()
+    l.houses = no_shelf()
+    l.thing_needs = Map.new()
+    l.house_needs = Map.new()
+    l.texture_rows = []
+    l.planted = []
+    l.bytes = 0
+    l.map = .Some(w.map)
+    l.folder = w.folder.clone()
+    l.big_alpha = false
+    l.only = .None
+    l.has = Vec.filled(4096, false)
+    let b: Vec<u8> = []
+    let name = ground.map_file(w.folder, "wdt")
+    if read_file(c, name, mut b) {
+        let read: Result<ground.Wdt, ground.Damage> = try ground.Wdt.read(b)
+        if read is .Ok(t) {
+            l.big_alpha = t.big_alpha()
+            for i in 0u64..4096 { l.has[i] = t.has_tile((i % 64).to_u32(), (i / 64).to_u32()) }
+            // Its row names no number. `ground` calls it 0 too.
+            if t.building() is .Some(q) { let s = site_plan(q); s.id = 0; l.only = .Some(move s) }
+        } else { out.bad.push(name) }
+    } else { out.bad.push(name) }
+    // Most dungeons have no hills, and that is no fault.
+    if read_file(c, ground.map_file(w.folder, "wdl"), mut b) {
+        let read: Result<ground.Wdl, ground.Damage> = try ground.Wdl.read(b)
+        if read is .Ok(h) {
+            let m = FarMesh.of(h)
+            if !m.points.is_empty() { out.far = .Some(far_art(l.far_look, l.dev, m)?); l.bytes += m.points.len() * 4 }
+        } else { out.bad.push(ground.map_file(w.folder, "wdl")) }
+    }
+}
+
+priv fn site_plan(q: ground.Placement) -> SitePlan {
+    SitePlan { id: q.id, file: low(q.name), at: stand(q.turn, 1.0, q.at), doodad_set: q.doodad_set, name_set: q.name_set }
+}
+
+/// Reads one tile. Its ground goes to the card at once.
+priv fn read_tile(k: LandKit, c: archive.Chain, folder: str, t: (u32, u32), big_alpha: bool, kinds: CoverKinds, cells: u32) -> TileNews needs { gfx.Gpu } fails { gfx.Failed } {
+    let out = TileNews { x: t.0, y: t.1, ground: .None, shade: [], files: [], places: [], sites: [], bad: [], cover: no_cover() }
+    let name = ground.tile_file(folder, t.0, t.1)
+    let b: Vec<u8> = []
+    if !read_file(c, name, mut b) { out.bad.push(name); return out }
+    let read: Result<ground.Adt, ground.Damage> = try ground.Adt.read(b)
+    let .Ok(a) = move read else { out.bad.push(name); return out }
+    let mesh = GroundMesh.of(a, big_alpha)
+    let skins: Vec<GroundSkin> = []
+    for f in mesh.textures {
+        let s = ground_skin(c, f)
+        if s.image is .None { out.bad.push(f.clone()) }
+        skins.push(move s)
+    }
+    out.ground = .Some(k.ground(t.0, t.1, mesh, skins)?)
+    let known: Map<str, u32> = Map.new()
+    for i in 0u64..a.doodad_count() {
+        let .Some(d) = a.doodad(i) else { continue }
+        // Every tile that a doodad reaches into names it. It belongs to the one it stands on.
+        if ground.tile_of(d.at[0], d.at[1]) != t || !(d.scale > 0.0) { continue }
+        let file = ground.model_file(low(d.name))
+        let row = known.lookup(file) ?? {
+            out.files.push(file.clone())
+            known.insert(file.clone(), (out.files.len() - 1).to_u32())
+            (out.files.len() - 1).to_u32()
+        }
+        out.places.push((row, stand(d.turn, d.scale, d.at)))
+    }
+    for i in 0u64..a.wmo_count() { if a.wmo(i) is .Some(q) { out.sites.push(site_plan(q)) } }
+    out.shade = mesh.shade.clone()
+    out.cover = Cover.of(kinds, a, t.0, t.1, cells)
+    move out
+}
+
+/// Reads the plants that new tiles have and that no other has yet.
+priv fn Loader.read_tufts(mut l: Loader, c: archive.Chain, kinds: CoverKinds, mut out: Parcel) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    if l.planted.is_empty() { l.planted = Vec.filled(kinds.files.len(), 0u32) }
+    let new: Vec<u64> = []
+    for t in out.tiles { for k in t.cover.kinds { if l.planted[k.to_u64()] == 0 { new.push(k.to_u64()) }; l.planted[k.to_u64()] += 1 } }
+    let (kit, material) = (l.kit, l.cover_material)
+    let read: Vec<Result<TuftArt, gfx.Failed>> = std.tasks.par_map_dynamic(new, 1, { n => try read_tuft(kit, c, material, kinds.files[n]) })
+    let i = 0u64
+    for r in move read {
+        match move r { .Ok(a) => { if a.parts.is_empty() { out.bad.push(kinds.files[new[i]].clone()) }; out.tufts.push((new[i].to_u32(), move a)) }, .Err(e) => fail e }
+        i += 1
+    }
+}
+
+/// The texture of a layer. One called `x_s` says in its alpha how much the ground shines, and goes
+/// before the plain `x`.
+priv fn ground_skin(c: archive.Chain, file: str) -> GroundSkin {
+    let stem = file.strip_suffix(".blp") ?? file
+    let b: Vec<u8> = []
+    for (name, matte) in [("${stem}_s.blp", false), ("$stem.blp", true)] {
+        if !read_file(c, name, mut b) { continue }
+        let read: Result<models.Image, models.Fault> = try models.Image.read(b.clone())
+        if move read is .Ok(m) { return GroundSkin { image: .Some(move m), matte } }
+    }
+    GroundSkin { image: .None, matte: true }
+}
+
+/// Reads the buildings of these places that aren't there yet: first the roots, then all their rooms
+/// at once, for a city has hundreds.
+priv fn Loader.read_houses(mut l: Loader, c: archive.Chain, plans: Vec<SitePlan>, mut out: Parcel) -> Vec<(u32, HouseArt)> needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let files: Vec<(str, u32)> = []
+    for s in plans {
+        let (row, new) = shelf_take(mut l.houses, s.file)
+        if new { files.push((s.file.clone(), row)) }
+        out.sites.push((row, SitePlan { id: s.id, file: s.file.clone(), at: s.at, doodad_set: s.doodad_set, name_set: s.name_set }))
+    }
+    let roots = std.tasks.par_map_dynamic(files, 1, { f => read_house(c, f.0) })
+    let rooms: Vec<(u64, u32)> = []
+    for i in 0u64..roots.len() {
+        if roots[i] is .Some(b) { for n in 0u32..b.groups { rooms.push((i, n)) } } else { out.bad.push(files[i].0.clone()) }
+    }
+    let d = l.dev
+    let read: Vec<Result<RoomArt, gfx.Failed>> = std.tasks.par_map_dynamic(rooms, 1, { q => try read_room_of(d, c, roots, files, q) })
+    let by: Vec<Vec<RoomArt>> = []
+    for _ in 0u64..roots.len() { by.push([]) }
+    let k = 0u64
+    for r in move read {
+        match move r { .Ok(a) => by[rooms[k].0].push(move a), .Err(e) => fail e }
+        k += 1
+    }
+    let done: Vec<(u32, HouseArt)> = []
+    let i = 0u64
+    for r in move roots {
+        if move r is .Some(b) {
+            let h = join_house(move b, std.mem.replace(mut by[i], []), files[i].0)
+            done.push((files[i].1, move h))
+        }
+        i += 1
+    }
+    done
+}
+
+priv fn read_room_of(d: gfx.Device, c: archive.Chain, roots: [Option<models.Building>], files: [(str, u32)], q: (u64, u32)) -> RoomArt needs { gfx.Gpu } fails { gfx.Failed } {
+    if roots[q.0] is .Some(b) { read_room(d, c, b, files[q.0].0, q.1)? } else { no_room() }
+}
+
+/// Reads the models that new tiles and new buildings name.
+priv fn Loader.read_things(mut l: Loader, c: archive.Chain, houses: Vec<(u32, HouseArt)>, mut out: Parcel) -> Vec<(u32, ThingArt)> needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let files: Vec<(str, u32)> = []
+    for t in out.tiles { for f in t.files { let (row, new) = shelf_take(mut l.things, f); if new { files.push((f.clone(), row)) } } }
+    for (_, h) in houses {
+        // Only those that stand somewhere in it.
+        for f in h.b.models { let (row, new) = shelf_take(mut l.things, f); if new { files.push((f.clone(), row)) } }
+    }
+    let d = l.dev
+    let read: Vec<Result<Option<ThingArt>, gfx.Failed>> = std.tasks.par_map_dynamic(files, 4, { f => try read_thing(d, c, f.0) })
+    let done: Vec<(u32, ThingArt)> = []
+    let i = 0u64
+    for r in move read {
+        match move r {
+            .Ok(a) => if move a is .Some(a) { done.push((files[i].1, move a)) } else { out.bad.push(files[i].0.clone()) },
+            .Err(e) => fail e,
+        }
+        i += 1
+    }
+    done
+}
+
+/// Reads the textures of new models and buildings.
+priv fn Loader.read_textures(mut l: Loader, c: archive.Chain, mut things: Vec<(u32, ThingArt)>, mut houses: Vec<(u32, HouseArt)>, mut out: Parcel) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let files: Vec<(str, u32)> = []
+    for i in 0u64..things.len() {
+        let needs: Vec<str> = []
+        let rows: Vec<u32> = []
+        for t in things[i].1.model.textures {
+            // Those that a creature's table would name stay white.
+            if t.kind != 0 || t.name == "" { rows.push(NOWHERE); continue }
+            rows.push(l.texture_for(t.name, mut needs, mut files))
+        }
+        things[i].1.textures = move rows
+        l.thing_needs.insert(things[i].1.file.clone(), move needs)
+    }
+    for i in 0u64..houses.len() {
+        let needs: Vec<str> = []
+        let rows: Vec<u32> = []
+        for f in houses[i].1.b.textures { rows.push(if f == "" { NOWHERE } else { l.texture_for(f, mut needs, mut files) }) }
+        houses[i].1.textures = move rows
+        houses[i].1.things = [shelf_row(l.things, f) for f in houses[i].1.b.models]
+        l.house_needs.insert(houses[i].1.file.clone(), HouseNeeds { textures: move needs, things: houses[i].1.b.models.clone() })
+    }
+    let d = l.dev
+    let read: Vec<Result<Option<(gfx.Texture, u64)>, gfx.Failed>> = std.tasks.par_map_dynamic(files, 4, { f => try read_texture(d, c, f.0) })
+    while l.texture_rows.len() < l.textures.rows.to_u64() { l.texture_rows.push(.None) }
+    let i = 0u64
+    for r in move read {
+        match move r {
+            .Ok(t) => {
+                l.texture_rows[files[i].1.to_u64()] = if t is .Some((x, bytes)) { shelf_weigh(mut l.textures, files[i].0, bytes); l.bytes += bytes; .Some(x) } else { out.bad.push(files[i].0.clone()); .None }
+            },
+            .Err(e) => fail e,
+        }
+        i += 1
+    }
+}
+
+priv struct HouseNeeds { textures: Vec<str>, things: Vec<str> }
+
+priv fn Loader.texture_for(mut l: Loader, name: str, mut needs: Vec<str>, mut files: Vec<(str, u32)>) -> u32 {
+    let file = low(name)
+    let (row, new) = shelf_take(mut l.textures, file)
+    if new { files.push((file.clone(), row)) }
+    needs.push(file)
+    row
+}
+
+/// Makes what models and buildings are drawn with, now that all textures are there.
+priv fn Loader.finish(mut l: Loader, move things: Vec<(u32, ThingArt)>, move houses: Vec<(u32, HouseArt)>, mut out: Parcel) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let (kit, textures) = (l.kit, l.texture_rows.clone())
+    let parts: Vec<Result<Vec<PartArt>, gfx.Failed>> = std.tasks.par_map_dynamic(things, 16, { t => try dress(t.1, kit, textures) })
+    let i = 0u64
+    for r in move parts {
+        match move r { .Ok(q) => things[i].1.parts = move q, .Err(e) => fail e }
+        for q in things[i].1.model.particles {
+            let n = q.texture.to_u64()
+            things[i].1.smoke.push(if n < things[i].1.textures.len() { texture_of(textures, things[i].1.textures[n]) } else { .None })
+        }
+        shelf_weigh(mut l.things, things[i].1.file, things[i].1.bytes)
+        l.bytes += things[i].1.bytes
+        i += 1
+    }
+    for i in 0u64..houses.len() {
+        dress_house(mut houses[i].1, kit, textures)?
+        shelf_weigh(mut l.houses, houses[i].1.file, houses[i].1.bytes)
+        l.bytes += houses[i].1.bytes
+    }
+    out.things = move things
+    out.houses = move houses
+}
+
+/// Lets go of a tile, and of all that only it needed.
+priv fn Loader.drop_tile(mut l: Loader, t: (u32, u32), mut out: Parcel) {
+    let use = l.tiles.take_or(t, TileUse { things: [], sites: [], bytes: 0, plants: [] })
+    out.gone_tiles.push(t)
+    l.bytes -= use.bytes
+    for k in use.plants {
+        l.planted[k.to_u64()] -= 1
+        if l.planted[k.to_u64()] == 0 { out.gone_tufts.push(k.to_u32()) }
+    }
+    for f in use.things { l.drop_thing(f, mut out) }
+    for id in use.sites {
+        let .Some(i) = l.sites.index_of_opt(id) else { continue }
+        let left = 1u32
+        l.sites.with_value_mut(i, { mut u => u.count -= 1; left = u.count })
+        if left > 0 { continue }
+        let s = l.sites.take_or(id, SiteUse { count: 0, file: "" })
+        out.gone_sites.push(id)
+        if shelf_give(mut l.houses, s.file) is .Some(u) {
+            out.gone_houses.push(u.row)
+            l.bytes -= u.bytes
+            let n = l.house_needs.take_or(s.file, HouseNeeds { textures: [], things: [] })
+            for f in n.textures { l.drop_texture(f, mut out) }
+            for f in n.things { l.drop_thing(f, mut out) }
+        }
+    }
+}
+
+priv fn Loader.drop_thing(mut l: Loader, file: str, mut out: Parcel) {
+    let .Some(u) = shelf_give(mut l.things, file) else { return }
+    out.gone_things.push(u.row)
+    l.bytes -= u.bytes
+    for f in l.thing_needs.take_or(file, []) { l.drop_texture(f, mut out) }
+}
+
+priv fn Loader.drop_texture(mut l: Loader, file: str, mut out: Parcel) {
+    let .Some(u) = shelf_give(mut l.textures, file) else { return }
+    l.bytes -= u.bytes
+    let row = u.row.to_u64()
+    if row >= l.texture_rows.len() { return }
+    if l.texture_rows[row] is .Some(t) { out.gone_textures.push(t) }
+    l.texture_rows[row] = .None
+}
+
+/// Takes the textures of models and buildings off the card, and what all tiles share. The `World`
+/// goes first. The painter's looks stay with its device.
+pub fn Loader.close(move l: Loader) needs { gfx.Gpu } {
+    for r in l.texture_rows { if r is .Some(t) { l.dev.release_texture(t) } }
+    l.dev.release_buffer(l.cover_material)
+    release_land(l.land)
+}
+
+/// What is there, by files, and buildings by their places too.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub tiles: u64, pub sites: u64, pub houses: u64, pub things: u64, pub textures: u64 }
+pub fn Loader.counts(l: Loader) -> Counts {
+    Counts { tiles: l.tiles.len(), sites: l.sites.len(), houses: l.houses.by.len(), things: l.things.by.len(), textures: l.textures.by.len() }
+}

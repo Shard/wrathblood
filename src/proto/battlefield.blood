@@ -1,0 +1,418 @@
+/// Battlegrounds and arenas: the queue, the invitation, the score. And the battles of the open world,
+/// of which Wintergrasp is the only one.
+///
+/// From wrathplus-protocol/src/wrath_battleground.rs. Arena teams are in arena_team.blood. Three requests have no body: CMSG_BATTLEFIELD_STATUS, MSG_PVP_LOG_DATA and
+/// MSG_BATTLEGROUND_PLAYER_POSITIONS. CMSG_BATTLEMASTER_HELLO, MSG_INSPECT_HONOR_STATS and
+/// MSG_INSPECT_ARENA_TEAMS are asked with a whole GUID: `wire.whole_guid`.
+namespace proto.battlefield
+
+/// The kind that stands for a random battleground.
+pub const RANDOM: u32 = 32
+
+// --- The queue ----------------------------------------------------------------------------------
+
+pub const QUEUED: u32 = 1
+pub const INVITED: u32 = 2
+pub const PLAYING: u32 = 3
+
+/// SMSG_BATTLEFIELD_STATUS: one of our places in a queue.
+@derive(Copy, Eq, Show)
+pub struct Status {
+    pub slot: u32,
+    /// `.None` when the place is free again.
+    pub queue: Option<Queue>,
+}
+
+/// What we wait for, or are in.
+@derive(Copy, Eq, Show)
+pub struct Queue {
+    /// 2, 3 or 5 for an arena, 0 for a battleground.
+    pub arena: u8 = 0,
+    /// These two only come back in `put_port`.
+    pub flag: u8 = 0,
+    pub word: u16 = 0,
+    /// The kind of battleground: a row of BattlemasterList.
+    pub kind: u32 = 0,
+    pub least_level: u8 = 0,
+    pub most_level: u8 = 0,
+    /// The number players know it by: Warsong Gulch 7. 0 while we wait for the first free.
+    pub instance: u32 = 0,
+    pub rated: bool = false,
+    /// `QUEUED`, `INVITED`, `PLAYING`, or 0.
+    pub status: u32 = 0,
+    /// The map, once we are invited.
+    pub map: u32 = 0,
+    /// Queued: how long others waited, and how long we have. Invited: how long the invitation
+    /// stands. Playing: when we are put out, or 0, and for how long it has run. All in milliseconds.
+    pub first_ms: u32 = 0,
+    pub second_ms: u32 = 0,
+    /// The side we are on in an arena, 0 or 1.
+    pub side: u8 = 0,
+}
+
+pub fn read_status(body: [u8]) -> Option<Status> {
+    let r = std.bytes.Reader.new(body)
+    let slot = r.u32_le()?
+    if r.remaining() == 8 {
+        if r.u64_le()? != 0 { return .None }
+        return .Some(Status { slot, queue: .None })
+    }
+    let q = Queue {
+        arena: r.u8()?, flag: r.u8()?, kind: r.u32_le()?, word: r.u16_le()?, least_level: r.u8()?, most_level: r.u8()?,
+        instance: r.u32_le()?, rated: r.u8()? != 0u8, status: r.u32_le()?,
+    }
+    match q.status {
+        QUEUED => {
+            q.first_ms = r.u32_le()?
+            q.second_ms = r.u32_le()?
+        },
+        INVITED => {
+            q.map = r.u32_le()?
+            r.skip(8)?
+            q.first_ms = r.u32_le()?
+        },
+        PLAYING => {
+            q.map = r.u32_le()?
+            r.skip(8)?
+            q.first_ms = r.u32_le()?
+            q.second_ms = r.u32_le()?
+            q.side = r.u8()?
+        },
+        _ => {},
+    }
+    if r.is_empty() { .Some(Status { slot, queue: .Some(q) }) } else { .None }
+}
+
+/// CMSG_BATTLEFIELD_PORT: goes in when invited, or leaves the queue.
+pub fn put_port(mut b: std.bytes.Bytes, q: Queue, enter: bool) {
+    b.push_byte(q.arena)
+    b.push_byte(q.flag)
+    b.push_u32_le(q.kind)
+    b.push_u16_le(q.word)
+    b.push_byte(if enter { 1u8 } else { 0u8 })
+}
+
+/// CMSG_BATTLEMASTER_JOIN. `instance` is 0 for the first that is free.
+pub fn put_join(mut b: std.bytes.Bytes, master: u64, kind: u32, instance: u32, group: bool) {
+    b.push_u64_le(master)
+    b.push_u32_le(kind)
+    b.push_u32_le(instance)
+    b.push_byte(if group { 1u8 } else { 0u8 })
+}
+
+/// CMSG_BATTLEMASTER_JOIN_ARENA. `size` counts 2, 3 and 5 against 5 as 0, 1 and 2.
+pub fn put_join_arena(mut b: std.bytes.Bytes, master: u64, size: u8, group: bool, rated: bool) {
+    b.push_u64_le(master)
+    b.push_byte(size)
+    b.push_byte(if group { 1u8 } else { 0u8 })
+    b.push_byte(if rated { 1u8 } else { 0u8 })
+}
+
+/// CMSG_LEAVE_BATTLEFIELD.
+pub fn put_leave(mut b: std.bytes.Bytes) { b.push_u64_le(0) }
+
+// --- The list of battles ------------------------------------------------------------------------
+
+/// What a battle brings: honor and arena points for the winner, and honor for the loser.
+@derive(Copy, Eq, Show)
+pub struct Reward {
+    /// We have won one today already.
+    pub had: bool,
+    pub honor: u32,
+    pub arena: u32,
+    pub loss: u32,
+}
+
+/// SMSG_BATTLEFIELD_LIST: the battles of one kind.
+@derive(Copy)
+pub struct Battles {
+    /// 0 when we asked without a battlemaster.
+    pub master: u64,
+    /// Asked for in the window for player against player, not at a battlemaster.
+    pub from: u8,
+    pub kind: u32,
+    pub reward: Reward,
+    /// Only of a random battleground.
+    pub random: Option<Reward>,
+    pub instances: proto.npc.Rows<Instance>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Instance { pub id: u32 }
+
+impl proto.npc.Row for Instance {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Instance { id: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+fn reward(mut r: std.bytes.Reader) -> Option<Reward> {
+    .Some(Reward { had: r.u8()? != 0u8, honor: r.u32_le()?, arena: r.u32_le()?, loss: r.u32_le()? })
+}
+
+pub fn read_list(body: [u8]) -> Option<Battles> {
+    let r = std.bytes.Reader.new(body)
+    let master = r.u64_le()?
+    let from = r.u8()?
+    let kind = r.u32_le()?
+    r.skip(2)?
+    let usual = reward(mut r)?
+    let random: Option<Reward> = match r.u8()? { 0 => .None, 1 => .Some(reward(mut r)?), _ => return .None }
+    let count = r.u32_le()?
+    let at = r.pos()
+    let instances = proto.npc.rows<Instance>(body, mut at, count)?
+    if at == body.len() { .Some(Battles { master, from, kind, reward: usual, random, instances }) } else { .None }
+}
+
+/// CMSG_BATTLEFIELD_LIST. `experience`: we could still gain some.
+pub fn put_list(mut b: std.bytes.Bytes, kind: u32, from: u8, experience: bool) {
+    b.push_u32_le(kind)
+    b.push_byte(from)
+    b.push_byte(if experience { 1u8 } else { 0u8 })
+}
+
+/// SMSG_GROUP_JOINED_BATTLEGROUND: how a request to join went. Above 0 it is the kind we wait for
+/// now; from 0 down, why not. Some reasons name a player.
+@derive(Copy, Eq, Show)
+pub struct Joined { pub result: i32, pub player: u64 }
+
+pub fn read_joined(body: [u8]) -> Option<Joined> {
+    let r = std.bytes.Reader.new(body)
+    let j = Joined { result: r.i32_le()?, player: 0 }
+    if !r.is_empty() { j.player = r.u64_le()? }
+    if r.is_empty() { .Some(j) } else { .None }
+}
+
+/// SMSG_ARENA_ERROR: 0 we aren't in a team of `size`; 1 the time for arenas is over for today; 2 we
+/// can't, being with the dungeon finder.
+@derive(Copy, Eq, Show)
+pub struct Error { pub why: u32, pub size: u8 }
+
+pub fn read_error(body: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(body)
+    let e = Error { why: r.u32_le()?, size: 0 }
+    if e.why == 0u32 { e.size = r.u8()? }
+    if r.is_empty() { .Some(e) } else { .None }
+}
+
+// --- The score ----------------------------------------------------------------------------------
+
+/// MSG_PVP_LOG_DATA: the score board. One of the two lists has the players, by the kind of battle.
+@derive(Copy)
+pub struct Board {
+    /// The team of side 0, then of side 1.
+    pub arena: Option<[Side; 2]>,
+    /// Which side won, once it is over: in a battleground 0 the Horde, 1 the Alliance; 2 nobody.
+    pub winner: Option<u8>,
+    pub players: proto.npc.Rows<Score>,
+    pub fighters: proto.npc.Rows<Fighter>,
+}
+
+/// An arena team and what the match did to its rating.
+@derive(Copy)
+pub struct Side { pub lost: u32, pub won: u32, pub matched: u32, pub name: [u8] }
+
+/// A player's row in a battleground.
+@derive(Copy)
+pub struct Score {
+    pub player: u64,
+    pub blows: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub honor: u32,
+    pub damage: u32,
+    pub healing: u32,
+    /// Flags, towers and the like. The map says what each is.
+    pub goals: Goals,
+}
+
+/// A player's row in an arena.
+@derive(Copy)
+pub struct Fighter { pub player: u64, pub blows: u32, pub team: u8, pub damage: u32, pub healing: u32, pub goals: Goals }
+
+/// A few numbers.
+@derive(Copy)
+pub struct Goals { priv raw: [u8] }
+
+pub fn Goals.len(g: Goals) -> u64 { g.raw.len() / 4 }
+
+/// 0 for one that isn't there.
+pub fn Goals.at(g: Goals, i: u64) -> u32 {
+    if i >= g.len() { return 0 }
+    let r = std.bytes.Reader.new(g.raw)
+    if r.skip(i * 4) is .None { return 0 }
+    r.u32_le() ?? 0
+}
+
+/// `r` must read `d`.
+fn goals(d: [u8], mut r: std.bytes.Reader) -> Option<Goals> {
+    let size = r.u32_le()?.to_u64() * 4
+    let start = r.pos()
+    r.skip(size)?
+    .Some(Goals { raw: d[start..start + size] })
+}
+
+impl proto.npc.Row for Score {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Score {
+            player: r.u64_le()?, blows: r.u32_le()?, kills: r.u32_le()?, deaths: r.u32_le()?, honor: r.u32_le()?,
+            damage: r.u32_le()?, healing: r.u32_le()?, goals: goals(d, mut r)?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+impl proto.npc.Row for Fighter {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Fighter {
+            player: r.u64_le()?, blows: r.u32_le()?, team: r.u8()?, damage: r.u32_le()?, healing: r.u32_le()?, goals: goals(d, mut r)?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+fn yes_or_no(mut r: std.bytes.Reader) -> Option<bool> {
+    match r.u8()? { 0 => .Some(false), 1 => .Some(true), _ => .None }
+}
+
+pub fn read_board(body: [u8]) -> Option<Board> {
+    let r = std.bytes.Reader.new(body)
+    let is_arena = yes_or_no(mut r)?
+    let arena: Option<[Side; 2]> = .None
+    if is_arena {
+        let a = Side { lost: r.u32_le()?, won: r.u32_le()?, matched: r.u32_le()?, name: b"" }
+        let b = Side { lost: r.u32_le()?, won: r.u32_le()?, matched: r.u32_le()?, name: b"" }
+        a.name = proto.npc.text(body, mut r)?
+        b.name = proto.npc.text(body, mut r)?
+        arena = .Some([a, b])
+    }
+    let winner: Option<u8> = if yes_or_no(mut r)? { .Some(r.u8()?) } else { .None }
+    let count = r.u32_le()?
+    let at = r.pos()
+    let players = proto.npc.none<Score>(body)
+    let fighters = proto.npc.none<Fighter>(body)
+    if is_arena { fighters = proto.npc.rows<Fighter>(body, mut at, count)? } else { players = proto.npc.rows<Score>(body, mut at, count)? }
+    if at == body.len() { .Some(Board { arena, winner, players, fighters }) } else { .None }
+}
+
+/// MSG_BATTLEGROUND_PLAYER_POSITIONS: where team mates are whom we can't see, and those who carry a
+/// flag.
+@derive(Copy)
+pub struct Positions { pub players: proto.npc.Rows<Position>, pub carriers: proto.npc.Rows<Position> }
+
+@derive(Copy, Eq, Show)
+pub struct Position { pub player: u64, pub x: f32, pub y: f32 }
+
+impl proto.npc.Row for Position {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Position { player: r.u64_le()?, x: proto.npc.float(mut r)?, y: proto.npc.float(mut r)? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+fn positions(d: [u8], mut at: u64) -> Option<proto.npc.Rows<Position>> {
+    let r = proto.npc.from(d, at)?
+    let count = r.u32_le()?
+    at = r.pos()
+    proto.npc.rows<Position>(d, mut at, count)
+}
+
+pub fn read_positions(body: [u8]) -> Option<Positions> {
+    let at: u64 = 0
+    let p = Positions { players: positions(body, mut at)?, carriers: positions(body, mut at)? }
+    if at == body.len() { .Some(p) } else { .None }
+}
+
+/// SMSG_AREA_SPIRIT_HEALER_TIME: when the spirit guide raises everyone around it.
+@derive(Copy, Eq, Show)
+pub struct NextRise { pub healer: u64, pub ms: u32 }
+
+pub fn read_next_rise(body: [u8]) -> Option<NextRise> {
+    let r = std.bytes.Reader.new(body)
+    let n = NextRise { healer: r.u64_le()?, ms: r.u32_le()? }
+    if r.is_empty() { .Some(n) } else { .None }
+}
+
+/// SMSG_PVP_CREDIT: honor for a kill, or for something else when `victim` is 0.
+@derive(Copy, Eq, Show)
+pub struct Credit { pub honor: u32, pub victim: u64, pub rank: i32 }
+
+pub fn read_credit(body: [u8]) -> Option<Credit> {
+    let r = std.bytes.Reader.new(body)
+    let c = Credit { honor: r.u32_le()?, victim: r.u64_le()?, rank: r.i32_le()? }
+    if r.is_empty() { .Some(c) } else { .None }
+}
+
+/// SMSG_BATTLEGROUND_PLAYER_JOINED, SMSG_BATTLEGROUND_PLAYER_LEFT and SMSG_ARENA_UNIT_DESTROYED:
+/// who.
+pub fn read_player(body: [u8]) -> Option<u64> { proto.npc.only_guid(body) }
+
+// --- Battles of the open world ------------------------------------------------------------------
+
+/// SMSG_BATTLEFIELD_MGR_ENTRY_INVITE: it begins, and there is room for us until `until`, in the
+/// server's Unix time.
+@derive(Copy, Eq, Show)
+pub struct Entry { pub battle: u32, pub zone: u32, pub until: u32 }
+
+pub fn read_entry(body: [u8]) -> Option<Entry> {
+    let r = std.bytes.Reader.new(body)
+    let e = Entry { battle: r.u32_le()?, zone: r.u32_le()?, until: r.u32_le()? }
+    if r.is_empty() { .Some(e) } else { .None }
+}
+
+/// SMSG_BATTLEFIELD_MGR_ENTERED: we are in, which battle it is, and whether we counted as away until
+/// now.
+pub fn read_entered(body: [u8]) -> Option<(u32, bool)> {
+    let r = std.bytes.Reader.new(body)
+    let battle = r.u32_le()?
+    r.skip(2)?
+    let back = r.u8()? != 0u8
+    if r.is_empty() { .Some((battle, back)) } else { .None }
+}
+
+/// SMSG_BATTLEFIELD_MGR_QUEUE_INVITE: whether we want to wait for it. `on` in
+/// SMSG_BATTLEFIELD_MGR_EJECT_PENDING: we were away too long.
+@derive(Copy, Eq, Show)
+pub struct Battle { pub battle: u32, pub on: bool }
+
+pub fn read_battle(body: [u8]) -> Option<Battle> {
+    let r = std.bytes.Reader.new(body)
+    let b = Battle { battle: r.u32_le()?, on: r.u8()? != 0u8 }
+    if r.is_empty() { .Some(b) } else { .None }
+}
+
+/// SMSG_BATTLEFIELD_MGR_QUEUE_REQUEST_RESPONSE.
+@derive(Copy, Eq, Show)
+pub struct Waits { pub battle: u32, pub zone: u32, pub accepted: bool, pub logging_in: bool, pub warmup: bool }
+
+pub fn read_waits(body: [u8]) -> Option<Waits> {
+    let r = std.bytes.Reader.new(body)
+    let w = Waits { battle: r.u32_le()?, zone: r.u32_le()?, accepted: r.u8()? != 0u8, logging_in: r.u8()? != 0u8, warmup: r.u8()? != 0u8 }
+    if r.is_empty() { .Some(w) } else { .None }
+}
+
+/// SMSG_BATTLEFIELD_MGR_EJECTED.
+@derive(Copy, Eq, Show)
+pub struct Ejected { pub battle: u32, pub reason: u8, pub status: u8, pub moved: bool }
+
+pub fn read_ejected(body: [u8]) -> Option<Ejected> {
+    let r = std.bytes.Reader.new(body)
+    let e = Ejected { battle: r.u32_le()?, reason: r.u8()?, status: r.u8()?, moved: r.u8()? != 0u8 }
+    if r.is_empty() { .Some(e) } else { .None }
+}
+
+/// CMSG_BATTLEFIELD_MGR_ENTRY_INVITE_RESPONSE and CMSG_BATTLEFIELD_MGR_QUEUE_INVITE_RESPONSE.
+/// CMSG_BATTLEFIELD_MGR_QUEUE_REQUEST and CMSG_BATTLEFIELD_MGR_EXIT_REQUEST are the number alone.
+pub fn put_answer(mut b: std.bytes.Bytes, battle: u32, yes: bool) {
+    b.push_u32_le(battle)
+    b.push_byte(if yes { 1u8 } else { 0u8 })
+}

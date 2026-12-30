@@ -1,0 +1,279 @@
+/// Cooldowns: the global one, those of spells and items, and those a whole category shares.
+///
+/// From WrathPlus: wrathplus-app-core/src/app_core/cooldowns.rs and
+/// wrathplus-app-world/src/spell/cooldowns.rs. Left out: a pet's cooldowns, which belong to the pet
+/// bar, and the counters that wake its user interface.
+///
+/// As in the client, every start is a record of its own and a question takes the longest that is
+/// left of all that fit. So the global cooldown of one spell never cuts the long one of another.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum CooldownNote {
+    /// Some cooldown started, ended or moved.
+    Changed,
+}
+
+@derive(Copy)
+priv struct Cooling {
+    spell: u32,
+    /// The entry of the item that cast it, or 0.
+    item: u32,
+    category: u32,
+    global_category: u32,
+    start: u64,
+    global_start: u64,
+    ms: u32,
+    category_ms: u32,
+    global_ms: u32,
+    /// Its time starts only when the server says so: Stealth, Feign Death, potions in a fight.
+    held: bool,
+    /// Every spell shares this category's cooldown.
+    everyone: bool,
+}
+
+pub struct Cooldowns { records: Vec<Cooling> }
+
+pub fn Cooldowns.new() -> Cooldowns { Cooldowns { records: [] } }
+
+/// What a button shows. `left_ms` is 0 when it is ready.
+@derive(Copy, Eq, Show)
+pub struct Wait {
+    pub start: u64,
+    pub left_ms: u32,
+    pub full_ms: u32,
+    /// False while its time has not started to run: it stays full.
+    pub running: bool,
+}
+
+priv fn left(start: u64, ms: u32, now_ms: u64) -> u32 {
+    let end = later(start, ms.to_u64())
+    if end <= now_ms { 0 } else { std.num.min(end - now_ms, ms.to_u64()).to_u32() }
+}
+
+priv fn Cooling.over(c: Cooling, now_ms: u64) -> bool {
+    !c.held && left(c.start, c.ms, now_ms) == 0 && left(c.start, c.category_ms, now_ms) == 0
+        && left(c.global_start, c.global_ms, now_ms) == 0
+}
+
+pub fn Cooldowns.any(c: Cooldowns) -> bool { !c.records.is_empty() }
+pub fn Cooldowns.count(c: Cooldowns) -> u64 { c.records.len() }
+pub fn Cooldowns.clear(mut c: Cooldowns) { c.records = [] }
+
+/// More than a character can start at once; what comes past it is dropped.
+const MAX_COOLING: u64 = 512
+
+priv fn Cooldowns.add(mut c: Cooldowns, r: Cooling, now_ms: u64) {
+    if r.ms == 0 && r.category_ms == 0 && r.global_ms == 0 && !r.held { return }
+    // One that waits for its event does so once. Events that never come would pile up else.
+    c.records.retain({ x => !x.over(now_ms) && !(r.held && x.held && x.spell == r.spell && x.item == r.item && left(x.global_start, x.global_ms, now_ms) == 0) })
+    if c.records.len() < MAX_COOLING { c.records.push(r) }
+}
+
+priv fn cooling(spell: u32, now_ms: u64) -> Cooling {
+    Cooling { spell, item: 0, category: 0, global_category: 0, start: now_ms, global_start: now_ms, ms: 0, category_ms: 0, global_ms: 0, held: false, everyone: false }
+}
+
+/// Its cooldown starts with an event, not with the cast.
+priv fn held_back(s: gamedata.Spell) -> bool { s.attributes(0) & 0x0200_0000 != 0 }
+
+priv fn shared_by_all(see: See, category: u32) -> bool { see.tables.category_flags(category) & 0x2 != 0 }
+
+/// One line of the first spell book.
+pub fn Cooldowns.seed(mut c: Cooldowns, x: proto.spells.Cooldown, now_ms: u64) {
+    let r = cooling(x.spell, now_ms)
+    r.item = x.item
+    r.ms = x.ms
+    r.category = x.category & 0x7fff
+    r.category_ms = x.category_ms
+    c.add(r, now_ms)
+}
+
+/// Our own cast went out: every spell with the same global category waits.
+pub fn Cooldowns.start_global(mut c: Cooldowns, id: u32, s: gamedata.Spell, now_ms: u64, book: Spells, family: u32) {
+    if s.global_category() == 0 && s.global_ms() == 0 { return }
+    let ms = book.changed(s, MOD_GLOBAL, family, std.num.min(s.global_ms(), 0x7fff_ffffu32).to_i32())
+    if ms <= 0 { return }
+    let r = cooling(id, now_ms)
+    r.global_category = s.global_category()
+    r.global_ms = ms.to_u32()
+    r.held = held_back(s)
+    c.add(r, now_ms)
+}
+
+/// Our spell went off. `weapon_ms` is the ranged weapon's own time for spells that wait for it.
+pub fn Cooldowns.start(mut c: Cooldowns, id: u32, s: gamedata.Spell, weapon_ms: u32, now_ms: u64, see: See, book: Option<view Spells>) {
+    let (ms, category_ms) = if book is .Some(b) { spell_waits(b, s, weapon_ms, see.family()) } else {
+        (s.recovery_ms(), s.category_recovery_ms().saturating_add(weapon_ms))
+    }
+    let r = cooling(id, now_ms)
+    r.ms = ms
+    r.category = s.category()
+    r.category_ms = category_ms
+    r.everyone = shared_by_all(see, s.category())
+    r.held = held_back(s)
+    c.add(r, now_ms)
+}
+
+/// Both times of a spell after our talents.
+pub fn spell_waits(b: Spells, s: gamedata.Spell, weapon_ms: u32, family: u32) -> (u32, u32) {
+    (changed_ms(b, s, family, s.recovery_ms()), changed_ms(b, s, family, s.category_recovery_ms().saturating_add(weapon_ms)))
+}
+
+priv fn changed_ms(b: Spells, s: gamedata.Spell, family: u32, ms: u32) -> u32 {
+    std.num.max(b.changed(s, MOD_COOLDOWN, family, std.num.min(ms, 0x7fff_ffffu32).to_i32()), 0i32).to_u32()
+}
+
+/// An item's spell went off. The item's template has the times, and -1 stands for the spell's own.
+pub fn Cooldowns.start_item(mut c: Cooldowns, entry: u32, use: proto.items.Spell, now_ms: u64, see: See) {
+    let s = see.spell(use.id)
+    let own = if s is .Some(x) { x.recovery_ms() } else { 0u32 }
+    let shared = if s is .Some(x) { x.category_recovery_ms() } else { 0u32 }
+    let r = cooling(use.id, now_ms)
+    r.item = entry
+    r.ms = if use.cooldown_ms >= 0 { use.cooldown_ms.to_u32() } else { own }
+    r.category = use.category
+    r.category_ms = if use.category_ms >= 0 { use.category_ms.to_u32() } else { shared }
+    r.everyone = s is .Some(x) && x.category() == use.category && shared_by_all(see, use.category)
+    r.held = see.tables.category_flags(use.category) & 0x4 != 0 || (s is .Some(y) && held_back(y))
+    c.add(r, now_ms)
+}
+
+/// One pair of `SMSG_SPELL_COOLDOWN`. 0 ms stands for the times in the spell's own data.
+pub fn Cooldowns.told(mut c: Cooldowns, id: u32, ms: u32, now_ms: u64, see: See) {
+    let r = cooling(id, now_ms)
+    r.ms = ms
+    if see.spell(id) is .Some(s) {
+        r.category = s.category()
+        r.everyone = shared_by_all(see, s.category())
+        r.held = held_back(s)
+        if ms == 0 {
+            r.ms = s.recovery_ms()
+            r.category_ms = s.category_recovery_ms()
+        }
+        if !r.held {
+            r.global_category = s.global_category()
+            r.global_ms = s.global_ms()
+        }
+    }
+    c.add(r, now_ms)
+}
+
+/// The server never sends how long an item just equipped must wait: it is always 30 seconds.
+const EQUIPPED_MS: u32 = 30_000
+
+pub fn Cooldowns.equipped(mut c: Cooldowns, spell: u32, entry: u32, now_ms: u64) {
+    let r = cooling(spell, now_ms)
+    r.item = entry
+    r.ms = EQUIPPED_MS
+    c.add(r, now_ms)
+}
+
+/// Our cast failed: it cost no global cooldown.
+pub fn Cooldowns.clear_global(mut c: Cooldowns, spell: u32, now_ms: u64) {
+    for i in 0u64..c.records.len() {
+        if c.records[i].spell == spell {
+            c.records[i].global_category = 0
+            c.records[i].global_ms = 0
+        }
+    }
+    c.records.retain({ x => !x.over(now_ms) })
+}
+
+/// The effect has ended: what was held back starts now.
+pub fn Cooldowns.release(mut c: Cooldowns, spell: u32, now_ms: u64) {
+    for i in 0u64..c.records.len() {
+        if c.records[i].spell == spell && c.records[i].held {
+            c.records[i].start = now_ms
+            c.records[i].held = false
+        }
+    }
+}
+
+pub fn Cooldowns.forget(mut c: Cooldowns, spell: u32) { c.records.retain({ x => x.spell != spell }) }
+
+/// Makes a running cooldown longer or shorter.
+priv fn Cooldowns.shift(mut c: Cooldowns, spell: u32, by_ms: i32, now_ms: u64) {
+    for i in 0u64..c.records.len() {
+        let x = c.records[i]
+        if x.spell == spell && x.ms != 0 {
+            c.records[i].ms = std.num.max(0i64, std.num.min(x.ms.to_i64() + by_ms.to_i64(), 0xffff_ffffi64)).to_u32()
+        }
+    }
+    c.records.retain({ x => !x.over(now_ms) })
+}
+
+/// How long until this spell can be cast. For an item's spell give the entry of the item and the
+/// category its template names, else 0 and 0.
+pub fn Cooldowns.of(c: Cooldowns, spell: u32, item: u32, item_category: u32, now_ms: u64, see: See) -> Wait {
+    let best = Wait { start: now_ms, left_ms: 0, full_ms: 0, running: true }
+    if c.records.is_empty() { return best }
+    let (category, global) = (item_category, 0u32)
+    if see.spell(spell) is .Some(s) {
+        // Attack and the professions are never on cooldown.
+        if s.effect(0) is .Some(e) && (e.kind() == 78 || e.kind() == 47) { return best }
+        if category == 0 { category = s.category() }
+        global = s.global_category()
+    }
+    for r in c.records {
+        if r.spell == spell && r.item == item { best = longer(best, r.start, r.ms, r.held, now_ms) }
+        if (r.category != 0 && r.category == category) || r.everyone {
+            best = longer(best, r.start, r.category_ms, r.held, now_ms)
+        }
+        if r.global_ms != 0 && r.global_category == global { best = longer(best, r.global_start, r.global_ms, false, now_ms) }
+    }
+    best
+}
+
+priv fn longer(best: Wait, start: u64, ms: u32, held: bool, now_ms: u64) -> Wait {
+    let rest = if held { ms } else { left(start, ms, now_ms) }
+    if rest > best.left_ms { Wait { start, left_ms: rest, full_ms: ms, running: !held } } else { best }
+}
+
+/// Whether the spell waits for an event before its cooldown starts, as Stealth does while it lasts.
+pub fn Cooldowns.holds(c: Cooldowns, spell: u32, item: u32, category: u32) -> bool {
+    for r in c.records {
+        if r.held && ((r.spell == spell && r.item == item) || (category != 0 && r.category == category && r.category_ms != 0)) { return true }
+    }
+    false
+}
+
+pub fn Cooldowns.packet(mut c: Cooldowns, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See) -> bool {
+    let me = see.me()
+    match op {
+        wire.SMSG_SPELL_COOLDOWN => {
+            let .Some(list) = proto.spells.read_cooldowns(body) else { return notes.spoiled() }
+            if list.unit != me { return true }
+            list.each({ spell, ms => c.told(spell, ms, now_ms, see) })
+        },
+        wire.SMSG_COOLDOWN_EVENT | wire.SMSG_CLEAR_COOLDOWN => {
+            let .Some(x) = proto.spells.read_spell_of(body) else { return notes.spoiled() }
+            if x.unit != me { return true }
+            if op == wire.SMSG_COOLDOWN_EVENT { c.release(x.spell, now_ms) } else { c.forget(x.spell) }
+        },
+        wire.SMSG_MODIFY_COOLDOWN => {
+            let .Some(x) = proto.spells.read_shifted(body) else { return notes.spoiled() }
+            if x.unit != me { return true }
+            c.shift(x.spell, x.ms, now_ms)
+        },
+        wire.SMSG_ITEM_COOLDOWN => {
+            let .Some(x) = proto.items.read_item_word(body) else { return notes.spoiled() }
+            let entry = see.entry(x.item)
+            if entry == 0 { return true }
+            c.equipped(x.word, entry, now_ms)
+        },
+        // A game master's command. `proto` has no reader for it: it is only the unit's GUID.
+        wire.SMSG_COOLDOWN_CHEAT => {
+            let r = std.bytes.Reader.new(body)
+            let .Some(unit) = r.u64_le() else { return notes.spoiled() }
+            if unit != me { return true }
+            c.clear()
+        },
+        _ => { return false },
+    }
+    notes.add(.Cooldowns(.Changed))
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Cooldowns.heap(c: Cooldowns) -> u64 { c.records.cap() * std.mem.size_of<Cooling>() }

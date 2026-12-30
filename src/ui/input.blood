@@ -1,0 +1,696 @@
+/// The mouse and the keyboard, and the places where the core asks the other classes to do their part.
+///
+/// The host says what the person does, and then runs what is to do (`vm.run(.Event, "", ..)`):
+///
+/// ```blood
+/// u.mouse_to(stock, x, y)                          // units of the screen, from its lower left corner
+/// let ours = u.mouse_button(stock, 1, true)        // 1 left, 2 right, 3 middle: the world gets it when false
+/// let ours = u.mouse_wheel(stock, 1.0)
+/// let ours = u.key(stock, "A", true, "a")          // the key's name in key bindings, and what it types
+/// for w in u.take_wants() { .. }                   // the clipboard, key bindings to save ..
+/// ```
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/{pointer,keyboard,wrath_input_sides,
+/// wrath_modifiers}.rs, cursor/drag.rs, object/movable.rs and, for the keys of edit boxes,
+/// wrathplus-app-ui/src/textinput/keymap.rs. What the cursor holds is agentapi's: `Ui.holding` is only
+/// whether it's something.
+namespace ui
+
+pub struct Input {
+    /// The frame under the mouse.
+    pub hover: Id = NONE,
+    /// The edit box that gets what is typed.
+    pub focus: Id = NONE,
+    /// The slider or the color field that follows the mouse: how far from the thumb's start it was
+    /// taken, and which parts.
+    slider: Id = NONE,
+    grab: f32 = 0.0,
+    picker: Id = NONE,
+    picks: u32 = 0,
+    /// `GetMouseButtonClicked`, while handlers of a click run.
+    clicked: Word = NO_WORD,
+    /// The modifiers that are down, a bit for each of `SIDES`, and those whose press was told.
+    held: u32 = 0,
+    told: u32 = 0,
+    /// Those that Lua sees down: it hears of one after the other.
+    seen: u32 = 0,
+    /// Mouse buttons that are down, bit n for button n, and the frames they were pressed on.
+    down: u32 = 0,
+    pressed: Vec<(u32, Id)> = [],
+    /// The first of them: what is pressed next raises its window.
+    capture: Id = NONE,
+    drag: Drag = Drag {},
+    last_click: Id = NONE,
+    clicked_at: f64 = 0.0,
+    /// A window that follows the mouse, and which of its sides do when it changes its size.
+    moving: Move = Move {},
+    /// Texts on their way to an edit box.
+    typed: Vec<std.bytes.Bytes> = [],
+    /// What `SetCursor` asked for.
+    pub cursor: Word = NO_WORD,
+    /// The keys that move the character and the view, `STEER_..`: see `steers`.
+    pub steer: u32 = 0,
+    /// Code of key bindings that runs now, one in the other.
+    bound: u32 = 0,
+    /// Something came into view or went out of it: the mouse may be over another frame.
+    stale: bool = false,
+}
+
+@derive(Copy)
+priv struct Drag { from: Id = NONE, button: u32 = 0, at: [f32; 2] = [0.0, 0.0], started: bool = false }
+
+/// `sides`: 1 left, 2 right, 4 top, 8 bottom; none of them moves it. `title` ends with the button.
+@derive(Copy)
+priv struct Move { it: Id = NONE, at: [f32; 2] = [0.0, 0.0], sides: u32 = 0, title: bool = false }
+
+const SIDES: [str; 6] = ["LSHIFT", "RSHIFT", "LCTRL", "RCTRL", "LALT", "RALT"]
+const SHIFT: u32 = 0x03
+const CTRL: u32 = 0x0c
+const ALT: u32 = 0x30
+/// The command key of a Mac. Lua doesn't know it.
+const META: u32 = 0x40
+const ANY_KEY: u32 = 0x3f
+
+/// So far the mouse moves with the button down before it's a drag.
+const DRAG_FROM: f32 = 4.0
+/// Seconds between the two clicks of a double click, at most.
+const DOUBLE_CLICK: f64 = 0.3
+
+// ---- the mouse, from the host ----
+
+/// The mouse has moved. The frame that is under it now, `NONE` for the world.
+pub fn Ui.mouse_to(mut u: Ui, stock: Stock, x: f32, y: f32) -> Id {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return u.input.hover }
+    u.drag_box(stock, x, y)
+    u.cursor = [x, y]
+    u.drag_thumb(stock)
+    u.drag_color(stock)
+    u.move_window()
+    let d = u.input.drag
+    if d.from != NONE && !d.started {
+        let (dx, dy) = (x - d.at[0], y - d.at[1])
+        if dx * dx + dy * dy > DRAG_FROM * DRAG_FROM {
+            u.input.drag.started = true
+            u.button_edge(d.from, .Drag)
+            u.fire(d.from, .OnDragStart, move [.Text(button_name(d.button.to_i64()))])
+        }
+    }
+    u.hover_at(stock, x, y)
+    let it = u.input.hover
+    if it != NONE && u.store.kind(it) == .WorldFrame { NONE } else { it }
+}
+
+/// The mouse has left the window: what it held is let go, without a click.
+pub fn Ui.mouse_gone(mut u: Ui) {
+    u.end_box_drag()
+    u.input.slider = NONE
+    u.input.picker = NONE
+    u.input.moving = Move {}
+    for p in std.mem.take(mut u.input.pressed) { u.button_edge(p.1, .Up) }
+    u.input.down = 0
+    u.input.capture = NONE
+    let d = u.input.drag
+    u.input.drag = Drag {}
+    if d.started { u.fire(d.from, .OnDragStop) }
+    u.set_hover(NONE)
+}
+
+/// The window is no longer the one that gets the keys: everything that was held is let go.
+pub fn Ui.keys_gone(mut u: Ui, stock: Stock) {
+    u.set_modifiers(stock, 0, true)
+    u.input.held = 0
+    for l in std.mem.take(mut u.parts.keys.latched) { u.then(.Methods(.Bound { command: l.1, down: false, key: true })) }
+    u.mouse_gone()
+}
+
+priv fn Ui.hover_at(mut u: Ui, stock: Stock, x: f32, y: f32) { let to = u.under(stock, x, y, MOUSE); u.set_hover(to) }
+
+/// A disabled button is what the mouse is over, but hears of it only when it asked to.
+priv fn Ui.set_hover(mut u: Ui, to: Id) {
+    let old = u.input.hover
+    if old == to { return }
+    u.input.hover = to
+    for it in [old, to] {
+        if it == NONE { continue }
+        if u.store.kind(it).is_button() { u.wear_state(it) }
+        if u.lights_up(it) { u.touch(it, .Look) }
+    }
+    if u.hears_hover(old) { u.fire(old, .OnLeave, move [.Bool(true)]) }
+    if u.hears_hover(to) { u.fire(to, .OnEnter, move [.Bool(true)]) }
+}
+
+/// Whether it looks different under the mouse: something of it lies in the layer HIGHLIGHT.
+priv fn Ui.lights_up(u: Ui, it: Id) -> bool {
+    let r = u.store.first_region(it)
+    while r != NONE { let t = u.store.thing(r); if t.layer == .Highlight { return true }; r = t.next }
+    false
+}
+
+/// The layer HIGHLIGHT is seen while the mouse is over its frame, or after LockHighlight.
+fn Ui.is_lit(u: Ui, it: Id) -> bool { u.input.hover == it || (u.store.kind(it).is_button() && u.button(it).lit) }
+
+priv fn Ui.hears_hover(u: Ui, it: Id) -> bool { it != NONE && (!u.is_off(it) || u.button(it).motion) }
+
+/// The visible frame at a point that wants the mouse, or with `WHEEL` the wheel: the one with the
+/// highest strata and level, and among equals the one that is drawn first, so that a frame goes before
+/// what is in it. A link in a text wants the mouse too.
+fn Ui.under(mut u: Ui, stock: Stock, x: f32, y: f32, wants: u32) -> Id {
+    let best = NONE
+    let highest: u64 = 0
+    for n in 1..=u.store.count() {
+        let it = u.store.frame(n)
+        if it == NONE || !u.store.has(it, VISIBLE) || u.lets_through(it) { continue }
+        let links = false
+        if !u.store.has(it, wants) {
+            if wants != MOUSE || !u.has_links(it) { continue }
+            links = true
+        }
+        let key = u.frame_key(it)
+        if best != NONE && (key >> 44 < highest >> 44 || (key >> 44 == highest >> 44 && key > highest)) { continue }
+        let .Some(r) = u.rect(stock, it) else { continue }
+        let i = u.store.extra(it).hit
+        let (left, top) = (r.left + i[0], r.top - i[2])
+        if !inside(Rect { left, right: most(r.right - i[1], left), top, bottom: least(r.bottom + i[3], top) }, x, y) { continue }
+        if u.clip(stock, it) is .Some(c) && !inside(c, x, y) { continue }
+        if links && u.link_at(stock, it, x, y) is .None { continue }
+        best = it
+        highest = key
+    }
+    best
+}
+
+/// `LeftButton`, `Button4`.
+fn button_name(n: i64) -> str {
+    match n { 1 => "LeftButton", 2 => "RightButton", 3 => "MiddleButton", _ => if n >= 4 && n <= 31 { "Button$n" } else { "UNKNOWN" } }
+}
+
+/// A button of the mouse goes down or up, where the mouse is. 1 is the left one, 2 the right, 3 the
+/// one in the middle, up to 31. True when the interface has taken it and the world must not. A press
+/// on the world runs what `BUTTON1` and so on are bound to.
+pub fn Ui.mouse_button(mut u: Ui, stock: Stock, n: u32, down: bool) -> bool {
+    if n == 0 || n > 31 { return false }
+    let mask = 1u32 << n
+    let bit = if n <= 5 { 1u32 << (n - 1) } else { 0u32 }
+    let name = button_name(n.to_i64())
+    let button = u.words.keep(std.bytes.of_str(name))
+    let left = n == 1
+    let (x, y) = (u.cursor[0], u.cursor[1])
+    let hit = u.under(stock, x, y, MOUSE)
+    if down {
+        u.input.down = u.input.down | mask
+        let front = if u.input.capture != NONE { u.input.capture } else { hit }
+        if front != NONE { u.raise(stock, front) }
+        // Its title bar moves a window as long as the button is down, and hears nothing.
+        if hit != NONE {
+            let title = u.store.extra(hit).title
+            if title != NONE && u.rect(stock, title) is .Some(r) && inside(r, x, y) { u.start_title(hit); return true }
+        }
+        let before = u.input.let_go(n)
+        if hit != NONE {
+            u.input.pressed.push((n, hit))
+            if u.wants_press(hit, bit) { u.button_edge(hit, .Down) }
+            if u.input.capture == NONE { u.input.capture = hit }
+        }
+        if before != NONE && before != hit { u.button_edge(before, .Up) }
+        let old = u.input.drag
+        u.input.drag = Drag {}
+        if hit != NONE && u.store.extra(hit).drags & bit != 0 { u.input.drag = Drag { from: hit, button: n, at: [x, y] } }
+        if left && hit != NONE {
+            if u.store.kind(hit) == .Slider { u.grab_thumb(stock, hit) }
+            if u.store.kind(hit) == .ColorSelect { u.grab_color(stock, hit) }
+        }
+        if hit != NONE {
+            u.fire_button(hit, .OnMouseDown, button, name)
+            if left && u.store.kind(hit) == .EditBox { u.click_box(stock, hit, x, y) }
+        }
+        if old.started { u.fire(old.from, .OnDragStop) }
+        if hit != NONE && u.wants_click(hit, bit, true) { u.click(hit, button, true) }
+        if hit != NONE && u.store.kind(hit) != .WorldFrame { return true }
+        let _ = u.start_binding(stock, "BUTTON$n")
+        return false
+    }
+    u.input.down = u.input.down & (mask ^ 0xffff_ffff)
+    if u.input.moving.title { u.input.moving = Move {} }
+    let from = u.input.let_go(n)
+    if u.input.pressed.is_empty() { u.input.capture = NONE }
+    if left { u.input.slider = NONE; u.input.picker = NONE }
+    let d = u.input.drag
+    let dragged = d.button == n && d.started
+    if d.button == n { u.input.drag = Drag {} }
+    if from != NONE && !dragged { u.button_edge(from, .Up) }
+    let dropped = left && !dragged && u.parts.holding && u.is_world(hit) && u.is_world(from)
+    if dropped { u.want(.WorldDrop) }
+    if from != NONE { u.fire_button(from, .OnMouseUp, button, name) }
+    if !dragged && hit != NONE && u.link_at(stock, hit, x, y) is .Some(l) { u.fire(hit, .OnHyperlinkClick, move [.Text(l.0), .Text(l.1), .Text(name.clone())]) }
+    if left { u.end_box_drag() }
+    if dragged {
+        u.fire(d.from, .OnDragStop)
+        if hit != NONE { u.fire(hit, .OnReceiveDrag) }
+    } else if hit != NONE && hit == from && u.wants_click(hit, bit, false) {
+        if u.input.last_click == hit && u.ticking.now - u.input.clicked_at <= DOUBLE_CLICK && u.has_script(hit, .OnDoubleClick) {
+            u.input.last_click = NONE
+            u.double_click(hit, button)
+        } else {
+            u.input.last_click = hit
+            u.input.clicked_at = u.ticking.now
+            u.click(hit, button, false)
+        }
+    }
+    if hit == NONE || u.store.kind(hit) == .WorldFrame { let _ = u.end_binding("BUTTON$n"); return dropped }
+    true
+}
+
+priv fn Ui.is_world(u: Ui, it: Id) -> bool { it == NONE || u.store.kind(it) == .WorldFrame }
+
+/// The frame that a button was pressed on, which is over now.
+priv fn Input.let_go(mut i: Input, n: u32) -> Id {
+    for k in 0u64..i.pressed.len() {
+        if i.pressed[k].0 == n { let it = i.pressed[k].1; let _ = i.pressed.try_remove(k); return it }
+    }
+    NONE
+}
+
+priv fn Ui.fire_button(mut u: Ui, it: Id, s: Script, button: Word, name: str) {
+    if !u.has_script(it, s) { return }
+    let outer = u.input.clicked
+    u.then(.Methods(.Button(button)))
+    u.fire(it, s, move [.Text(name.clone())])
+    u.then(.Methods(.Button(outer)))
+}
+
+/// A turn of the wheel: 1 away from the person, -1 towards them. The frame under the mouse that has
+/// asked for the wheel gets it, or the nearest around it with a handler. True when there was one.
+pub fn Ui.mouse_wheel(mut u: Ui, stock: Stock, by: f32) -> bool {
+    let it = u.under(stock, u.cursor[0], u.cursor[1], WHEEL)
+    while it != NONE && !u.has_script(it, .OnMouseWheel) { it = u.store.thing(it).parent }
+    if it != NONE { u.fire(it, .OnMouseWheel, move [.Num(by.to_f64())]); return true }
+    let name = if by > 0.0 { "MOUSEWHEELUP" } else { "MOUSEWHEELDOWN" }
+    if u.start_binding(stock, name) { let _ = u.end_binding(name) }
+    false
+}
+
+// ---- windows that follow the mouse ----
+
+priv fn Ui.place_by_hand(mut u: Ui, it: Id) { if !u.store.has(it, USER_PLACED) { u.store.set(it, USER_PLACED, true); u.parts.placed = true } }
+
+fn start_moving(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    if !u.store.has(it, MOVABLE) { return u.not_flagged(vm, it, "movable") }
+    if u.input.moving.it != NONE && u.input.moving.sides == 0 { return 0 }
+    u.raise(stock, it)
+    u.place_by_hand(it)
+    u.input.moving = Move { it, at: u.cursor }
+    0
+}
+
+priv fn Ui.start_title(mut u: Ui, it: Id) {
+    if u.input.moving.it != NONE { return }
+    u.place_by_hand(it)
+    u.input.moving = Move { it, at: u.cursor, title: true }
+}
+
+/// StartSizing([point]): the sides that the point is on follow the mouse. CENTER moves it all.
+fn start_sizing(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    if !u.store.has(it, RESIZABLE) { return u.not_flagged(vm, it, "resizable") }
+    if u.input.moving.it != NONE { return 0 }
+    let p = if texty(vm, 2) { Point.parse(bytes_at(vm, 2)) ?? Point.BottomRight } else { Point.BottomRight }
+    let sides: u32 = match p {
+        .TopLeft => 5, .Top => 4, .TopRight => 6, .Left => 1, .Center => 0, .Right => 2, .BottomLeft => 9, .Bottom => 8, .BottomRight => 10,
+    }
+    u.raise(stock, it)
+    u.place_by_hand(it)
+    u.input.moving = Move { it, at: u.cursor, sides }
+    0
+}
+
+fn Ui.stop_moving(mut u: Ui, it: Id) { if u.input.moving.it == it { u.input.moving = Move {} } }
+
+priv fn Ui.move_window(mut u: Ui) {
+    let m = u.input.moving
+    if m.it == NONE { return }
+    let s = u.scale(m.it)
+    let d = [(u.cursor[0] - m.at[0]) / s, (u.cursor[1] - m.at[1]) / s]
+    if (d[0] == 0.0 && d[1] == 0.0) || !std.f32.is_finite(d[0]) || !std.f32.is_finite(d[1]) { return }
+    u.input.moving.at = u.cursor
+    let shift = d
+    if m.sides != 0 {
+        let t = u.store.thing(m.it)
+        let x = u.store.extra(m.it)
+        let old = [t.width, t.height]
+        let new = old
+        for k in 0u64..2 {
+            // Its left or lower side goes the other way.
+            let (low, high) = if k == 0 { (m.sides & 1 != 0, m.sides & 2 != 0) } else { (m.sides & 8 != 0, m.sides & 4 != 0) }
+            shift[k] = 0.0
+            if !low && !high { continue }
+            let by = if high { d[k] } else { 0.0 - d[k] }
+            let to = old[k] + by
+            if x.smallest[k] != 0.0 && to < x.smallest[k] { to = x.smallest[k] }
+            if x.largest[k] != 0.0 && to > x.largest[k] { to = x.largest[k] }
+            new[k] = to
+            if low { shift[k] = old[k] - to }
+        }
+        if new[0] != old[0] || new[1] != old[1] { u.set_size(m.it, .Some(new[0]), .Some(new[1])) }
+        if shift[0] == 0.0 && shift[1] == 0.0 { return }
+    }
+    let points: Vec<Anchor> = []
+    u.store.each_anchor(m.it) { a => points.push(a); true }
+    for a in points { u.set_point(m.it, Anchor { next: 0, x: a.x + shift[0], y: a.y + shift[1], ..a }) }
+    u.parts.placed = true
+}
+
+// ---- the keyboard, from the host ----
+
+/// The frames that want keys, the topmost first. `on` answers true for the one that takes it.
+priv fn Ui.for_keys(mut u: Ui, stock: Stock, on: (mut Ui, Id) -> bool) -> bool {
+    let all: Vec<(u64, Id)> = []
+    for n in 1..=u.store.count() {
+        let it = u.store.frame(n)
+        if it == NONE || !u.store.has(it, VISIBLE) { continue }
+        let t = u.store.thing(it)
+        if t.flags & KEYS == 0 && it != u.input.focus { continue }
+        let b = u.store.body(it)
+        // By strata and level from the top, and among equals who was made first.
+        all.push(((b.strata.number().to_u64() << 48) | (b.level.to_u64() << 32) | (0xffff_ffff - it.index()).to_u64(), it))
+    }
+    let _ = stock.count()
+    all.sort_unstable_by { (a: (u64, Id), b: (u64, Id)) -> std.Ordering => b.0.cmp(a.0) }
+    for a in all { if on(mut u, a.1) { return true } }
+    false
+}
+
+/// A frame with OnKeyDown or OnKeyUp takes the key, unless the box with the focus is above it.
+priv fn Ui.offer_key(mut u: Ui, stock: Stock, name: str) -> bool {
+    let boxed = false
+    let took = u.for_keys(stock, { v, it =>
+        if it == v.input.focus { boxed = true; true }
+        else {
+            let down = v.has_script(it, .OnKeyDown)
+            if down { v.fire(it, .OnKeyDown, move [.Text(name.clone())]) }
+            down || v.has_script(it, .OnKeyUp)
+        }
+    })
+    took && !boxed
+}
+
+/// A key goes down or up. `name` is what it's called in key bindings, without modifiers: `A`, `1`,
+/// `F5`, `ENTER`, `NUMPAD7`; the modifiers are `LSHIFT`, `RSHIFT`, `LCTRL`, `RCTRL`, `LALT`, `RALT`,
+/// and `LMETA` or `RMETA` for the command key of a Mac. `text` is what it types, "" for nothing. A
+/// key that is held down comes again with `again`. True when it did something here.
+pub fn Ui.key(mut u: Ui, stock: Stock, name: str, down: bool, text: str = "", again: bool = false) -> bool {
+    if place_of(SIDES, std.bytes.of_str(name)) is .Some(k) { u.set_modifiers(stock, if down { u.input.held | (1u32 << k.to_u32()) } else { u.input.held & ((1u32 << k.to_u32()) ^ 0xffff_ffff) }); return false }
+    if name == "LMETA" || name == "RMETA" { u.input.held = if down { u.input.held | META } else { u.input.held & (META ^ 0xffff_ffff) }; return false }
+    if !down { return u.end_binding(name) }
+    let held = u.input.held
+    // Control and command are for the box, control with alt types.
+    let orders = held & META != 0 || (held & CTRL != 0 && held & ALT == 0)
+    if u.box_word(name) is .Some(k) {
+        // These three go to the frames and the box in one walk.
+        if u.walk_keys(stock, .OnKeyDown, name, k) { return true }
+    } else {
+        if u.offer_key(stock, name) { return true }
+        let box = u.input.focus
+        if box != NONE && u.store.has(box, VISIBLE) {
+            let e = u.edit_box(box)
+            // Without the box's leave the arrows go on moving the character.
+            let arrow = e[0].alt_arrows && held & ALT == 0 && place_of(["UP", "DOWN", "LEFT", "RIGHT"], std.bytes.of_str(name)) is .Some(_)
+            if !arrow {
+                if u.edit_order(name, held, orders) { return true }
+                if text != "" && !orders { let _ = u.type_text(stock, text) }
+                // Whatever it is, somebody is typing.
+                return true
+            }
+        } else if text != "" && !orders && u.type_text(stock, text) { return true }
+    }
+    !again && u.start_binding(stock, name)
+}
+
+/// ENTER, ESCAPE and TAB, which a box hears as such.
+priv fn Ui.box_word(_u: Ui, name: str) -> Option<BoxKey> { match name { "ENTER" => .Some(.Enter), "ESCAPE" => .Some(.Escape), "TAB" => .Some(.Tab), _ => .None } }
+
+/// Offers a key to frames and boxes from the top down: the box with the focus at its place among
+/// them, and one that takes the focus by itself when nobody else wants the key.
+priv fn Ui.walk_keys(mut u: Ui, stock: Stock, s: Script, name: str, k: BoxKey) -> bool {
+    u.for_keys(stock, { v, it =>
+        if it == v.input.focus { v.give_box(k) }
+        else if v.store.kind(it) == .EditBox { false }
+        else if s == .OnChar { if v.has_script(it, s) { v.fire(it, s, move [.Text(name.clone())]); true } else { false } }
+        else {
+            let down = v.has_script(it, .OnKeyDown)
+            if down { v.fire(it, .OnKeyDown, move [.Text(name.clone())]) }
+            down || v.has_script(it, .OnKeyUp)
+        }
+    }) || (u.input.focus == NONE && u.give_box(k))
+}
+
+/// Somebody types this. True when a frame with OnChar or an edit box took it.
+pub fn Ui.type_text(mut u: Ui, stock: Stock, text: str) -> bool {
+    // A bar begins a color or a link, so one that is meant is written twice.
+    let said = std.bytes.Bytes.new()
+    let t: [u8] = text
+    for c in t { said.push_byte(c); if c == 0x7cu8 { said.push_byte(c) } }
+    let n = u.put_typed(said)
+    u.walk_keys(stock, .OnChar, text, .Text(n))
+}
+
+
+/// Text from the clipboard, as an answer to `Want.Paste`.
+pub fn Ui.paste(mut u: Ui, text: str) -> bool { let n = u.put_typed(std.bytes.of_str(text)); u.give_box(.Paste(n)) }
+
+priv fn Ui.put_typed(mut u: Ui, text: [u8]) -> u32 {
+    while u.input.typed.len() > 0 && u.input.typed[u.input.typed.len() - 1].len() == 0 { let _ = u.input.typed.try_pop() }
+    let t = std.bytes.Bytes.new()
+    // The host may say what it wants, but not fill the memory while nobody runs the steps.
+    if u.input.typed.len() < 10_000 { t.push_bytes(text[0..std.num.min(text.len(), 1_000_000)]) }
+    u.input.typed.push(move t)
+    (u.input.typed.len() - 1).to_u32()
+}
+
+/// Keys that change the text or move in it, those of Windows and those of a Mac. False for others.
+priv fn Ui.edit_order(mut u: Ui, name: str, held: u32, orders: bool) -> bool {
+    let (extend, ctrl, alt, meta) = (held & SHIFT != 0, held & CTRL != 0, held & ALT != 0, held & META != 0)
+    if orders {
+        match name {
+            "A" => return u.give_box(.Edit(.SelectAll)),
+            "C" => { u.copy_out(false); return true }
+            "X" => { u.copy_out(true); return true }
+            "V" => { u.want(.Paste); return true }
+            _ => {}
+        }
+    }
+    let by = if meta { Unit.Line } else if ctrl || alt { Unit.Word } else { Unit.Char }
+    let edit = match name {
+        "LEFT" => Editing.Move { unit: by, back: true, extend },
+        "RIGHT" => Editing.Move { unit: by, back: false, extend },
+        "UP" => Editing.Move { unit: if meta { Unit.Edge } else { Unit.Row }, back: true, extend },
+        "DOWN" => Editing.Move { unit: if meta { Unit.Edge } else { Unit.Row }, back: false, extend },
+        "HOME" => Editing.Move { unit: if ctrl { Unit.Edge } else { Unit.Line }, back: true, extend },
+        "END" => Editing.Move { unit: if ctrl { Unit.Edge } else { Unit.Line }, back: false, extend },
+        "BACKSPACE" => Editing.Delete { unit: if meta { Unit.Edge } else { by }, back: true },
+        "DELETE" => { if extend && !ctrl { u.copy_out(true); return true }; Editing.Delete { unit: if meta { Unit.Edge } else { by }, back: false } }
+        "INSERT" => { if ctrl { u.copy_out(false) } else if extend { u.want(.Paste) }; return true }
+        _ => return false,
+    }
+    u.give_box(.Edit(edit))
+}
+
+priv fn Ui.copy_out(mut u: Ui, cut: bool) {
+    let t = if cut { u.cut_text() } else { u.copied() }
+    if t.len() > 0 { u.want(.Copy(std.text.from_utf8_lossy(t))) }
+}
+
+// ---- modifiers ----
+
+/// Which modifiers are down: a bit for each of LSHIFT, RSHIFT, LCTRL, RCTRL, LALT, RALT. A press is
+/// offered to the frames that want keys and to the box; otherwise MODIFIER_STATE_CHANGED tells of
+/// it, and then of its release. `quiet` for a window without the keyboard.
+pub fn Ui.set_modifiers(mut u: Ui, stock: Stock, to: u32, quiet: bool = false) {
+    for k in 0u32..6 {
+        let bit = 1u32 << k
+        if (u.input.held ^ to) & bit == 0 { continue }
+        u.input.held = u.input.held ^ bit
+        let down = to & bit != 0
+        let name = SIDES[k.to_u64()].clone()
+        let taken = !quiet && down && (u.offer_key(stock, name) || (u.input.focus != NONE && u.store.has(u.input.focus, VISIBLE)))
+        let tells = !quiet && (if down { !taken } else { u.input.told & bit != 0 })
+        u.input.told = if down && tells { u.input.told | bit } else { u.input.told & (bit ^ 0xffff_ffff) }
+        if tells { u.then(.Methods(.Modifier { k, down })) } else { u.see_modifier(k, down) }
+    }
+}
+
+priv fn Ui.see_modifier(mut u: Ui, k: u32, down: bool) { let bit = 1u32 << std.num.min(k, 5); u.input.seen = if down { u.input.seen | bit } else { u.input.seen & (bit ^ 0xffff_ffff) } }
+
+// ---- globals ----
+
+@derive(Copy, Show, bind.Pack)
+pub enum InputFn {
+    GetCursorPosition, GetMouseFocus, GetCurrentKeyBoardFocus, IsShiftKeyDown, IsControlKeyDown, IsAltKeyDown, IsModifierKeyDown,
+    IsLeftShiftKeyDown, IsRightShiftKeyDown, IsLeftControlKeyDown, IsRightControlKeyDown, IsLeftAltKeyDown, IsRightAltKeyDown,
+    IsMouseButtonDown, GetMouseButtonName, GetMouseButtonClicked, SetCursor, ResetCursor,
+}
+
+fn InputFn.call(f: InputFn, mut u: Ui, _stock: Stock, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let held = u.input.seen
+    match f {
+        // In units of the screen. Whoever asks divides by a frame's scale.
+        .GetCursorPosition => { vm.push(u.cursor[0].to_f64()); vm.push(u.cursor[1].to_f64()); 2 }
+        .GetMouseFocus => { u.push(vm, u.input.hover); 1 }
+        .GetCurrentKeyBoardFocus => { u.push(vm, u.input.focus); 1 }
+        .IsShiftKeyDown => flag(vm, held & SHIFT != 0),
+        .IsControlKeyDown => flag(vm, held & CTRL != 0),
+        .IsAltKeyDown => flag(vm, held & ALT != 0),
+        .IsModifierKeyDown => flag(vm, held & ANY_KEY != 0),
+        .IsLeftShiftKeyDown => flag(vm, held & 1 != 0),
+        .IsRightShiftKeyDown => flag(vm, held & 2 != 0),
+        .IsLeftControlKeyDown => flag(vm, held & 4 != 0),
+        .IsRightControlKeyDown => flag(vm, held & 8 != 0),
+        .IsLeftAltKeyDown => flag(vm, held & 16 != 0),
+        .IsRightAltKeyDown => flag(vm, held & 32 != 0),
+        .IsMouseButtonDown => {
+            if vm.kind(1) is .None | .Nil { return flag(vm, u.input.down != 0) }
+            let mask = 0u32
+            if vm.num(1) is .Some(n) { let k = whole(n, 0, 31).to_u32(); mask = if k == 0 { 0 } else { 1u32 << k } }
+            else { let name = bytes_at(vm, 1); for k in 1u32..32 { if same_letters(button_name(k.to_i64()), name) { mask = 1u32 << k } } }
+            flag(vm, u.input.down & mask != 0)
+        }
+        .GetMouseButtonName => {
+            if vm.num(1) is .Some(n) { vm.push_text(button_name(whole(n, -1, 1000))) }
+            else if vm.kind(1) == .Text { vm.push_copy(1) }
+            else { vm.push_nil() }
+            1
+        }
+        .GetMouseButtonClicked => { if u.input.clicked == NO_WORD { vm.push_nil() } else { vm.push_bytes(u.words.bytes(u.input.clicked)) }; 1 }
+        .SetCursor => { u.input.cursor = if texty(vm, 1) { u.keep_word(vm, 1) } else { NO_WORD }; 0 }
+        .ResetCursor => { u.input.cursor = NO_WORD; 0 }
+    }
+}
+
+// ---- the core asks ----
+
+/// A widget was just made. An edit box gets its five regions here, a minimap its nine models.
+fn Ui.born(mut u: Ui, vm: luavm.Vm, it: Id) needs { luavm.Lua } {
+    match u.store.kind(it) {
+        .EditBox => u.make_box(vm, it),
+        .Minimap => u.make_arrows(vm, it),
+        _ => {}
+    }
+}
+
+/// It has just become visible, and its OnShow comes before what is said here.
+fn Ui.came_into_view(mut u: Ui, it: Id) {
+    u.input.stale = true
+    if u.store.kind(it) == .EditBox && u.input.focus == NONE { let e = u.edit_box(it); if e[0].auto_focus { u.set_focus(it) } }
+}
+
+/// It has just stopped being visible, before its children do.
+fn Ui.going_out_of_view(mut u: Ui, it: Id) {
+    if u.input.hover == it {
+        u.input.hover = NONE
+        u.input.stale = true
+        if u.input.drag.from == it { u.input.drag = Drag {} }
+        if u.hears_hover(it) { u.fire(it, .OnLeave, move [.Bool(true)]) }
+    }
+    if u.input.slider == it { u.input.slider = NONE }
+    if u.input.picker == it { u.input.picker = NONE }
+}
+
+/// Its children are out of view, and OnHide comes next.
+fn Ui.before_on_hide(mut u: Ui, it: Id) { u.button_edge(it, .Hide) }
+
+/// OnHide comes before what is said here.
+fn Ui.went_out_of_view(mut u: Ui, it: Id) { if u.input.focus == it { u.clear_focus(it) } }
+
+/// Of a tick, `u.ticking.elapsed` seconds after the last: animations move before every OnUpdate, and
+/// boxes, models, messages and tooltips have their turn after it.
+fn Ui.before_updates(mut u: Ui) { u.input.bound = 0; u.tick_groups() }
+fn Ui.after_updates(mut u: Ui) {
+    u.tick_models()
+    u.tick_cooldowns()
+    u.then(.Methods(.Late))
+}
+
+/// What these widgets do between two handlers.
+@derive(Copy)
+pub enum MethodStep {
+    /// `GetMouseButtonClicked` is this now.
+    Button(Word)
+    /// A click begins and ends: a button in between doesn't click itself.
+    Clicking { it: Id, button: Word }
+    Clicked { it: Id, outer: Word }
+    /// Take what is in this row of the loot window.
+    Wish(u32)
+    Modifier { k: u32, down: bool }
+    /// A command of the key bindings, by a key or by a script, and what is left to do after it.
+    Bound { command: Word, down: bool, key: bool }
+    Unbound(bool)
+    KeysNew
+    Cast { word: Word, how: u32, asked: bool }
+    /// Of an edit box: tell what has changed, a key, the cursor's place, a tick.
+    Flush(Id)
+    BoxKey { it: Id, k: BoxKey }
+    CursorTold(Id)
+    TickBox(Id)
+    SeatBox(Id)
+    /// Of a tooltip.
+    TipText { it: Id, text: u32, color: [f32; 4], wrap: bool }
+    TipDone { it: Id, script: Script }
+    TipShown(Id)
+    TipLines { it: Id, table: u32 }
+    Animate { g: Id, turn: Turn }
+    /// A model's sequence may have come to its end.
+    PaneOver(Id)
+    /// The end of a tick.
+    Late
+}
+
+fn Ui.method_step(mut u: Ui, stock: Stock, vm: luavm.Vm, s: MethodStep) -> i32 needs { luavm.Lua } {
+    match s {
+        .Button(w) => u.input.clicked = w,
+        .Clicking { it, button } => u.clicking(it, button, true),
+        .Clicked { it, outer } => u.clicking(it, outer, false),
+        .Wish(row) => u.want(.Loot(row)),
+        .Modifier { k, down } => {
+            u.see_modifier(k, down)
+            vm.push_text(SIDES[std.num.min(k, 5).to_u64()])
+            vm.push(if down { 1.0 } else { 0.0 })
+            vm.raise("MODIFIER_STATE_CHANGED", 2)
+            // What is raised is heard before the next call of a function. When the next key is due at
+            // once, any function will do, so that Lua doesn't see it down too early.
+            let more = u.agenda.steps.len()
+            if more > 0 && u.agenda.steps[more - 1] is .Methods(.Modifier { .. }) {
+                vm.push_global("type")
+                if vm.kind(-1) != .Function { vm.pop(); return 0 }
+                vm.call_how(luavm.CALL_PLAIN)
+                vm.push_nil()
+                return 2
+            }
+        }
+        .Bound { command, down, key } => return u.run_bound(stock, vm, command, down, key),
+        .Unbound(key) => { if key && u.input.bound > 0 { u.input.bound -= 1 }; vm.push_nil(); vm.put_global("keystate") }
+        .KeysNew => vm.raise("UPDATE_BINDINGS"),
+        .Cast { word, how, asked } => return u.run_cast(stock, vm, word, how, asked),
+        .Flush(it) => u.flush(stock, it),
+        .BoxKey { it, k } => u.box_key(stock, it, k),
+        .CursorTold(it) => u.cursor_told(it),
+        .TickBox(it) => u.tick_box(stock, it),
+        .SeatBox(it) => u.seat_line(stock, it),
+        .TipText { it, text, color, wrap } => u.tip_text(stock, vm, it, text, color, wrap),
+        .TipDone { it, script } => u.tip_done(stock, it, script),
+        .TipShown(it) => u.tip_shown(vm, it),
+        .TipLines { it, table } => u.take_tip_lines(stock, vm, it, table),
+        .Animate { g, turn } => u.animate(stock, g, turn),
+        .PaneOver(it) => u.pane_over(it),
+        .Late => {
+            u.fade_talks(stock, u.ticking.elapsed.to_f32())
+            u.tick_tips(stock, vm)
+            u.parts.now = vm.now()
+            // Frames may have come and gone under a mouse that rests.
+            if u.input.stale { u.input.stale = false; u.hover_at(stock, u.cursor[0], u.cursor[1]) }
+        }
+    }
+    0
+}
+
+/// The bit of `Extra.drags` for a button's name.
+fn button_bit(name: [u8]) -> u32 {
+    if place_of(["LeftButton", "RightButton", "MiddleButton", "Button4", "Button5"], name) is .Some(i) { 1u32 << i.to_u32() } else { 0 }
+}

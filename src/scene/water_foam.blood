@@ -1,0 +1,259 @@
+/// Foam on water: the wake behind who wades or swims at the surface, rings round who stands or
+/// turns, and the splash of stepping in or out.
+///
+/// ```blood
+/// let foam = Foam.open(mut p, read)?
+/// // In each picture, after `Waters.add`:
+/// foam.pass(waders, waters, world, p.seconds)
+/// foam.add(mut p)?
+/// ```
+///
+/// Each piece lies on the water's own triangles, so that it ends at banks, and grows as it fades.
+///
+/// From wrathplus-world/src/water_fx/{mod,params}.rs, with the client's addresses there.
+namespace scene
+
+/// A body that may be in water.
+@derive(Copy)
+pub struct Wader {
+    pub id: u64
+    pub feet: [f32; 3]
+    pub facing: f32 = 0.0
+    /// The size that the server gives it, and how high its body is, in yards.
+    pub size: f32 = 1.0
+    pub height: f32 = 2.0277777
+    /// The height of the water over its feet.
+    pub water: Option<f32> = .None
+    /// Its movement flags, if they are known. Without them it counts as it seems to move.
+    pub flags: Option<u32> = .None
+    /// The player's own body, whose foam never makes room for that of others.
+    pub own: bool = false
+}
+
+/// What is remembered of one of them.
+@derive(Copy)
+priv struct Wading { id: u64, feet: [f32; 3], facing: f32, ready: f64, deep: bool, fed: bool }
+
+@derive(Copy)
+priv enum Gait { Goes { speed: f32, way: f32 }, Turns, Stands }
+
+/// How one piece of foam begins and grows.
+@derive(Copy)
+priv struct FoamShape { size: f32, growth: f32, life: f32, peak: f32, ring: bool }
+priv struct FoamPiece { shape: FoamShape, middle: [f32; 2], way: f32, born: f64, points: Vec<[f32; 3]> }
+
+priv struct FoamPool { pieces: Vec<Option<FoamPiece>>, own_next: u64, other_next: u64, waders: Vec<Wading>, dice: Dice }
+
+/// The first 32 are the player's own.
+priv const FOAM_PIECES: u64 = 128
+priv const OWN_PIECES: u64 = 32
+
+priv fn no_foam() -> FoamPool { FoamPool { pieces: [Option<FoamPiece>.None for _ in 0u64..FOAM_PIECES], own_next: 0, other_next: 0, waders: [], dice: Dice { x: 0x5EED_F0A5 } } }
+@inline
+priv fn between(mut d: Dice, a: f32, b: f32) -> f32 { a + (b - a) * throw_dice(mut d) }
+
+/// `.None` out of the water, and deeper in it than `most`.
+priv fn foam_shape(g: Gait, steps_in: bool, size: f32, most: f32, depth: f32, mut dice: Dice) -> Option<FoamShape> {
+    if !(depth > 0.0 && depth < most) { return .None }
+    let start: f32 = (size / 3.0 * between(mut dice, 0.9, 1.1)).clamp(1.0 / 3.0, 5.0 / 3.0)
+    let life = between(mut dice, 0.6, 0.7)
+    let growth = between(mut dice, 1.0, 1.5)
+    let peak: f32 = 1.0
+    let ring = true
+    if !steps_in {
+        match g {
+            .Goes { speed, .. } => { growth *= speed.min(20.0) / 2.5; ring = false },
+            .Stands => { peak = 0.8; growth *= 0.25; start *= 0.6 },
+            .Turns => {},
+        }
+    }
+    // It fades with depth, down to a half.
+    let half: f32 = most * 0.5
+    if depth > half {
+        let k: f32 = 0.5 + 0.5 * (most - depth) / half
+        peak *= k
+        life *= k
+        start *= k
+    }
+    .Some(FoamShape { size: start, growth, life, peak, ring })
+}
+
+/// Seconds until the next wake: one for each 0.625 yards or so.
+priv fn wake_pause(speed: f32, mut dice: Dice) -> f32 { between(mut dice, 0.9, 1.1) * 0.625 / speed.clamp(0.1, 20.0) }
+
+/// It comes up over the first 0.4 of its life.
+priv fn foam_shows(f: FoamShape, age: f32) -> f32 {
+    let t: f32 = age / f.life
+    f.peak * (if t <= 0.4 { (t / 0.4).max(0.0) } else { (1.0 - (t - 0.4) / 0.6).max(0.0) })
+}
+
+/// The picture turns with the wake: its upper edge lies ahead.
+priv fn foam_uv(middle: [f32; 2], way: f32, size: f32, p: [f32; 3]) -> [f32; 2] {
+    let (x, y): (f32, f32) = (p[0] - middle[0], p[1] - middle[1])
+    let (s, c) = (way.sin(), way.cos())
+    let k: f32 = 0.5 / size
+    [(c * y - s * x) * k + 0.5, 0.5 - (c * x + s * y) * k]
+}
+
+/// One body for one picture. `lay` gives the triangles of water within a distance of a place.
+priv fn wade(mut f: FoamPool, w: Wader, now: f64, passed: f32, lay: ([f32; 3], f32) -> Vec<[f32; 3]>) {
+    let slot: Option<u64> = .None
+    for i in 0u64..f.waders.len() { if f.waders[i].id == w.id { slot = .Some(i) } }
+    let was = if slot is .Some(i) { f.waders[i] } else { Wading { id: w.id, feet: w.feet, facing: w.facing, ready: 0.0, deep: false, fed: false } }
+    let by = [(w.feet[0] - was.feet[0]) / passed, (w.feet[1] - was.feet[1]) / passed]
+    let speed: f32 = (by[0] * by[0] + by[1] * by[1]).sqrt()
+    let turn: f32 = ((w.facing - was.facing + 9.424778) % 6.2831855 - 3.1415927).abs() / passed
+    let (goes, turns) = if w.flags is .Some(m) { (m & 0xF != 0, m & 0x30 != 0) } else { (speed > 0.5, turn > 0.35) }
+    let next = Wading { feet: w.feet, facing: w.facing, fed: true, ..was }
+    let height = w.height.max(0.1)
+    let depth: f32 = (w.water ?? w.feet[2]) - w.feet[2]
+    next.deep = depth > 0.4 * height
+    if w.water is .None { next.deep = false }
+    // Stepping in or out splashes at once.
+    let steps = w.water is .Some(_) && next.deep != was.deep
+    if w.water is .Some(_) && (steps || now >= was.ready) {
+        let gait = if goes { Gait.Goes { speed, way: by[1].atan2(by[0]) } } else if turns { Gait.Turns } else { Gait.Stands }
+        if foam_shape(gait, steps, w.size, (2.0 * height).max(1.0), depth, mut f.dice) is .Some(shape) {
+            let way: f32 = throw_dice(mut f.dice) * 6.2831855
+            if gait is .Goes { way: w, .. } { if !shape.ring { way = w } }
+            let middle = [w.feet[0], w.feet[1]]
+            let points = lay([w.feet[0], w.feet[1], w.water ?? 0.0], shape.size + shape.growth * shape.life)
+            if !points.is_empty() {
+                let k: u64 = if w.own { f.own_next } else { OWN_PIECES + f.other_next }
+                if w.own { f.own_next = (f.own_next + 1) % OWN_PIECES } else { f.other_next = (f.other_next + 1) % (FOAM_PIECES - OWN_PIECES) }
+                f.pieces[k] = .Some(FoamPiece { shape, middle, way, born: now, points: move points })
+            }
+            next.ready = now + (if steps { 0.0f32 } else if shape.ring { between(mut f.dice, 0.4, 0.45) } else { wake_pause(speed, mut f.dice) }).to_f64()
+        }
+    }
+    if slot is .Some(i) { f.waders[i] = next } else { f.waders.push(next) }
+}
+
+/// Water that foam can lie on: the places of a mesh, and two triangles for each cell, in the order
+/// a, b, c, a, c, d round it.
+priv struct WetCells { places: Vec<[f32; 3]>, corners: Vec<u32>, parts: Vec<([f32; 3], [f32; 3], u64, u64)> }
+
+/// Lava and slime don't foam.
+priv fn wet_cells(m: WaterMesh, looks: WaterLooks) -> WetCells {
+    let out = WetCells { places: [], corners: [], parts: [] }
+    for s in m.sheets {
+        if looks.of(s.kind) is .Some(k) && !k.glows {
+            let from = out.corners.len()
+            for i in s.first.to_u64()..(s.first + s.count).to_u64() { out.corners.push(m.indices[i]) }
+            out.parts.push((s.lo, s.hi, from, out.corners.len()))
+        }
+    }
+    if out.parts.is_empty() { return move out }
+    for i in 0u64..m.words.len() / 8 { out.places.push([std.f32.from_bits(m.words[i * 8]), std.f32.from_bits(m.words[i * 8 + 1]), std.f32.from_bits(m.words[i * 8 + 2])]) }
+    move out
+}
+
+/// The triangles of all cells within `far` of a place, measured along the axes, at about its
+/// height. `at` takes the cells of a building to where they stand.
+priv fn lay_on(mut out: Vec<[f32; 3]>, c: WetCells, middle: [f32; 3], far: f32, at: Option<models.Mat>) {
+    let (lo, hi) = ([middle[0] - far, middle[1] - far, middle[2] - 2.0], [middle[0] + far, middle[1] + far, middle[2] + 2.0])
+    for q in c.parts {
+        let (a, b) = if at is .Some(m) { box_after(m, vec_of(q.0), vec_of(q.1)) } else { (q.0, q.1) }
+        if !boxes_meet(a, b, lo, hi) { continue }
+        let i = q.2
+        while i + 6 <= q.3 {
+            let p = [[0.0f32; 3]; 4]
+            for (k, n) in [(0u64, 0u64), (1, 1), (2, 2), (3, 5)] {
+                p[k] = c.places[c.corners[i + n].to_u64()]
+                if at is .Some(m) { p[k] = list_of(m.point(vec_of(p[k]))) }
+            }
+            let (a, b) = (p[0], p[0])
+            for x in p { for k in 0u64..3 { a[k] = a[k].min(x[k]); b[k] = b[k].max(x[k]) } }
+            if boxes_meet(a, b, lo, hi) { for k in [0u64, 1, 2, 0, 2, 3] { out.push(p[k]) } }
+            i += 6
+        }
+    }
+}
+@inline
+priv fn boxes_meet(a: [f32; 3], b: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    a[0] <= hi[0] && b[0] >= lo[0] && a[1] <= hi[1] && b[1] >= lo[1] && a[2] <= hi[2] && b[2] >= lo[2]
+}
+
+/// One for each `Painter`.
+pub struct Foam {
+    /// The pictures that were missing or broken.
+    pub missing: Vec<str>
+    priv pool: FoamPool
+    priv seconds: Option<f64>
+    /// Rings, and wakes.
+    priv groups: [Option<gfx.Group>; 2]
+    priv mesh: Quads
+    priv words: Vec<u32>
+}
+
+pub fn Foam.open(mut p: Painter, read: (str, mut Vec<u8>) -> bool) -> Foam needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    // It ties with the water that it lies on, and a hair's breadth of bias lets it win.
+    p.learn([Style {
+        name: "foam", files: ["wow_effect"], defines: ["BLEND_ADD", "DECAL_WORLD_CLIP"], vertices: gfx.vertices(.Effect), blend: .Some(gfx.PREMULTIPLIED),
+        depth: gfx.Depth { write: false, bias: 8 },
+    }])?
+    let missing: Vec<str> = []
+    let groups: [Option<gfx.Group>; 2] = [.None, .None]
+    for (i, name) in [(0u64, "XTextures\\splash\\splash.blp"), (1, "XTextures\\splash\\wake.blp")] {
+        if sky_texture(p.dev, name, false, false, read)? is .Some(t) { groups[i] = .Some(effect_group(p, "foam", t, [0.0; 4])?) } else { missing.push(name.clone()) }
+    }
+    Foam { missing: move missing, pool: no_foam(), seconds: .None, groups, mesh: no_quads(), words: [] }
+}
+
+/// Lets time pass for all that may be in water. Who isn't named any more is forgotten.
+pub fn Foam.pass(mut f: Foam, waders: [Wader], waters: Waters, world: World, seconds: f64) {
+    let gone: f64 = seconds - (f.seconds ?? seconds)
+    f.seconds = .Some(seconds)
+    let passed: f32 = if gone > 0.0 { gone.to_f32().max(1.0e-4) } else { 1.0e-4 }
+    pass_foam(mut f.pool, waders, seconds, passed, { middle, far => water_round(waters, world, middle, far) })
+}
+
+priv fn pass_foam(mut f: FoamPool, waders: [Wader], now: f64, passed: f32, lay: ([f32; 3], f32) -> Vec<[f32; 3]>) {
+    for i in 0u64..f.pieces.len() { if f.pieces[i] is .Some(q) { if !((now - q.born).to_f32() < q.shape.life) { f.pieces[i] = .None } } }
+    for w in mut f.waders { w.fed = false }
+    for w in waders { if w.feet[0].is_finite() && w.feet[1].is_finite() && w.feet[2].is_finite() { wade(mut f, w, now, passed, lay) } }
+    f.waders.retain({ w => w.fed })
+}
+
+/// The water round a place, from the tiles and the buildings that are there.
+priv fn water_round(waters: Waters, world: World, middle: [f32; 3], far: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    for t in waters.tiles { if t.1 is .Some(q) { lay_on(mut out, q.cells, middle, far, .None) } }
+    for s in world.sites {
+        if !boxes_meet(s.low, s.high, [middle[0] - far, middle[1] - far, middle[2] - 2.0], [middle[0] + far, middle[1] + far, middle[2] + 2.0]) { continue }
+        for h in waters.houses { if h.0 == s.house { if h.2 is .Some(q) { lay_on(mut out, q.cells, middle, far, .Some(s.at)) } } }
+    }
+    move out
+}
+
+/// Adds it to a picture, over all water.
+pub fn Foam.add(mut f: Foam, mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let now = f.seconds ?? 0.0
+    f.words.clear()
+    let from: [u64; 3] = [0; 3]
+    for (i, ring) in [(0u64, true), (1, false)] {
+        for q in f.pool.pieces { if q is .Some(q) { if q.shape.ring == ring { add_foam(mut f.words, q, (now - q.born).to_f32()) } } }
+        from[i + 1] = f.words.len() / 6
+    }
+    if from[2] == 0 { return }
+    fill_quads(mut f.mesh, p.dev, f.words)?
+    for i in 0u64..2 {
+        let n: u64 = from[i + 1] - from[i]
+        if n > 0 && f.groups[i] is .Some(g) { draw_triangles(f.mesh, mut p, .Foam, 0.0, p.look("foam")?, g, from[i], n / 3) }
+    }
+}
+
+priv fn add_foam(mut out: Vec<u32>, q: FoamPiece, age: f32) {
+    let colour = seen_white(foam_shows(q.shape, age))
+    let size: f32 = (q.shape.size + q.shape.growth * age).max(0.01)
+    for at in q.points {
+        let uv = foam_uv(q.middle, q.way, size, at)
+        weather_point(mut out, at, uv[0], uv[1], colour)
+    }
+}
+
+/// Takes its buffers off the card.
+pub fn Foam.close(move f: Foam, d: gfx.Device) needs { gfx.Gpu } {
+    for g in f.groups { if g is .Some(g) { d.release_group(g) } }
+    release_quads(f.mesh, d)
+}

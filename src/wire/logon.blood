@@ -1,0 +1,239 @@
+/// The logon server's protocol, the client's half: challenge, proof, realm list.
+///
+/// From wrathplus-protocol/src/wrath_auth.rs and `host_port` in lib.rs. Left out: sockets and the
+/// logon flow, which are the session's, and SRP itself, which is `srp`'s. New here: only the one
+/// known SRP group is accepted, where WrathPlus takes whatever the server sends.
+///
+/// Replies have no common length field, so a reader answers `.Ok(.None)` while bytes are missing:
+/// keep them, and read again from the start when more arrive. On success the reader stands behind
+/// the reply.
+namespace wire
+
+pub const LOGON_CHALLENGE: u8 = 0x00
+pub const LOGON_PROOF: u8 = 0x01
+pub const REALM_LIST: u8 = 0x10
+
+/// The port a logon server uses when an address names none.
+pub const LOGON_PORT: u16 = 3724
+/// The port a world server uses when an address names none.
+pub const WORLD_PORT: u16 = 8085
+pub const BUILD: u16 = 12340
+
+/// Realm flags.
+pub const REALM_OFFLINE: u8 = 0x02
+const REALM_NAMES_BUILD: u8 = 0x04
+
+/// Why a logon ends.
+@derive(Copy, Eq, Show)
+pub enum LogonErr {
+    /// The server said no: a WOW_FAIL_* code, such as 4 for an unknown account or 5 for a wrong password.
+    Refused { code: u8 },
+    /// The account needs a PIN, a matrix card or a token, which we can't answer.
+    Security { flags: u8 },
+    /// The server uses another SRP group than every real one does.
+    Group,
+    /// The reply isn't what it should be.
+    Malformed,
+}
+
+/// A successful answer to the hello. The SRP group is checked and not kept.
+pub struct Challenge {
+    /// The server's public key B.
+    pub b: [u8; 32],
+    pub salt: [u8; 32],
+    /// For a client-file checksum that servers of this build don't ask for.
+    pub crc_salt: [u8; 16],
+}
+
+@derive(Copy)
+pub struct ProofReply {
+    /// The server's proof M2.
+    pub m2: [u8; 20],
+    pub account_flags: u32,
+    pub survey: u32,
+    pub login_flags: u16,
+}
+
+pub struct Realm {
+    pub icon: u8,
+    pub locked: bool,
+    pub flags: u8,
+    pub name: str,
+    /// `host:port` of the world server. See `host_port`.
+    pub address: str,
+    pub population: f32,
+    /// How many characters the account has there.
+    pub characters: u8,
+    pub timezone: u8,
+    pub id: u8,
+    /// The build the realm asks for, when it names one.
+    pub build: Option<u16>,
+}
+
+/// Internal: bytes are missing, or the logon ends.
+@derive(Copy)
+enum Stop { Short, End { why: LogonErr } }
+
+/// Opens the logon. False, with nothing written, when the name doesn't fit its length byte.
+///
+/// We say we are the Mac client. Servers start Warden for Windows clients and have none for Mac,
+/// and we can't answer Warden.
+pub fn put_hello(mut b: std.bytes.Bytes, account: [u8]) -> bool {
+    if account.len() > 255 { return false }
+    b.push_bytes([LOGON_CHALLENGE, 8u8])
+    b.push_u16_le((30 + account.len()).to_u16())
+    b.push_bytes(b"WoW\0\x03\x03\x05")
+    b.push_u16_le(BUILD)
+    // Platform, system and language, each spelt backwards.
+    b.push_bytes(b"68x\0XSO\0SUne")
+    // Time zone, then our address.
+    b.push_u32_le(0)
+    b.push_bytes([127u8, 0u8, 0u8, 1u8])
+    b.push_byte(account.len().to_u8())
+    put_upper(mut b, account)
+    true
+}
+
+/// Reads the answer to the hello.
+pub fn read_challenge(mut r: std.bytes.Reader) -> Result<Option<Challenge>, LogonErr> {
+    match try challenge(mut r) {
+        .Ok(c) => .Ok(.Some(c)),
+        .Err(.Short) => .Ok(.None),
+        .Err(.End { why }) => .Err(why),
+    }
+}
+
+priv fn challenge(mut r: std.bytes.Reader) -> Challenge fails { Stop } {
+    expect(mut r, LOGON_CHALLENGE)?
+    if byte(mut r)? != 0u8 { fail Stop.End { why: .Malformed } }
+    accepted(mut r)?
+    let b = take32(mut r) ?? fail Stop.Short
+    if byte(mut r)? != 1u8 { fail Stop.End { why: .Group } }
+    let g = byte(mut r)?
+    if byte(mut r)? != 32u8 { fail Stop.End { why: .Group } }
+    let n = take32(mut r) ?? fail Stop.Short
+    if !srp.group_ok([g], n) { fail Stop.End { why: .Group } }
+    let salt = take32(mut r) ?? fail Stop.Short
+    let crc_salt = take16(mut r) ?? fail Stop.Short
+    let flags = byte(mut r)?
+    if flags != 0u8 { fail Stop.End { why: .Security { flags } } }
+    Challenge { b, salt, crc_salt }
+}
+
+/// The hash of the Mac client's files for build 12340, which strict servers check.
+const MAC_FILES: [u8; 20] = [0xb7, 0x06, 0xd1, 0x3f, 0xf2, 0xf4, 0x01, 0x88, 0x39, 0x72, 0x94, 0x61, 0xe3, 0xf8, 0xa0, 0xe2, 0xb5, 0xfd, 0xc0, 0x34]
+
+/// Proves the client version: SHA1(A | file hash).
+pub fn version_proof(a: [u8; 32]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(a)
+    h.update(MAC_FILES)
+    h.finish()
+}
+
+/// Sends our public key A and proof M1.
+pub fn put_proof(mut b: std.bytes.Bytes, a: [u8; 32], m1: [u8; 20]) {
+    b.push_byte(LOGON_PROOF)
+    b.push_bytes(a)
+    b.push_bytes(m1)
+    b.push_bytes(version_proof(a))
+    // No telemetry keys, no security answers.
+    b.push_bytes([0u8, 0u8])
+}
+
+/// Reads the answer to the proof. A wrong password is `.Refused`.
+pub fn read_proof_reply(mut r: std.bytes.Reader) -> Result<Option<ProofReply>, LogonErr> {
+    match try proof_reply(mut r) {
+        .Ok(p) => .Ok(.Some(p)),
+        .Err(.Short) => .Ok(.None),
+        .Err(.End { why }) => .Err(why),
+    }
+}
+
+priv fn proof_reply(mut r: std.bytes.Reader) -> ProofReply fails { Stop } {
+    expect(mut r, LOGON_PROOF)?
+    accepted(mut r)?
+    ProofReply {
+        m2: take20(mut r) ?? fail Stop.Short,
+        account_flags: r.u32_le() ?? fail Stop.Short,
+        survey: r.u32_le() ?? fail Stop.Short,
+        login_flags: r.u16_le() ?? fail Stop.Short,
+    }
+}
+
+/// Asks for the realm list.
+pub fn put_realms_ask(mut b: std.bytes.Bytes) { b.push_bytes([REALM_LIST, 0u8, 0u8, 0u8, 0u8]) }
+
+/// Reads the realm list, which says how long it is.
+pub fn read_realms(mut r: std.bytes.Reader) -> Result<Option<Vec<Realm>>, LogonErr> {
+    let .Some(op) = r.u8() else { return .Ok(.None) }
+    if op != REALM_LIST { return .Err(.Malformed) }
+    let .Some(n) = r.u16_le() else { return .Ok(.None) }
+    let .Some(d) = r.take(n.to_u64()) else { return .Ok(.None) }
+    let .Some(all) = realms(d) else { return .Err(.Malformed) }
+    .Ok(.Some(all))
+}
+
+/// The list inside its frame. The count is only an upper bound for the loop: a false one runs into
+/// the end of the frame.
+priv fn realms(d: [u8]) -> Option<Vec<Realm>> {
+    let r = std.bytes.Reader.new(d)
+    r.skip(4)?
+    let count = r.u16_le()?
+    let all: Vec<Realm> = []
+    for _i in 0u16..count { all.push(realm(mut r)?) }
+    if r.u16_le()? != 0x0010u16 { return .None }
+    done(r, move all)
+}
+
+priv fn realm(mut r: std.bytes.Reader) -> Option<Realm> {
+    let icon = r.u8()?
+    let locked = r.bool()?
+    let flags = r.u8()?
+    let name = text(mut r, 65535)?
+    let address = text(mut r, 65535)?
+    let population = f32_le(mut r)?
+    let characters = r.u8()?
+    let timezone = r.u8()?
+    let id = r.u8()?
+    let build: Option<u16> = .None
+    if (flags & REALM_NAMES_BUILD) != 0u8 {
+        // Three version bytes come before the build.
+        r.skip(3)?
+        build = .Some(r.u16_le()?)
+    }
+    .Some(Realm { icon, locked, flags, name, address, population, characters, timezone, id, build })
+}
+
+/// Splits `host:port`. An address without a usable port gets `otherwise`, and a bare IPv6 address
+/// is all host.
+pub fn host_port(address: str, otherwise: u16) -> (str, u16) {
+    let d: [u8] = address
+    if std.bytes.rfind_byte(d, ':') is .Some(at) {
+        let first = std.bytes.find_byte(d, 0, d.len(), ':')
+        if at == first && port(d[at + 1..]) is .Some(p) { return (address[0..at].clone(), p) }
+    }
+    (address.clone(), otherwise)
+}
+
+priv fn port(d: [u8]) -> Option<u16> {
+    if d.is_empty() || d.len() > 5 { return .None }
+    let n: u32 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    if n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Stop } { r.u8() ?? fail Stop.Short }
+
+priv fn expect(mut r: std.bytes.Reader, op: u8) fails { Stop } {
+    if byte(mut r)? != op { fail Stop.End { why: .Malformed } }
+}
+
+/// Reads a result byte, where 0 is yes.
+priv fn accepted(mut r: std.bytes.Reader) fails { Stop } {
+    let code = byte(mut r)?
+    if code != 0u8 { fail Stop.End { why: .Refused { code } } }
+}

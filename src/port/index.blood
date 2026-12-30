@@ -1,0 +1,531 @@
+/// What an agent can call before it writes its own: `/lua/search` and `/lua/doc`.
+///
+/// From search.rs, stock_api.rs and framexml.rs in wrathplus-agent. One `Index` serves every
+/// session of the process: it is built once and only read after that. What differs between sessions,
+/// their own modules and the names in their VM, comes in as an argument.
+///
+/// The kinds, best first:
+/// - `builtin`: functions of the built-in modules, and those wrathblood adds.
+/// - `own`: the agent's modules, by name and by line.
+/// - `api`: global functions of the VM, with what is known about the stock ones.
+/// - `framexml`: lines of the stock interface, if the program gave any.
+namespace port
+
+/// Names answers use, in order of rank.
+const KINDS: [str; 4] = ["builtin", "own", "api", "framexml"]
+const BUILTIN: u8 = 0
+const OWN: u8 = 1
+const API: u8 = 2
+const FRAMEXML: u8 = 3
+
+/// Something found, or that can be.
+struct Entry {
+    kind: u8,
+    name: str,
+    signature: str,
+    doc: str,
+    /// `file:line`.
+    at: str,
+    /// Its text, or empty.
+    source: str,
+    /// Lower case, to search in.
+    low_doc: str,
+    low_source: str,
+}
+
+priv struct StockFile { path: str, text: str }
+
+pub struct Index {
+    /// The functions wrathblood adds, `agents` of them, then those of the modules.
+    builtin: Vec<Entry>,
+    agents: u64,
+    /// The stock functions somebody wrote about, and where each one is in the list.
+    stock: Vec<Entry>,
+    stock_at: Map<str, u32>,
+    files: Vec<StockFile>,
+}
+
+/// An index of the functions wrathblood adds.
+pub fn Index.new() -> Index {
+    let x = Index { builtin: [], agents: 0, stock: [], stock_at: Map.new(), files: [] }
+    agent_fns { name, signature, doc => x.builtin.push(entry(BUILTIN, name, signature, doc, "", "")) }
+    x.agents = x.builtin.len()
+    x
+}
+
+/// Says in which file and line `name`, one of those functions, is. False when there is none.
+pub fn Index.place(mut x: Index, name: str, at: str) -> bool {
+    for i in 0u64..x.builtin.len() {
+        if x.builtin[i].name == name {
+            x.builtin[i].at = at.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Adds the public functions of a built-in module. `module` is its name, `wp.quest`; `global` what
+/// Lua calls its table, `Quests`, or empty.
+pub fn Index.module(mut x: Index, module: str, global: str, text: str) {
+    let file = if module.starts_with("wp.") { module[3..].clone() } else { module.clone() }
+    let found = lua_functions(module, global, "wp/$file.lua", text)
+    for e in move found { x.builtin.push(e) }
+}
+
+/// Describes a stock function that we made: where it is, what it does, and its text.
+pub fn Index.stock(mut x: Index, name: str, at: str, doc: str, source: str) {
+    let doc = if doc.is_empty() { "No comment above its binding: read the source at `at`." } else { doc.clone() }
+    x.stock_at.insert(name.clone(), x.stock.len().to_u32())
+    x.stock.push(entry(API, name, "", doc, at, source))
+}
+
+/// Adds a file of the stock interface, as in `Interface/FrameXML/QuestLogFrame.lua`.
+pub fn Index.file(mut x: Index, path: str, text: str) { x.files.push(StockFile { path: path.clone(), text: text.clone() }) }
+
+priv fn entry(kind: u8, name: str, signature: str, doc: str, at: str, source: str) -> Entry {
+    Entry { kind, name: name.clone(), signature: signature.clone(), doc: doc.clone(), at: at.clone(), source: source.clone(), low_doc: doc.lower(), low_source: source.lower() }
+}
+
+fn put_entry(mut to: std.bytes.Bytes, e: Entry, source: bool) {
+    to.push_str("{\"at\":")
+    put_text(mut to, e.at)
+    key_text(mut to, "doc", e.doc)
+    key_text(mut to, "kind", KINDS[e.kind.to_u64()])
+    key_text(mut to, "name", e.name)
+    key_text(mut to, "signature", e.signature)
+    if source && !e.source.is_empty() { key_text(mut to, "source", e.source) }
+    to.push_byte('}')
+}
+
+/// The lines of a text without their ends, as Rust's `lines` has them.
+priv fn lines_of(text: str) -> Vec<Span> {
+    let d: [u8] = text
+    let out: Vec<Span> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let to = if end > at && end < d.len() && d[end - 1] == '\r' { end - 1 } else { end }
+        out.push(Span { from: at.to_u32(), to: to.to_u32() })
+        at = end + 1
+    }
+    out
+}
+
+priv fn Span.text(s: Span, t: str) -> view str from { t } { t[s.from.to_u64()..s.to.to_u64()] }
+
+priv fn is_word(s: [u8]) -> bool {
+    if s.is_empty() { return false }
+    for c in s { if !(std.text.is_ascii_alnum(c) || c == '_') { return false } }
+    true
+}
+
+/// How far a line is indented, in bytes.
+priv fn indent(line: str) -> u64 { line.len() - line.trim_start().len() }
+
+/// What follows `prefix`.
+priv fn after(s: [u8], prefix: [u8]) -> Option<[u8]> from { s } { if s.starts_with(prefix) { .Some(s[prefix.len()..]) } else { .None } }
+
+/// `function T.name(params)`, `function T:name(params)` or `T.name = function(params)`: the name
+/// and the parameters, where `T` is the module's own table.
+priv fn definition(line: str, table: str) -> Option<(str, str)> {
+    let l: [u8] = line
+    let t: [u8] = table
+    let name = ""
+    let params = l
+    if after(l, b"function ") is .Some(rest) {
+        let rest = after(rest, t)?
+        if rest.is_empty() || rest[0] != '.' && rest[0] != ':' { return .None }
+        let open = rest.find_byte(0, rest.len(), '(')
+        if open == rest.len() { return .None }
+        name = std.text.from_utf8_lossy(rest[1..open]).trim()
+        params = rest[open + 1..]
+    } else {
+        let rest = after(after(l, t)?, b".")?
+        let eq = rest.find_byte(0, rest.len(), '=')
+        if eq == rest.len() { return .None }
+        name = std.text.from_utf8_lossy(rest[0..eq]).trim()
+        params = after(blanks(after(blanks(rest[eq + 1..]), b"function")?), b"(")?
+    }
+    if !is_word(name) { return .None }
+    let close = params.find_byte(0, params.len(), ')')
+    .Some((name, if close == params.len() { "" } else { std.text.from_utf8_lossy(params[0..close]) }))
+}
+
+/// `s` without the blanks it starts with.
+priv fn blanks(s: [u8]) -> [u8] from { s } {
+    let i: u64 = 0
+    while i < s.len() && std.text.is_ascii_space(s[i]) { i = i + 1 }
+    s[i..]
+}
+
+/// A comment line without its dashes.
+priv fn undashed(line: str) -> view str from { line } {
+    let d: [u8] = line
+    let i: u64 = 0
+    while i < d.len() && d[i] == '-' { i = i + 1 }
+    line[i..]
+}
+
+/// The comment right above line `i`, as one text.
+priv fn comment_above(text: str, lines: Vec<Span>, i: u64) -> str {
+    let from = i
+    while from > 0 && lines[from - 1].text(text).trim_start().starts_with("--") { from = from - 1 }
+    let out: Vec<str> = []
+    for k in from..i { out.push(undashed(lines[k].text(text).trim_start()).trim()) }
+    std.text.join(out, " ")
+}
+
+/// What the module's opening comment says of `qualified` (`--   Quests.pick_up()   take every ..`),
+/// with the lines after it that are indented deeper.
+priv fn header_entry(text: str, lines: Vec<Span>, qualified: str) -> str {
+    let head = 0u64
+    while head < lines.len() && lines[head].text(text).starts_with("--") { head = head + 1 }
+    for i in 0u64..head {
+        let first = undashed(lines[i].text(text)).trim()
+        if !first.starts_with(qualified) { continue() }
+        if first.len() > qualified.len() && is_word(first[qualified.len()..qualified.len() + 1]) { continue() }
+        let out: Vec<str> = [first.clone()]
+        for k in i + 1..head {
+            let l = undashed(lines[k].text(text))
+            if indent(l) < 6 || l.trim().is_empty() { break }
+            out.push(l.trim())
+        }
+        return std.text.join(out, " ")
+    }
+    ""
+}
+
+/// A function's text, from line `i` to the `end` with the same indentation.
+priv fn body_at(text: str, lines: Vec<Span>, i: u64) -> str {
+    let def = lines[i].text(text).trim_end()
+    if def.ends_with(" end") || def.ends_with(")end") { return def.clone() }
+    let deep = indent(lines[i].text(text))
+    let end = std.num.min(i + 40, lines.len())
+    for k in i + 1..std.num.min(i + 121, lines.len()) {
+        let l = lines[k].text(text)
+        if indent(l) == deep && l.trim_start().starts_with("end") {
+            end = k + 1
+            break
+        }
+    }
+    std.text.join([lines[k].text(text).to_owned() for k in i..end], "\n")
+}
+
+/// The public functions of one module: those of the table it returns. They go by `global`, or by
+/// the module's name when it has none.
+fn lua_functions(module: str, global: str, file: str, text: str) -> Vec<Entry> {
+    let lines = lines_of(text)
+    let out: Vec<Entry> = []
+    let table = ""
+    for l in lines {
+        if after(l.text(text), b"return ") is .Some(rest) {
+            let t = std.text.from_utf8_lossy(rest).trim()
+            if is_word(t) { table = t }
+        }
+    }
+    if table.is_empty() { return out }
+    let prefix = if global.is_empty() { module } else { global }
+    for i in 0u64..lines.len() {
+        let .Some(def) = definition(lines[i].text(text), table) else { continue() }
+        let name = "$prefix.${def.0}"
+        let doc = comment_above(text, lines, i)
+        if doc.is_empty() { doc = header_entry(text, lines, name) }
+        out.push(entry(BUILTIN, name, "$name(${def.1})", doc, "$file:${i + 1}", body_at(text, lines, i)))
+    }
+    out
+}
+
+/// Where the word after the last dot starts.
+priv fn last_part(name: [u8]) -> u64 {
+    let at = name.len()
+    while at > 0 && name[at - 1] != '.' { at = at - 1 }
+    at
+}
+
+/// How well a name answers `q`, both in lower case: 0 exactly, 1 from its start or that of its last
+/// part, 2 somewhere. An empty `q` finds everything.
+priv fn rank_name(name: str, q: str) -> Option<u8> {
+    let last = name[last_part(name)..]
+    if q.is_empty() { return .Some(2) }
+    if name == q || last == q { return .Some(0) }
+    if name.starts_with(q) || last.starts_with(q) { return .Some(1) }
+    if name.contains(q) { .Some(2) } else { .None }
+}
+
+/// One thing found. It is `made[i]` if it was made for this search, else the index's own.
+@derive(Copy)
+priv struct Hit { score: u8, kind: u8, made: bool, i: u32 }
+
+priv fn Hit.entry(h: Hit, x: Index, made: Vec<Entry>) -> view Entry from { x, made } {
+    if h.made { made[h.i.to_u64()] } else if h.kind == BUILTIN { x.builtin[h.i.to_u64()] } else { x.stock[h.i.to_u64()] }
+}
+
+priv fn has(kinds: [u8], kind: u8) -> bool { kinds.find_byte(0, kinds.len(), kind) < kinds.len() }
+
+/// Searches `kinds` for `q`, best first: by score, kind, name and place. `globals` has the names in
+/// the session's VM, one per line, and `own` the agent's modules; both matter only to their kinds.
+priv fn Index.find(x: Index, q: str, kinds: [u8], globals: str, own: Vec<Module>, mut made: Vec<Entry>) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if has(kinds, BUILTIN) {
+        for i in 0u64..x.builtin.len() {
+            let score = rank_name(x.builtin[i].name.lower(), q)
+            if score is .None {
+                score = if x.builtin[i].low_doc.contains(q) { .Some(3) } else if x.builtin[i].low_source.contains(q) { .Some(4) } else { .None }
+            }
+            if score is .Some(s) { hits.push(Hit { score: s, kind: BUILTIN, made: false, i: i.to_u32() }) }
+        }
+    }
+    if has(kinds, OWN) { for m in own { find_own(m, q, mut hits, mut made) } }
+    if has(kinds, API) {
+        for l in lines_of(globals) {
+            let name = l.text(globals).to_owned()
+            if name.is_empty() || x.is_agent_fn(name) { continue() }
+            let known = x.stock_at.get_view(name)
+            let score = rank_name(name.lower(), q)
+            if score is .None && known is .Some(i) && x.stock[i.to_u64()].low_doc.contains(q) { score = .Some(3) }
+            let .Some(s) = score else { continue() }
+            if known is .Some(i) {
+                hits.push(Hit { score: s, kind: API, made: false, i })
+            } else {
+                hits.push(Hit { score: s, kind: API, made: true, i: made.len().to_u32() })
+                made.push(entry(API, name, "", "", "", ""))
+            }
+        }
+    }
+    if has(kinds, FRAMEXML) && !q.is_empty() { for f in x.files { find_stock(f, q, mut hits, mut made) } }
+    hits.sort_by { (a: Hit, b: Hit) -> Ordering =>
+        if a.score != b.score { return a.score.cmp(b.score) }
+        if a.kind != b.kind { return a.kind.cmp(b.kind) }
+        let e = a.entry(x, made)
+        let f = b.entry(x, made)
+        if e.name != f.name { e.name.cmp(f.name) } else { e.at.cmp(f.at) }
+    }
+    hits
+}
+
+priv fn Index.is_agent_fn(x: Index, name: str) -> bool {
+    for i in 0u64..x.agents { if x.builtin[i].name == name { return true } }
+    false
+}
+
+/// A module by its name, and every line of it that has `q`.
+priv fn find_own(m: Module, q: str, mut hits: Vec<Hit>, mut made: Vec<Entry>) {
+    let .Ok(text) = try std.bytes.to_str(m.text) else { return }
+    let lines = lines_of(text)
+    let file = module_path(m.name)
+    if rank_name(m.name.lower(), q) is .Some(score) {
+        hits.push(Hit { score, kind: OWN, made: true, i: made.len().to_u32() })
+        made.push(entry(OWN, m.name, "", if lines.is_empty() { "" } else { clip(lines[0].text(text).trim(), 160) }, "$file:1", ""))
+    }
+    if q.is_empty() { return }
+    for i in 0u64..lines.len() {
+        let line = lines[i].text(text)
+        if !line.lower().contains(q) { continue() }
+        let defines = line.trim_start().starts_with("function") || line.contains("= function")
+        hits.push(Hit { score: if defines { 3 } else { 5 }, kind: OWN, made: true, i: made.len().to_u32() })
+        made.push(entry(OWN, m.name, "", clip(line.trim(), 160), "$file:${i + 1}", ""))
+    }
+}
+
+/// The first `n` characters.
+fn clip(s: str, n: u64) -> str {
+    let left = n
+    let at: u64 = 0
+    let d: [u8] = s
+    while at < d.len() && left > 0 {
+        at = at + std.text.scalar_len(d[at])
+        left = left - 1
+    }
+    s[0..at].clone()
+}
+
+/// Appends the answer to a search.
+fn Index.search(x: Index, q: str, kinds: [u8], limit: u64, globals: str, own: Vec<Module>, mut to: std.bytes.Bytes) {
+    let q = q.trim().lower()
+    let made: Vec<Entry> = []
+    let hits = x.find(q, kinds, globals, own, mut made)
+    to.push_str("{\"kinds\":")
+    put_texts(mut to, [KINDS[k.to_u64()].clone() for k in kinds])
+    key_text(mut to, "query", q)
+    put_key(mut to, "results")
+    to.push_byte('[')
+    for i in 0u64..std.num.min(limit, hits.len()) {
+        if i > 0 { to.push_byte(',') }
+        put_entry(mut to, hits[i].entry(x, made), hits[i].kind == FRAMEXML)
+    }
+    to.push_byte(']')
+    key_int(mut to, "total", hits.len().to_i64())
+    to.push_byte('}')
+}
+
+/// Appends the built-in function that is called exactly `name`, in any case. False if none is.
+fn Index.doc_exact(x: Index, name: str, mut to: std.bytes.Bytes) -> bool {
+    let low = name.trim().lower()
+    for e in x.builtin {
+        if e.name.lower() == low {
+            put_entry(mut to, e, true)
+            return true
+        }
+    }
+    false
+}
+
+/// Appends the agent's own module `name`.
+fn put_own(mut to: std.bytes.Bytes, name: str, text: [u8]) {
+    to.push_str("{\"at\":")
+    put_text(mut to, "${module_path(name)}:1")
+    key_text(mut to, "kind", "own")
+    key_text(mut to, "name", name)
+    put_key(mut to, "source")
+    put_text(mut to, text)
+    to.push_byte('}')
+}
+
+/// Appends the built-in function whose last part is `name`, or the names of several. The status, or
+/// `.None` when there is none.
+fn Index.doc_short(x: Index, name: str, mut to: std.bytes.Bytes) -> Option<u16> {
+    let low = name.trim().lower()
+    let found: Vec<u64> = []
+    for i in 0u64..x.builtin.len() {
+        let full = x.builtin[i].name.lower()
+        let last = std.bytes.of_str(full)
+        if last[last_part(last)..] == std.bytes.of_str(low) { found.push(i) }
+    }
+    if found.is_empty() { return .None }
+    if found.len() == 1 {
+        put_entry(mut to, x.builtin[found[0]], true)
+        return .Some(200)
+    }
+    to.push_str("{\"candidates\":")
+    put_texts(mut to, [x.builtin[i].name.clone() for i in found])
+    key_text(mut to, "error", "$name names several functions: ask for one")
+    to.push_byte('}')
+    .Some(404)
+}
+
+/// Appends what is known about a global of the VM, or a name in the stock interface. False if that
+/// is nothing.
+fn Index.doc_global(x: Index, name: str, globals: str, mut to: std.bytes.Bytes) -> bool {
+    let there = false
+    for l in lines_of(globals) { if l.text(globals) == name { there = true } }
+    if there && x.stock_at.get_view(name.trim()) is .Some(i) {
+        put_entry(mut to, x.stock[i.to_u64()], true)
+        return true
+    }
+    if doc_stock(x.files, name.trim(), mut to) { return true }
+    if there {
+        to.push_str("{\"doc\":")
+        put_text(mut to, "A global function of the UI's Lua that wrathblood has no notes on: a stock one, Lua's own, or one a module defined. A stock one does what the 3.3.5a client's does.")
+        key_text(mut to, "kind", "api")
+        key_text(mut to, "name", name)
+        to.push_byte('}')
+    }
+    there
+}
+
+/// Appends that nothing is called `name`, and what comes near.
+fn Index.doc_missing(x: Index, name: str, own: Vec<Module>, mut to: std.bytes.Bytes) {
+    let made: Vec<Entry> = []
+    let hits = x.find(name.trim().lower(), [BUILTIN, OWN], "", own, mut made)
+    to.push_str("{\"error\":")
+    put_text(mut to, "nothing is named $name")
+    put_key(mut to, "suggestions")
+    put_texts(mut to, [hits[i].entry(x, made).name.clone() for i in 0u64..std.num.min(5, hits.len())])
+    to.push_byte('}')
+}
+
+/// The name that a line of the stock interface defines, if it does: `function Name(` or
+/// `Name = function(`.
+priv fn defines(line: str) -> Option<str> {
+    let t: [u8] = line.trim_start_view()
+    let name = ""
+    if after(t, b"function ") is .Some(rest) {
+        let open = rest.find_byte(0, rest.len(), '(')
+        if open == rest.len() { return .None }
+        name = std.text.from_utf8_lossy(rest[0..open]).trim()
+    } else {
+        let eq = t.find_byte(0, t.len(), '=')
+        if eq == t.len() || !blanks(t[eq + 1..]).starts_with(b"function") { return .None }
+        name = std.text.from_utf8_lossy(t[0..eq]).trim()
+    }
+    if name.is_empty() { return .None }
+    for c in std.bytes.of_str(name) { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == ':') { return .None } }
+    .Some(name)
+}
+
+priv fn basename(path: str) -> str {
+    let d: [u8] = path
+    let at = d.len()
+    while at > 0 && d[at - 1] != '/' { at = at - 1 }
+    path[at..].clone()
+}
+
+/// Lines `from..to`, each with its number.
+priv fn window(text: str, lines: Vec<Span>, from: u64, to: u64) -> str {
+    let end = std.num.min(to, lines.len())
+    std.text.join(["${i + 1}: ${lines[i].text(text)}" for i in std.num.min(from, end)..end], "\n")
+}
+
+/// Every line of a stock file that has `q`, with two lines around it.
+priv fn find_stock(f: StockFile, q: str, mut hits: Vec<Hit>, mut made: Vec<Entry>) {
+    let lines = lines_of(f.text)
+    for i in 0u64..lines.len() {
+        let line = lines[i].text(f.text)
+        if !line.lower().contains(q) { continue() }
+        let def = defines(line)
+        hits.push(Hit { score: if def is .Some(_) { 6 } else { 7 }, kind: FRAMEXML, made: true, i: made.len().to_u32() })
+        let name = if def is .Some(n) { n.clone() } else { basename(f.path) }
+        made.push(entry(FRAMEXML, name, "", clip(line.trim(), 200), "${f.path}:${i + 1}", window(f.text, lines, std.u64.saturating_sub(i, 2), i + 3)))
+    }
+}
+
+/// Appends what `name` is in the stock interface: a file (its functions), a line of one (`X.lua:195`,
+/// the lines around it), or a function (its text).
+priv fn doc_stock(files: Vec<StockFile>, name: str, mut to: std.bytes.Bytes) -> bool {
+    let d: [u8] = name
+    let colon = d.len()
+    while colon > 0 && d[colon - 1] != ':' { colon = colon - 1 }
+    let line: Option<u64> = .None
+    let part = name.clone()
+    if colon > 0 && whole(d[colon..]) is .Some(n) {
+        line = .Some(n)
+        part = name[0..colon - 1].clone()
+    }
+    let low = part.lower()
+    for f in files {
+        if f.path.lower() != low && basename(f.path).lower() != low { continue() }
+        let lines = lines_of(f.text)
+        to.push_str("{\"at\":")
+        put_text(mut to, "${f.path}:${line ?? 1}")
+        if line is .Some(n) {
+            key_text(mut to, "kind", "framexml")
+            key_text(mut to, "name", basename(f.path))
+            key_text(mut to, "source", window(f.text, lines, std.u64.saturating_sub(n, 11), std.u64.saturating_add(n, 20)))
+        } else {
+            put_key(mut to, "functions")
+            let functions: Vec<str> = []
+            for i in 0u64..lines.len() { if defines(lines[i].text(f.text)) is .Some(n) { functions.push("$n :${i + 1}") } }
+            put_texts(mut to, functions)
+            key_text(mut to, "kind", "framexml")
+            key_int(mut to, "lines", lines.len().to_i64())
+            key_text(mut to, "name", basename(f.path))
+        }
+        to.push_byte('}')
+        return true
+    }
+    for f in files {
+        let lines = lines_of(f.text)
+        for i in 0u64..lines.len() {
+            if defines(lines[i].text(f.text)) is .Some(n) && n == name {
+                to.push_str("{\"at\":")
+                put_text(mut to, "${f.path}:${i + 1}")
+                key_text(mut to, "kind", "framexml")
+                key_text(mut to, "name", name)
+                key_text(mut to, "source", body_at(f.text, lines, i))
+                to.push_byte('}')
+                return true
+            }
+        }
+    }
+    false
+}

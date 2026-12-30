@@ -1,0 +1,112 @@
+/// What the server says about our body beside its health: breath, tiredness, how we stand, and who
+/// has noticed us.
+///
+/// From wrathplus-app-ui/src/ui_mirror.rs, wrathplus-protocol/src/types/mirror_timer.rs and
+/// wrathplus-app-world/src/player/posture.rs. The server says how fast a timer runs and nothing
+/// until that changes, so its value is worked out when somebody asks. Left out: the first-time
+/// hints. What `SMSG_SEND_UNLEARN_SPELLS` lists is only checked and counted, as in WrathPlus: it is
+/// always empty.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum ConditionNote {
+    /// MIRROR_TIMER_START, _PAUSE and _STOP. `Condition.timer` has the rest.
+    TimerStarted { kind: u8 },
+    TimerPaused { kind: u8, paused: bool },
+    TimerStopped { kind: u8 },
+    /// The server made us stand, sit or lie so: 0 to 9 as in the field of units.
+    Stance { stance: u8 },
+    /// A creature has become aware of us, or is about to: 0 and 1 it looks up, 2 it attacks.
+    Noticed { unit: u64, kind: u32 },
+    /// So many spells are to be forgotten.
+    Unlearn { count: u32 },
+}
+
+/// The kinds of timer.
+pub const EXHAUSTION: u64 = 0
+pub const BREATH: u64 = 1
+pub const FEIGNED_DEATH: u64 = 2
+
+/// The name that Lua's events give a timer.
+pub fn timer_name(kind: u64) -> str { match kind { 0 => "EXHAUSTION", 1 => "BREATH", 2 => "FEIGNDEATH", _ => "UNKNOWN" } }
+
+@derive(Copy)
+pub struct Clock {
+    /// What was left at `since`, and the most there can be.
+    left_ms: u32,
+    pub full_ms: u32,
+    /// Seconds of it that go by in a second: -1 runs out, 10 comes back.
+    pub rate: i32,
+    pub paused: bool,
+    /// The spell that gives it its name, or 0.
+    pub spell: u32,
+    since: u64,
+}
+
+/// What is left now, between 0 and all of it.
+pub fn Clock.left(c: Clock, now_ms: u64) -> u32 {
+    if c.paused { return std.num.min(c.left_ms, c.full_ms) }
+    let gone = std.num.min(now_ms.saturating_sub(c.since), 0xffff_ffffu64).to_i64()
+    let left = c.left_ms.to_i64().saturating_add(gone.saturating_mul(c.rate.to_i64()))
+    std.num.max(0i64, std.num.min(left, c.full_ms.to_i64())).to_u32()
+}
+
+/// When it runs out, `.None` for one that doesn't.
+pub fn Clock.ends(c: Clock) -> Option<u64> {
+    if c.paused || c.rate >= 0 { return .None }
+    .Some(later(c.since, c.left_ms.to_u64() / (-c.rate.to_i64()).to_u64()))
+}
+
+/// Three timers, or none while nothing runs.
+pub struct Condition { clocks: Vec<Option<Clock>> }
+
+pub fn Condition.new() -> Condition { Condition { clocks: [] } }
+
+/// A timer that runs or is paused: `BREATH` and the others.
+pub fn Condition.timer(c: Condition, kind: u64) -> Option<Clock> { if kind < c.clocks.len() { c.clocks[kind] } else { .None } }
+
+pub fn Condition.packet(mut c: Condition, op: u16, body: [u8], now_ms: u64, mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_START_MIRROR_TIMER => {
+            let .Some(t) = proto.states.read_timer(body) else { return notes.spoiled() }
+            // The client has no bar for any other kind.
+            if t.kind.to_u64() > FEIGNED_DEATH { return true }
+            if c.clocks.is_empty() { c.clocks = Vec.filled(3, Option<Clock>.None) }
+            c.clocks[t.kind.to_u64()] = .Some(Clock { left_ms: t.left_ms, full_ms: t.full_ms, rate: t.rate, paused: t.paused, spell: t.spell, since: now_ms })
+            notes.add(.Condition(.TimerStarted { kind: t.kind.to_u8() }))
+        },
+        wire.SMSG_PAUSE_MIRROR_TIMER => {
+            let .Some(p) = proto.states.read_pause(body) else { return notes.spoiled() }
+            let .Some(clock) = c.timer(p.kind.to_u64()) else { return true }
+            let left = clock.left(now_ms)
+            c.clocks[p.kind.to_u64()] = .Some(Clock { left_ms: left, full_ms: clock.full_ms, rate: clock.rate, paused: p.paused, spell: clock.spell, since: now_ms })
+            notes.add(.Condition(.TimerPaused { kind: p.kind.to_u8(), paused: p.paused }))
+        },
+        wire.SMSG_STOP_MIRROR_TIMER => {
+            let .Some(kind) = proto.states.read_word(body) else { return notes.spoiled() }
+            if kind.to_u64() > FEIGNED_DEATH { return true }
+            if kind.to_u64() < c.clocks.len() {
+                c.clocks[kind.to_u64()] = .None
+                if c.clocks.all({ x => x is .None }) { c.clocks = [] }
+            }
+            notes.add(.Condition(.TimerStopped { kind: kind.to_u8() }))
+        },
+        wire.SMSG_STANDSTATE_UPDATE => {
+            let .Some(stance) = proto.combat.read_stance(body) else { return notes.spoiled() }
+            notes.add(.Condition(.Stance { stance }))
+        },
+        wire.SMSG_AI_REACTION => {
+            let .Some(r) = proto.combat.read_reaction(body) else { return notes.spoiled() }
+            notes.add(.Condition(.Noticed { unit: r.unit, kind: r.kind }))
+        },
+        wire.SMSG_SEND_UNLEARN_SPELLS => {
+            let .Some(list) = proto.spells.read_unlearned(body) else { return notes.spoiled() }
+            notes.add(.Condition(.Unlearn { count: list.count.to_u32() }))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The bytes it holds beside itself.
+pub fn Condition.heap(c: Condition) -> u64 { c.clocks.cap() * std.mem.size_of<Option<Clock>>() }

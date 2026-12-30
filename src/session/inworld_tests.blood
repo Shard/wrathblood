@@ -1,0 +1,388 @@
+namespace session
+
+test "updates of every form, in any split" (seed: u64) {
+    for piece in [1u64, 5, 1460, 65536] {
+        let p = entered(login(seed), Script {})
+        p.piece = piece
+        p.dice.s = seed
+        let crowd: Vec<u64> = []
+        for i in 0u64..400u64 { crowd.push(UNIT + i) }
+        let many = creates(crowd, 0)
+        // Long enough for a header of five bytes.
+        assert many.len() > 0x7fff
+        p.say(wire.SMSG_UPDATE_OBJECT, many)
+        assert p.s.world.objects.count() == 401
+        let packed: Vec<u8> = []
+        let plain = health(UNIT + 7, 55)
+        packed.push_u32_le(plain.len().to_u32())
+        let _ = std.compress.deflate.deflate_zlib_into(plain, mut packed)
+        p.say(wire.SMSG_COMPRESSED_UPDATE_OBJECT, packed)
+        assert p.s.world.objects.field(UNIT + 7, fields.UNIT_HEALTH) == 55
+        p.say(wire.SMSG_UPDATE_OBJECT, health(UNIT + 7, 44))
+        assert p.s.world.objects.field(UNIT + 7, fields.UNIT_HEALTH) == 44
+        let gone = wire.whole_guid(UNIT + 7).to_vec()
+        gone.push(0u8)
+        p.say(wire.SMSG_DESTROY_OBJECT, gone)
+        assert p.s.world.objects.count() == 400 && p.s.world.objects.kind(UNIT + 7) is .None
+        assert p.s.stats().bad == 0 && p.s.whole_by == NEVER
+    }
+}
+
+test "what nobody reads is counted, and a bad packet does no harm" {
+    let p = entered(login(1), Script {})
+    let before = p.s.stats()
+    p.say(wire.SMSG_MESSAGECHAT, [1u8, 2u8, 3u8])
+    p.say(wire.SMSG_AUTH_CHALLENGE, [0u8; 40])
+    p.say(0xfff0u16, [])
+    for (op, body) in [
+        (wire.SMSG_UPDATE_OBJECT, [9u8, 9u8]), (wire.SMSG_DESTROY_OBJECT, [1u8, 2u8]), (wire.SMSG_PONG, [1u8, 2u8]), (wire.SMSG_TIME_SYNC_REQ, [1u8, 2u8]),
+        (wire.SMSG_NEW_WORLD, [1u8, 2u8]), (wire.SMSG_TRANSFER_PENDING, [1u8, 2u8]), (wire.SMSG_TRANSFER_ABORTED, [1u8, 2u8]), (wire.SMSG_LOGOUT_RESPONSE, [1u8, 2u8]),
+        (wire.SMSG_LOGOUT_COMPLETE, [1u8, 2u8]), (wire.SMSG_LOGOUT_CANCEL_ACK, [1u8, 2u8]), (wire.SMSG_LOGIN_VERIFY_WORLD, [1u8, 2u8]), (wire.SMSG_CHARACTER_LOGIN_FAILED, [1u8, 2u8]),
+    ] { p.say(op, body) }
+    let after = p.s.stats()
+    assert after.received - before.received == 15 && after.skipped - before.skipped == 3 && after.bad - before.bad == 12
+    assert after.sent == before.sent && p.s.stage() == .InWorld && p.s.map() == 571
+}
+
+test "a ping every 30 seconds, and never sooner than 27" {
+    let p = entered(login(1), Script {})
+    let start = p.now
+    p.wait(3_600_000)
+    let at: Vec<u64> = [g.at for g in p.server.got if g.op == wire.CMSG_PING]
+    assert at.len() == 120
+    for i in 0u64..120u64 { assert at[i] == start + (i + 1) * 30_000 }
+    let last = p.server.got[p.server.got.len() - 1].body
+    assert wire.read_ping(last) == .Some(wire.Ping { sequence: 120, latency_ms: 0 })
+    // A shard that comes late sends one ping, and the next is again 30 seconds away.
+    p.now = p.now + 1_000_000
+    p.s.timer(p.now, mut p.out)
+    p.run()
+    assert p.count(wire.CMSG_PING) == 121 && p.s.due() == .Some(p.now + 30_000)
+    p.s.timer(p.now + 29_999, mut p.out)
+    assert p.out.tx.is_empty()
+}
+
+test "a ping carries the time the last answer took" {
+    let p = entered(login(1), Script { mute: [wire.CMSG_PING] })
+    assert p.s.stats().latency_ms == 0
+    p.wait(30_000)
+    p.now = p.now + 40
+    // An answer to another ping counts for nothing.
+    p.say(wire.SMSG_PONG, wire.pong(2))
+    assert p.s.stats().latency_ms == 0
+    p.say(wire.SMSG_PONG, wire.pong(1))
+    assert p.s.stats().latency_ms == 40
+    p.now = p.now + 500
+    p.say(wire.SMSG_PONG, wire.pong(1))
+    assert p.s.stats().latency_ms == 40
+    p.wait(29_460)
+    let last = p.server.got[p.server.got.len() - 1]
+    assert last.op == wire.CMSG_PING && wire.read_ping(last.body) == .Some(wire.Ping { sequence: 2, latency_ms: 40 })
+}
+
+/// io.rs, `the_reported_latency_is_the_mean_of_a_bounded_ring`.
+test "latency is the mean of the last 15 answers" {
+    let p = Pings.new()
+    assert p.latency() == 0
+    p.file(40)
+    assert p.latency() == 40
+    p.file(60)
+    assert p.latency() == 50
+    assert p.next(0) == wire.ping(1, 60)
+    for _i in 0u64..15u64 { p.file(100) }
+    assert p.latency() == 100
+    p.file(1_000_000)
+    assert p.latency() == (14 * 100 + 65535) / 15
+}
+
+/// wrath_events.rs, `bootstrap_and_time_sync_are_strict`: request 7 answered at 99.
+test "time sync answers with the clock, which wraps" {
+    for (now, clock) in [(99u64, 99u32), (0xffff_ffffu64, 0xffff_ffffu32), (0x1_0000_0000u64, 0u32), (0x1_0000_0063u64, 99u32), (0x7_0000_0063u64, 99u32)] {
+        let p = play(login(1), Script {})
+        p.now = now
+        p.wait(0)
+        p.say(wire.SMSG_TIME_SYNC_REQ, wire.time_sync_ask(7))
+        let last = p.server.got[p.server.got.len() - 1]
+        assert last.op == wire.CMSG_TIME_SYNC_RESP && last.body.view_of() == wire.time_sync(7, clock)
+    }
+}
+
+test "a session lives across both ends of the clock" {
+    let p = play(login(1), Script {})
+    p.now = 0xffff_ffff - 100_000
+    p.wait(0)
+    let start = p.now
+    for i in 1u64..11u64 {
+        p.wait(20_000)
+        p.say(wire.SMSG_TIME_SYNC_REQ, wire.time_sync_ask(i.to_u32()))
+        let .Some(t) = wire.read_time_sync_reply(p.server.got[p.server.got.len() - 1].body) else { assert false; return }
+        assert t.client_ms.wrapping_sub(start.to_u32()) == (i * 20_000).to_u32()
+    }
+    assert p.count(wire.CMSG_PING) == 6 && p.s.stage() == .InWorld && p.ends.is_empty()
+    // No real clock gets here. It must still not trap.
+    let l = login(1)
+    l.unattended = true
+    let q = play(move l, Script { mute: [wire.CMSG_PING] })
+    q.now = std.u64.MAX - 40_000
+    q.wait(0)
+    assert q.s.stage() == .InWorld
+    q.now = std.u64.MAX - 5
+    q.s.timer(q.now, mut q.out)
+    q.run()
+    q.s.bytes([1u8], q.now, mut q.out)
+    let _ = q.s.due()
+    q.s.lost(q.now, mut q.out)
+    q.s.logout(q.now, mut q.out)
+    assert q.s.stage() == .Closed
+}
+
+priv fn place(map: u32) -> wire.Place { wire.Place { map, x: 1.0, y: 2.0, z: 3.0, o: 0.5 } }
+
+test "a change of map" {
+    let p = entered(login(1), Script { mute: [0xdcu32] })
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([UNIT, OTHER], 0))
+    assert p.s.world.objects.count() == 3
+    p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+    assert p.s.stage() == .Transfer && p.count(0xdc) == 0
+    // The old map may still have something to say.
+    p.say(wire.SMSG_UPDATE_OBJECT, health(ME, 90))
+    assert p.s.stage() == .Transfer
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(1)))
+    assert p.s.stage() == .Entering && p.s.map() == 1 && p.s.world.objects.count() == 0 && p.count(0xdc) == 1
+    assert p.server.got[p.server.got.len() - 1].body.is_empty()
+    // Others may come first. We are there when our own character is.
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([UNIT], 0))
+    assert p.s.stage() == .Entering
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+    assert p.s.stage() == .InWorld && p.count(0xdc) == 1 && p.s.stats().entered == 2
+    // Straight on by boat, and without notice.
+    let boat: Vec<u8> = Vec.filled(12, 1u8)
+    p.say(wire.SMSG_TRANSFER_PENDING, boat)
+    assert p.s.stage() == .Transfer
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(0)))
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(530)))
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+    assert p.s.stage() == .InWorld && p.s.map() == 530 && p.count(0xdc) == 3
+    p.wait(3_600_000)
+    assert p.s.stage() == .InWorld && p.ends.is_empty()
+}
+
+test "a transfer that fails leaves us where we are" {
+    // wrath_transfer.rs: reasons 7 to 9 bring one byte more.
+    for reason in 0u8..=255u8 {
+        let p = if reason % 50u8 == 0u8 || reason < 11u8 { entered(login(1), Script {}) } else { continue }
+        let more = reason >= 7u8 && reason <= 9u8
+        p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+        p.say(wire.SMSG_TRANSFER_ABORTED, if more { [1u8, 0u8, 0u8, 0u8, reason].to_vec() } else { [1u8, 0u8, 0u8, 0u8, reason, 0u8].to_vec() })
+        assert p.s.stage() == .Transfer && p.s.stats().bad == 1
+        p.say(wire.SMSG_TRANSFER_ABORTED, if more { [1u8, 0u8, 0u8, 0u8, reason, 0u8].to_vec() } else { [1u8, 0u8, 0u8, 0u8, reason].to_vec() })
+        assert p.s.stage() == .InWorld && p.s.map() == 571 && p.count(0xdc) == 0
+        // We never left, so nobody entered.
+        assert p.s.stats().entered == 1
+    }
+}
+
+/// An update that takes these objects out of view.
+priv fn leaves(guids: [u64]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_u32_le(1u32)
+    b.push_byte(4u8)
+    b.push_u32_le(guids.len().to_u32())
+    for g in guids { wire.put_packed(mut b, g) }
+    b
+}
+
+test "after a transfer that fails we wait for our character if it has gone" {
+    let p = entered(login(1), Script {})
+    p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+    p.say(wire.SMSG_UPDATE_OBJECT, leaves([ME]))
+    assert p.s.world.objects.count() == 0
+    p.say(wire.SMSG_TRANSFER_ABORTED, [1u8, 0u8, 0u8, 0u8, 1u8])
+    assert p.s.stage() == .Entering
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([UNIT], 0))
+    assert p.s.stage() == .Entering
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+    assert p.s.stage() == .InWorld && p.s.stats().entered == 1
+}
+
+/// Not as in WrathPlus, which ends the session: transfer_authority.rs, `observe_transfer`. Here it is
+/// one more bad packet.
+test "a map without a place is no map" {
+    let p = entered(login(1), Script {})
+    for bad in [std.f32.NAN, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32] {
+        for q in [
+            wire.Place { x: bad, ..place(1) }, wire.Place { y: bad, ..place(1) }, wire.Place { z: bad, ..place(1) }, wire.Place { o: bad, ..place(1) },
+        ] { p.say(wire.SMSG_NEW_WORLD, wire.verify_world(q)) }
+    }
+    assert p.s.stats().bad == 12 && p.count(0xdc) == 0 && p.s.world.objects.count() == 1
+    // A server that then names no other map is silent.
+    p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(wire.Place { x: std.f32.NAN, ..place(1) }))
+    p.wait(59_999)
+    assert p.s.stage() == .Transfer && p.s.stats().bad == 13
+    p.wait(1)
+    assert p.last() == .Some(.Silent { stage: .Transfer })
+}
+
+/// wrath_transfer.rs, `pending_preserves_transport_and_source_map`, and wrath_logout.rs,
+/// `all_lifecycle_bodies_are_exact_and_opcodes_native`.
+test "bodies of every length but the right ones are bad" {
+    for (op, right) in [
+        (wire.SMSG_TRANSFER_PENDING, [4u64, 12u64]), (wire.SMSG_NEW_WORLD, [20u64, 20u64]), (wire.SMSG_LOGIN_VERIFY_WORLD, [20u64, 20u64]),
+        (wire.SMSG_LOGOUT_RESPONSE, [5u64, 5u64]), (wire.SMSG_LOGOUT_CANCEL_ACK, [0u64, 0u64]), (wire.SMSG_PONG, [4u64, 4u64]), (wire.SMSG_TIME_SYNC_REQ, [4u64, 4u64]),
+    ] {
+        let p = entered(login(1), Script {})
+        for n in 0u64..25u64 {
+            let before = p.s.stats().bad
+            p.say(op, Vec.filled<u8>(n, 0u8))
+            assert (p.s.stats().bad == before) == (n == right[0] || n == right[1])
+        }
+    }
+    // The right length of these ends the session, so only the wrong ones are tried.
+    for (op, right) in [(wire.SMSG_LOGOUT_COMPLETE, 0u64), (wire.SMSG_CHARACTER_LOGIN_FAILED, 1u64)] {
+        let p = entered(login(1), Script {})
+        for n in 0u64..12u64 { if n != right { p.say(op, Vec.filled<u8>(n, 0u8)) } }
+        assert p.s.stats().bad == 11 && p.s.stage() == .InWorld
+    }
+}
+
+test "logging out" {
+    let l = login(1)
+    l.unattended = true
+    let p = entered(l.clone(), Script {})
+    p.s.logout(p.now, mut p.out)
+    p.s.logout(p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .LoggingOut && p.count(wire.CMSG_LOGOUT_REQUEST) == 1
+    p.wait(20_000)
+    p.say(wire.SMSG_LOGOUT_COMPLETE, [])
+    p.wait(3_600_000)
+    // Nobody comes back from a logout, attended or not.
+    assert p.ends.len() == 1 && p.last() == .Some(.LoggedOut) && p.s.stage() == .Closed && p.dials.len() == 2
+    // The line may break first.
+    let q = entered(l.clone(), Script {})
+    q.s.logout(q.now, mut q.out)
+    q.run()
+    q.s.lost(q.now, mut q.out)
+    q.run()
+    assert q.last() == .Some(.Lost { stage: .LoggingOut }) && q.s.stage() == .Closed
+    // Thrown out by the server is not logged out.
+    let r = entered(l.clone(), Script {})
+    r.say(wire.SMSG_LOGOUT_COMPLETE, [])
+    assert r.last() == .Some(.Lost { stage: .InWorld }) && r.s.stage() == .Waiting
+}
+
+test "a logout refused or taken back" {
+    let p = entered(login(1), Script { mute: [wire.CMSG_LOGOUT_REQUEST] })
+    p.s.logout(p.now, mut p.out)
+    p.run()
+    p.say(wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 1, instant: false }))
+    assert p.s.stage() == .InWorld
+    p.s.logout(p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .LoggingOut && p.count(wire.CMSG_LOGOUT_REQUEST) == 2
+    p.s.cancel_logout(mut p.out)
+    p.run()
+    assert p.s.stage() == .InWorld && p.count(wire.CMSG_LOGOUT_CANCEL) == 1
+    p.say(wire.SMSG_LOGOUT_CANCEL_ACK, [])
+    // An answer that comes too late changes nothing.
+    p.say(wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 0, instant: false }))
+    p.wait(3_600_000)
+    assert p.s.stage() == .InWorld && p.s.stats().bad == 0
+}
+
+/// taxi_authority.rs, `send_logout_cancel`: it goes out whatever the transfer is at.
+test "a logout taken back during a change of map" {
+    for named in [false, true] {
+        let l = login(1)
+        l.unattended = true
+        // The server says nothing about the new map before we have changed our mind.
+        let p = entered(move l, Script { mute: [0xdcu32] })
+        p.s.logout(p.now, mut p.out)
+        p.run()
+        p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+        if named { p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(1))) }
+        p.s.cancel_logout(mut p.out)
+        p.run()
+        assert p.count(wire.CMSG_LOGOUT_REQUEST) == 1 && p.count(wire.CMSG_LOGOUT_CANCEL) == 1
+        assert p.s.stage() == (if named { Stage.Entering } else { Stage.Transfer })
+        if !named { p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(1))) }
+        p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+        // It has had no answer, and a server may not listen between two maps, so it goes out again.
+        assert p.s.stage() == .InWorld && p.count(wire.CMSG_LOGOUT_CANCEL) == 2 && p.count(wire.CMSG_LOGOUT_REQUEST) == 1
+        p.say(wire.SMSG_LOGOUT_CANCEL_ACK, [])
+        p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(0)))
+        p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+        assert p.s.stage() == .InWorld && p.count(wire.CMSG_LOGOUT_CANCEL) == 2
+    }
+    // Answered before the new map: nothing is left to say there.
+    let p = entered(login(1), Script { mute: [0xdcu32] })
+    p.s.logout(p.now, mut p.out)
+    p.run()
+    p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+    p.s.cancel_logout(mut p.out)
+    p.run()
+    p.say(wire.SMSG_LOGOUT_CANCEL_ACK, [])
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(1)))
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+    assert p.s.stage() == .InWorld && p.count(wire.CMSG_LOGOUT_CANCEL) == 1
+    // The server had refused already, or nobody ever asked: nothing to take back.
+    let q = entered(login(1), Script { mute: [wire.CMSG_LOGOUT_REQUEST] })
+    q.s.logout(q.now, mut q.out)
+    q.run()
+    q.say(wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 1, instant: false }))
+    q.s.cancel_logout(mut q.out)
+    q.run()
+    assert q.s.stage() == .InWorld && q.count(wire.CMSG_LOGOUT_CANCEL) == 0
+}
+
+test "logging out before we are in" {
+    for (op, stage) in [(wire.CMSG_AUTH_SESSION, Stage.Admission), (wire.CMSG_CHAR_ENUM, Stage.Characters)] {
+        let p = play(login(1), Script { mute: [op] })
+        p.wait(0)
+        p.s.logout(p.now, mut p.out)
+        p.run()
+        assert p.last() == .Some(.LoggedOut) && p.s.stage() == .Closed
+    }
+    let early = play(login(1), Script {})
+    early.s.logout(early.now, mut early.out)
+    early.run()
+    early.wait(60_000)
+    assert early.last() == .Some(.LoggedOut) && early.dials.is_empty()
+    // While a map loads, the question waits.
+    let p = play(login(1), Script { mute: [wire.CMSG_PLAYER_LOGIN] })
+    p.wait(0)
+    p.s.logout(p.now, mut p.out)
+    p.run()
+    assert p.s.stage() == .Entering && p.count(wire.CMSG_LOGOUT_REQUEST) == 0
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([ME], ME))
+    assert p.s.stage() == .LoggingOut && p.count(wire.CMSG_LOGOUT_REQUEST) == 1
+    // A change of map gets in between. The question is put again on the other side.
+    p.say(wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8])
+    p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(1)))
+    assert p.s.stage() == .LoggingOut && p.count(wire.CMSG_LOGOUT_REQUEST) == 2 && p.count(0xdc) == 1
+}
+
+test "a quiet session costs no allocation" {
+    let p = entered(login(1), Script {})
+    p.say(wire.SMSG_UPDATE_OBJECT, creates([UNIT], 0))
+    let stream = std.bytes.Bytes.new()
+    for i in 0u32..100u32 {
+        p.server.say(wire.SMSG_UPDATE_OBJECT, health(UNIT, i), mut stream)
+        p.server.say(wire.SMSG_TIME_SYNC_REQ, wire.time_sync_ask(i), mut stream)
+        p.server.say(wire.SMSG_MESSAGECHAT, [1u8; 50], mut stream)
+    }
+    p.out.tx.reserve(4096)
+    let before = std.perf.heap_allocs()
+    p.s.bytes(stream, p.now, mut p.out)
+    p.s.timer(p.now + 30_000, mut p.out)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert p.s.world.objects.field(UNIT, fields.UNIT_HEALTH) == 99 && p.s.stats().skipped == 103
+}
+
+test "a session stays small" {
+    // Every client pays for this, beside its objects. Raise it only for a reason. Of these, 8 bytes say
+    // that there are no roads: see `world.Objects.follow`.
+    assert std.mem.size_of<Session>() <= 1288
+}

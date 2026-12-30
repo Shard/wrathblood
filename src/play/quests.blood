@@ -1,0 +1,222 @@
+/// What stands over the heads of quest givers and flight masters, when to ask for it, and quests
+/// that party members share or start.
+///
+/// From WrathPlus's app-world quest_markers/query.rs and app-ui ui_quest_share.rs. The server never
+/// sends a mark by itself. WrathPlus looks at every unit on every frame and asks about each giver
+/// with a packet of its own. Here `Play.look_at_givers` looks when something came in, at most four
+/// times a second, and asks about all of them with the one packet that 3.3.5 has for it. Quest
+/// givers that are objects aren't asked about: their answer is thrown away there too.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum QuestNote {
+    /// What stands over a giver's head changed: `proto.quest.MARK_*`.
+    Mark { npc: u64, mark: u8 },
+    /// What `who` did with the quest we shared. An `_S` in it is their name.
+    Shared { line: Say, who: u64 },
+    /// QUEST_ACCEPT_CONFIRM: `who` started a quest and asks whether we join. `Quests.joint`.
+    JoinAsked { who: u64, quest: u32 },
+    /// The list of all quests we ever finished is there.
+    Finished,
+}
+
+/// A creature in view that gives quests or flights.
+@derive(Copy)
+pub struct Giver {
+    pub npc: u64,
+    /// Its services and its faction. When they change, the old mark is worth nothing.
+    priv key: u64,
+    /// `.None` until the server answers.
+    pub mark: Option<u8>,
+}
+
+pub struct Joint { pub quest: u32, pub who: u64, pub title: str }
+
+pub struct Quests {
+    pub givers: Vec<Giver>,
+    /// A quest that a party member started and that we may join.
+    pub joint: Option<Joint>,
+    /// Every quest we ever finished, once asked for: `ask_finished`.
+    pub finished: Vec<u32>,
+    /// Something came in since we last looked.
+    priv stirred: bool,
+    /// A packet said that marks may have changed.
+    priv again: bool,
+    /// Not before this.
+    priv next_ms: u64,
+    /// What we were like when we last looked, or 0.
+    priv ours: u64,
+    priv was_dead: bool,
+    priv faction: u32,
+}
+
+pub fn Quests.new() -> Quests {
+    Quests { givers: [], joint: .None, finished: [], stirred: false, again: false, next_ms: 0, ours: 0, was_dead: false, faction: 0 }
+}
+
+/// The least time between two looks at all givers.
+const LOOK_EVERY_MS: u64 = 250
+
+pub fn Quests.packet(mut q: Quests, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT | wire.SMSG_DESTROY_OBJECT => {
+            q.stirred = true
+            return false
+        },
+        // The log and the party read these too.
+        wire.SMSG_QUESTUPDATE_ADD_KILL | wire.SMSG_QUESTUPDATE_ADD_ITEM | wire.SMSG_QUESTUPDATE_COMPLETE | wire.SMSG_QUESTUPDATE_FAILED
+        | wire.SMSG_QUESTUPDATE_FAILEDTIMER | wire.SMSG_GROUP_LIST | wire.SMSG_QUESTGIVER_QUEST_COMPLETE => {
+            q.ask_again()
+            return false
+        },
+        wire.SMSG_QUESTGIVER_STATUS => {
+            let .Some(m) = proto.quest.mark(body) else { return notes.spoiled() }
+            q.set(m, mut notes)
+        },
+        wire.SMSG_QUESTGIVER_STATUS_MULTIPLE => {
+            let .Some(all) = proto.quest.marks(body) else { return notes.spoiled() }
+            let rows = all
+            while rows.next() is .Some(m) { q.set(m, mut notes) }
+        },
+        wire.MSG_QUEST_PUSH_RESULT => {
+            let .Some(s) = proto.quest.shared(body) else { return notes.spoiled() }
+            let .Some(line) = share_line(s.answer) else { return true }
+            let _ = shared.ask(.Player, s.who, 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Quests(.Shared { line, who: s.who }))
+        },
+        wire.SMSG_QUEST_CONFIRM_ACCEPT => {
+            let .Some(j) = proto.quest.joint(body) else { return notes.spoiled() }
+            // The server remembers only the last.
+            q.joint = .Some(Joint { quest: j.quest, who: j.who, title: std.text.from_utf8_lossy(j.title) })
+            let _ = shared.ask(.Player, j.who, 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Quests(.JoinAsked { who: j.who, quest: j.quest }))
+        },
+        wire.SMSG_QUERY_QUESTS_COMPLETED_RESPONSE => {
+            let .Some(all) = proto.quest.finished(body) else { return notes.spoiled() }
+            q.finished = Vec.with_capacity(all.len())
+            let rows = all
+            while rows.next() is .Some(x) { q.finished.push(x.quest) }
+            notes.add(.Quests(.Finished))
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn share_line(answer: u8) -> Option<Say> {
+    match answer {
+        0 => .Some(.ShareSuccess), 1 => .Some(.ShareInvalid), 2 => .Some(.ShareAccepted), 3 => .Some(.ShareDeclined),
+        4 => .Some(.ShareBusy), 5 => .Some(.ShareLogFull), 6 => .Some(.ShareOnQuest), 7 => .Some(.ShareAlreadyDone),
+        8 => .Some(.ShareNotDaily), 9 => .Some(.ShareExpired), 10 => .Some(.ShareNotInParty), 11 => .Some(.ShareOtherServerDaily),
+        _ => .None,
+    }
+}
+
+/// Marks may have changed: asks again at the next look.
+pub fn Quests.ask_again(mut q: Quests) {
+    q.again = true
+    q.stirred = true
+}
+
+/// What stands over a head, `proto.quest.MARK_*`. `.None` for others than givers and until the
+/// server said.
+pub fn Quests.mark(q: Quests, npc: u64) -> Option<u8> {
+    for g in q.givers { if g.npc == npc { return g.mark } }
+    .None
+}
+
+/// Answers about anything that we didn't ask about, such as an object, are dropped.
+priv fn Quests.set(mut q: Quests, m: proto.quest.Mark, mut notes: Notes) {
+    for i in 0u64..q.givers.len() {
+        if q.givers[i].npc != m.npc || q.givers[i].mark == .Some(m.mark) { continue }
+        q.givers[i].mark = .Some(m.mark)
+        notes.add(.Quests(.Mark { npc: m.npc, mark: m.mark }))
+    }
+}
+
+/// Looks at the creatures in view and at us, and asks the server for the marks that it needs.
+/// Returns when to look again, if something waits for that.
+pub fn Play.look_at_givers(mut p: Play, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<u64> {
+    if !p.quests.stirred || !see.known(see.me()) { return .None }
+    if now_ms < p.quests.next_ms { return .Some(p.quests.next_ms) }
+    p.quests.stirred = false
+    p.quests.next_ms = later(now_ms, LOOK_EVERY_MS)
+    let me = see.me()
+    let ours = what_marks_need(see)
+    let (dead, faction) = (see.is_dead(me), see.field(me, fields.UNIT_FACTION_TEMPLATE))
+    // Coming to life and changing sides turn over how everybody feels about us.
+    let all = p.quests.ours == 0 || (p.quests.was_dead && !dead) || p.quests.faction != faction
+    let sweep = all || p.quests.again || p.quests.ours != ours
+    p.quests.ours = ours
+    p.quests.was_dead = dead
+    p.quests.faction = faction
+    p.quests.again = false
+
+    let givers: Vec<Giver> = Vec.with_capacity(p.quests.givers.len())
+    // Whom to ask about quests: the only new one, or everybody.
+    let (fresh, one, any) = (0u32, 0u64, false)
+    see.objects.each(.Unit, { npc =>
+        let flags = see.field(npc, fields.UNIT_NPC_FLAGS)
+        if flags & (NPC_QUESTS | NPC_FLIGHTS) != 0 && p.reaction(npc, me, see) >= 3 {
+            let key = flags.to_u64() | (see.field(npc, fields.UNIT_FACTION_TEMPLATE).to_u64() << 32)
+            let g = Giver { npc, key, mark: .None }
+            let same = false
+            for old in p.quests.givers { if old.npc == npc && old.key == key { same = true; g.mark = old.mark } }
+            givers.push(g)
+            if flags & NPC_QUESTS != 0 {
+                any = true
+                if !same { fresh += 1; one = npc }
+            }
+            if flags & NPC_FLIGHTS != 0 && (!same || all) { send_guid(mut tx, wire.CMSG_TAXINODE_STATUS_QUERY, npc) }
+        }
+    })
+    p.quests.givers = move givers
+    if any && (sweep || fresh > 1) { send_empty(mut tx, wire.CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY) }
+    else if fresh == 1 { send_guid(mut tx, wire.CMSG_QUESTGIVER_STATUS_QUERY, one) }
+    .None
+}
+
+/// One number for all of ours that decides which quests we can take: level, being dead, our flags,
+/// money, quests, skills, and what we wear.
+priv fn what_marks_need(see: See) -> u64 {
+    let me = see.me()
+    let h = blend(blend(1, see.level(me)), if see.is_dead(me) { 1 } else { 0 })
+    h = blend(blend(h, see.field(me, fields.PLAYER_FLAGS)), see.field(me, fields.PLAYER_COINAGE))
+    for i in 0u16..25u16 {
+        h = blend(h, see.field(me, fields.PLAYER_QUEST_LOG + i * 5))
+        h = blend(h, see.field(me, fields.PLAYER_QUEST_LOG + i * 5 + 1))
+    }
+    for i in 0u16..128u16 {
+        // The skill and its value, not what adds to it for a while.
+        h = blend(h, see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3) & 0xffff)
+        h = blend(h, see.field(me, fields.PLAYER_SKILL_INFO11 + i * 3 + 1) & 0xffff)
+    }
+    for i in 0u16..46u16 { h = blend(h, see.field(me, fields.PLAYER_INV_SLOT_HEAD + i)) }
+    if h == 0 { 1 } else { h }
+}
+
+/// Offers one of our quests to the party. The server tells everybody whether they can take it.
+pub fn share_quest(quest: u32, see: See, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    if log_slot(quest, see) is .None { return .Some(.NoSuch) }
+    send_u32(mut tx, wire.CMSG_PUSHQUESTTOPARTY, quest)
+    .None
+}
+
+/// Joins the quest that a party member started. A no sends nothing: `turn_down`.
+pub fn Quests.join(mut q: Quests, mut tx: std.bytes.Bytes) -> Option<Refusal> {
+    let .Some(j) = q.joint else { return .Some(.NotOpen) }
+    send_u32(mut tx, wire.CMSG_QUEST_CONFIRM_ACCEPT, j.quest)
+    q.joint = .None
+    .None
+}
+
+pub fn Quests.turn_down(mut q: Quests) { q.joint = .None }
+
+/// Asks for every quest we ever finished. The answer stays until `forget_finished`.
+pub fn ask_finished(mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_QUERY_QUESTS_COMPLETED) }
+pub fn Quests.forget_finished(mut q: Quests) { q.finished = [] }
+
+/// Bytes on the heap.
+pub fn Quests.heap(q: Quests) -> u64 {
+    q.givers.cap() * std.mem.size_of<Giver>() + q.finished.cap() * 4 + (if q.joint is .Some(j) && j.title.len() > 23 { j.title.len() } else { 0u64 })
+}

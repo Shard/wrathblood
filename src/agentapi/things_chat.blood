@@ -1,0 +1,270 @@
+/// Speaking: chat, channels, gestures, and what addons send each other.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{chat_send,chat_misc,channel,addon_message}.rs and
+/// wrathplus-app-ui/src/ui_chat/input. Left out: the window that lists channels and who is in them,
+/// voices, chat windows, logs, and joining one of the game's own channels again after leaving it.
+///
+/// Difference: a line of more than 255 bytes is sent up to there. WrathPlus sends it whole, and the
+/// server drops it.
+namespace agentapi
+
+/// Whether two texts are the same but for the case of their letters.
+fn same_word(a: [u8], b: [u8]) -> bool { a.len() == b.len() && play.in_order(a, b) == .Equal }
+
+/// The kinds that `SendChatMessage` takes.
+priv fn chat_kind(word: str) -> Option<u8> {
+    match word {
+        "SAY" => .Some(proto.chat.SAY), "PARTY" => .Some(proto.chat.PARTY), "RAID" => .Some(proto.chat.RAID), "GUILD" => .Some(proto.chat.GUILD),
+        "OFFICER" => .Some(proto.chat.OFFICER), "YELL" => .Some(proto.chat.YELL), "WHISPER" => .Some(proto.chat.WHISPER), "EMOTE" => .Some(proto.chat.EMOTE),
+        "CHANNEL" => .Some(proto.chat.CHANNEL), "AFK" => .Some(proto.chat.AFK), "DND" => .Some(proto.chat.DND), "RAID_WARNING" => .Some(proto.chat.RAID_WARNING),
+        "BATTLEGROUND" => .Some(proto.chat.BATTLEGROUND), _ => .None,
+    }
+}
+
+/// Where a text of at most `most` bytes ends without cutting a letter in two.
+fn whole_letters(b: [u8], most: u64) -> u64 {
+    if b.len() <= most { return b.len() }
+    let to = most
+    while to > 0 && b[to] & 0xc0u8 == 0x80u8 { to -= 1 }
+    to
+}
+
+/// SendChatMessage(text [, kind [, language [, target]]]). The target is a name, or a channel's number.
+fn send_chat_message(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(text) = vm.bytes(1) else { return vm.fail("Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])") }
+    let word = (vm.text(2) ?? "SAY").upper()
+    let .Some(kind) = chat_kind(word) else {
+        return vm.fail(if word.starts_with("BN") { "SendChatMessage(): wrathblood has no Battle.net chat" } else { "SendChatMessage(): Unknown chat type" })
+    }
+    let away = kind == proto.chat.AFK || kind == proto.chat.DND
+    if (text.is_empty() || text.view_of()[0] == 0u8) && !away { return 0 }
+    if !std.bytes.is_valid_utf8(text.view_of()) { return vm.fail("SendChatMessage(): Chat message must be UTF-8 text") }
+    let language: Option<u32> = .None
+    if vm.bytes(3) is .Some(name) {
+        let t = c.see.tables.table(.Languages)
+        for i in 0u64..t.len() { if language is .None && t.at(i) is .Some(row) && same_word(row.local(1), name.view_of()) { language = .Some(row.id()) } }
+        if language is .None { return vm.fail("SendChatMessage(): Unknown language") }
+    }
+    let to = vm.bytes(4) ?? std.bytes.Bytes.new()
+    if to.is_empty() && kind == proto.chat.WHISPER { return vm.fail("SendChatMessage(): Whisper message missing target player!") }
+    if to.is_empty() && kind == proto.chat.CHANNEL { return vm.fail("SendChatMessage(): Channel send missing channel number") }
+    let me = c.see.me()
+    let flags = c.see.field(me, fields.PLAYER_FLAGS)
+    // Whoever speaks is back.
+    if kind != proto.chat.AFK && flags & 2 != 0 { let _ = play.say(proto.chat.AFK, .None, b"", b"", c.see, mut c.kit.tx) }
+    let line = text.view_of()[..whole_letters(text.view_of(), play.LINE_MAX)]
+    if kind == proto.chat.CHANNEL {
+        let n = read_digits(to.view_of())
+        let _ = c.game.play.chat.say_in(if n > 0 && n <= 10 { n.to_u8() } else { c.game.play.chat.number_of(to.view_of()) }, line, c.see, mut c.kit.tx)
+        return 0
+    }
+    if kind != proto.chat.WHISPER { to.clear() }
+    let _ = play.say(kind, language, to.view_of(), line, c.see, mut c.kit.tx)
+    0
+}
+
+/// SendAddonMessage(prefix, message [, way [, target]]). RAID means the party for those in no raid.
+fn send_addon_message(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let prefix = vm.bytes(1) ?? std.bytes.Bytes.new()
+    let body = vm.bytes(2) ?? std.bytes.Bytes.new()
+    if prefix.is_empty() && body.is_empty() { return vm.fail("Usage: SendAddonMessage(\"prefix\", \"message\" [,\"type\"] [,\"target\"])") }
+    let kind = match (vm.text(3) ?? "PARTY").upper() {
+        "PARTY" => proto.chat.PARTY, "RAID" => if c.game.play.party.is_raid() { proto.chat.RAID } else { proto.chat.PARTY }, "GUILD" => proto.chat.GUILD,
+        "BATTLEGROUND" => proto.chat.BATTLEGROUND, "WHISPER" => proto.chat.WHISPER, _ => return vm.fail("Unknown addon chat type"),
+    }
+    if kind == proto.chat.PARTY && !c.game.play.party.grouped() { return 0 }
+    let to = vm.bytes(4) ?? std.bytes.Bytes.new()
+    if kind == proto.chat.WHISPER && to.is_empty() { return vm.fail("SendAddonMessage(): Whisper message missing target player!") }
+    // What the server takes is 255 bytes with the tab.
+    let room = 254u64.saturating_sub(prefix.len())
+    let _ = play.say_addon(kind, to.view_of(), prefix.view_of(), body.view_of()[..whole_letters(body.view_of(), room)], mut c.kit.tx)
+    0
+}
+
+/// DoEmote(token [, target]). Without a target it is for the one we have targeted.
+fn do_emote(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(token) = vm.bytes(1) else { return vm.fail("Usage: DoEmote(\"emote\"[, \"target\"])") }
+    let emote = 0u32
+    let t = c.see.tables.table(.EmoteTexts)
+    for i in 0u64..t.len() { if emote == 0 && t.at(i) is .Some(row) && same_word(row.text(1), token.view_of()) { emote = row.id() } }
+    if emote == 0 { return 0 }
+    let word = vm.text(2) ?? ""
+    let at = if word.is_empty() || word.starts_with("%") { c.game.play.targets.now } else { someone(c, m, word) }
+    play.gesture(emote, if at == c.see.me() { 0 } else { at }, mut c.kit.tx)
+    0
+}
+
+/// A unit by its token, or a player in view by name. 0 for nobody.
+fn someone(c: game.Call, m: Mind, word: str) -> u64 {
+    let who = unit(c, m, word)
+    if who != 0 { return who }
+    let found = 0u64
+    let name = std.bytes.of_str(word)
+    c.see.objects.each(.Player, { g => if found == 0 && c.kit.shared.player(g) is .Some(p) && same_word(p.name, name) { found = g } })
+    found
+}
+
+/// Both numbers are read as text, and nothing is sent for ones that make no sense.
+fn random_roll(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (a, b) = (vm.bytes(1), vm.bytes(2))
+    if a is .None || b is .None { return vm.fail("Usage: RandomRoll(\"max\") or RandomRoll(\"min\", \"max\")") }
+    let low = read_digits((a ?? std.bytes.Bytes.new()).view_of())
+    let high = read_digits((b ?? std.bytes.Bytes.new()).view_of())
+    if low < 0 || high < low || high > 1_000_000 || high == 0 { return 0 }
+    c.game.play.party.roll(low.to_u32(), high.to_u32(), mut c.kit.tx)
+    0
+}
+
+// --- Languages ----------------------------------------------------------------------------------
+
+fn get_default_language(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(race) = c.see.tables.data.race(c.see.race(c.see.me())) else { return 0 }
+    let .Some(row) = c.see.tables.table(.Languages).find(race.language()) else { return 0 }
+    vm.push_bytes(row.local(1))
+    1
+}
+
+/// The `n`th language that a spell of ours teaches, in the order of the client's table, or 0.
+priv fn language_at(c: game.Call, n: i32) -> u32 {
+    let t = c.see.tables.table(.Languages)
+    let k = 0i32
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { break }
+        let ours = false
+        for s in c.game.play.spells.all() { if !ours && c.see.spell(s) is .Some(x) && x.effect(0) is .Some(e) && e.kind() == 39 && e.misc().to_u32() == row.id() { ours = true } }
+        if !ours { continue }
+        k += 1
+        if k == n { return row.id() }
+    }
+    0
+}
+
+fn get_num_languages(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = 0i32
+    while language_at(c, n + 1) != 0 { n += 1 }
+    vm.push(n.to_f64())
+    1
+}
+
+fn get_language_by_index(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let id = language_at(c, whole_at(vm, 1) ?? 0)
+    let .Some(row) = c.see.tables.table(.Languages).find(id) else { return 0 }
+    if id == 0 { return 0 }
+    vm.push_bytes(row.local(1))
+    1
+}
+
+// --- Channels -----------------------------------------------------------------------------------
+
+/// The number of the channel that argument `at` names, by number or by name, or 0.
+priv fn channel_arg(c: game.Call, vm: luavm.Vm, at: i32) -> u8 needs { luavm.Lua } {
+    if vm.num(at) is .Some(x) {
+        let n = cut_number(x)
+        return if n >= 1 && n <= 10 && c.game.play.chat.joined(n.to_u8()) is .Some(_) { n.to_u8() } else { 0 }
+    }
+    let .Some(name) = vm.bytes(at) else { return 0 }
+    c.game.play.chat.number_of(name.view_of())
+}
+
+/// number, name, 0. For a channel that we aren't in 0, nil, 0.
+fn get_channel_name(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.bytes(1) is .None { return vm.fail("Usage: GetChannelName([channelIndex] or [channelName])") }
+    let n = channel_arg(c, vm, 1)
+    vm.push(n.to_f64())
+    if n != 0u8 && c.game.play.chat.joined(n) is .Some(name) { vm.push_bytes(name) } else { vm.push_nil() }
+    vm.push(0.0)
+    3
+}
+
+/// The short name of a channel of the game, such as "Trade", else its own.
+priv fn push_short(c: game.Call, vm: luavm.Vm, id: u32, name: [u8]) needs { luavm.Lua } {
+    if id != 0 && c.see.tables.table(.ChatChannels).find(id) is .Some(row) { vm.push_bytes(row.local(20)) } else { vm.push_bytes(name) }
+}
+
+/// number, name for each channel we are in.
+fn get_channel_list(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = 0i32
+    for i in 0u64..c.game.play.chat.slots.len() {
+        if c.game.play.chat.joined((i + 1).to_u8()) is .None { continue }
+        vm.push((i + 1).to_f64())
+        push_short(c, vm, c.game.play.chat.slots[i].id, std.bytes.of_str(c.game.play.chat.slots[i].name))
+        n += 2
+    }
+    n
+}
+
+/// JoinChannelByName(name [, password]) answers the number of the game's own channel and its name, or 0 and
+/// nil for one that players made.
+fn join_channel_by_name(mut c: game.Call, vm: luavm.Vm, verb: str) -> i32 needs { luavm.Lua } {
+    let .Some(name) = vm.bytes(1) else { return vm.fail("Usage: $verb(\"name\" [,\"password\"] [,index] [,hasVoice])") }
+    let password = vm.bytes(2) ?? std.bytes.Bytes.new()
+    let spaced = false
+    for ch in name.view_of() { if ch == 0x20u8 { spaced = true } }
+    if spaced || name.len() >= 128 || password.len() >= 128 { return 0 }
+    let t = c.see.tables.table(.ChatChannels)
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { break }
+        if !same_word(row.local(20), name.view_of()) { continue }
+        if !c.game.play.chat.slots.any({ s => s.id == row.id() && s.state == .Joined }) { return vm.fail("$verb: wrathblood joins the game's own channels by itself, and can't join one again that was left") }
+        vm.push(row.id().to_f64())
+        vm.push_bytes(row.local(20))
+        return 2
+    }
+    if c.game.play.chat.number_of(name.view_of()) == 0u8 { let _ = c.game.play.chat.join(name.view_of(), password.view_of(), mut c.kit.tx) }
+    vm.push(0.0)
+    vm.push_nil()
+    2
+}
+
+fn leave_channel_by_name(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(name) = vm.bytes(1) else { return vm.fail("Usage: LeaveChannelByName(\"name\")") }
+    let n = channel_arg(c, vm, 1)
+    if n == 0u8 {
+        for i in 0u64..c.game.play.chat.slots.len() {
+            let id = c.game.play.chat.slots[i].id
+            if n == 0u8 && id != 0 && c.see.tables.table(.ChatChannels).find(id) is .Some(row) && same_word(row.local(20), name.view_of()) { n = (i + 1).to_u8() }
+        }
+    }
+    if n != 0u8 { let _ = c.game.play.chat.leave(n, mut c.kit.tx) }
+    0
+}
+
+/// An order about a channel that needs nothing but its name.
+fn channel_order(mut c: game.Call, vm: luavm.Vm, op: u32, verb: str) -> i32 needs { luavm.Lua } {
+    if vm.bytes(1) is .None { return vm.fail("Usage: $verb(\"channel\")") }
+    let n = channel_arg(c, vm, 1)
+    if n != 0u8 { let _ = c.game.play.chat.run_channel(op, n, .None, mut c.kit.tx) }
+    0
+}
+
+/// One with a player's name or a password behind it.
+fn channel_order_on(mut c: game.Call, vm: luavm.Vm, op: u32, verb: str) -> i32 needs { luavm.Lua } {
+    let other = vm.bytes(2)
+    if vm.bytes(1) is .None || other is .None { return vm.fail(if verb == "SetChannelPassword" { "Usage: SetChannelPassword(\"name\", \"password\")" } else { "Usage: $verb(\"channel\", \"name\")" }) }
+    let word = other ?? std.bytes.Bytes.new()
+    let n = channel_arg(c, vm, 1)
+    if n == 0u8 { return 0 }
+    if verb != "SetChannelPassword" && word.len() > 48 { return vm.fail("Name too long") }
+    let _ = c.game.play.chat.run_channel(op, n, .Some(word.view_of()), mut c.kit.tx)
+    0
+}
+
+/// Asks who is in each of our channels.
+fn list_channels(mut c: game.Call) -> i32 {
+    for i in 1u8..11u8 { let _ = c.game.play.chat.run_channel(wire.CMSG_CHANNEL_LIST, i, .None, mut c.kit.tx) }
+    0
+}
+
+/// The names of the game's own channels. Those of cities only show in one.
+fn enumerate_server_channels(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let t = c.see.tables.table(.ChatChannels)
+    let city = c.see.tables.data.area(c.game.zone) is .Some(a) && a.flags() & 8 != 0
+    let n = 0i32
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { break }
+        if row.u32(1) & 0x10 != 0 && !city { continue }
+        vm.push_bytes(row.local(20))
+        n += 1
+    }
+    n
+}

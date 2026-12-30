@@ -1,0 +1,851 @@
+/// The hub from outside: bytes in and bytes out, with a small stand-in for the program.
+///
+/// The cases of server_tests.rs and the waits of events.rs are here, the requests that agents/mcp's
+/// client.ts sends, byte for byte, and what no polite client sends.
+namespace port
+
+const TOKEN: str = "test-token-0123456789"
+const OPERATOR: str = "operator-token-0123456789"
+
+/// What one connection got, and whether it was ended.
+struct Heard { conn: u64, bytes: Vec<u8>, ended: bool }
+
+struct Rig {
+    x: Index,
+    h: Hub,
+    out: Out,
+    alice: u64,
+    now: u64,
+    /// The agent's modules on the stand-in's disk.
+    disk: Vec<Module>,
+    heard: Vec<Heard>,
+    /// When set, the stand-in leaves questions here instead of answering.
+    hold: bool,
+    asks: Vec<Ask>,
+    /// When set, the kernel takes no bytes, so `Hub.sent` isn't called.
+    stuck: bool,
+}
+
+fn Rig.new(contract: Option<Contract>) -> Rig fails { NotFound } {
+    let h = Hub.new(OPERATOR).ok().get()?
+    let x = Index.new()
+    x.module("wp.quest", "Quests", QUEST)
+    x.stock("UnitName", "unit.blood:130", "", "fn unit_name")
+    let alice = h.add(Member { name: "alice", token: TOKEN, folder: "/home/alice/scripts", contract, port: 7001 }, 1000).ok().get()?
+    Rig { x, h, out: Out.new(), alice, now: 1000, disk: [], heard: [], hold: false, asks: [], stuck: false }
+}
+
+/// What the program would answer.
+fn Rig.reply(mut r: Rig, a: Ask) -> Reply {
+    match a.what {
+        .Status => .Status { status: Status { screen: .Login } },
+        .Lua { code, budget } => .Lua { reply: if code.starts_with("error") { LuaReply.failed("runtime error: agent:1: boom", []) } else { LuaReply.values([.Text(std.bytes.of_str(code)), .Num((budget ?? DEFAULT_BUDGET).to_f64())], []) } },
+        .Nearby { .. } => .Nearby { nearby: Nearby { me: .Some(Place { map: 0, x: 1.0, y: 2.0, z: 3.0, facing: 0.5, area: .None, zone: .None }), cinematic: false, objects: [unit(1, 4.0), unit(2, 40.0), unit(3, 400.0)] } },
+        .Quests => .Quests { log: QuestLog { count: 0, quests: [] } },
+        .Globals => .Globals { names: "GetTime\nUnitName\nUnitNameUnmodified" },
+        .ListModules => .Names { names: [m.name.clone() for m in r.disk] },
+        .ReadModules => .Modules { modules: [Module { name: m.name.clone(), text: m.text.clone() } for m in r.disk] },
+        .ReadModule { name } => {
+            for m in r.disk { if m.name == name { return .Module { text: m.text.clone() } } }
+            .Missing
+        },
+        .SaveModule { name, text } => {
+            let _ = r.remove(name)
+            r.disk.push(Module { name: name.clone(), text: text.clone() })
+            .Done
+        },
+        .DropModule { name } => if r.remove(name) { .Done } else { .Missing },
+        .Start { login } => match r.h.add(Member { name: login.name.clone(), token: if login.token.is_empty() { "made-up-token-0123456" } else { login.token.clone() }, folder: "/x", contract: login.contract }, r.now) {
+            .Ok(session) => .Started { session },
+            .Err(why) => .Failed { why },
+        },
+        .Stop => {
+            let now = r.now
+            let _ = r.h.drop(a.session, now, mut r.out)
+            .Done
+        },
+    }
+}
+
+fn Rig.remove(mut r: Rig, name: str) -> bool {
+    for i in 0u64..r.disk.len() {
+        if r.disk[i].name == name {
+            let _ = try r.disk.swap_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Does all that the hub wants, as the program would.
+fn Rig.settle(mut r: Rig) {
+    while !r.out.sends.is_empty() || !r.out.asks.is_empty() {
+        let tx = r.out.tx.view_of().to_vec()
+        let sends = std.mem.take(mut r.out.sends)
+        let asks: Vec<Ask> = []
+        while r.out.asks.pop_front() is .Some(a) { asks.push(a) }
+        r.out.clear()
+        for s in sends {
+            let i = r.ear(s.conn)
+            assert !r.heard[i].ended
+            r.heard[i].bytes.push_bytes(tx[s.from..s.to])
+            r.heard[i].ended = s.close
+            if !s.close && !r.stuck { r.h.sent(r.x, s.conn, r.now, mut r.out) }
+        }
+        for a in move asks {
+            if r.hold {
+                r.asks.push(a)
+            } else {
+                let reply = r.reply(a)
+                r.h.answer(r.x, a.ticket, reply, r.now, mut r.out)
+            }
+        }
+    }
+}
+
+fn Rig.ear(mut r: Rig, conn: u64) -> u64 {
+    for i in 0u64..r.heard.len() { if r.heard[i].conn == conn { return i } }
+    r.heard.push(Heard { conn, bytes: [], ended: false })
+    r.heard.len() - 1
+}
+
+fn Rig.open(mut r: Rig, door: u64) -> u64 {
+    let conn = r.h.open(door, r.now, mut r.out) ?? 0
+    assert conn != 0
+    r.settle()
+    conn
+}
+
+fn Rig.send(mut r: Rig, conn: u64, data: [u8]) {
+    r.h.bytes(r.x, conn, data, r.now, mut r.out)
+    r.settle()
+}
+
+/// Lets time pass, and what is due with it.
+fn Rig.wait(mut r: Rig, ms: u64) {
+    let end = r.now + ms
+    while r.h.due() is .Some(due) && due <= end {
+        r.now = std.num.max(due, r.now)
+        r.h.timer(r.now, mut r.out)
+        r.settle()
+    }
+    r.now = end
+}
+
+fn Rig.push(mut r: Rig, names: Vec<str>) {
+    let b = Batch.new()
+    for n in names { b.event(n, r.now) }
+    r.h.push(r.alice, b.bytes(), r.now, mut r.out)
+    r.settle()
+}
+
+/// Everything a connection got since the last call.
+fn Rig.take(mut r: Rig, conn: u64) -> str {
+    let i = r.ear(conn)
+    let b = std.mem.take(mut r.heard[i].bytes)
+    std.text.from_utf8_lossy(b)
+}
+
+fn Rig.ended(mut r: Rig, conn: u64) -> bool {
+    let i = r.ear(conn)
+    r.heard[i].ended
+}
+
+/// The status and body of the first answer in `text`, whose length must be the one it gives.
+fn first(text: str) -> (u16, str) {
+    let d: [u8] = text
+    let head = d.find(0, d.len(), b"\r\n\r\n")
+    if !text.starts_with("HTTP/1.1 ") || head == d.len() { return (0, text.clone()) }
+    let mark: [u8] = "Content-Length: "
+    let at = d.find(0, head, mark) + mark.len()
+    let length = whole(d[at..std.bytes.find_byte(d, at, d.len(), '\r')]) ?? 0
+    if head + 4 + length > d.len() { return (0, "cut short: $text") }
+    ((whole(d[9..12]) ?? 0).to_u16(), text[head + 4..head + 4 + length].clone())
+}
+
+/// What follows the first answer in `text`, whose body is `body`.
+fn after_first(text: str, body: str) -> str {
+    let d: [u8] = text
+    text[d.find(0, d.len(), b"\r\n\r\n") + 4 + body.len()..].clone()
+}
+
+/// One request on a connection of its own to `door`.
+fn Rig.call(mut r: Rig, door: u64, request: [u8]) -> (u16, str) {
+    let conn = r.open(door)
+    r.send(conn, request)
+    let got = first(r.take(conn))
+    r.h.lost(conn)
+    got
+}
+
+/// A request with `token`, its body, and more header lines.
+fn req(line: str, token: str, more: str, body: str) -> str { "$line HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $token\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body" }
+
+fn Rig.get(mut r: Rig, path: str) -> (u16, str) { r.call(r.alice, req("GET $path", TOKEN, "", "")) }
+
+fn Rig.fleet(mut r: Rig, line: str, token: str, body: str) -> (u16, str) { r.call(FLEET, req(line, token, "", body)) }
+
+/// server_tests.rs, `every_route_needs_the_token`.
+test "every route needs the token" {
+    let r = Rig.new(.None)?
+    let no = "{\"error\":\"missing or wrong bearer token\"}"
+    assert r.call(r.alice, req("GET /status", "wrong-token", "", "")) == (401u16, no.clone())
+    assert r.call(r.alice, "GET /status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") == (401u16, no.clone())
+    for bad in ["test-token-012345678", "test-token-01234567890", "", "Test-token-0123456789", "test-token-0123456788", " test-token-0123456789x", OPERATOR] {
+        for path in ["/status", "/nope", "/files", "/view", "/stream", "/lua/doc", "/s/alice/status"] { assert r.call(r.alice, req("GET $path", bad, "", "")).0 == 401u16 }
+    }
+    assert r.call(r.alice, "GET /status HTTP/1.1\r\nAuthorization: Basic $TOKEN\r\n\r\n").0 == 401u16
+    let ok = r.get("/status")
+    assert ok.0 == 200u16 && ok.1.contains("\"state\":\"Login\"")
+    // Its own port knows nothing of the fleet's addresses.
+    assert r.get("/s/alice/status").0 == 404u16 && r.get("/sessions").0 == 404u16
+}
+
+/// server_tests.rs, `lua_goes_to_the_game_loop_with_its_budget`.
+test "lua goes to the game with its budget and is logged" {
+    let r = Rig.new(.None)?
+    assert r.call(r.alice, req("POST /lua?budget=5000", TOKEN, "", "return UnitName('player')")) == (200u16, "{\"ok\":true,\"output\":[],\"values\":[\"return UnitName('player')\",5000]}")
+    r.now = 2500
+    assert r.call(r.alice, req("POST /lua", TOKEN, "", "x")).1.ends_with(",200000000]}")
+    assert r.call(r.alice, req("POST /lua", TOKEN, "", "error('boom')")) == (200u16, "{\"error\":\"runtime error: agent:1: boom\",\"ok\":false,\"output\":[]}")
+    assert r.get("/events?since=2") == (200u16, "{\"events\":[{\"args\":[\"x\",true,null],\"event\":\"AGENT_LUA\",\"seq\":2,\"time\":1.5},{\"args\":[\"error('boom')\",false,\"runtime error: agent:1: boom\"],\"event\":\"AGENT_LUA\",\"seq\":3,\"time\":1.5}],\"missed\":0,\"next\":4}")
+    // The log keeps the first 2,000 characters, not bytes.
+    let long = ""
+    for _i in 0u64..2100u64 { long.push("\u{e9}") }
+    assert r.call(r.alice, req("POST /lua", TOKEN, "", long)).0 == 200u16
+    assert r.get("/events?since=4").1.contains("\"args\":[\"${clip(long, 2000)}\",true,null]")
+    let bad = std.bytes.of_str("POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 2\r\n\r\n")
+    bad.push_bytes([0xffu8, 0xfeu8])
+    assert r.call(r.alice, bad) == (400u16, "{\"error\":\"body: stream did not contain valid UTF-8\"}")
+}
+
+/// server_tests.rs, `events_are_read_by_cursor_and_unknown_routes_list_the_real_ones`.
+test "events are read by cursor and unknown routes list the real ones" {
+    let r = Rig.new(.None)?
+    r.push(["PLAYER_LOGIN"])
+    assert r.get("/events?since=0&wait_ms=10") == (200u16, "{\"events\":[{\"args\":[],\"event\":\"PLAYER_LOGIN\",\"seq\":1,\"time\":0.0}],\"missed\":0,\"next\":2}")
+    let routes = "{\"error\":\"unknown route\",\"routes\":[\"GET /status\",\"POST /lua\",\"GET /screenshot\",\"GET /stream\",\"GET /point\",\"GET /events\",\"GET /view\",\"GET|PUT|DELETE /files/<module>\",\"GET /lua/search\",\"GET /lua/doc\",\"GET /nearby\",\"GET /quests\"]}"
+    for line in ["GET /nope", "POST /status", "DELETE /lua", "GET /lua", "PATCH /x", "GET /", "GET /statusx", "GET /status/", "GET /filesx", "OPTIONS /status"] { assert r.call(r.alice, req(line, TOKEN, "", "")) == (404u16, routes.clone()) }
+    // No renderer, so no pictures.
+    for path in ["/screenshot", "/screenshot?format=jpeg", "/stream?fps=5", "/point?u=1&v=2", "/point?u=10.5&v=20&frame=3"] { assert r.get(path) == (501u16, "{\"error\":\"this client draws nothing, so it has no picture to give: read /status, /nearby and /events instead\"}") }
+    for path in ["/point", "/point?u=1", "/point?u=1&v=x"] { assert r.get(path) == (400u16, "{\"error\":\"u= and v= the pixel, from the image's top-left corner\"}") }
+}
+
+/// server_tests.rs, `events_default_to_from_now_and_a_hundred_and_filter_by_name`.
+test "events default to from now and a hundred, and filter by name" {
+    let r = Rig.new(.None)?
+    let names: Vec<str> = []
+    for i in 0u64..250u64 { names.push(["AGENT_WALK_DONE", "CHAT_MSG_SAY", "UNIT_HEALTH", "COMBAT_LOG_EVENT_UNFILTERED", "COMBAT_LOG_EVENT_UNFILTERED"][i % 5].clone()) }
+    r.push(names)
+    assert brief(r.get("/events").1)? == " | 0 251"
+    let first_hundred = brief(r.get("/events?since=0").1)?
+    assert first_hundred.starts_with("1 AGENT_WALK_DONE, ") && first_hundred.ends_with("100 COMBAT_LOG_EVENT_UNFILTERED | 0 101")
+    assert brief(r.get("/events?since=0&limit=5000").1)?.ends_with("250 COMBAT_LOG_EVENT_UNFILTERED | 0 251")
+    assert brief(r.get("/events?since=0&limit=3&names=AGENT_%2CCHAT_MSG_*&exclude=CHAT_MSG_SAY").1)? == "1 AGENT_WALK_DONE, 6 AGENT_WALK_DONE, 11 AGENT_WALK_DONE | 0 12"
+    let rest = brief(r.get("/events?since=12&names=AGENT_,CHAT_MSG_SAY").1)?
+    assert rest.split(", ").len() == 95 && rest.ends_with(" | 0 251")
+    assert brief(r.get("/events?since=0&exclude=AGENT_,CHAT_MSG_,UNIT_,COMBAT_LOG*").1)? == " | 0 251"
+    // What can't be read counts as not given, and a limit is at least one.
+    assert brief(r.get("/events?since=x&limit=y").1)? == " | 0 251"
+    assert brief(r.get("/events?since=0&limit=0").1)? == "1 AGENT_WALK_DONE | 0 2"
+}
+
+/// server_tests.rs, `a_wait_with_names_ends_only_on_a_matching_event`, and the waits of events.rs.
+test "a chunk can't ask for more than the most" {
+    let r = Rig.new(.None)?
+    for (asked, given) in [("199999999", "199999999"), ("200000001", "200000000"), ("18446744073709551615", "200000000")] {
+        assert r.call(r.alice, req("POST /lua?budget=$asked", TOKEN, "", "x")) == (200u16, "{\"ok\":true,\"output\":[],\"values\":[\"x\",$given]}")
+    }
+}
+
+test "a read takes only so many patterns" {
+    let r = Rig.new(.None)?
+    r.push(["AGENT_X31", "AGENT_X32"])
+    let many = std.text.join(["agent_x$i" for i in 0u32..32], ",")
+    for list in ["names", "exclude"] {
+        assert r.call(r.alice, req("GET /events?since=0&$list=$many", TOKEN, "", "")).0 == 200u16
+        // Empty ones don't count.
+        assert r.call(r.alice, req("GET /events?since=0&$list=,,$many,", TOKEN, "", "")).0 == 200u16
+        assert r.call(r.alice, req("GET /events?since=0&$list=$many,agent_x32", TOKEN, "", "")) == (400u16, "{\"error\":\"names= and exclude= take 32 patterns each\"}")
+    }
+    assert r.call(r.alice, req("GET /events?since=0&names=$many", TOKEN, "", "")).1.contains("\"AGENT_X31\",\"seq\":1,")
+}
+
+test "a parked read ends on an event it wants, or in time" {
+    let r = Rig.new(.None)?
+    let c = r.open(r.alice)
+    r.send(c, req("GET /events?wait_ms=5000&names=AGENT_", TOKEN, "", ""))
+    assert r.take(c) == ""
+    r.wait(40)
+    r.push(["UNIT_AURA"])
+    assert r.take(c) == ""
+    r.wait(150)
+    r.push(["AGENT_COMBAT_DONE"])
+    assert brief(first(r.take(c)).1)? == "2 AGENT_COMBAT_DONE | 0 3"
+    // Nothing came: an empty answer when the time is up, not before.
+    r.send(c, req("GET /events?wait_ms=5000", TOKEN, "", ""))
+    r.wait(4999)
+    assert r.take(c) == ""
+    r.wait(1)
+    assert brief(first(r.take(c)).1)? == " | 0 3"
+    // The longest wait is 30 seconds. What it skipped over isn't offered again.
+    r.send(c, req("GET /events?wait_ms=99999999999&exclude=UNIT_", TOKEN, "", ""))
+    r.wait(20_000)
+    r.push(["UNIT_AURA"])
+    r.wait(9_999)
+    assert r.take(c) == ""
+    r.wait(1)
+    assert brief(first(r.take(c)).1)? == " | 0 4"
+    // One that is there already is answered at once, whatever the wait.
+    r.send(c, req("GET /events?since=1&wait_ms=30000&names=AGENT_", TOKEN, "", ""))
+    assert brief(first(r.take(c)).1)? == "2 AGENT_COMBAT_DONE | 0 4"
+    // A cursor from before a restart, ahead of the log, waits for its number.
+    r.send(c, req("GET /events?since=1000&wait_ms=100", TOKEN, "", ""))
+    r.push(["A"])
+    assert r.take(c) == ""
+    r.wait(100)
+    assert first(r.take(c)).0 == 200u16
+}
+
+test "a batch wakes every reader that wants it, and only those" {
+    let r = Rig.new(.None)?
+    let conns: Vec<u64> = []
+    for i in 0u64..20u64 {
+        let c = r.open(if i % 2 == 0 { r.alice } else { FLEET })
+        r.send(c, req("GET ${if i % 2 == 0 { "" } else { "/s/alice" }}/events?wait_ms=30000&names=${if i % 3 == 0 { "A" } else { "B" }}", TOKEN, "", ""))
+        conns.push(c)
+    }
+    r.push(["A"])
+    for i in 0u64..20u64 { assert (first(r.take(conns[i])).0 == 200u16) == (i % 3 == 0) }
+    // A client that left while it waited is forgotten.
+    r.h.lost(conns[1])
+    r.push(["B"])
+    for i in 2u64..20u64 { assert (first(r.take(conns[i])).0 == 200u16) == (i % 3 != 0) }
+    assert r.take(conns[1]) == "" && r.h.rooms[0].polls.is_empty()
+}
+
+/// A request without a token.
+fn bare(path: str) -> str { "GET $path HTTP/1.1\r\nHost: x\r\n\r\n" }
+
+/// server_tests.rs, `the_view_takes_its_token_from_the_address_and_carries_it`.
+test "the view takes its token from the address and carries it" {
+    let r = Rig.new(.None)?
+    let page = r.call(r.alice, bare("/view?token=$TOKEN"))
+    assert page.0 == 200u16 && page.1.contains("const TOKEN = \"$TOKEN\";")
+    assert r.call(FLEET, bare("/s/alice/view?token=$TOKEN")).0 == 200u16
+    assert r.call(r.alice, bare("/view?token=nope")).0 == 401u16
+    // The address-bar token opens the page only, not the API.
+    assert r.call(r.alice, bare("/status?token=$TOKEN")).0 == 401u16
+    assert r.call(FLEET, bare("/sessions?token=$OPERATOR")).0 == 401u16
+    let c = r.open(r.alice)
+    r.send(c, bare("/view?x=1&token=$TOKEN"))
+    let got = r.take(c)
+    assert got.contains("\r\nContent-Type: text/html; charset=utf-8\r\n") && got.contains("\r\nCache-Control: no-store\r\n")
+    // A token can't end the script it stands in.
+    let b = std.bytes.Bytes.new()
+    put_view(mut b, "</script><script>\"\\")
+    assert std.text.from_utf8_lossy(b).contains("const TOKEN = \"\\u003c/script>\\u003cscript>\\\"\\\\\";")
+}
+
+/// server_tests.rs, `modules_are_saved_listed_read_and_deleted_inside_the_scripts_folder`.
+test "modules are saved, listed, read and deleted" {
+    let r = Rig.new(.None)?
+    assert r.call(r.alice, req("PUT /files/grind.loop", TOKEN, "", "return { hello = true }")) == (200u16, "{\"bytes\":23,\"saved\":\"grind.loop\"}")
+    assert r.call(r.alice, req("PUT /files/empty", TOKEN, "", "")) == (200u16, "{\"bytes\":0,\"saved\":\"empty\"}")
+    let list = "{\"folder\":\"/home/alice/scripts\",\"modules\":[\"empty\",\"grind.loop\"]}"
+    for path in ["/files", "/files/", "/files//"] { assert r.get(path) == (200u16, list.clone()) }
+    let c = r.open(r.alice)
+    r.send(c, req("GET /files/grind.loop", TOKEN, "", ""))
+    assert r.take(c) == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 23\r\n\r\nreturn { hello = true }"
+    for path in ["/files/..%2Fetc", "/files/a..b", "/files/grind.loop/", "/files/../x", "/files/a%00", "/files/."] { assert r.get(path) == (400u16, "{\"error\":\"module names are dotted words: grind.loop\"}") }
+    assert r.call(r.alice, req("POST /files", TOKEN, "", "")) == (405u16, "{\"error\":\"GET /files lists modules\"}")
+    assert r.call(r.alice, req("POST /files/grind.loop", TOKEN, "", "x")) == (405u16, "{\"error\":\"GET, PUT or DELETE\"}")
+    assert r.call(r.alice, req("DELETE /files/grind.loop", TOKEN, "", "")) == (200u16, "{\"deleted\":\"grind.loop\"}")
+    assert r.call(r.alice, req("DELETE /files/grind.loop", TOKEN, "", "")) == (404u16, "{\"error\":\"no module grind.loop\"}")
+    assert r.get("/files/grind.loop") == (404u16, "{\"error\":\"no module grind.loop\"}")
+    // The disk's own troubles.
+    r.hold = true
+    r.send(c, req("PUT /files/a", TOKEN, "", "x"))
+    r.h.answer(r.x, r.asks[0].ticket, .Failed { why: "No space left on device (os error 28)" }, r.now, mut r.out)
+    r.settle()
+    assert first(r.take(c)) == (500u16, "{\"error\":\"No space left on device (os error 28)\"}")
+}
+
+/// server_tests.rs, `lua_search_finds_builtins_first_and_the_vms_globals_by_name` and
+/// `lua_doc_reads_one_name_or_says_what_is_near`.
+test "search and docs ask for what they need" {
+    let r = Rig.new(.None)?
+    let one = r.get("/lua/search?q=pick_up&kind=builtin&limit=3")
+    assert one.0 == 200u16 && found(one.1)?.starts_with("Quests.pick_up@wp/quest.lua:7")
+    assert found(r.get("/lua/search?q=unitname&kind=api").1)? == "UnitName@unit.blood:130, UnitNameUnmodified@"
+    assert r.get("/lua/search?q=x&kind=stock") == (400u16, "{\"error\":\"unknown kind \\\"stock\\\": builtin, own, api or framexml\"}")
+    assert r.get("/lua/search?q=x&kind=own%2Cba%22d") == (400u16, "{\"error\":\"unknown kind \\\"ba\\\\\\\"d\\\": builtin, own, api or framexml\"}")
+    assert r.get("/lua/search?q=zzzz&kind=") == (200u16, "{\"kinds\":[],\"query\":\"zzzz\",\"results\":[],\"total\":0}")
+    assert r.get("/lua/search?q=zzzz&kind=api,%20own,api").1.starts_with("{\"kinds\":[\"api\",\"own\",\"api\"],")
+    assert r.get("/lua/doc?name=quests.pick_up").1.contains("\"source\":\"function Q.pick_up()")
+    assert r.get("/lua/doc?name=PICK_UP").0 == 200u16
+    assert r.get("/lua/doc?name=UnitName").1.contains("\"kind\":\"api\"")
+    let none = r.get("/lua/doc?name=Quests.pick")
+    assert none == (404u16, "{\"error\":\"nothing is named Quests.pick\",\"suggestions\":[\"Quests.pick_up\"]}")
+    for path in ["/lua/doc", "/lua/doc?name=", "/lua/doc?name=+"] { assert r.get(path) == (400u16, "{\"error\":\"name= the function or module to read\"}") }
+    // The agent's own modules: by name and line, and before a short name.
+    let _ = r.call(r.alice, req("PUT /files/pick_up", TOKEN, "", "-- mine\nGoals.on = true\n"))
+    assert r.get("/lua/doc?name=pick_up") == (200u16, "{\"at\":\"pick_up.lua:1\",\"kind\":\"own\",\"name\":\"pick_up\",\"source\":\"-- mine\\nGoals.on = true\\n\"}")
+    assert found(r.get("/lua/search?q=goals.on").1)? == "pick_up@pick_up.lua:2"
+}
+
+/// server_tests.rs, `globals_failures_are_not_successful_empty_searches_or_missing_docs` and
+/// `dropped_and_malformed_globals_replies_are_distinct_errors`.
+test "globals that fail to come are an error, not an empty answer" {
+    let r = Rig.new(.None)?
+    r.hold = true
+    for path in ["/lua/search?q=UnitName", "/lua/doc?name=UnitName"] {
+        // Skip the question about the agent's own module of that name.
+        for how in 0u64..3u64 {
+            let c = r.open(r.alice)
+            r.asks.clear()
+            r.send(c, req("GET $path", TOKEN, "", ""))
+            if path.contains("doc") {
+                r.h.answer(r.x, r.asks[0].ticket, .Missing, r.now, mut r.out)
+                r.settle()
+            }
+            let t = r.asks[r.asks.len() - 1].ticket
+            if how == 0 { r.wait(60_000) } else { r.h.answer(r.x, t, if how == 1 { .Gone } else { .Done }, r.now, mut r.out) }
+            r.settle()
+            let want: (u16, str) = if how == 0 { (504u16, "{\"error\":\"the game did not answer in time\"}") } else if how == 1 { (503u16, "{\"error\":\"game loop stopped\"}") } else { (502u16, "{\"error\":\"invalid globals answer from game loop\"}") }
+            assert first(r.take(c)) == want
+            r.h.lost(c)
+        }
+    }
+    // What needs no VM is still there.
+    assert r.get("/lua/doc?name=Quests.pick_up").0 == 200u16 && r.get("/lua/search?q=pick_up&kind=builtin").0 == 200u16
+}
+
+test "late and wrong replies never reach another request" {
+    let r = Rig.new(.None)?
+    r.hold = true
+    let c = r.open(r.alice)
+    r.send(c, req("GET /status", TOKEN, "", ""))
+    let old = r.asks[0].ticket
+    r.wait(60_000)
+    assert first(r.take(c)) == (504u16, "{\"error\":\"the game did not answer in time\"}")
+    r.send(c, req("GET /quests", TOKEN, "", ""))
+    // The answer to the first request, a minute late.
+    r.h.answer(r.x, old, .Status { status: Status { screen: .Login } }, r.now, mut r.out)
+    r.settle()
+    assert r.take(c) == ""
+    r.h.answer(r.x, r.asks[1].ticket, .Quests { log: QuestLog { count: 0, quests: [] } }, r.now, mut r.out)
+    // And an answer given twice.
+    r.h.answer(r.x, r.asks[1].ticket, .Done, r.now, mut r.out)
+    r.settle()
+    assert first(r.take(c)) == (200u16, "{\"count\":0,\"quests\":[]}")
+    // A connection that is gone, and another in its place.
+    r.send(c, req("GET /status", TOKEN, "", ""))
+    r.h.lost(c)
+    let d = r.open(r.alice)
+    assert c != d && c & 0xffff_ffff == d & 0xffff_ffff
+    r.send(d, req("GET /status", TOKEN, "", ""))
+    r.h.answer(r.x, r.asks[2].ticket, .Done, r.now, mut r.out)
+    r.settle()
+    assert r.take(d) == ""
+    r.h.answer(r.x, r.asks[3].ticket, .Done, r.now, mut r.out)
+    r.settle()
+    assert first(r.take(d)) == (502u16, "{\"error\":\"invalid answer from game loop\"}")
+    // In WrathPlus a quest log that can't be read is an answer with a reason.
+    r.send(d, req("GET /quests", TOKEN, "", ""))
+    r.h.answer(r.x, r.asks[4].ticket, .Failed { why: "no log yet" }, r.now, mut r.out)
+    r.settle()
+    assert first(r.take(d)) == (200u16, "{\"error\":\"no log yet\",\"ok\":false}")
+}
+
+/// server_tests.rs, `a_caller_expecting_a_contract_is_refused_by_a_client_not_keeping_it`.
+test "a caller expecting a contract is refused by a client not keeping it" {
+    let plain = Rig.new(.None)?
+    for line in ["POST /lua", "PUT /files/grind.loop", "DELETE /files/grind.loop", "GET /files", "GET /screenshot?scale=0.5", "GET /point?u=1&v=2&frame=3", "GET /events", "GET /nope"] {
+        let got = plain.call(plain.alice, req(line, TOKEN, "X-Agent-Contract: wrathbench\r\n", ""))
+        assert got.0 == 409u16 && got.1.contains("this client keeps no contract") && got.1.contains("--agent-contract wrathbench")
+    }
+    assert plain.call(plain.alice, req("GET /status", TOKEN, "X-Agent-Contract: wrathbench\r\n", "")).0 == 200u16
+    // The token comes first.
+    assert plain.call(plain.alice, req("GET /files", "wrong", "X-Agent-Contract: wrathbench\r\n", "")).0 == 401u16
+    let kept = Rig.new(.Some(.WrathBench))?
+    assert kept.call(kept.alice, req("POST /lua", TOKEN, "X-Agent-Contract:  WrathBench \r\n", "1")).0 == 200u16
+    assert kept.call(kept.alice, req("GET /files", TOKEN, "X-Agent-Contract: lenient\r\n", "")).0 == 409u16
+    assert kept.get("/status").1.contains("\"contract\":{\"name\":\"wrathbench\",")
+}
+
+/// server_tests.rs, `the_console_reads_nearby_and_the_quest_log`.
+test "the console reads nearby and the quest log" {
+    let r = Rig.new(.Some(.WrathBench))?
+    let all = r.get("/nearby")
+    assert all.0 == 200u16 && all.1.contains("\"total\":2,\"truncated\":false,\"yards\":100.0}") && all.1.contains("\"distance\":40.0") && all.1.contains("\"map\":0")
+    assert r.get("/nearby?yards=10").1.contains("\"total\":1,\"truncated\":false,\"yards\":10.0}")
+    assert r.get("/quests") == (200u16, "{\"count\":0,\"quests\":[]}")
+}
+
+/// A request as agents/mcp's client.ts sent it, from Bun 1.5.0, when it was recorded.
+fn bun(line: str, kind: str, body: Option<str>) -> str {
+    let length = if body is .Some(b) { "Content-Length: ${b.len()}\r\n" } else { "" }
+    "$line HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\n${kind}X-Agent-Contract: wrathbench\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nAccept: */*\r\nHost: 127.0.0.1:64130\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n$length\r\n${body ?? ""}"
+}
+
+/// All of them, in order.
+fn from_mcp() -> Vec<str> {
+    let text = "Content-Type: text/plain; charset=utf-8\r\n"
+    [
+        bun("GET /s/alice/status", "", .None),
+        bun("GET /s/alice/status", "", .None),
+        bun("POST /s/alice/lua?budget=5000", text, .Some("return UnitName(\"player\")")),
+        bun("POST /s/alice/lua", text, .Some("return 'caf\u{e9}'")),
+        bun("GET /s/alice/events?since=3&wait_ms=25000&limit=100&names=AGENT_%2CCHAT_MSG_*&exclude=UNIT_", "", .None),
+        bun("GET /s/alice/events", "", .None),
+        bun("GET /s/alice/lua/search?q=pick+up%2F%C3%A9&kind=builtin%2Capi&limit=5", "", .None),
+        bun("GET /s/alice/lua/doc?name=QuestLogFrame.lua%3A195", "", .None),
+        bun("GET /s/alice/files", "", .None),
+        bun("GET /s/alice/files/grind.loop", "", .None),
+        bun("PUT /s/alice/files/grind.loop", text, .Some("return {}")),
+        bun("PUT /s/alice/files/empty", text, .Some("")),
+        bun("DELETE /s/alice/files/grind.loop", "", .Some("")),
+        bun("GET /s/alice/screenshot?scale=0.5", "", .None),
+        bun("GET /s/alice/point?u=10.5&v=20&frame=3", "", .None),
+        bun("GET /s/alice/status", "", .None),
+        bun("GET /s/alice/status", "", .None),
+        bun("GET /s/alice/events?wait_ms=10", "", .None),
+    ]
+}
+
+const TO_MCP: [u16; 18] = [200, 200, 200, 200, 200, 200, 200, 404, 200, 404, 200, 200, 200, 501, 501, 200, 200, 200]
+
+/// The answers to all of them on one connection, fed `step` bytes at a time.
+fn play(all: str, step: u64, wait_ms: u64) -> str fails { NotFound } {
+    let r = Rig.new(.Some(.WrathBench))?
+    let c = r.open(FLEET)
+    let d: [u8] = all
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(d.len(), at + step)
+        r.send(c, d[at..end])
+        at = end
+    }
+    // Three of them wait for events, up to 25 seconds.
+    r.wait(wait_ms)
+    assert !r.ended(c)
+    r.take(c)
+}
+
+test "every request of the mcp server is answered" {
+    let r = Rig.new(.Some(.WrathBench))?
+    let c = r.open(FLEET)
+    let all = from_mcp()
+    for i in 0u64..all.len() {
+        r.send(c, all[i])
+        if i == 4 { r.push(["UNIT_AURA", "AGENT_WALK_DONE"]) }
+        r.wait(10)
+        let text = r.take(c)
+        let got = first(text)
+        assert got.0 == TO_MCP[i] && text.contains("\r\nContent-Type: application/json\r\n") && !text.contains("Connection: close")
+        assert !r.ended(c)
+        if i == 2 { assert got.1 == "{\"ok\":true,\"output\":[],\"values\":[\"return UnitName(\\\"player\\\")\",5000]}" }
+        if i == 3 { assert got.1.contains("caf\u{e9}") }
+        if i == 4 { assert brief(got.1)? == "4 AGENT_WALK_DONE | 0 5" }
+        if i == 6 { assert got.1.contains("\"query\":\"pick up/\u{e9}\"") }
+        if i == 8 { assert got.1 == "{\"folder\":\"/home/alice/scripts\",\"modules\":[]}" }
+    }
+}
+
+test "requests split anywhere or sent all at once get the same answers" {
+    let all = std.text.join(from_mcp(), "")
+    let whole_text = play(all, all.len(), 30_000)?
+    let left = whole_text.clone()
+    for want in TO_MCP {
+        let got = first(left)
+        assert got.0 == want
+        left = after_first(left, got.1)
+    }
+    assert left.is_empty()
+    for step in [1u64, 2, 3, 7, 64, 1000, 1461] { assert play(all, step, 30_000)? == whole_text }
+}
+
+test "a request cut at each length gets nothing, then its answer" {
+    for request in from_mcp() {
+        if request.contains("wait_ms") { continue() }
+        let r = Rig.new(.Some(.WrathBench))?
+        let c = r.open(FLEET)
+        r.send(c, request)
+        let want = r.take(c)
+        let d: [u8] = request
+        for cut in 1u64..d.len() {
+            // What the request does, it does again, so each cut starts from the same disk.
+            r.disk.clear()
+            r.send(c, d[..cut])
+            assert r.take(c) == ""
+            r.send(c, d[cut..])
+            assert r.take(c) == want
+        }
+    }
+}
+
+test "sizes at and past the limit" {
+    let r = Rig.new(.None)?
+    let big = std.text.from_utf8_lossy(Vec.filled<u8>(BODY_MAX, 'y'))
+    assert r.call(r.alice, req("PUT /files/big", TOKEN, "", big)) == (200u16, "{\"bytes\":1048576,\"saved\":\"big\"}")
+    assert r.call(r.alice, req("POST /lua", TOKEN, "", big)).0 == 200u16
+    // One more is refused before it is read, and the connection goes on after it.
+    let c = r.open(r.alice)
+    r.send(c, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 1048577\r\n\r\n")
+    assert first(r.take(c)) == (413u16, "{\"error\":\"chunk larger than 1 MiB\"}")
+    r.send(c, big)
+    assert r.take(c) == ""
+    r.send(c, "y${req("PUT /files/big", TOKEN, "", "${big}y")}")
+    assert first(r.take(c)) == (413u16, "{\"error\":\"module larger than 1 MiB\"}")
+    r.send(c, req("GET /quests", TOKEN, "", ""))
+    assert first(r.take(c)).0 == 200u16
+    assert r.h.conns[c & 0xffff_ffff].inbox.cap() == 0
+    // A body nobody would wait for ends the connection, once the client had time to read why.
+    r.send(c, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 99999999999\r\n\r\n")
+    let got = r.take(c)
+    assert first(got).0 == 413u16 && got.contains("\r\nConnection: close\r\n") && !r.ended(c)
+    r.send(c, big)
+    r.wait(2_000)
+    assert r.ended(c) && r.take(c) == ""
+    // In chunks the length shows only on the way.
+    let d = r.open(r.alice)
+    r.send(d, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\n$big\r\n")
+    assert r.take(d) == ""
+    r.send(d, "1\r\ny\r\n0\r\n\r\n")
+    assert first(r.take(d)) == (413u16, "{\"error\":\"chunk larger than 1 MiB\"}")
+    // A head without an end.
+    let e = r.open(r.alice)
+    r.send(e, "GET /status HTTP/1.1\r\nX: ")
+    for _i in 0u64..16u64 { r.send(e, big[0..1024]) }
+    assert first(r.take(e)).0 == 431u16
+    r.wait(2_000)
+    assert r.ended(e)
+}
+
+test "broken requests are told why, and the connection ends" {
+    for (bytes, status) in [
+        ("hello there\r\n\r\n", 400u16),
+        ("GET /quests HTTP/1.1\r\nHost x\r\nAuthorization: Bearer $TOKEN\r\n\r\n", 400u16),
+        ("GET /quests HTTP/2.0\r\n\r\n", 505u16),
+        ("POST /lua HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 400u16),
+        ("POST /lua HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", 400u16),
+        ("POST /lua HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", 501u16),
+        ("POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 400u16),
+        ("\u{0}\u{1}\u{2}\r\n\r\n", 400u16),
+    ] {
+        let r = Rig.new(.None)?
+        let c = r.open(r.alice)
+        r.send(c, "$bytes${req("DELETE /files/x", TOKEN, "", "")}")
+        let text = r.take(c)
+        let got = first(text)
+        assert got.0 == status && got.1.starts_with("{\"error\":\"") && text.contains("\r\nConnection: close\r\n")
+        // Nothing behind it is taken for a request.
+        assert text.len() < 300 && r.asks.is_empty()
+        r.wait(2_000)
+        assert r.ended(c) && r.h.conn(c) is .None
+    }
+}
+
+test "HTTP/1.0, Connection: close, HEAD and Expect" {
+    let r = Rig.new(.None)?
+    let c = r.open(r.alice)
+    r.send(c, "GET /quests HTTP/1.0\r\nAuthorization: Bearer $TOKEN\r\n\r\n")
+    assert first(r.take(c)).0 == 200u16 && r.ended(c)
+    let d = r.open(r.alice)
+    r.send(d, req("GET /quests", TOKEN, "Connection: close\r\n", ""))
+    assert first(r.take(d)).0 == 200u16 && r.ended(d)
+    let e = r.open(r.alice)
+    r.send(e, req("HEAD /status", TOKEN, "", ""))
+    let head = r.take(e)
+    assert head.starts_with("HTTP/1.1 404 ") && head.ends_with("\r\n\r\n")
+    r.send(e, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+    assert r.take(e) == "HTTP/1.1 100 Continue\r\n\r\n"
+    r.send(e, "1")
+    assert first(r.take(e)).0 == 200u16
+    r.send(e, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nreturn\r\n3;x=y\r\n 42\r\n0\r\nT: v\r\n\r\n")
+    assert first(r.take(e)).1.contains("\"return 42\"")
+}
+
+test "slow clients are let go" {
+    let r = Rig.new(.None)?
+    // Half a head, a byte now and then: 30 seconds from its first byte.
+    let c = r.open(r.alice)
+    r.send(c, "GET /sta")
+    for _i in 0u64..29u64 {
+        r.wait(1_000)
+        r.send(c, "t")
+    }
+    assert r.take(c) == ""
+    r.wait(1_000)
+    assert first(r.take(c)) == (408u16, "{\"error\":\"the request took longer than 30 seconds\"}")
+    // Half a body.
+    let d = r.open(r.alice)
+    r.send(d, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 10\r\n\r\nabc")
+    r.wait(30_000)
+    assert first(r.take(d)).0 == 408u16
+    // Nothing at all.
+    let e = r.open(r.alice)
+    r.wait(299_999)
+    assert !r.ended(e)
+    r.wait(1)
+    assert r.ended(e)
+    // One that never takes its answer. What it sends ahead is limited too.
+    let f = r.open(r.alice)
+    r.stuck = true
+    r.send(f, req("GET /quests", TOKEN, "", ""))
+    r.wait(30_000)
+    assert r.ended(f)
+    let g = r.open(r.alice)
+    r.send(g, req("GET /quests", TOKEN, "", ""))
+    for _i in 0u64..64u64 { r.send(g, Vec.filled<u8>(1024, 'x')) }
+    assert !r.ended(g)
+    r.send(g, "x")
+    assert r.ended(g)
+    assert r.h.free_conns.len() == r.h.conns.len() && r.h.due() is .None
+}
+
+test "each door takes only so many" {
+    let r = Rig.new(.None)?
+    let all: Vec<u64> = []
+    for i in 0u64..SESSION_CONNS.to_u64() {
+        all.push(r.open(r.alice))
+        r.send(all[i], req("GET /quests", TOKEN, "", ""))
+    }
+    assert r.h.open(r.alice, 0, mut r.out) is .None
+    r.h.lost(all[3])
+    r.h.lost(all[3])
+    let last = r.open(r.alice)
+    r.send(last, req("GET /quests", TOKEN, "", ""))
+    assert r.h.open(r.alice, 0, mut r.out) is .None
+    assert r.h.open(12345, 0, mut r.out) is .None && r.h.open(std.u64.MAX, 0, mut r.out) is .None
+    let lone = Hub.new("").ok().get()?
+    assert lone.open(FLEET, 0, mut r.out) is .None
+    assert Hub.new("short") is .Err(_)
+}
+
+test "connections without a token can't lock anybody out" {
+    let r = Rig.new(.None)?
+    let agent = r.open(r.alice)
+    r.send(agent, req("GET /quests", TOKEN, "", ""))
+    let elsewhere = r.open(FLEET)
+    // Silent ones, one in the middle of a head, and one that guesses.
+    let idle: Vec<u64> = []
+    for _i in 1u32..SESSION_CONNS { idle.push(r.open(r.alice)) }
+    r.send(idle[1], "GET /sta")
+    r.send(idle[2], req("GET /quests", "not-the-token-0123456789", "", ""))
+    assert first(r.take(idle[2])).0 == 401u16
+    // Each new one takes the place of the oldest of those, and never the agent's.
+    for i in 0u64..idle.len() {
+        let c = r.open(r.alice)
+        assert r.ended(idle[i]) && (i + 1 == idle.len() || !r.ended(idle[i + 1]))
+        r.send(c, req("GET /quests", TOKEN, "", ""))
+        assert first(r.take(c)).0 == 200u16
+    }
+    assert !r.ended(agent) && r.h.open(r.alice, r.now, mut r.out) is .None
+    assert r.h.rooms[0].conns == SESSION_CONNS
+    // The fleet port has the same rule, and a session's token is one there as well.
+    assert !r.ended(elsewhere)
+    r.h.lost(elsewhere)
+    let member = r.open(FLEET)
+    r.send(member, req("GET /s/alice/quests", TOKEN, "", ""))
+    let boss = r.open(FLEET)
+    r.send(boss, req("GET /sessions", OPERATOR, "", ""))
+    let quiet = r.open(FLEET)
+    r.h.lobby = FLEET_CONNS
+    let _ = r.open(FLEET)
+    assert r.ended(quiet) && !r.ended(member) && !r.ended(boss)
+}
+
+test "the fleet port starts, lists and ends sessions" {
+    let r = Rig.new(.None)?
+    for line in ["GET /sessions", "POST /sessions", "DELETE /sessions/alice", "GET /nope", "GET /"] { assert r.fleet(line, TOKEN, "").0 == 401u16 }
+    assert r.fleet("GET /sessions", OPERATOR, "") == (200u16, "{\"sessions\":[{\"contract\":null,\"name\":\"alice\",\"path\":\"/s/alice\",\"port\":7001,\"state\":null}],\"total\":1}")
+    assert r.fleet("POST /sessions", OPERATOR, "{\"name\":\"Bob\",\"account\":\"b\",\"password\":\"p\",\"contract\":\"wrathbench\",\"token\":\"bobs-token-0123456789\"}") == (201u16, "{\"contract\":\"wrathbench\",\"name\":\"Bob\",\"path\":\"/s/Bob\",\"port\":null,\"state\":null,\"token\":\"bobs-token-0123456789\"}")
+    r.h.screen(r.alice, .InWorld)
+    assert r.fleet("GET /sessions", OPERATOR, "").1 == "{\"sessions\":[{\"contract\":\"wrathbench\",\"name\":\"Bob\",\"path\":\"/s/Bob\",\"port\":null,\"state\":null},{\"contract\":null,\"name\":\"alice\",\"path\":\"/s/alice\",\"port\":7001,\"state\":\"InWorld\"}],\"total\":2}"
+    // The operator's token opens every session, a session's only its own.
+    assert r.fleet("GET /s/Bob/status", OPERATOR, "").0 == 200u16 && r.fleet("GET /s/Bob/status", "bobs-token-0123456789", "").0 == 200u16
+    assert r.fleet("GET /s/alice/status", "bobs-token-0123456789", "").0 == 401u16
+    // Who isn't the operator can't find out which sessions there are.
+    assert r.fleet("GET /s/carol/status", TOKEN, "") == r.fleet("GET /s/Bob/status", TOKEN, "")
+    assert r.fleet("GET /s/carol/status", OPERATOR, "") == (404u16, "{\"error\":\"no session carol\"}")
+    for path in ["/s/", "/s//status", "/s/bob/status"] { assert r.fleet("GET $path", OPERATOR, "").0 == 404u16 }
+    assert r.fleet("GET /s/alice", OPERATOR, "").1.contains("unknown route")
+    // What can't be started.
+    assert r.fleet("POST /sessions", OPERATOR, "{\"name\":\"Bob\"}") == (409u16, "{\"error\":\"a session named Bob is there already\"}")
+    assert r.fleet("POST /sessions", OPERATOR, "[]") == (400u16, "{\"error\":${"\"$NOT_FIELDS\"".replace("\"name\"", "\\\"name\\\"").replace("\"account\"", "\\\"account\\\"")}}")
+    assert r.fleet("POST /sessions", OPERATOR, "{\"name\":\"a b\"}").0 == 400u16
+    assert r.call(FLEET, "POST /sessions HTTP/1.1\r\nAuthorization: Bearer $OPERATOR\r\nContent-Length: 65537\r\n\r\n") == (413u16, "{\"error\":\"session larger than 64 KiB\"}")
+    assert r.fleet("PUT /sessions", OPERATOR, "").0 == 405u16 && r.fleet("GET /sessions/Bob", OPERATOR, "").0 == 405u16
+    assert r.fleet("GET /status", OPERATOR, "") == (404u16, FLEET_ROUTES)
+    assert r.fleet("DELETE /sessions/Bob", OPERATOR, "") == (200u16, "{\"dropped\":\"Bob\"}")
+    assert r.fleet("DELETE /sessions/Bob", OPERATOR, "") == (404u16, "{\"error\":\"no session Bob\"}")
+    assert r.h.len() == 1 && r.fleet("GET /s/Bob/status", "bobs-token-0123456789", "").0 == 401u16
+}
+
+test "whoever waits for a session hears of its end" {
+    let r = Rig.new(.None)?
+    r.hold = true
+    let own = r.open(r.alice)
+    let idle = r.open(r.alice)
+    let half = r.open(r.alice)
+    let far = r.open(FLEET)
+    let asks = r.open(FLEET)
+    r.send(own, req("GET /events?wait_ms=30000", TOKEN, "", ""))
+    r.send(half, "POST /lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 10\r\n\r\nabc")
+    r.send(far, req("GET /s/alice/events?wait_ms=30000", TOKEN, "", ""))
+    r.send(asks, req("POST /s/alice/lua", TOKEN, "", "1"))
+    let old = r.alice
+    assert r.h.drop(old, r.now, mut r.out)
+    r.settle()
+    let gone: (u16, str) = (503u16, "{\"error\":\"game loop stopped\"}")
+    for c in [own, far, asks] { assert first(r.take(c)) == gone }
+    assert r.ended(own) && r.ended(idle) && r.ended(half) && !r.ended(far) && !r.ended(asks)
+    // Its number is no longer good, even when the place is taken again.
+    let next = r.h.add(Member { name: "alice", token: TOKEN, folder: "/x" }, r.now).ok().get()?
+    assert next != old && next & 0xffff_ffff == old & 0xffff_ffff
+    r.push(["A"])
+    assert !r.h.drop(old, r.now, mut r.out) && r.h.held(next) == 0 && r.h.open(old, 0, mut r.out) is .None
+    r.h.answer(r.x, r.asks[0].ticket, .Gone, r.now, mut r.out)
+    r.settle()
+    assert r.take(asks) == ""
+    // The fleet's connections go on with the new one, whose clock starts again.
+    r.hold = false
+    r.now = r.now + 1_500
+    r.send(far, req("GET /s/alice/status", TOKEN, "", ""))
+    assert first(r.take(far)).1.contains("\"time\":1.5,")
+    assert r.h.add(Member { name: "alice", token: TOKEN, folder: "" }, 0) is .Err(_)
+    assert r.h.add(Member { name: "a/b", token: TOKEN, folder: "" }, 0) is .Err(_)
+    assert r.h.add(Member { name: "b", token: "short", folder: "" }, 0) is .Err(_)
+}
+
+test "junk never traps, and each answer is well formed" (seed: u64) {
+    let s = seed + 77
+    let r = Rig.new(.None)?
+    let pieces = from_mcp()
+    for more in ["GET ", "POST /lua", " HTTP/1.1\r\n", "\r\n", "\r\n\r\n", "\n", "Content-Length: ", "Transfer-Encoding: chunked\r\n", "5\r\n", "0\r\n\r\n", "18446744073709551616", "/s/", "/files/", "%", "?", "&since=", "\u{0}", req("GET /quests", TOKEN, "", ""), "Authorization: Bearer $TOKEN\r\n"] { pieces.push(more.clone()) }
+    for _round in 0u64..400u64 {
+        let c = r.open(if roll(mut s) % 2 == 0 { FLEET } else { r.alice })
+        for _i in 0u64..roll(mut s) % 8 {
+            let d = std.bytes.of_str(pieces[roll(mut s) % pieces.len()])
+            // Sometimes spoil a byte, or lose the end.
+            if roll(mut s) % 3 == 0 { d[roll(mut s) % d.len()] = (roll(mut s) % 256).to_u8() }
+            if roll(mut s) % 4 == 0 { d.truncate(roll(mut s) % (d.len() + 1)) }
+            r.send(c, d)
+            if roll(mut s) % 16 == 0 { r.wait(roll(mut s) % 40_000) }
+            if roll(mut s) % 16 == 0 { r.push(["AGENT_X"]) }
+        }
+        let text = r.take(c).replace("HTTP/1.1 100 Continue\r\n\r\n", "")
+        while !text.is_empty() {
+            let got = first(text)
+            // A head without a body, after HEAD, is the one short answer.
+            if got.0 == 0u16 { break }
+            text = after_first(text, got.1)
+        }
+        assert text.is_empty() || text.starts_with("HTTP/1.1 ")
+        r.h.lost(c)
+    }
+    r.wait(400_000)
+    assert r.h.free_conns.len() == r.h.conns.len() && r.h.rooms[0].conns == 0 && r.h.lobby == 0 && r.h.due() is .None
+}

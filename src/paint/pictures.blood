@@ -1,0 +1,207 @@
+/// Pictures from files, once for the process, whoever shows them.
+///
+/// Nothing is read in here: `Kit.wanted` says which files are needed, and the host brings them with
+/// `Kit.give`, now or some pictures later. What isn't there yet isn't drawn.
+///
+/// From WrathPlus's crates/wrathplus-assets/src/world_assets (`sprite_key`, `sprite_candidates`,
+/// `sprite_texture`): only the largest size of a picture is used, and its colours are sRGB. Left out:
+/// the emblem masks of the guild tabard's window.
+namespace paint
+
+@derive(Copy)
+struct Picture {
+    /// `.None` while the file is on its way, and for good when there is none.
+    tex: Option<gfx.Texture>,
+    group: Option<gfx.Group>,
+    w: u32,
+    h: u32,
+    /// Bytes on the card.
+    size: u64,
+    /// Pages that show it now.
+    shown: u32,
+    /// The turn it was last let go in, or came.
+    left: u64,
+    flags: u32,
+    /// The host brings its texture anew and keeps it.
+    lent: bool,
+    /// It was let go to make room: whoever needs it asks for its file again.
+    gone: bool,
+}
+
+struct Pictures {
+    all: Vec<Picture>,
+    /// By `key_of`.
+    known: Map<str, u32>,
+    wanted: Vec<str>,
+    /// How often one came: who waits looks again.
+    news: u64,
+    held: u64,
+    turn: u64,
+    /// How many bytes nobody needs to show may be kept.
+    idle: u64,
+}
+
+/// What a picture's file is called whichever way a script writes it: small letters, one kind of
+/// slash, and no ending.
+fn key_of(path: str) -> str {
+    let b: [u8] = path
+    let end = if b.len() >= 4 && b[b.len() - 4] == '.' { b.len() - 4 } else { b.len() }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end { let c = b[i]; out.push_byte(if c == '/' { 0x5c } else if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The two files a picture may be, in the order the game looks for them.
+pub fn files_of(path: str) -> [str; 2] {
+    let k = key_of(path)
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".tga") { ["$k.tga", "$k.blp"] } else { ["$k.blp", "$k.tga"] }
+}
+
+/// Bytes on the card that pictures nobody shows may take before the oldest go.
+const IDLE_BYTES: u64 = 96_000_000
+
+/// A picture's number. It is asked for when nobody has yet.
+fn Kit.picture(mut k: Kit, path: str) -> u32 {
+    let key = key_of(path)
+    if k.pictures.known.get_view(key) is .Some(n) {
+        if k.pictures.all[n.to_u64()].gone { k.pictures.all[n.to_u64()].gone = false; k.pictures.wanted.push(path.clone()) }
+        return n
+    }
+    let n = k.pictures.all.len().to_u32()
+    k.pictures.all.push(Picture { tex: .None, group: .None, w: 0, h: 0, size: 0, shown: 0, left: 0, flags: 0, lent: false, gone: false })
+    k.pictures.known.insert(move key, n)
+    k.pictures.wanted.push(path.clone())
+    n
+}
+
+/// The paths of pictures that are needed and weren't asked for before, as scripts wrote them.
+/// `files_of` names their files. Answer each with `give`.
+pub fn Kit.wanted(mut k: Kit) -> Vec<str> { std.mem.take(mut k.pictures.wanted) }
+
+/// The bytes of a picture's file, BLP or TGA, or `.None` when there is none: then nothing is drawn
+/// where it would be. False when the file is broken.
+pub fn Kit.give(mut k: Kit, path: str, move file: Option<Vec<u8>>) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    let n = k.picture(path)
+    k.pictures.wanted.retain({ w => w != path })
+    let .Some(bytes) = move file else { k.pictures.news += 1; return true }
+    let .Some(m) = read_picture(move bytes) else { return false }
+    let l = m.levels[0]
+    let dev = k.dev
+    // The card takes blocks only where the sides are whole ones.
+    let blocks = !(m.texels is .Rgba8) && k.bc && l.width % 4 == 0 && l.height % 4 == 0
+    // The ground from above is mixed as the bytes it is stored in, all else as light.
+    let bytes = key_of(path).starts_with("textures\\minimap\\")
+    let format: gfx.Format = if !blocks { if bytes { .Rgba8 } else { .Rgba8Srgb } } else {
+        match m.texels { .Rgba8 => .Rgba8Srgb, .Bc1 => if bytes { .Bc1 } else { .Bc1Srgb }, .Bc2 => if bytes { .Bc2 } else { .Bc2Srgb }, .Bc3 => if bytes { .Bc3 } else { .Bc3Srgb } }
+    }
+    if l.width == 0 || l.height == 0 { return false }
+    let tex = dev.texture(gfx.TextureDesc { label: path.clone(), w: l.width, h: l.height, format, usage: gfx.SAMPLED | gfx.COPY_IN })?
+    errdefer dev.release_texture(tex)
+    if blocks { dev.upload(tex, .{}, m.bytes[l.at..l.at + l.len])? } else {
+        let pixels: Vec<u8> = []
+        let _ = m.pixels(0, mut pixels)
+        dev.upload(tex, .{}, pixels)?
+    }
+    let group = dev.group("picture", k.quads.layouts[1], [(0, .Texture(tex))])?
+    k.drop_picture(n)
+    let size = format.bytes(l.width, l.height)
+    let p = k.pictures.all[n.to_u64()]
+    k.pictures.all[n.to_u64()] = Picture { tex: .Some(tex), group: .Some(group), w: l.width, h: l.height, size, flags: if bytes { BYTES } else { 0 }, lent: false, left: k.pictures.turn, ..p }
+    k.pictures.held += size
+    k.pictures.news += 1
+    k.trim(n)
+    true
+}
+
+/// A texture that somebody else keeps, under a name that is no file's. See `Page.lend`.
+fn Kit.lend(mut k: Kit, name: str, tex: gfx.Texture, w: u32, h: u32, bytes: bool, done: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    let n = k.picture(name)
+    k.pictures.wanted.retain({ x => x != name })
+    if k.pictures.all[n.to_u64()].tex == .Some(tex) { return }
+    let group = k.dev.group("picture", k.quads.layouts[1], [(0, .Texture(tex))])?
+    k.drop_picture(n)
+    let p = k.pictures.all[n.to_u64()]
+    let flags = (if bytes { BYTES } else { 0u32 }) | (if done { DONE } else { 0u32 })
+    k.pictures.all[n.to_u64()] = Picture { tex: .Some(tex), group: .Some(group), w, h, size: 0, flags, lent: true, ..p }
+    k.pictures.news += 1
+}
+
+/// Takes it off the card. The number stays.
+fn Kit.drop_picture(mut k: Kit, n: u32) needs { gfx.Gpu } {
+    let i = n.to_u64()
+    if k.pictures.all[i].group is .Some(g) { k.dev.release_group(g) }
+    if k.pictures.all[i].tex is .Some(t) && !k.pictures.all[i].lent { k.dev.release_texture(t) }
+    k.pictures.held -= k.pictures.all[i].size
+    k.pictures.all[i].group = .None
+    k.pictures.all[i].tex = .None
+    k.pictures.all[i].size = 0
+}
+
+/// Lets go of what nobody shows, the longest unseen first, while it is too much. Asking for one of
+/// them again brings it back. The one that has just come stays.
+priv fn Kit.trim(mut k: Kit, new: u32) needs { gfx.Gpu } {
+    while true {
+        let idle: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0u64..k.pictures.all.len() {
+            let p = k.pictures.all[i]
+            if p.shown > 0 || p.size == 0 || p.lent || i == new.to_u64() { continue }
+            idle += p.size
+            if oldest is .Some(o) { if p.left < k.pictures.all[o].left { oldest = .Some(i) } } else { oldest = .Some(i) }
+        }
+        if idle <= k.pictures.idle { return }
+        let .Some(o) = oldest else { return }
+        k.drop_picture(o.to_u32())
+        k.pictures.all[o].gone = true
+    }
+}
+
+// ---- files ----
+
+fn read_picture(move file: Vec<u8>) -> Option<models.Image> {
+    if file.len() >= 4 && file[0..4] == [0x42u8, 0x4c, 0x50, 0x32] {
+        let r: Result<models.Image, models.Fault> = try models.Image.read(move file)
+        return match move r { .Ok(m) => .Some(move m), .Err(_) => .None }
+    }
+    read_tga(file)
+}
+
+/// A TGA as addons ship them: 24 or 32 bits or shades of grey, packed or not, from the top or the
+/// bottom.
+fn read_tga(b: [u8]) -> Option<models.Image> {
+    if b.len() < 18 { return .None }
+    let kind = b[2]
+    let grey = kind == 3 || kind == 11
+    if b[1] != 0 || !(kind == 2 || kind == 10 || grey) { return .None }
+    let w = std.bytes.load_u16_le(b, 12).to_u32()
+    let h = std.bytes.load_u16_le(b, 14).to_u32()
+    let each = b[16].to_u64() / 8
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+    if !(if grey { each == 1 } else { each == 3 || each == 4 }) { return .None }
+    let n = w.to_u64() * h.to_u64()
+    let at = 18 + b[0].to_u64()
+    let out: Vec<u8> = Vec.filled(n * 4, 0u8)
+    let down = b[17] & 0x20 != 0
+    let i = 0u64
+    // How many more pixels the packet has, and whether they are all the one at `at`.
+    let left = 0u64
+    let same = false
+    while i < n {
+        if kind >= 9 && left == 0 {
+            if at >= b.len() { return .None }
+            same = b[at] & 0x80 != 0
+            left = (b[at] & 0x7f).to_u64() + 1
+            at += 1
+        }
+        if at + each > b.len() { return .None }
+        let y = i / w.to_u64()
+        let row = if down { y } else { h.to_u64() - 1 - y }
+        let to = (row * w.to_u64() + i % w.to_u64()) * 4
+        if grey { out[to] = b[at]; out[to + 1] = b[at]; out[to + 2] = b[at]; out[to + 3] = 255 }
+        else { out[to] = b[at + 2]; out[to + 1] = b[at + 1]; out[to + 2] = b[at]; out[to + 3] = if each == 4 { b[at + 3] } else { 255 } }
+        i += 1
+        if kind >= 9 { left -= 1; if !same || left == 0 { at += each } } else { at += each }
+    }
+    .Some(models.Image { width: w, height: h, texels: .Rgba8, levels: [models.Level { width: w, height: h, at: 0, len: n * 4 }], bytes: move out })
+}

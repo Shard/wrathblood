@@ -1,0 +1,622 @@
+/// The window of a profession: recipes under headings, sorted and filtered.
+///
+/// From WrathPlus: wrathplus-ui/src/script/tradeskill, wrathplus-app-ui/src/ui_tradeskill. Every
+/// number that Lua gives is a row of the list, counted from 1. The rows are made once for each run of
+/// a script and kept while the window is open. Left out: `GetTradeSkillDescription`, whose numbers need
+/// the words of spells, and links to a whole book: `GetTradeSkillListLink`, and books of others.
+///
+/// A window opens when a spell with effect 47 is cast: `open_craft`.
+namespace agentapi
+
+pub struct Crafts {
+    /// The open skill, 0 without a window, and the spell that opened it.
+    pub skill: u32 = 0,
+    spell: u32 = 0,
+    /// The skill that filters and folds belong to.
+    last: u32 = 0,
+    made: u64 = 0,
+    rows: Vec<CraftRow> = [],
+    /// Every heading that there would be without filters.
+    heads: Vec<CraftHead> = [],
+    folded: Vec<(u32, u32)> = [],
+    hidden: Vec<(u32, u32)> = [],
+    /// Which kinds of places show, one bit each.
+    places: u32 = 0xffff_ffff,
+    present: u32 = 0,
+    least_level: i32 = 0,
+    most_level: i32 = 0,
+    name: str = "",
+    only_makeable: bool = false,
+    only_useful: bool = false,
+    picked: u32 = 0,
+    /// The spell of a window that somebody asked for.
+    wants: u32 = 0,
+    /// What is made again and again, and how often still.
+    again: u32 = 0,
+    left: u32 = 0,
+}
+
+@derive(Copy)
+struct CraftHead { class: u32, subclass: u32, any: u32 }
+
+/// A recipe, or a heading when `spell` is 0.
+@derive(Copy)
+struct CraftRow { spell: u32, class: u32, subclass: u32, tier: u8 }
+
+/// What sorts a recipe.
+@derive(Copy)
+struct Recipe { spell: u32, class: u32, subclass: u32, tier: u8, level: u32, place: u32, can: u32 }
+
+/// For whoever casts: `Play.cast` answered `.OpensCraft`. The window opens before the next events go out.
+pub fn want_craft(mut m: Mind, spell: u32) { m.things.crafts.wants = spell }
+
+/// The window for a spell that opens one, or closes it when it is open already.
+fn open_craft(mut c: game.Call, mut m: Mind, goods: Goods, spell: u32) {
+    let skill = goods.skill_of(c.see.tables, spell)
+    if skill == 0 { return }
+    if m.things.crafts.skill == skill {
+        shut_craft(mut m, c.now)
+        return
+    }
+    let before = m.things.crafts.skill
+    if m.things.crafts.last != skill {
+        m.things.crafts = Crafts { last: skill, only_useful: m.things.crafts.only_useful }
+    }
+    m.things.crafts.skill = skill
+    m.things.crafts.spell = spell
+    m.things.crafts.made = 0
+    m.things.crafts.left = 0
+    m.events.add(if before == 0 { "TRADE_SKILL_SHOW" } else { "TRADE_SKILL_UPDATE" }, c.now)
+    // Their names make the list, so all are asked for at once.
+    for i in 0u64..c.game.play.spells.count() {
+        let s = c.game.play.spells.all()[i]
+        if goods.skill_of(c.see.tables, s) != skill { continue }
+        let _ = has_template(mut c, makes(c, s))
+        for k in 0u64..8u64 { let _ = has_template(mut c, if c.see.spell(s) is .Some(x) { x.reagent(k) } else { 0 }) }
+    }
+}
+
+fn shut_craft(mut m: Mind, now: u64) {
+    if m.things.crafts.skill == 0 { return }
+    m.things.crafts.skill = 0
+    m.things.crafts.left = 0
+    m.things.crafts.rows = []
+    m.things.crafts.heads = []
+    m.events.add("TRADE_SKILL_CLOSE", now)
+}
+
+/// Our rank in a skill and how far it goes. `bonus` adds what gear gives.
+priv fn rank_of(see: play.See, skill: u32, bonus: bool) -> (u32, u32) {
+    let me = see.me()
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        if skill == 0 || see.field(me, at) & 0xffff != skill { continue }
+        let word = see.field(me, at + 1)
+        let more = if bonus { see.field(me, at + 2).to_i32() >> 16 } else { 0i32 }
+        let (rank, most) = (word & 0xffff, word >> 16)
+        return (if rank == 0 { 0 } else { std.num.max(rank.to_i32() + more, 0i32).to_u32() }, if most == 0 { 0 } else { std.num.max(most.to_i32() + more, 0i32).to_u32() })
+    }
+    (0, 0)
+}
+
+/// 0 orange, 1 yellow, 2 green, 3 gray.
+priv fn tier_of(rank: u32, low: u32, high: u32) -> u8 {
+    let from = if low == 0 { high.saturating_sub(25) } else { low }
+    if rank >= high { 3 } else if rank >= (from.saturating_add(high)) / 2 { 2 } else if rank >= from { 1 } else { 0 }
+}
+
+priv fn tier_name(tier: u8) -> str { match tier { 0 => "optimal", 1 => "medium", 2 => "easy", _ => "trivial" } }
+
+/// How often we can make a recipe with what we carry.
+priv fn times(see: play.See, spell: u32) -> u32 {
+    let .Some(s) = see.spell(spell) else { return 0 }
+    let n = 0xffff_ffffu32
+    let any = false
+    for i in 0u64..8u64 {
+        let (item, need) = (s.reagent(i), s.reagent_count(i))
+        if item == 0 || need == 0 { continue }
+        any = true
+        n = std.num.min(n, see.count_item(item, .Carried) / need)
+    }
+    if any { n } else { 0 }
+}
+
+/// The bits of the places that a thing is worn on, as the filter counts them.
+priv fn place_bits(worn: u32) -> u32 {
+    match worn {
+        1 => 1, 2 => 1 << 1, 3 => 1 << 2, 4 => 1 << 3, 5 | 20 => 1 << 4, 6 => 1 << 5, 7 => 1 << 6, 8 => 1 << 7, 9 => 1 << 8,
+        10 => 1 << 9, 11 => 1 << 10, 12 => 1 << 12, 13 => (1 << 15) | (1 << 16), 14 | 22 | 23 => 1 << 16,
+        15 | 25 | 26 | 28 => 1 << 17, 16 => 1 << 14, 17 | 21 => 1 << 15, 18 => 1 << 19, 19 => 1 << 18, _ => 1 << 23,
+    }
+}
+
+const NO_GROUP: u32 = 0xffff_ffff
+
+/// Makes the rows, unless this run has them.
+fn fresh_crafts(mut c: game.Call, mut m: Mind, goods: Goods) {
+    let skill = m.things.crafts.skill
+    if skill == 0 || (m.things.crafts.made == c.now && c.now != 0) { return }
+    let rank = rank_of(c.see, skill, false).0
+    let all: Vec<Recipe> = []
+    let present = 0u32
+    for spell in c.game.play.spells.all() {
+        let .Some(s) = c.see.spell(spell) else { continue }
+        if s.attributes(0) & 0x20 == 0 { continue }
+        let .Some(row) = goods.skill_row(c.see.tables, spell) else { continue }
+        if row.u32(1) != skill { continue }
+        let r = Recipe { spell, class: NO_GROUP, subclass: NO_GROUP, tier: tier_of(rank, row.u32(11), row.u32(10)), level: 0, place: 1 << 23, can: times(c.see, spell) }
+        if s.effect(0) is .Some(e) && e.kind() == 24 && template_of(c, e.item()) is .Some(t) {
+            r.class = t.class
+            r.subclass = t.subclass
+            r.level = t.item_level
+            r.place = place_bits(t.worn)
+        }
+        present |= r.place
+        all.push(r)
+    }
+    all.sort_by({ a, b =>
+        if a.class != b.class { return a.class.cmp(b.class) }
+        if a.subclass != b.subclass {
+            let by = by_name(subclass_name(c.see.tables, a.class, a.subclass), subclass_name(c.see.tables, b.class, b.subclass))
+            return if by == .Equal { a.subclass.cmp(b.subclass) } else { by }
+        }
+        if a.tier != b.tier { return a.tier.cmp(b.tier) }
+        if a.level != b.level { return a.level.cmp(b.level) }
+        let by = by_name(spell_name(c, a.spell), spell_name(c, b.spell))
+        if by == .Equal { a.spell.cmp(b.spell) } else { by }
+    })
+    let (rows, heads): (Vec<CraftRow>, Vec<CraftHead>) = ([], [])
+    let (levels, name) = ((m.things.crafts.least_level, m.things.crafts.most_level), m.things.crafts.name.clone())
+    let headed = false
+    for i in 0u64..all.len() {
+        let r = all[i]
+        if i == 0 || all[i - 1].class != r.class || all[i - 1].subclass != r.subclass {
+            heads.push(CraftHead { class: r.class, subclass: r.subclass, any: r.spell })
+            headed = false
+        }
+        if m.things.crafts.hidden.contains((r.class, r.subclass)) || r.place & m.things.crafts.places == 0 { continue }
+        if (m.things.crafts.only_makeable && r.can == 0) || (m.things.crafts.only_useful && r.tier == 3) { continue }
+        if levels != (0, 0) && (r.level.to_i32() < levels.0 || r.level.to_i32() > levels.1) { continue }
+        if !name.is_empty() && !std.text.from_utf8_lossy(spell_name(c, r.spell)).lower().contains(name) { continue }
+        if !headed { rows.push(CraftRow { spell: 0, class: r.class, subclass: r.subclass, tier: 0 }) }
+        headed = true
+        if !m.things.crafts.folded.contains((r.class, r.subclass)) { rows.push(CraftRow { spell: r.spell, class: r.class, subclass: r.subclass, tier: r.tier }) }
+    }
+    m.things.crafts.rows = move rows
+    m.things.crafts.heads = move heads
+    m.things.crafts.present = present
+    m.things.crafts.made = c.now
+}
+
+fn spell_name(c: game.Call, spell: u32) -> [u8] { if c.see.spell(spell) is .Some(s) { s.name() } else { b"" } }
+
+/// Row `n`, counted from 1.
+priv fn craft_row(mut c: game.Call, mut m: Mind, goods: Goods, n: i32) -> Option<CraftRow> {
+    fresh_crafts(mut c, mut m, goods)
+    if m.things.crafts.skill == 0 || n < 1 || n.to_u64() > m.things.crafts.rows.len() { .None } else { .Some(m.things.crafts.rows[(n - 1).to_u64()]) }
+}
+
+/// The recipe in row `n`, or 0.
+priv fn recipe_at(mut c: game.Call, mut m: Mind, goods: Goods, n: i32) -> u32 { if craft_row(mut c, mut m, goods, n) is .Some(r) { r.spell } else { 0 } }
+
+/// skill, rank, most. "UNKNOWN", 0, 0 without a window.
+fn get_trade_skill_line(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let skill = m.things.crafts.skill
+    if skill == 0 { vm.push_text("UNKNOWN") } else if c.see.tables.data.skill(skill) is .Some(s) { vm.push_bytes(s.name()) } else { vm.push_text("Skill $skill") }
+    let (rank, most) = rank_of(c.see, skill, true)
+    vm.push(rank.to_f64())
+    vm.push(most.to_f64())
+    3
+}
+
+fn get_num_trade_skills(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    vm.push(if m.things.crafts.skill == 0 { 0.0 } else { m.things.crafts.rows.len().to_f64() })
+    1
+}
+
+/// name, kind, numAvailable, isExpanded, altVerb. The kind is "header" or how hard a recipe is.
+fn get_trade_skill_info(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetTradeSkillInfo(index)") }
+    let row = craft_row(mut c, mut m, goods, n)
+    if row is .Some(r) {
+        if r.spell == 0 {
+            push_group(c, m, vm, r.class, r.subclass)
+            vm.push_text("header")
+            vm.push(0.0)
+            push_flag(vm, !m.things.crafts.folded.contains((r.class, r.subclass)))
+            vm.push_nil()
+        } else {
+            vm.push_bytes(spell_name(c, r.spell))
+            vm.push_text(tier_name(r.tier))
+            vm.push(times(c.see, r.spell).to_f64())
+            vm.push_nil()
+            if makes(c, r.spell) == 0 && c.see.tables.data.skill(m.things.crafts.skill) is .Some(s) { vm.push_bytes(s.verb()) } else { vm.push_nil() }
+        }
+        return 5
+    }
+    vm.push_nil()
+    vm.push_nil()
+    vm.push(0.0)
+    vm.push_nil()
+    vm.push_nil()
+    5
+}
+
+/// The word over a group. Recipes that make nothing stand under what the skill does, such as "Enchant".
+priv fn push_group(c: game.Call, m: Mind, vm: luavm.Vm, class: u32, subclass: u32) needs { luavm.Lua } {
+    if class != NO_GROUP { vm.push_bytes(subclass_name(c.see.tables, class, subclass)) }
+    else if c.see.tables.data.skill(m.things.crafts.skill) is .Some(s) { vm.push_bytes(s.verb()) }
+    else { vm.push_text("") }
+}
+
+fn get_first_trade_skill(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    let n = 0u64
+    for i in 0u64..m.things.crafts.rows.len() { if n == 0 && m.things.crafts.rows[i].spell != 0 { n = i + 1 } }
+    vm.push(n.to_f64())
+    1
+}
+
+/// The link of what a recipe makes, or nothing at all.
+fn get_trade_skill_item_link(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetTradeSkillItemLink(index)") }
+    let spell = recipe_at(mut c, mut m, goods, n)
+    let made = if c.see.spell(spell) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 24 { e.item() } else { 0u32 }
+    let .Some(link) = plain_link(mut c, made, LinkWords {}, c.see.level(c.see.me())) else { return 0 }
+    vm.push_bytes(link)
+    1
+}
+
+fn get_trade_skill_recipe_link(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.count() < 1 { return vm.fail("Usage: GetTradeSkillRecipeLink(index)") }
+    let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
+    if spell == 0 { return 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_str("|cffffd000|Henchant:$spell|h[")
+    if c.see.tables.data.skill(m.things.crafts.skill) is .Some(s) && !s.name().is_empty() {
+        b.push_bytes(s.name())
+        b.push_str(": ")
+    }
+    b.push_bytes(spell_name(c, spell))
+    b.push_str("]|h|r")
+    vm.push_bytes(b)
+    1
+}
+
+fn get_trade_skill_icon(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetTradeSkillIcon(index)") }
+    let spell = recipe_at(mut c, mut m, goods, n)
+    let made = makes(c, spell)
+    if made != 0 { push_icon_of(mut c, goods, vm, made) } else if spell != 0 && c.see.spell(spell) is .Some(s) { push_spell_icon(c, vm, s) } else { vm.push_nil() }
+    1
+}
+
+/// The least and the most that one go makes.
+fn get_trade_skill_num_made(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (least, most) = (1i64, 1i64)
+    if c.see.spell(recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 24 {
+        let (base, die) = (std.num.max(e.base_points(), 0).to_i64(), std.num.max(e.die_sides(), 0).to_i64())
+        // One die is thrown when there are sides, and its lowest face is 1.
+        let dice: i64 = if die > 0 { 1 } else { 0 }
+        least = std.num.max(base + dice, 1i64)
+        most = std.num.max(base + die, least)
+    }
+    vm.push(least.to_f64())
+    vm.push(most.to_f64())
+    2
+}
+
+/// Seconds until it can be made again, or nil.
+fn get_trade_skill_cooldown(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
+    let left = if spell == 0 { 0u64 } else { c.game.play.cooldowns.of(spell, 0, 0, c.now, c.see).left_ms.to_u64() }
+    if left == 0 { vm.push_nil() } else { vm.push(((left + 999) / 1000).to_f64()) }
+    1
+}
+
+/// The `n`th thing that a recipe needs, counted from 1: item and count.
+priv fn reagent_at(c: game.Call, spell: u32, n: i32) -> Option<(u32, u32)> {
+    let s = c.see.spell(spell)?
+    let k = 0i32
+    for i in 0u64..8u64 {
+        if s.reagent(i) == 0 || s.reagent_count(i) == 0 { continue }
+        k += 1
+        if k == n { return .Some((s.reagent(i), s.reagent_count(i))) }
+    }
+    .None
+}
+
+fn get_trade_skill_num_reagents(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
+    let n = 0i32
+    while reagent_at(c, spell, n + 1) is .Some(_) { n += 1 }
+    vm.push(n.to_f64())
+    1
+}
+
+/// name, icon, needed, had
+fn get_trade_skill_reagent_info(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
+    let .Some(r) = reagent_at(c, spell, whole_at(vm, 2) ?? 0) else {
+        for _ in 0..4 { vm.push_nil() }
+        return 4
+    }
+    if has_template(mut c, r.0) && template_of(c, r.0) is .Some(t) {
+        vm.push_bytes(t.name)
+        push_icon(vm, goods, t.display)
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    vm.push(r.1.to_f64())
+    vm.push(c.see.count_item(r.0, .Carried).to_f64())
+    4
+}
+
+fn get_trade_skill_reagent_item_link(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (n, k) = (whole_at(vm, 1), whole_at(vm, 2))
+    if n is .None || k is .None { return vm.fail("Usage: GetTradeReagentSkillItemLink(index, reagentIndex)") }
+    let spell = recipe_at(mut c, mut m, goods, n ?? 0)
+    let entry = if reagent_at(c, spell, k ?? 0) is .Some(r) { r.0 } else { 0u32 }
+    push_link(vm, plain_link(mut c, entry, LinkWords {}, c.see.level(c.see.me())))
+    1
+}
+
+/// name, whether we have it, for each tool and place that a recipe needs. A place counts as had.
+fn get_trade_skill_tools(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
+    let n = 0i32
+    if spell == 0 { return 0 }
+    let (tools, kinds, place) = if c.see.spell(spell) is .Some(s) { ([s.tool(0), s.tool(1)], [s.tool_kind(0), s.tool_kind(1)], s.focus()) } else { ([0u32, 0u32], [0u32, 0u32], 0u32) }
+    if c.see.tables.table(.SpellFocuses).find(place) is .Some(row) && place != 0 {
+        vm.push_bytes(row.local(1))
+        vm.push(1.0)
+        n += 2
+    }
+    for t in tools {
+        if t == 0 || !has_template(mut c, t) { continue }
+        if template_of(c, t) is .Some(x) {
+            vm.push_bytes(x.name)
+            push_flag(vm, c.see.count_item(t, .Carried) > 0)
+            n += 2
+        }
+    }
+    for k in kinds {
+        if k == 0 { continue }
+        if c.see.tables.table(.TotemCategories).find(k) is .Some(row) {
+            vm.push_bytes(row.local(1))
+            push_flag(vm, carries_kind(c, k))
+            n += 2
+        }
+    }
+    n
+}
+
+/// Whether we carry a tool that does what one of this kind does.
+priv fn carries_kind(c: game.Call, kind: u32) -> bool {
+    let t = c.see.tables.table(.TotemCategories)
+    let .Some(want) = t.find(kind) else { return false }
+    let (family, mask) = (want.u32(18), want.u32(19))
+    let found = false
+    c.see.each_item(.Carried, { _, item =>
+        if template_of(c, c.see.entry(item)) is .Some(x) && x.totem != 0 && t.find(x.totem) is .Some(have) && have.u32(18) == family && have.u32(19) & mask == mask { found = true }
+        !found
+    })
+    found
+}
+
+fn get_tradeskill_repeat_count(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(std.num.max(m.things.crafts.left, 1u32).to_f64())
+    1
+}
+
+fn select_trade_skill(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: SelectTradeSkill(index)") }
+    m.things.crafts.picked = recipe_at(mut c, mut m, goods, n)
+    0
+}
+
+fn get_trade_skill_selection_index(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    let n = 0u64
+    if m.things.crafts.skill != 0 && m.things.crafts.picked != 0 {
+        for i in 0u64..m.things.crafts.rows.len() { if m.things.crafts.rows[i].spell == m.things.crafts.picked { n = i + 1 } }
+    }
+    vm.push(n.to_f64())
+    1
+}
+
+/// Makes a recipe, `count` times, but not more often than we can.
+fn do_trade_skill(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: DoTradeSkill(index [, repeat])") }
+    let spell = recipe_at(mut c, mut m, goods, n)
+    if spell == 0 { return 0 }
+    let want = std.num.max(whole_at(vm, 2) ?? 1, 0).to_u32()
+    m.things.crafts.again = spell
+    m.things.crafts.left = std.num.max(std.num.min(want, times(c.see, spell)), 1u32)
+    let _ = c.game.play.cast(spell, .Selected, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+/// A cast of ours went off, or failed: the next of a row begins, or the row ends.
+fn craft_done(mut c: game.Call, mut m: Mind, spell: u32, well: bool) {
+    if m.things.crafts.left == 0 || spell != m.things.crafts.again { return }
+    if !well { m.things.crafts.left = 0 } else {
+        m.things.crafts.left -= 1
+        if m.things.crafts.left > 0 { let _ = c.game.play.cast(spell, .Selected, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) }
+    }
+    if m.things.crafts.skill != 0 { m.events.add("UPDATE_TRADESKILL_RECAST", c.now) }
+}
+
+fn stop_trade_skill_repeat(mut m: Mind) -> i32 {
+    m.things.crafts.left = 0
+    0
+}
+
+fn close_trade_skill(mut c: game.Call, mut m: Mind) -> i32 {
+    shut_craft(mut m, c.now)
+    0
+}
+
+// --- Folds and filters --------------------------------------------------------------------------
+
+priv fn changed_crafts(mut c: game.Call, mut m: Mind, event: str) {
+    m.things.crafts.made = 0
+    if m.things.crafts.skill != 0 { m.events.add(event, c.now) }
+}
+
+/// Folds or opens the heading in a row. 0 and less mean all of them.
+fn fold_trade_skill(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm, shut: bool) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail(if shut { "Usage: CollapseTradeSkillSubClass(index)" } else { "Usage: ExpandTradeSkillSubClass(index)" }) }
+    let row = craft_row(mut c, mut m, goods, n)
+    if n <= 0 {
+        m.things.crafts.folded = []
+        if shut { for h in m.things.crafts.heads { m.things.crafts.folded.push((h.class, h.subclass)) } }
+    } else if row is .Some(r) && r.spell == 0 {
+        let key = (r.class, r.subclass)
+        m.things.crafts.folded.retain({ k => k != key })
+        if shut { m.things.crafts.folded.push(key) }
+    } else { return vm.fail(if shut { "Bad sub class in CollapseTradeSkillSubClass" } else { "Bad skill line in ExpandTradeSkillSubClass" }) }
+    changed_crafts(mut c, mut m, "TRADE_SKILL_UPDATE")
+    0
+}
+
+fn get_trade_skill_sub_classes(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    if m.things.crafts.skill == 0 { return 0 }
+    let n = 0i32
+    for h in m.things.crafts.heads {
+        if n >= 100 { break }
+        push_group(c, m, vm, h.class, h.subclass)
+        n += 1
+    }
+    n
+}
+
+fn get_trade_skill_sub_class_filter(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetTradeSkillSubClassFilter(index)") }
+    fresh_crafts(mut c, mut m, goods)
+    if n > 0 && n.to_u64() > m.things.crafts.heads.len() { return vm.fail("Bad sub class in GetTradeSkillSubClassFilter") }
+    let on = true
+    for i in 0u64..m.things.crafts.heads.len() {
+        let h = m.things.crafts.heads[i]
+        if (n <= 0 || i + 1 == n.to_u64()) && m.things.crafts.hidden.contains((h.class, h.subclass)) { on = false }
+    }
+    push_flag(vm, on)
+    1
+}
+
+fn set_trade_skill_sub_class_filter(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.text(1) is .None { return vm.fail("Usage: SetTradeSkillSubClassFilter(index [, on\\off, exclusive])") }
+    let n = whole_at(vm, 1) ?? 0
+    fresh_crafts(mut c, mut m, goods)
+    if n <= 0 { m.things.crafts.hidden = [] } else {
+        if n.to_u64() > m.things.crafts.heads.len() { return vm.fail("Bad sub class in SetTradeSkillSubClassFilter") }
+        let .Some(on) = whole_at(vm, 2) else { return vm.fail("Missing on//off parameter in SetTradeSkillSubClassFilter") }
+        let h = m.things.crafts.heads[(n - 1).to_u64()]
+        let key = (h.class, h.subclass)
+        let alone = (whole_at(vm, 3) ?? 0) != 0
+        m.things.crafts.hidden.retain({ k => k != key })
+        if on == 0 { m.things.crafts.hidden.push(key) } else if alone {
+            m.things.crafts.hidden = []
+            for x in m.things.crafts.heads { if (x.class, x.subclass) != key { m.things.crafts.hidden.push((x.class, x.subclass)) } }
+        }
+    }
+    changed_crafts(mut c, mut m, "TRADE_SKILL_UPDATE")
+    0
+}
+
+const PLACE_WORDS: [str; 24] = [
+    "HEADSLOT", "NECKSLOT", "SHOULDERSLOT", "SHIRTSLOT", "CHESTSLOT", "WAISTSLOT", "LEGSSLOT", "FEETSLOT", "WRISTSLOT", "HANDSSLOT",
+    "FINGER0SLOT", "FINGER1SLOT", "TRINKET0SLOT", "TRINKET1SLOT", "BACKSLOT", "MAINHANDSLOT", "SECONDARYHANDSLOT", "RANGEDSLOT",
+    "TABARDSLOT", "BAGSLOT", "BAGSLOT", "BAGSLOT", "BAGSLOT", "NONEQUIPSLOT",
+]
+
+fn get_trade_skill_inv_slots(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    if m.things.crafts.skill == 0 { return 0 }
+    let n = 0i32
+    for i in 0u32..24u32 {
+        if m.things.crafts.present & (1u32 << i) == 0 { continue }
+        vm.push_bytes(goods.text(PLACE_WORDS[i]))
+        n += 1
+    }
+    n
+}
+
+/// The bit of the `n`th place in the list, counted from 1, or 0.
+priv fn place_at(m: Mind, n: i32) -> u32 {
+    let k = 0i32
+    for i in 0u32..24u32 {
+        if m.things.crafts.present & (1u32 << i) == 0 { continue }
+        k += 1
+        if k == n { return 1u32 << i }
+    }
+    0
+}
+
+fn get_trade_skill_inv_slot_filter(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    let n = whole_at(vm, 1) ?? 0
+    let bits = if n == 0 { m.things.crafts.present } else { place_at(m, n) }
+    push_flag(vm, m.things.crafts.skill != 0 && (n == 0 || bits != 0) && m.things.crafts.places & bits == bits)
+    1
+}
+
+fn set_trade_skill_inv_slot_filter(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    fresh_crafts(mut c, mut m, goods)
+    let n = whole_at(vm, 1) ?? 0
+    if n == 0 { m.things.crafts.places = 0xffff_ffff } else {
+        let bit = place_at(m, n)
+        if bit == 0 { return 0 }
+        let old = m.things.crafts.places
+        m.things.crafts.places = if !flag_at(vm, 2) { old & (0xffff_ffffu32 ^ bit) } else if flag_at(vm, 3) { bit } else { old | bit }
+    }
+    changed_crafts(mut c, mut m, "TRADE_SKILL_UPDATE")
+    0
+}
+
+fn set_trade_skill_item_level_filter(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (a, b) = (whole_at(vm, 1), whole_at(vm, 2))
+    if a is .None || b is .None { return vm.fail("Usage: SetTradeSkillItemLevelFilter(minLevel, maxLevel)") }
+    if (a ?? 0) == m.things.crafts.least_level && (b ?? 0) == m.things.crafts.most_level { return 0 }
+    m.things.crafts.least_level = a ?? 0
+    m.things.crafts.most_level = b ?? 0
+    changed_crafts(mut c, mut m, "TRADE_SKILL_UPDATE")
+    0
+}
+
+fn get_trade_skill_item_level_filter(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(m.things.crafts.least_level.to_f64())
+    vm.push(m.things.crafts.most_level.to_f64())
+    2
+}
+
+fn set_trade_skill_item_name_filter(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let new = (vm.text(1) ?? "").lower()
+    if new == m.things.crafts.name { return 0 }
+    m.things.crafts.name = new
+    changed_crafts(mut c, mut m, "TRADE_SKILL_FILTER_UPDATE")
+    0
+}
+
+fn get_trade_skill_item_name_filter(m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.things.crafts.name.is_empty() { vm.push_nil() } else { vm.push_text(m.things.crafts.name) }
+    1
+}
+
+/// Shows only what can be made, or only what still teaches us something. Without an argument it is a yes.
+fn trade_skill_only_show(mut c: game.Call, mut m: Mind, vm: luavm.Vm, useful: bool) -> i32 needs { luavm.Lua } {
+    let on = if vm.count() < 1 { true } else { flag_at(vm, 1) }
+    if useful { m.things.crafts.only_useful = on } else { m.things.crafts.only_makeable = on }
+    changed_crafts(mut c, mut m, "TRADE_SKILL_UPDATE")
+    0
+}
+
+/// Nobody's book but our own can be open.
+fn is_trade_skill_linked(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_nil()
+    vm.push_nil()
+    2
+}

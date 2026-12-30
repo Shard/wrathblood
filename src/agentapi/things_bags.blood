@@ -1,0 +1,734 @@
+/// Bags, and the hand that moves things between them.
+///
+/// From WrathPlus: wrathplus-ui/src/script/{container,cursor,wrath_items,wrath_state_queries,
+/// bind_confirm,explicit_item}.rs, cursor/{bag_verbs,doll,money}.rs, and wrathplus-app-ui/src/
+/// ui_items/{drain,script_use}.rs with ui_bind_confirm.rs. Left out: the pictures of the cursor, gift
+/// wrap, and a click that gives an item to a letter or an auction by itself, since that depends on
+/// a window which nobody has here: `ClickSendMailItemButton` does it.
+///
+/// A bag as Lua counts them: 0 the backpack, 1 to 4 the bags, -1 the bank, 5 to 11 its bags, -2 the
+/// keys. Slots begin at 1. What `play` calls `At` is the same place as the wire has it.
+namespace agentapi
+
+/// What the cursor carries. Nothing leaves its place until it is put down.
+@derive(Copy)
+pub enum Held {
+    Nothing,
+    /// `count` is 0 for the whole stack.
+    Item { at: play.At, item: u64, entry: u32, count: u32 },
+    /// An item by its number only, as when a link is dragged.
+    Entry(u32),
+    /// A row of the open merchant, counted from 0.
+    Ware { row: u64, entry: u32 },
+    Money(u32),
+    /// A spell by its line in the book. For the functions of the spell book and the action bars.
+    Spell { spell: u32, line: u32, pet: bool },
+    /// What lay on an action button.
+    Action { button: u32, kind: u8, id: u32 },
+}
+
+/// An item whose first use or wearing makes it ours for good, and that waits for a yes.
+@derive(Copy)
+enum Binding { Free, Wear(play.At), Move { from: play.At, to: play.At } }
+
+// --- Places -------------------------------------------------------------------------------------
+
+/// The bag and slot in Lua's numbers. What is worn has no bag, and its slot is one for `GetInventoryItemLink`.
+fn lua_place(at: play.At) -> (Option<i32>, u32) {
+    let s = at.slot.to_u32()
+    if at.bag == play.OURSELVES {
+        if at.slot >= play.FIRST_PACK && at.slot < play.FIRST_BANK { return (.Some(0), s - 22) }
+        if at.slot >= play.FIRST_BANK && at.slot < play.FIRST_BANK_BAG { return (.Some(-1), s - 38) }
+        if at.slot >= play.FIRST_KEY { return (.Some(-2), s - 85) }
+        return (.None, s + 1)
+    }
+    (.Some(if at.bag >= play.FIRST_BANK_BAG { at.bag.to_i32() - 62 } else { at.bag.to_i32() - 18 }), s + 1)
+}
+
+/// The slot of the paper doll, as Lua counts them from 1.
+fn doll_place(slot: i32) -> Option<play.At> {
+    if (slot >= 1 && slot <= 23) || (slot >= 40 && slot <= 74) || (slot >= 87 && slot <= 118) { .Some(play.At { bag: play.OURSELVES, slot: (slot - 1).to_u8() }) } else { .None }
+}
+
+/// The first two arguments as a place in a bag, `.None` where there is none.
+fn bag_place(vm: luavm.Vm) -> Option<play.At> needs { luavm.Lua } {
+    let (bag, slot) = (whole_at(vm, 1)?, whole_at(vm, 2)?)
+    if slot < 1 { .None } else { play.from_lua(bag, slot.to_u32()) }
+}
+
+/// Whether both arguments are numbers. Without them a function has to say how it is used.
+priv fn has_place(vm: luavm.Vm) -> bool needs { luavm.Lua } { vm.num(1) is .Some(_) && vm.num(2) is .Some(_) }
+
+/// How many slots a bag has now. The bank's bags have none while the bank is closed.
+priv fn slots_in(c: game.Call, m: Mind, bag: i32) -> u32 {
+    if bag == 0 { return 16 }
+    if bag == -1 { return 28 }
+    if bag == -2 || bag == -4 { return 32 }
+    if bag >= 1 && bag <= 4 { return c.see.bag_size(play.FIRST_BAG + (bag - 1).to_u8()).to_u32() }
+    if bag >= 5 && bag <= 11 && bank_open(c, m) { return c.see.bag_size(play.FIRST_BANK_BAG + (bag - 5).to_u8()).to_u32() }
+    0
+}
+
+/// The item that a bag is, or 0. Only bags 1 to 11 are items.
+priv fn bag_itself(c: game.Call, bag: i32) -> u64 {
+    if bag >= 1 && bag <= 4 { return c.see.item_at(play.At { bag: play.OURSELVES, slot: play.FIRST_BAG + (bag - 1).to_u8() }) }
+    if bag >= 5 && bag <= 11 { return c.see.item_at(play.At { bag: play.OURSELVES, slot: play.FIRST_BANK_BAG + (bag - 5).to_u8() }) }
+    0
+}
+
+/// Whether we stand at a banker who showed us the bank.
+fn bank_open(c: game.Call, m: Mind) -> bool {
+    if m.things.banker == 0 { return false }
+    let (.Some(here), .Some(there)) = (c.see.objects.position(c.see.me()), c.see.objects.position(m.things.banker)) else { return false }
+    let (x, y, z) = (here.x - there.x, here.y - there.y, here.z - there.z)
+    // Between two bodies, not two middles.
+    (x * x + y * y + z * z).sqrt() <= play.SERVICE_RANGE + 3.0
+}
+
+fn is_held(m: Mind, at: play.At) -> bool { m.things.held is .Item { at: from, .. } && from == at }
+
+/// The thing in a place if nothing holds it: its GUID and entry.
+fn free_item(c: game.Call, m: Mind, at: play.At) -> Option<(u64, u32)> {
+    let item = c.see.item_at(at)
+    if item == 0 || c.game.play.bags.locked(at) || letter_has(m, at) { return .None }
+    .Some((item, c.see.entry(item)))
+}
+
+// --- Looking ------------------------------------------------------------------------------------
+
+fn container_id_to_inventory_id(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: ContainerIDToInventoryID(containerID)") }
+    if n < 1 || n > 11 { return vm.fail("ContainerIDToInventoryID(): invalid container ID") }
+    vm.push((if n <= 4 { n + 19 } else { n + 63 }).to_f64())
+    1
+}
+
+fn get_container_num_slots(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(bag) = whole_at(vm, 1) else { return vm.fail("Usage: GetContainerNumSlots(index)") }
+    vm.push(slots_in(c, m, bag).to_f64())
+    1
+}
+
+fn get_bag_name(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(bag) = whole_at(vm, 1) else { return vm.fail("Usage: GetBagName(index)") }
+    if bag == 0 {
+        vm.push_bytes(goods.text("BACKPACK_TOOLTIP"))
+        return 1
+    }
+    let entry = if bag > 4 && !bank_open(c, m) { 0u32 } else { c.see.entry(bag_itself(c, bag)) }
+    if has_template(mut c, entry) && template_of(c, entry) is .Some(t) { vm.push_bytes(t.name) } else { vm.push_nil() }
+    1
+}
+
+fn get_container_item_link(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemLink(index, slot)") }
+    let link: Option<std.bytes.Bytes> = if bag_place(vm) is .Some(at) { link_of(mut c, c.see.item_at(at)) } else { .None }
+    push_link(vm, link)
+    1
+}
+
+/// icon, count, locked, quality, readable, lootable, link. Nothing for an empty slot. The quality is -1
+/// for what can't be worn, and while the template isn't here.
+fn get_container_item_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemInfo(index, slot)") }
+    let .Some(at) = bag_place(vm) else { return 0 }
+    let item = c.see.item_at(at)
+    if item == 0 { return 0 }
+    let entry = c.see.entry(item)
+    let link = link_of(mut c, item)
+    let known = template_of(c, entry)
+    if known is .Some(t) { push_icon(vm, goods, t.display) } else { vm.push_nil() }
+    vm.push((if entry == 0 { 0u32 } else { c.see.stack(item) }).to_f64())
+    push_flag(vm, c.game.play.bags.locked(at) || is_held(m, at) || letter_has(m, at))
+    vm.push(if known is .Some(t) && t.worn != 0 { t.quality.to_f64() } else { -1.0 })
+    push_flag(vm, c.see.field(item, fields.ITEM_FLAGS) & 0x200 != 0 || (known is .Some(t) && t.page != 0))
+    push_flag(vm, known is .Some(t) && t.flags & 4 != 0)
+    push_link(vm, link)
+    7
+}
+
+fn get_container_item_id(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemID(index, slot)") }
+    let entry = if bag_place(vm) is .Some(at) { c.see.entry(c.see.item_at(at)) } else { 0u32 }
+    if entry == 0 { vm.push_nil() } else { vm.push(entry.to_f64()) }
+    1
+}
+
+fn get_container_item_durability(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemDurability(index, slot)") }
+    push_durability(c, vm, if bag_place(vm) is .Some(at) { c.see.item_at(at) } else { 0 })
+}
+
+fn get_container_item_gems(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemGems(bag, slot)") }
+    push_gems(c, vm, if bag_place(vm) is .Some(at) { c.see.item_at(at) } else { 0 })
+}
+
+/// start, duration, enable. An empty slot has three zeros, and a thing that is ready 0, 0, 1.
+fn get_container_item_cooldown(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemCooldown(index, slot)") }
+    let bag = whole_at(vm, 1) ?? 0
+    let item = if bag >= 5 && !bank_open(c, m) { 0 } else if bag_place(vm) is .Some(at) { c.see.item_at(at) } else { 0 }
+    if item == 0 { return push_three(vm, 0.0, 0.0, 0.0) }
+    let entry = c.see.entry(item)
+    if template_of(c, entry) is .Some(t) && play.use_spell(t) is .Some(use) { push_wait(vm, c.game.play.cooldowns.of(use.id, entry, use.category, c.now, c.see)) } else { push_three(vm, 0.0, 0.0, 1.0) }
+}
+
+/// Whether it is for a quest, the quest it begins, and whether that is in the log.
+fn get_container_item_quest_info(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: GetContainerItemQuestInfo(index, slot)") }
+    let entry = if bag_place(vm) is .Some(at) { c.see.entry(c.see.item_at(at)) } else { 0u32 }
+    let _ = has_template(mut c, entry)
+    let (binds, quest) = if template_of(c, entry) is .Some(t) { (t.binds, t.quest) } else { (0u32, 0u32) }
+    if binds == 4 { vm.push_bool(true) } else { vm.push_nil() }
+    if quest == 0 {
+        vm.push_nil()
+        vm.push_nil()
+    } else {
+        vm.push(quest.to_f64())
+        vm.push_bool(play.log_slot(quest, c.see) is .Some(_))
+    }
+    3
+}
+
+/// The empty slots of a bag, and what it is made for. `list` puts their numbers into a table instead.
+fn free_in_bag(mut c: game.Call, m: Mind, vm: luavm.Vm, list: bool) -> i32 needs { luavm.Lua } {
+    let .Some(bag) = whole_at(vm, 1) else { return vm.fail(if list { "Usage: GetContainerFreeSlots(index [, returnTable])" } else { "Usage: GetContainerFreeSlots(index)" }) }
+    let there = bag == 0 || (bag == -1 && bank_open(c, m)) || (bag >= 1 && bag <= 11 && slots_in(c, m, bag) != 0)
+    if !there {
+        if list { return 0 }
+        vm.push(0.0)
+        return 1
+    }
+    if list { if vm.kind(2) == .Table { vm.push_copy(2) } else { vm.push_table() } }
+    let n = 0u32
+    for slot in 1u32..slots_in(c, m, bag) + 1 {
+        if play.from_lua(bag, slot) is .Some(at) && c.see.item_at(at) == 0 {
+            n += 1
+            if list {
+                vm.push(slot.to_f64())
+                let _ = vm.put_at(-2, n)
+            }
+        }
+    }
+    if list { return 1 }
+    vm.push(n.to_f64())
+    let entry = c.see.entry(bag_itself(c, bag))
+    let family = if has_template(mut c, entry) && template_of(c, entry) is .Some(t) { t.bag_family } else { 0u32 }
+    vm.push(family.to_f64())
+    2
+}
+
+fn has_key(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let yes = false
+    c.see.each_item(.Everywhere, { _, guid =>
+        yes = template_of(c, c.see.entry(guid)) is .Some(t) && t.bag_family & 0x100 != 0
+        !yes
+    })
+    push_flag(vm, yes)
+    1
+}
+
+// --- The cursor ---------------------------------------------------------------------------------
+
+fn cursor_told(mut m: Mind, now: u64) { m.events.add("CURSOR_UPDATE", now) }
+
+fn lock_told(mut m: Mind, at: play.At, now: u64) {
+    m.events.add("ITEM_LOCK_CHANGED", now)
+    let (bag, slot) = lua_place(at)
+    if bag is .Some(b) { m.events.int(b.to_i64()) }
+    m.events.int(slot.to_i64())
+}
+
+/// Puts back what the cursor holds.
+fn drop_held(mut m: Mind, now: u64) {
+    let was = m.things.held
+    m.things.held = .Nothing
+    cursor_told(mut m, now)
+    if was is .Item { at, .. } { lock_told(mut m, at, now) }
+}
+
+fn hold(mut m: Mind, x: Held, now: u64) {
+    m.things.held = x
+    cursor_told(mut m, now)
+    if x is .Item { at, .. } { lock_told(mut m, at, now) }
+}
+
+fn get_cursor_info(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match m.things.held {
+        .Item { item, entry, .. } => {
+            vm.push_text("item")
+            vm.push(entry.to_f64())
+            push_link(vm, link_of(mut c, item))
+            3
+        },
+        .Entry(entry) => {
+            let .Some(link) = plain_link(mut c, entry, LinkWords {}, c.see.level(c.see.me())) else { return 0 }
+            vm.push_text("item")
+            vm.push(entry.to_f64())
+            vm.push_bytes(link)
+            3
+        },
+        .Money(copper) => {
+            vm.push_text("money")
+            vm.push(copper.to_f64())
+            2
+        },
+        .Ware { row, .. } => {
+            vm.push_text("merchant")
+            vm.push((row + 1).to_f64())
+            2
+        },
+        .Spell { line, pet, .. } => {
+            vm.push_text("spell")
+            vm.push(line.to_f64())
+            vm.push_text(if pet { "pet" } else { "spell" })
+            3
+        },
+        _ => 0,
+    }
+}
+
+fn pickup_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let entry = item_arg(c, vm, 1)
+    drop_held(mut m, c.now)
+    if entry != 0 { hold(mut m, .Entry(entry), c.now) }
+    0
+}
+
+/// Takes, puts down or swaps what is in a slot of a bag.
+fn pickup_container_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: PickupContainerItem(index, slot)") }
+    if bag_place(vm) is .Some(at) { click_place(mut c, mut m, at) }
+    0
+}
+
+fn click_place(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
+    match m.things.held {
+        .Item { at: from, item, entry, count } => {
+            if from == at {
+                drop_held(mut m, c.now)
+                return true
+            }
+            let there = c.see.entry(c.see.item_at(at))
+            // A part of a stack can't change places with something else.
+            if count != 0 && there != 0 && there != entry { return false }
+            m.things.held = .Nothing
+            let _ = move_or_ask(mut c, mut m, from, at, count, false)
+            cursor_told(mut m, c.now)
+            lock_told(mut m, from, c.now)
+            let _ = item
+            true
+        },
+        .Ware { row, entry } => {
+            if row < c.game.play.shop.wares.len() && c.game.play.shop.wares[row].item == entry {
+                let bag = if at.bag == play.OURSELVES { c.see.me() } else { c.see.item_at(play.At { bag: play.OURSELVES, slot: at.bag }) }
+                let _ = c.game.play.shop.buy_into(row, bag, at.slot, mut c.kit.tx)
+            }
+            m.things.held = .Nothing
+            cursor_told(mut m, c.now)
+            true
+        },
+        .Nothing => {
+            let .Some(x) = free_item(c, m, at) else { return false }
+            if x.1 == 0 { return false }
+            if m.things.repairing {
+                let _ = repair_one(mut c, x.0)
+                return false
+            }
+            hold(mut m, .Item { at, item: x.0, entry: x.1, count: 0 }, c.now)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn is_worn_place(at: play.At) -> bool { at.bag == play.OURSELVES && (at.slot < play.FIRST_PACK || (at.slot >= play.FIRST_BANK_BAG && at.slot < 74)) }
+
+/// Moves an item, or asks first when it would bind.
+priv fn move_or_ask(mut c: game.Call, mut m: Mind, from: play.At, to: play.At, count: u32, sure: bool) -> bool {
+    if count != 0 {
+        let _ = c.game.play.bags.split_item(from, to, count, c.see, mut c.kit.tx)
+        return true
+    }
+    if !sure && is_worn_place(from) != is_worn_place(to) {
+        let item = c.see.item_at(if is_worn_place(to) { from } else { to })
+        if item != 0 && play.binds_on(item, true, c.see, c.kit.shared) && entry_usable(c, c.see.entry(item)) {
+            ask_binding(mut m, .Move { from, to }, "EQUIP_BIND_CONFIRM", c.now)
+            return false
+        }
+    }
+    let _ = c.game.play.bags.move_item(from, to, c.see, mut c.kit.tx)
+    true
+}
+
+priv fn ask_binding(mut m: Mind, x: Binding, event: str, now: u64) {
+    let place = m.things.binding.len()
+    for i in 0u64..m.things.binding.len() { if place == m.things.binding.len() && m.things.binding[i] is .Free { place = i } }
+    if place == m.things.binding.len() { m.things.binding.push(x) } else { m.things.binding[place] = x }
+    m.events.add(event, now)
+    m.events.int(place.to_i64())
+}
+
+/// Wears an item, or asks first when it would bind.
+fn wear_or_ask(mut c: game.Call, mut m: Mind, at: play.At, sure: bool) {
+    let item = c.see.item_at(at)
+    if !sure && item != 0 && play.binds_on(item, true, c.see, c.kit.shared) && entry_usable(c, c.see.entry(item)) {
+        ask_binding(mut m, .Wear(at), "AUTOEQUIP_BIND_CONFIRM", c.now)
+        return
+    }
+    let _ = c.game.play.bags.wear_item(at, c.see, c.kit.shared, mut c.kit.tx)
+}
+
+fn answer_binding(mut c: game.Call, mut m: Mind, vm: luavm.Vm, yes: bool) -> i32 needs { luavm.Lua } {
+    let n = whole_at(vm, 1) ?? -1
+    if n < 0 || n.to_u64() >= m.things.binding.len() { return 0 }
+    let was = m.things.binding[n.to_u64()]
+    m.things.binding[n.to_u64()] = .Free
+    match was {
+        .Free => {},
+        .Wear(at) => if yes { wear_or_ask(mut c, mut m, at, true) } else { lock_told(mut m, at, c.now) },
+        .Move { from, to } => if yes { let _ = move_or_ask(mut c, mut m, from, to, 0, true) } else {
+            lock_told(mut m, from, c.now)
+            lock_told(mut m, to, c.now)
+        },
+    }
+    0
+}
+
+fn split_container_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 3) else { return vm.fail("Usage: SplitContainerItem(index, slot, amount)") }
+    let ok = false
+    if m.things.held is .Nothing && n >= 1 && bag_place(vm) is .Some(at) && free_item(c, m, at) is .Some(x) && x.1 != 0 {
+        hold(mut m, .Item { at, item: x.0, entry: x.1, count: if n.to_u32() >= c.see.stack(x.0) { 0 } else { n.to_u32() } }, c.now)
+        ok = true
+    }
+    vm.push_bool(ok)
+    1
+}
+
+fn delete_cursor_item(mut c: game.Call, mut m: Mind) -> i32 {
+    if m.things.held is .Item { at, count, .. } {
+        let _ = c.game.play.bags.destroy_item(at, count, c.see, mut c.kit.tx)
+        drop_held(mut m, c.now)
+    }
+    0
+}
+
+/// Whether what is worn like this goes to a slot of the paper doll. A relic takes the place of a bow.
+fn goes_to(worn: u32, relic: bool, slot: i32) -> bool {
+    match slot {
+        0 => worn == 24, 1 => worn == 1, 2 => worn == 2, 3 => worn == 3, 4 => worn == 4, 5 => worn == 5 || worn == 20,
+        6 => worn == 6, 7 => worn == 7, 8 => worn == 8, 9 => worn == 9, 10 => worn == 10, 11 | 12 => worn == 11,
+        13 | 14 => worn == 12, 15 => worn == 16, 16 => worn == 13 || worn == 17 || worn == 21,
+        17 => worn == 13 || worn == 14 || worn == 22 || worn == 23,
+        18 => if relic { worn == 28 } else { worn == 15 || worn == 25 || worn == 26 },
+        19 => worn == 19, 20 | 21 | 22 | 23 => worn == 18, _ => false,
+    }
+}
+
+fn fits_doll(c: game.Call, entry: u32, slot: i32) -> bool {
+    let .Some(t) = template_of(c, entry) else { return false }
+    if slot >= 68 && slot <= 74 { return t.worn == 18 }
+    let relic = c.see.tables.data.class(c.see.class(c.see.me())) is .Some(x) && x.has_relic_slot()
+    goes_to(t.worn, relic, slot)
+}
+
+fn cursor_can_go_in_slot(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(slot) = slot_arg(vm, 1) else { return 0 }
+    push_flag(vm, m.things.held is .Item { entry, .. } && fits_doll(c, entry, slot))
+    1
+}
+
+/// Takes, puts on or swaps what is worn in a slot. Answers whether anything happened.
+fn click_doll(mut c: game.Call, mut m: Mind, slot: i32) -> bool {
+    if !((slot >= 1 && slot <= 23) || (slot >= 68 && slot <= 74)) { return false }
+    let .Some(at) = doll_place(slot) else { return false }
+    if m.things.held is .Item { at: from, entry, count, .. } && from != at && (count != 0 || !fits_doll(c, entry, slot)) { return false }
+    click_place(mut c, mut m, at)
+}
+
+fn pickup_inventory_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_bool(slot_arg(vm, 1) is .Some(slot) && click_doll(mut c, mut m, slot))
+    1
+}
+
+fn equip_cursor_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(slot) = whole_at(vm, 1) else { return vm.fail("Usage: EquipCursorItem(slot)") }
+    let .Item { at, entry, .. } = m.things.held else { return 0 }
+    let worn = at.bag == play.OURSELVES && at.slot < play.FIRST_PACK
+    if slot != 0 && slot != 256 {
+        if doll_place(slot) is .Some(to) && to == at {
+            drop_held(mut m, c.now)
+            return 0
+        }
+        if fits_doll(c, entry, slot) && doll_place(slot) is .Some(to) {
+            let there = c.see.item_at(to)
+            let _ = move_or_ask(mut c, mut m, at, to, 0, false)
+            drop_held(mut m, c.now)
+            // What was there is on the cursor now.
+            if there != 0 { hold(mut m, .Item { at: to, item: there, entry: c.see.entry(there), count: 0 }, c.now) }
+            return 0
+        }
+        if worn && at.slot < play.FIRST_BAG {
+            drop_held(mut m, c.now)
+            return 0
+        }
+    }
+    if !worn { wear_or_ask(mut c, mut m, at, false) }
+    drop_held(mut m, c.now)
+    0
+}
+
+fn auto_equip_cursor_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let ok = false
+    if m.things.held is .Item { at, count, .. } && count == 0 && lua_place(at).0 is .Some(bag) && bag >= 0 {
+        wear_or_ask(mut c, mut m, at, false)
+        drop_held(mut m, c.now)
+        ok = true
+    }
+    vm.push_bool(ok)
+    1
+}
+
+fn is_inventory_item_locked(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(slot) = slot_arg(vm, 1) else { return 0 }
+    push_flag(vm, doll_place(slot) is .Some(at) && c.see.item_at(at) != 0 && (is_held(m, at) || c.game.play.bags.locked(at)))
+    1
+}
+
+/// Puts what is held into a bag, which is named by its slot on the paper doll. 1 when it was taken.
+fn put_item_in_bag(mut c: game.Call, mut m: Mind, vm: luavm.Vm, backpack: bool) -> i32 needs { luavm.Lua } {
+    let bag = play.OURSELVES
+    let slot = 0i32
+    if !backpack {
+        let .Some(s) = slot_arg(vm, 1) else { return 0 }
+        if s < 20 { return 0 }
+        slot = s
+    }
+    let .Item { at, entry, count, .. } = m.things.held else {
+        vm.push_nil()
+        return 1
+    }
+    if !backpack {
+        let .Some(place) = doll_place(slot) else { return 0 }
+        if c.see.item_at(place) == 0 {
+            // An empty place for a bag takes the bag itself.
+            let _ = click_doll(mut c, mut m, slot)
+            vm.push_nil()
+            return 1
+        }
+        let is_bag = template_of(c, entry) is .Some(t) && t.worn == 18
+        if place == at || is_bag || is_worn_place(at) {
+            if count == 0 { let _ = click_place(mut c, mut m, place) }
+            vm.push(1.0)
+            return 1
+        }
+        if !((slot >= 20 && slot <= 23) || (slot >= 68 && slot <= 74)) {
+            vm.push_nil()
+            return 1
+        }
+        bag = place.slot
+    }
+    if count == 0 { let _ = c.game.play.bags.store_item(at, bag, c.see, mut c.kit.tx) } else {
+        // Slot 255 lets the server look for one.
+        let _ = c.game.play.bags.split_item(at, play.At { bag, slot: 255 }, count, c.see, mut c.kit.tx)
+    }
+    drop_held(mut m, c.now)
+    vm.push(1.0)
+    1
+}
+
+fn pickup_bag_from_slot(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(slot) = slot_arg(vm, 1) else { return 0 }
+    if slot < 20 { return 0 }
+    if !(m.things.held is .Nothing) { drop_held(mut m, c.now) }
+    if doll_place(slot) is .Some(at) && free_item(c, m, at) is .Some(x) && template_of(c, x.1) is .Some(t) && t.worn == 18 {
+        hold(mut m, .Item { at, item: x.0, entry: x.1, count: 0 }, c.now)
+    }
+    0
+}
+
+/// Wears the first of our items with this id, link or name, where one says or where it belongs.
+fn equip_item_by_name(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot = 0i32
+    if vm.kind(2) != .Nil && vm.kind(2) != .None {
+        slot = if vm.num(2) is .Some(n) { near_number(n) } else if vm.text(2) is .Some(t) && slot_named(t) is .Some(i) { SLOTS[i].1 } else { 0 }
+        if slot < 1 || slot > 19 { return vm.fail("EquipItemByName(): Invalid inventory dstSlot") }
+    }
+    let entry = item_arg(c, vm, 1)
+    let .Some(found) = c.see.find_item(entry, .Carried) else { return 0 }
+    if entry == 0 || free_item(c, m, found.0) is .None { return 0 }
+    if slot == 0 { wear_or_ask(mut c, mut m, found.0, false) } else if doll_place(slot) is .Some(to) { let _ = move_or_ask(mut c, mut m, found.0, to, 0, false) }
+    0
+}
+
+// --- Money on the cursor ------------------------------------------------------------------------
+
+fn get_coin_icon(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetCoinIcon(amount)") }
+    vm.push_text(coin_icon(n.to_i64()))
+    1
+}
+
+fn coin_icon(copper: i64) -> str {
+    let n = if copper < 10 { "05" } else if copper < 100 { "06" } else if copper < 1_000 { "03" } else if copper < 10_000 { "04" } else if copper < 100_000 { "01" } else { "02" }
+    "Interface\\Icons\\INV_Misc_Coin_$n"
+}
+
+fn pickup_player_money(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: PickupPlayerMoney(amount)") }
+    if n <= 0 || n.to_u32() > c.see.field(c.see.me(), fields.PLAYER_COINAGE) { return 0 }
+    hold(mut m, .Money(n.to_u32()), c.now)
+    m.events.add("PLAYER_MONEY", c.now)
+    0
+}
+
+fn drop_cursor_money(mut c: game.Call, mut m: Mind) -> i32 {
+    if m.things.held is .Money(_) {
+        m.things.held = .Nothing
+        m.events.add("PLAYER_MONEY", c.now)
+        cursor_told(mut m, c.now)
+    }
+    0
+}
+
+// --- Using --------------------------------------------------------------------------------------
+
+/// Whom a target argument means. `.Err` for a token that names nobody we know, which ends the call.
+priv fn aim_arg(c: game.Call, m: Mind, vm: luavm.Vm, at: i32) -> Result<play.Aim, bool> needs { luavm.Lua } {
+    let token = vm.text(at) ?? ""
+    if token.is_empty() { return .Ok(.Selected) }
+    let who = unit(c, m, token)
+    if who == 0 { .Err(true) } else { .Ok(.Unit(who)) }
+}
+
+/// What a right click on a slot does: into or out of the bank, sold, given in a trade, worn, or used.
+fn use_container_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if !has_place(vm) { return vm.fail("Usage: UseContainerItem(index, slot[, target])") }
+    let bag = whole_at(vm, 1) ?? 0
+    let .Ok(aim) = aim_arg(c, m, vm, 3) else { return 0 }
+    let .Some(at) = bag_place(vm) else { return 0 }
+    if bag >= 5 && !bank_open(c, m) { return 0 }
+    use_place(mut c, mut m, goods, at, aim)
+    0
+}
+
+priv fn use_place(mut c: game.Call, mut m: Mind, goods: Goods, at: play.At, aim: play.Aim) {
+    drop_held(mut m, c.now)
+    let .Some(x) = free_item(c, m, at) else { return }
+    let (item, entry) = x
+    if m.things.repairing {
+        tell_refusal(mut m, goods, repair_one(mut c, item), c.now)
+        return
+    }
+    if play.in_bank(at) || bank_open(c, m) {
+        let _ = c.game.play.bags.bank_item(at, c.see, mut c.kit.tx)
+        return
+    }
+    if c.game.play.shop.vendor != 0 {
+        let _ = c.game.play.shop.sell(item, 0, mut c.kit.tx)
+        return
+    }
+    if c.game.play.trading.open {
+        trade_into_free(mut c, mut m, at, item)
+        return
+    }
+    if c.game.play.bank.is_open() {
+        bank_deposit(mut c, m, at)
+        return
+    }
+    if !has_template(mut c, entry) { return }
+    let .Some(t) = template_of(c, entry) else { return }
+    let (worn, quest, page, flags) = (t.worn, t.quest, t.page, t.flags)
+    if quest == 0 && worn != 0 {
+        wear_or_ask(mut c, mut m, at, false)
+        return
+    }
+    let own = c.see.field(item, fields.ITEM_FLAGS)
+    if own & 8 != 0 {
+        let _ = c.game.play.open_item(at, c.see, mut c.kit.tx)
+        return
+    }
+    if quest == 0 && (page != 0 || own & 0x200 != 0) {
+        c.game.play.places.open_text(item, page == 0, c.now, c.see, mut c.kit.shared, mut c.kit.notes)
+        return
+    }
+    if quest == 0 && flags & 4 != 0 {
+        let _ = c.game.play.open_item(at, c.see, mut c.kit.tx)
+        lock_told(mut m, at, c.now)
+        return
+    }
+    use_now(mut c, mut m, goods, at, aim, false)
+}
+
+/// Uses an item. It asks first when that would bind it.
+priv fn use_now(mut c: game.Call, mut m: Mind, goods: Goods, at: play.At, aim: play.Aim, sure: bool) {
+    let item = c.see.item_at(at)
+    if !sure && item != 0 && play.binds_on(item, false, c.see, c.kit.shared) && template_of(c, c.see.entry(item)) is .Some(t) && t.quest == 0 && t.flags & 0x2000 == 0 {
+        m.things.first_use = .Some((at, aim))
+        m.events.add("USE_BIND_CONFIRM", c.now)
+        return
+    }
+    let done = c.game.play.use_item(at, aim, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+    match done {
+        .OffersQuest { quest } => {
+            let b = std.bytes.Bytes.new()
+            proto.quest.put_ask(mut b, item, quest)
+            c.send(wire.CMSG_QUESTGIVER_QUERY_QUEST, b)
+        },
+        .IsCharter => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(item)
+            c.send(wire.CMSG_PETITION_SHOW_SIGNATURES, b)
+        },
+        .Disarmed => tell_error(mut m, goods, "ERR_CANT_USE_DISARMED", c.now),
+        _ => {},
+    }
+}
+
+/// The red line in the middle of the screen, by the key of its text.
+fn tell_error(mut m: Mind, goods: Goods, key: str, now: u64) {
+    m.events.add("UI_ERROR_MESSAGE", now)
+    m.events.bytes(goods.text(key))
+}
+
+fn confirm_bind_on_use(mut c: game.Call, mut m: Mind, goods: Goods) -> i32 {
+    let was = m.things.first_use
+    m.things.first_use = .None
+    if was is .Some(x) { use_now(mut c, mut m, goods, x.0, x.1, true) }
+    0
+}
+
+fn use_inventory_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(slot) = slot_arg(vm, 1) else { return 0 }
+    let .Ok(aim) = aim_arg(c, m, vm, 2) else { return 0 }
+    if slot == 0 { return 0 }
+    drop_held(mut m, c.now)
+    if slot > 19 { return 0 }
+    let .Some(at) = doll_place(slot) else { return 0 }
+    if m.things.repairing { tell_refusal(mut m, goods, repair_one(mut c, c.see.item_at(at)), c.now) } else { use_now(mut c, mut m, goods, at, aim, false) }
+    0
+}
+
+/// Uses the first item in our bags with this id or name.
+fn use_item_by_name(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Ok(aim) = aim_arg(c, m, vm, 2) else { return 0 }
+    let id = if vm.num(1) is .Some(n) { cut_number(n).to_u32() } else { 0u32 }
+    let name = if id == 0 { vm.text(1) ?? "" } else { "" }
+    let found: Option<play.At> = .None
+    let _ = c.see.each_item(.Carried, { at, guid =>
+        if (id != 0 && c.see.entry(guid) == id) || (!name.is_empty() && is_named(c, guid, name)) { found = .Some(at) }
+        found is .None
+    })
+    if found is .Some(at) { use_place(mut c, mut m, goods, at, aim) }
+    0
+}
+
+/// Whether an item's name, with what its roll adds, is this one.
+priv fn is_named(c: game.Call, item: u64, name: str) -> bool {
+    let .Some(t) = template_of(c, c.see.entry(item)) else { return false }
+    let b = std.bytes.Bytes.new()
+    put_rolled_name(mut b, c.see.tables, t.name, link_words(c.see, item).roll)
+    std.text.from_utf8_lossy(b.view_of()).lower() == name.lower()
+}

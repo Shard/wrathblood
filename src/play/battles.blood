@@ -1,0 +1,563 @@
+/// Battlegrounds and arenas: the queue, the invitation, the score, and going home. And the battles of
+/// the open world, of which Wintergrasp is the only one.
+///
+/// From wrathplus-app-ui/src/{ui_battlefield,ui_battlefield_world_pvp,ui_battlefield_score,
+/// ui_battlefield_positions,ui_battlefield_leash,ui_battlefield_arena_lines,ui_dialog_verbs}.rs,
+/// wrathplus-ui/src/script/wrath_port_gates.rs and wrathplus-formats/src/battlemaster.rs. The state of a
+/// place in the queue comes from the server alone; clocks count from when it came. Left out: teams of
+/// arenas, which are a part of their own, finding a spirit guide by oneself, and being tired, which
+/// also keeps one from going in.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum BattleNote {
+    /// UPDATE_BATTLEFIELD_STATUS: a place in the queue is new, changed or free. `status` as in
+    /// `proto.battlefield`: 1 queued, 2 invited, 3 playing, 0 free.
+    Place { slot: u8, status: u32 },
+    /// A list of battles came. At a battlemaster its window opens.
+    Listed(BattleWindow),
+    /// BATTLEFIELDS_CLOSED.
+    Closed,
+    /// The score board, or where the others are.
+    Score, Positions,
+    Says(Line),
+    /// The same with a player's name, a battleground's, or the size of an arena team.
+    SaysWho { line: Line, player: u64 },
+    SaysBattle { line: Line, kind: u32 },
+    SaysSize { line: Line, size: u8 },
+    /// The spirit guide raises everyone near it in so many milliseconds.
+    Rise { healer: u64, ms: u32 },
+    /// An arena opponent's totem or pet is gone.
+    Destroyed { unit: u64 },
+    /// About a battle of the open world. We may wait for it: `answer_queue`.
+    WarQueueOpen { battle: u32, warmup: bool },
+    WarQueued { battle: u32, zone: u32, accepted: bool, warmup: bool },
+    /// We may go in: `answer_entry`.
+    WarInvites { battle: u32 },
+    WarEntered { battle: u32 },
+    /// We will be put out for doing nothing, or for having left when `remote`.
+    WarEjects { battle: u32, remote: bool },
+    WarEjected { battle: u32, reason: u8, moved: bool },
+}
+
+/// How a list of battles is to be shown: NPC_PVPQUEUE_ANYWHERE, PVPQUEUE_ANYWHERE_SHOW and
+/// BATTLEFIELDS_SHOW.
+@derive(Copy, Eq, Show)
+pub enum BattleWindow { MasterRandom, Anywhere, Master }
+
+pub struct Battles { priv book: Option<Box<BattleBook>> }
+
+pub fn Battles.new() -> Battles { Battles { book: .None } }
+
+/// A place in a queue, and when we last heard of it.
+@derive(Copy, Eq, Show)
+pub struct BattlePlace { pub queue: proto.battlefield.Queue, pub at_ms: u64 }
+
+/// A battle of the open world. `status`: 0 nothing, 1 we wait, 2 we are invited until `until`, in the
+/// server's Unix time.
+@derive(Copy, Eq, Show)
+pub struct War { pub battle: u32 = 0, pub zone: u32 = 0, pub status: u32 = 0, pub until: u32 = 0 }
+
+priv struct BattleBook {
+    places: [Option<BattlePlace>; 2],
+    /// The place whose battle we are in.
+    active: Option<u64>,
+    /// The kind last listed or asked for.
+    kind: u32,
+    /// Whose list it is, and whether his window is open.
+    master: u64,
+    open: bool,
+    /// SMSG_BATTLEFIELD_LIST, MSG_PVP_LOG_DATA and MSG_BATTLEGROUND_PLAYER_POSITIONS as they came.
+    list: Vec<u8>,
+    board: Vec<u8>,
+    spots: Vec<u8>,
+    /// When the last two were asked for, or 0.
+    board_ms: u64,
+    spots_ms: u64,
+    war: War,
+}
+
+/// The game asks for the score and for places at most this often.
+pub const BATTLE_ASK_MS: u64 = 5000
+
+priv fn no_battles() -> BattleBook {
+    BattleBook {
+        places: [.None, .None], active: .None, kind: 0, master: 0, open: false, list: [], board: [], spots: [], board_ms: 0, spots_ms: 0, war: War {},
+    }
+}
+
+/// Lets `on` change the book, which is made when there is none and goes when nothing is in it.
+priv fn Battles.write(mut b: Battles, on: |mut BattleBook| -> ()) {
+    if b.book is .None { b.book = .Some(Box.new(no_battles())) }
+    let idle = false
+    alter(mut b.book, { mut k =>
+        on(mut k)
+        idle = k.places[0] is .None && k.places[1] is .None && k.list.is_empty() && k.board.is_empty() && k.spots.is_empty() && !k.open
+            && k.kind == 0u32 && k.war.status == 0u32
+    })
+    if idle { b.book = .None }
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+pub fn Battles.packet(mut b: Battles, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared) -> bool {
+    match op {
+        wire.SMSG_BATTLEFIELD_STATUS => {
+            let .Some(s) = proto.battlefield.read_status(body) else { return notes.spoiled() }
+            // There are two places.
+            if s.slot > 1u32 { return true }
+            let status = if s.queue is .Some(q) { q.status } else { 0u32 }
+            if b.book is .None && s.queue is .None { return true }
+            b.write({ mut k => k.take_place(s.slot.to_u64(), s.queue, now_ms) })
+            notes.add(.Battles(.Place { slot: s.slot.to_u8(), status }))
+        },
+        wire.SMSG_BATTLEFIELD_LIST => {
+            let .Some(l) = proto.battlefield.read_list(body) else { return notes.spoiled() }
+            let random = l.kind == proto.battlefield.RANDOM && l.master != 0
+            b.write({ mut k =>
+                k.kind = l.kind
+                k.list = body.to_vec()
+                if random || l.from == 0u8 {
+                    k.master = l.master
+                    k.open = l.master != 0
+                }
+            })
+            if random { notes.add(.Battles(.Listed(.MasterRandom))) } else if l.from != 0u8 { notes.add(.Battles(.Listed(.Anywhere))) } else {
+                if l.master == 0 { notes.add(.Battles(.Closed)) }
+                notes.add(.Battles(.Listed(.Master)))
+            }
+        },
+        wire.SMSG_GROUP_JOINED_BATTLEGROUND => {
+            let .Some(j) = proto.battlefield.read_joined(body) else { return notes.spoiled() }
+            let named = j.player != 0 && shared.player(j.player) is .Some(p) && p.known
+            let known = j.result > 0 && see.tables.table(.Battlegrounds).find(j.result.to_u32()) is .Some(_)
+            let .Some(line) = join_line(j.result, named, known) else { return true }
+            notes.add(.Battles(if line is .BattleTimedOut { .SaysWho { line, player: j.player } } else if line is .BattleJoined { .SaysBattle { line, kind: j.result.to_u32() } } else { .Says(line) }))
+        },
+        wire.MSG_PVP_LOG_DATA => {
+            if proto.battlefield.read_board(body) is .None { return notes.spoiled() }
+            b.write({ mut k => k.board = body.to_vec() })
+            notes.add(.Battles(.Score))
+        },
+        wire.MSG_BATTLEGROUND_PLAYER_POSITIONS => {
+            if proto.battlefield.read_positions(body) is .None { return notes.spoiled() }
+            // One that comes after the battle is of no use.
+            if b.playing() is .None { return true }
+            b.write({ mut k => k.spots = body.to_vec() })
+            notes.add(.Battles(.Positions))
+        },
+        wire.SMSG_BATTLEGROUND_PLAYER_JOINED | wire.SMSG_BATTLEGROUND_PLAYER_LEFT => {
+            let .Some(player) = proto.battlefield.read_player(body) else { return notes.spoiled() }
+            let _ = shared.ask(.Player, player, 0, see.who, now_ms, mut notes.tx)
+            notes.add(.Battles(.SaysWho { line: if op == wire.SMSG_BATTLEGROUND_PLAYER_JOINED { .BattleCame } else { .BattleLeft }, player }))
+        },
+        wire.SMSG_ARENA_ERROR => {
+            let .Some(e) = proto.battlefield.read_error(body) else { return notes.spoiled() }
+            match e.why {
+                0 => notes.add(.Battles(.SaysSize { line: .ArenaNoTeam, size: e.size })),
+                1 => notes.add(.Battles(.Says(.ArenaExpired))),
+                2 => notes.add(.Battles(.Says(.BattleFinder))),
+                _ => {},
+            }
+        },
+        wire.SMSG_ARENA_UNIT_DESTROYED => {
+            let .Some(unit) = proto.battlefield.read_player(body) else { return notes.spoiled() }
+            notes.add(.Battles(.Destroyed { unit }))
+        },
+        wire.SMSG_AREA_SPIRIT_HEALER_TIME => {
+            let .Some(r) = proto.battlefield.read_next_rise(body) else { return notes.spoiled() }
+            notes.add(.Battles(.Rise { healer: r.healer, ms: r.ms }))
+        },
+        _ => return b.war_packet(op, body, mut notes),
+    }
+    true
+}
+
+/// SMSG_BATTLEFIELD_STATUS (0x54ae40).
+priv fn BattleBook.take_place(mut k: BattleBook, slot: u64, queue: Option<proto.battlefield.Queue>, now_ms: u64) {
+    let ours = k.active == .Some(slot)
+    if queue is .Some(q) && q.status == proto.battlefield.PLAYING {
+        k.active = .Some(slot)
+        if !ours { k.forget_battle() }
+    } else if ours {
+        k.active = .None
+        k.forget_battle()
+    }
+    k.places[slot] = if queue is .Some(q) { .Some(BattlePlace { queue: q, at_ms: now_ms }) } else { .None }
+}
+
+priv fn BattleBook.forget_battle(mut k: BattleBook) {
+    k.board = []
+    k.spots = []
+    k.board_ms = 0
+    k.spots_ms = 0
+}
+
+/// What the game says to an answer about joining. -1 says nothing.
+fn join_line(result: i32, named: bool, known: bool) -> Option<Line> {
+    .Some(match result {
+        -15 => Line.BattleNotRandom,
+        -14 => Line.BattleRandom,
+        -13 => Line.BattleFinder,
+        -12 | -11 => if named { Line.BattleTimedOut } else { Line.BattleFailed },
+        -10 => Line.BattleLevels,
+        -9 => Line.BattleExperience,
+        -8 => Line.BattleAlready,
+        -7 => Line.BattleTeamLeft,
+        -6 => Line.BattleQueuedRated,
+        -5 => Line.BattleCantRated,
+        -4 => Line.BattleManyQueues,
+        -3 => Line.BattlePartySize,
+        -2 => Line.BattleDeserters,
+        -1 => return .None,
+        _ => if known { Line.BattleJoined } else { Line.BattleGroupFailed },
+    })
+}
+
+/// We are in the world anew. The places in the queue stay, and the server is asked about them. The
+/// game asks every time, whether it knows of any or not.
+fn Battles.entered(mut b: Battles, mut notes: Notes) {
+    if b.book is .None { return }
+    b.write({ mut k =>
+        if k.open { notes.add(.Battles(.Closed)) }
+        k.forget_battle()
+        k.list = []
+        k.kind = 0
+        k.master = 0
+        k.open = false
+    })
+    if b.place(0) is .Some(_) || b.place(1) is .Some(_) { b.ask_places(mut notes.tx) }
+}
+
+/// Asks where we stand in the queues. Someone who logs in may still have a place from before, and
+/// only this tells him.
+pub fn Battles.ask_places(_b: Battles, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_BATTLEFIELD_STATUS) }
+
+/// A battlemaster's window closes when we walk away from him.
+fn Battles.settle(mut b: Battles, here: world.Pose, see: See, mut notes: Notes) {
+    let .Some(x) = b.book else { return }
+    let k = x.view_of()[0]
+    if !k.open { return }
+    let master = k.master
+    let range = if wire.kind_of(master) is .Some(kind) && kind == .Player { SHARE_RANGE } else { std.f32.from_bits(see.field(master, fields.UNIT_COMBATREACH)) + 4.0f32 }
+    if out_of_reach(master, here, range, see) { b.close(mut notes) }
+}
+
+/// Closes a battlemaster's window. It sends nothing.
+pub fn Battles.close(mut b: Battles, mut notes: Notes) {
+    if b.book is .None { return }
+    b.write({ mut k =>
+        k.list = []
+        k.kind = 0
+        k.master = 0
+        k.open = false
+    })
+    notes.add(.Battles(.Closed))
+}
+
+// --- What there is to know ----------------------------------------------------------------------
+
+/// One of our two places in the queue.
+pub fn Battles.place(b: Battles, slot: u64) -> Option<BattlePlace> {
+    let .Some(x) = b.book else { return .None }
+    if slot < 2 { x.view_of()[0].places[slot] } else { .None }
+}
+
+/// The battle we are in.
+pub fn Battles.playing(b: Battles) -> Option<BattlePlace> {
+    let .Some(x) = b.book else { return .None }
+    let k = x.view_of()[0]
+    let .Some(slot) = k.active else { return .None }
+    k.places[slot]
+}
+
+/// How long the battle runs already, in milliseconds.
+pub fn BattlePlace.running(p: BattlePlace, now_ms: u64) -> u64 {
+    if p.queue.status == proto.battlefield.PLAYING && p.queue.second_ms != 0u32 { p.queue.second_ms.to_u64() + now_ms.saturating_sub(p.at_ms) } else { 0 }
+}
+
+/// How long we wait already.
+pub fn BattlePlace.waited(p: BattlePlace, now_ms: u64) -> u64 {
+    if p.queue.status == proto.battlefield.QUEUED { p.queue.second_ms.to_u64() + now_ms.saturating_sub(p.at_ms) } else { 0 }
+}
+
+/// How long the invitation still stands, or how long until we are put out of a battle that is over.
+/// 0 when it isn't so.
+pub fn BattlePlace.left(p: BattlePlace, now_ms: u64) -> u64 {
+    if p.queue.status != proto.battlefield.INVITED && p.queue.status != proto.battlefield.PLAYING { return 0 }
+    p.queue.first_ms.to_u64().saturating_sub(now_ms.saturating_sub(p.at_ms))
+}
+
+/// The last list of battles.
+pub fn Battles.with_list(b: Battles, on: |proto.battlefield.Battles| -> ()) {
+    let .Some(x) = b.book else { return }
+    if proto.battlefield.read_list(x.view_of()[0].list) is .Some(l) { on(l) }
+}
+
+/// The last score board. `score_columns` names the goals.
+pub fn Battles.with_board(b: Battles, on: |proto.battlefield.Board| -> ()) {
+    let .Some(x) = b.book else { return }
+    if proto.battlefield.read_board(x.view_of()[0].board) is .Some(s) { on(s) }
+}
+
+/// Where team mates and those with a flag are. The game shows the last two of these.
+pub fn Battles.with_positions(b: Battles, on: |proto.battlefield.Positions| -> ()) {
+    let .Some(x) = b.book else { return }
+    if proto.battlefield.read_positions(x.view_of()[0].spots) is .Some(p) { on(p) }
+}
+
+pub fn Battles.war(b: Battles) -> War {
+    let .Some(x) = b.book else { return War {} }
+    x.view_of()[0].war
+}
+
+/// The levels between which a kind of battleground takes us, and which of its brackets it is.
+/// `.None` when it doesn't. A random one is for level 80 alone.
+pub fn battle_bracket(kind: u32, level: u32, see: See) -> Option<u32> {
+    if kind == proto.battlefield.RANDOM { return if level == 80u32 { .Some(0) } else { .None } }
+    let map = see.tables.table(.Battlegrounds).find(kind)?.i32(1)
+    let rows = see.tables.table(.BattleBrackets)
+    let seen = false
+    for i in 0u64..rows.len() {
+        let r = rows.at(i)?
+        if map >= 0 && r.i32(1) == map {
+            if r.u32(3) <= level && level <= r.u32(4) { return .Some(r.u32(2)) }
+            seen = true
+        } else if seen { return .None }
+    }
+    .None
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// BattlemasterList.9: arenas. The rest are battlegrounds.
+const ARENAS: u32 = 4
+
+/// Asks for the battles of a kind, as the window for player against player does.
+pub fn Battles.ask_list(mut b: Battles, kind: u32, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if see.tables.table(.Battlegrounds).find(kind) is .None { return .Some(.NoSuch) }
+    let me = see.me()
+    // Someone who gains no experience has it switched off in his flags.
+    let gains = see.level(me) < see.field(me, fields.PLAYER_MAX_LEVEL) && (see.field(me, fields.PLAYER_FLAGS) >> 25u32) & 1u32 != 0u32
+    b.write({ mut k =>
+        k.kind = kind
+        k.list = []
+        // The window that is open now belongs to nobody.
+        k.master = 0
+        k.open = false
+        let at = begin(mut tx, wire.CMSG_BATTLEFIELD_LIST)
+        proto.battlefield.put_list(mut tx, kind, 1u8, gains)
+        end(mut tx, at)
+    })
+    .None
+}
+
+/// Joins the queue for a battleground of the last list: for a row of it, or for the first that has
+/// room. Arenas have `join_arena`.
+pub fn Play.join_battle(p: Play, row: Option<u64>, group: bool, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(x) = p.battles.book else { return .Some(.NotOpen) }
+    let k = x.view_of()[0]
+    let .Some(kind) = see.tables.table(.Battlegrounds).find(k.kind) else { return .Some(.NoSuch) }
+    if kind.u32(9) == ARENAS { return .Some(.NoSuch) }
+    if group && p.too_many(kind.u32(28)) { return .Some(.Says(.BattleTooMany)) }
+    if p.in_battleground(see) { return .Some(.Says(.BattleAlready)) }
+    let instance = 0u32
+    if row is .Some(i) {
+        // Only a battlemaster lets us choose.
+        if k.master == 0 { return .Some(.NoSuch) }
+        let .Some(l) = proto.battlefield.read_list(k.list) else { return .Some(.NoSuch) }
+        let all = l.instances
+        if i >= all.len() { return .Some(.NoSuch) }
+        for _i in 0u64..i { let _ = all.next() }
+        if all.next() is .Some(one) { instance = one.id }
+    }
+    let at = begin(mut tx, wire.CMSG_BATTLEMASTER_JOIN)
+    proto.battlefield.put_join(mut tx, k.master, k.kind, instance, group)
+    end(mut tx, at)
+    .None
+}
+
+/// Joins the queue for an arena at the battlemaster whose window is open. `size` is 0 for two against
+/// two, 1 for three and 2 for five. A rated match needs the whole team.
+pub fn Play.join_arena(p: Play, size: u8, way: ArenaWay, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(x) = p.battles.book else { return .Some(.NotOpen) }
+    let k = x.view_of()[0]
+    let .Some(kind) = see.tables.table(.Battlegrounds).find(k.kind) else { return .Some(.NoSuch) }
+    if kind.u32(9) != ARENAS || size > 2u8 { return .Some(.NoSuch) }
+    if way != .Alone && p.too_many(kind.u32(28)) { return .Some(.Says(.BattleTooMany)) }
+    let at = begin(mut tx, wire.CMSG_BATTLEMASTER_JOIN_ARENA)
+    proto.battlefield.put_join_arena(mut tx, k.master, size, way != .Alone, way == .Rated)
+    end(mut tx, at)
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArenaWay { Alone, Group, Rated }
+
+/// Whether our group is larger than a kind of battle takes. The others of a party are counted without
+/// us, those of a raid with us, as the game does.
+fn Play.too_many(p: Play, most: u32) -> bool {
+    if !p.party.grouped() { return false }
+    let n = p.party.members.len()
+    if p.party.is_raid() { n + 1 > most.to_u64() } else { n > most.to_u64() }
+}
+
+/// Whether we are in a battleground. An arena is none.
+priv fn Play.in_battleground(p: Play, see: See) -> bool {
+    p.battles.playing() is .Some(b) && see.tables.data.map(b.queue.map) is .Some(m) && m.instance_type() == 3u32
+}
+
+/// Follows an invitation, or gives up a place in the queue. Someone who fights, is dead or falls
+/// can't go in.
+pub fn Play.answer_battle(p: Play, slot: u64, enter: bool, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(place) = p.battles.place(slot) else { return .Some(.NoSuch) }
+    if enter && !p.in_battleground(see) && p.cant_be_moved(see) is .Some(line) { return .Some(.Says(line)) }
+    let at = begin(mut tx, wire.CMSG_BATTLEFIELD_PORT)
+    proto.battlefield.put_port(mut tx, place.queue, enter)
+    end(mut tx, at)
+    .None
+}
+
+/// What keeps us from being taken to another place.
+fn Play.cant_be_moved(p: Play, see: See) -> Option<Line> {
+    let me = see.me()
+    // Our pet fights. The server sets it for its owner.
+    if (see.unit_flags(me) & 0x800u32) != 0u32 { return .Some(.InCombat) }
+    if see.health(me) == 0u32 { return .Some(.Dead) }
+    if (p.stand.flags & proto.movement.FALLING) != 0u32 { return .Some(.Falling) }
+    .None
+}
+
+/// Leaves the battle we are in.
+pub fn Battles.leave(b: Battles, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if b.playing() is .None { return .Some(.NoSuch) }
+    let at = begin(mut tx, wire.CMSG_LEAVE_BATTLEFIELD)
+    proto.battlefield.put_leave(mut tx)
+    end(mut tx, at)
+    .None
+}
+
+/// Asks for the score. The first time it goes out at once, then every five seconds at most and only
+/// while a battleground runs: the server sends the last one by itself.
+pub fn Play.ask_score(mut p: Play, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(place) = p.battles.playing() else { return .Some(.NoSuch) }
+    let arena = place.queue.arena != 0u8 || (see.tables.data.map(place.queue.map) is .Some(m) && m.instance_type() == ARENAS)
+    let over = false
+    p.battles.with_board({ s => over = s.winner is .Some(_) })
+    let sent = false
+    p.battles.write({ mut k =>
+        if k.board_ms == 0 || (!arena && !over && now_ms >= later(k.board_ms, BATTLE_ASK_MS)) {
+            k.board_ms = std.num.max(now_ms, 1)
+            sent = true
+        }
+    })
+    if !sent { return .Some(.TooSoon) }
+    send_empty(mut tx, wire.MSG_PVP_LOG_DATA.to_u32())
+    .None
+}
+
+/// Asks where the others are.
+pub fn Battles.ask_positions(mut b: Battles, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if b.playing() is .None { return .Some(.NoSuch) }
+    let sent = false
+    b.write({ mut k =>
+        if k.spots_ms == 0 || now_ms >= later(k.spots_ms, BATTLE_ASK_MS) {
+            k.spots_ms = std.num.max(now_ms, 1)
+            sent = true
+        }
+    })
+    if !sent { return .Some(.TooSoon) }
+    send_empty(mut tx, wire.MSG_BATTLEGROUND_PLAYER_POSITIONS.to_u32())
+    .None
+}
+
+/// Asks a spirit guide when it raises the dead, or, to `wait`, to be raised with them.
+pub fn ask_guide(guide: u64, wait: bool, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if !see.known(guide) { return .Some(.NoSuch) }
+    send_guid(mut tx, if wait { wire.CMSG_AREA_SPIRIT_HEALER_QUEUE } else { wire.CMSG_AREA_SPIRIT_HEALER_QUERY }, guide)
+    .None
+}
+
+// --- Battles of the open world ------------------------------------------------------------------
+
+priv fn Battles.war_packet(mut b: Battles, op: u16, body: [u8], mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_BATTLEFIELD_MGR_QUEUE_INVITE => {
+            let .Some(x) = proto.battlefield.read_battle(body) else { return notes.spoiled() }
+            notes.add(.Battles(.WarQueueOpen { battle: x.battle, warmup: x.on }))
+        },
+        wire.SMSG_BATTLEFIELD_MGR_QUEUE_REQUEST_RESPONSE => {
+            let .Some(x) = proto.battlefield.read_waits(body) else { return notes.spoiled() }
+            b.write({ mut k => k.war.become(x.battle, if x.accepted { 1u32 } else { 0u32 }, x.zone, 0) })
+            notes.add(.Battles(.WarQueued { battle: x.battle, zone: x.zone, accepted: x.accepted, warmup: x.warmup }))
+        },
+        wire.SMSG_BATTLEFIELD_MGR_ENTRY_INVITE => {
+            let .Some(x) = proto.battlefield.read_entry(body) else { return notes.spoiled() }
+            b.write({ mut k => k.war.become(x.battle, 2, x.zone, x.until) })
+            notes.add(.Battles(.WarInvites { battle: x.battle }))
+        },
+        wire.SMSG_BATTLEFIELD_MGR_ENTERED => {
+            let .Some((battle, back)) = proto.battlefield.read_entered(body) else { return notes.spoiled() }
+            b.write({ mut k => k.war.over(battle) })
+            if back { notes.add(.Battles(.Says(.AwayCleared))) }
+            notes.add(.Battles(.WarEntered { battle }))
+        },
+        wire.SMSG_BATTLEFIELD_MGR_EJECT_PENDING => {
+            let .Some(x) = proto.battlefield.read_battle(body) else { return notes.spoiled() }
+            notes.add(.Battles(.WarEjects { battle: x.battle, remote: x.on }))
+        },
+        wire.SMSG_BATTLEFIELD_MGR_EJECTED => {
+            let .Some(x) = proto.battlefield.read_ejected(body) else { return notes.spoiled() }
+            if x.reason != 0u8 && x.reason != 3u8 && x.reason != 6u8 && x.reason <= 11u8 { b.write({ mut k => k.war.over(x.battle) }) }
+            notes.add(.Battles(.WarEjected { battle: x.battle, reason: x.reason, moved: x.moved }))
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Another battle only takes over when we wait for none.
+priv fn War.become(mut w: War, battle: u32, status: u32, zone: u32, until: u32) {
+    if w.battle != battle && w.zone != 0u32 && w.status != 0u32 { return }
+    if zone != 0u32 { w.zone = zone }
+    if until != 0u32 { w.until = until }
+    w.battle = battle
+    w.status = status
+}
+
+priv fn War.over(mut w: War, battle: u32) {
+    if w.battle == battle || w.zone == 0u32 || w.status == 0u32 {
+        w.battle = battle
+        w.status = 0
+    }
+}
+
+/// Answers `WarInvites`.
+pub fn Battles.answer_entry(b: Battles, yes: bool, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let w = b.war()
+    if w.status != 2u32 { return .Some(.NoSuch) }
+    war_answer(wire.CMSG_BATTLEFIELD_MGR_ENTRY_INVITE_RESPONSE, w.battle, yes, mut tx)
+    .None
+}
+
+/// Answers `WarQueueOpen`.
+pub fn answer_queue(battle: u32, yes: bool, mut tx: std.bytes.Bytes) { war_answer(wire.CMSG_BATTLEFIELD_MGR_QUEUE_INVITE_RESPONSE, battle, yes, mut tx) }
+
+priv fn war_answer(op: u32, battle: u32, yes: bool, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, op)
+    proto.battlefield.put_answer(mut tx, battle, yes)
+    end(mut tx, at)
+}
+
+/// Asks to wait for a battle of the open world, or, to `quit`, leaves it or its queue.
+pub fn ask_war(battle: u32, quit: bool, mut tx: std.bytes.Bytes) {
+    let at = begin(mut tx, if quit { wire.CMSG_BATTLEFIELD_MGR_EXIT_REQUEST } else { wire.CMSG_BATTLEFIELD_MGR_QUEUE_REQUEST })
+    tx.push_u32_le(battle)
+    end(mut tx, at)
+}
+
+pub fn Battles.heap(b: Battles) -> u64 {
+    let .Some(x) = b.book else { return 0 }
+    let k = x.view_of()[0]
+    std.mem.size_of<BattleBook>() + k.list.cap() + k.board.cap() + k.spots.cap()
+}

@@ -1,0 +1,230 @@
+/// Particles of models: fire, smoke, sparks, fountains, the shine of magic. How they are born, fly
+/// and die. smoke_draw.blood makes squares of them.
+///
+/// A source with flag 0x10 keeps its particles in the model's own axes, so that they move with it.
+/// The others let them go into the world. All of it happens in the game's axes, z up.
+///
+/// From wrathplus-world/src/particles/{emit,sim,quads}.rs and particles.rs. Left out: particles
+/// that are models, sources that each particle carries, setting them on the ground at birth
+/// (0x2000), and riding on ships.
+namespace scene
+
+@derive(Copy)
+priv struct Grain { at: models.Vec3, way: models.Vec3, age: f32, life: f32, seed: u32, fresh: bool }
+
+/// The particles of one source.
+priv struct Swarm {
+    grains: Vec<Grain>
+    /// Particles owed, and whether it gave any the last time.
+    owed: f32, was_on: bool
+    /// Where the source was, for those that follow it or start with its speed.
+    was_at: Option<models.Vec3>, gathered: f32, carried: models.Vec3
+}
+priv fn no_swarm() -> Swarm { Swarm { grains: [], owed: 0.0, was_on: false, was_at: .None, gathered: 0.0, carried: models.ZERO } }
+
+/// All sources of one model in one place.
+priv struct Cloud { swarms: Vec<Swarm>, dice: u32, now: f64, turn: u64 }
+
+/// No more than so many at once from one source.
+priv const MOST_GRAINS: u64 = 1024
+/// A longer step than this would throw them far, so it is taken in parts.
+priv const LONGEST_PUFF: f32 = 0.1
+/// A cloud that nobody saw for longer goes on as if no time had passed.
+priv const LONGEST_REST: f64 = 1.0
+
+@overflow(wrap)
+priv fn roll(mut s: u32) -> u32 {
+    let x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    s = x
+    x
+}
+/// From 0 to below 1, and between -1 and 1.
+priv fn roll_one(mut s: u32) -> f32 { (roll(mut s) >> 8).to_f32() / 16777216.0 }
+priv fn roll_way(mut s: u32) -> f32 { roll_one(mut s) * 2.0 - 1.0 }
+
+/// Puts in what a source owes after `dt` seconds. One with `burst` gives all at once when it is
+/// switched on, the others pour.
+priv fn owe(mut w: Swarm, burst: bool, rate: f32, on: bool, share: f32, dt: f32) {
+    if !on { w.owed = 0.0 }
+    let rate: f32 = if on && rate > 0.0 { rate.min(1.0e5) } else { 0.0 }
+    let gives = rate > 0.0
+    if burst { if gives && !w.was_on { w.owed = (rate * share).trunc() } } else if gives { w.owed += rate * share * dt }
+    w.was_on = gives
+}
+
+/// Where a particle is born and which way it goes, in the model's axes. The client turns every
+/// source a quarter round z.
+priv fn born(q: models.Particles, n: models.Source, mut dice: u32) -> (models.Vec3, models.Vec3) {
+    if q.shape is .Curve && !q.curve.points.is_empty() {
+        let (from, to) = (n.length.clamp(0.0, 1.0), n.width.clamp(0.0, 1.0))
+        let t = from + roll_one(mut dice) * (to - from)
+        let at = q.curve.at(t)
+        let way = models.ZERO
+        if n.depth != 0.0 { way = at.sub(models.UNMOVED.z.times(n.depth)).unit_or(models.UNMOVED.z) }
+        else if n.spread_up != 0.0 {
+            // Upwards, turned round the curve.
+            let e = q.curve.way(t).unit_or(models.UNMOVED.z)
+            let a = roll_way(mut dice) * n.spread_up
+            way = models.UNMOVED.z.times(a.cos()).add(e.cross(models.UNMOVED.z).times(a.sin())).add(e.times(e.z * (1.0 - a.cos())))
+            if n.spread_around != 0.0 { at = at.add(way.times(roll_one(mut dice) * n.spread_around)) }
+        }
+        return (q.at.add(quarter(at)), quarter(way))
+    }
+    let (at, way) = (models.ZERO, models.UNMOVED.z)
+    if q.shape is .Sphere {
+        let far = n.length + roll_one(mut dice) * (n.width - n.length).max(0.0)
+        let (a, b) = (roll_way(mut dice) * n.spread_up, roll_way(mut dice) * n.spread_around)
+        let shell = models.Vec3 { x: a.cos() * b.cos(), y: a.cos() * b.sin(), z: a.sin() }
+        at = shell.times(far)
+        if q.flags & 0x100 == 0 { way = shell }
+    } else {
+        at = models.Vec3 { x: roll_way(mut dice) * 0.5 * n.length, y: roll_way(mut dice) * 0.5 * n.width, z: 0.0 }
+        if n.depth == 0.0 {
+            let (a, b) = (roll_way(mut dice) * n.spread_up, roll_way(mut dice) * n.spread_around)
+            way = models.Vec3 { x: a.sin() * b.cos(), y: a.sin() * b.sin(), z: a.cos() }
+        }
+    }
+    // From a point below, all fly apart.
+    if n.depth != 0.0 { way = at.sub(models.UNMOVED.z.times(n.depth)).unit_or(models.UNMOVED.z) }
+    (q.at.add(quarter(at)), quarter(way))
+}
+@inline
+priv fn quarter(v: models.Vec3) -> models.Vec3 { models.Vec3 { x: -v.y, y: v.x, z: v.z } }
+
+/// Takes one source `dt` seconds on. `at` takes the model's points to the world. `share` thins out
+/// what is far away.
+priv fn puff(mut w: Swarm, q: models.Particles, n: models.Source, at: models.Mat, share: f32, dt: f32, mut dice: u32) {
+    let own = q.flags & 0x10 != 0
+    let here = at.point(q.at)
+    let by = here.sub(w.was_at ?? here)
+    w.was_at = .Some(here)
+    let follow = models.ZERO
+    if q.flags & 0x4000 != 0 && (q.follow[2] - q.follow[0]).abs() >= 1.0e-6 {
+        let slope = (q.follow[3] - q.follow[1]) / (q.follow[2] - q.follow[0])
+        let k = (slope * (by.length() / dt) + q.follow[1] - slope * q.follow[0]).clamp(0.0, 1.0)
+        follow = if own { home_way(at, by.times(k)) } else { by.times(k) }
+    }
+    if q.flags & 0x40 != 0 {
+        w.gathered += dt
+        if w.gathered > 1.0 / 30.0 {
+            w.carried = if w.grains.is_empty() { models.ZERO } else { by.times(1.0 / 30.0 / w.gathered * q.inherit) }
+            w.gathered = 0.0
+        }
+    }
+    // Those that die when they fly away from the source, and where that is for them.
+    let middle: Option<models.Vec3> = if q.flags & 0x80 != 0 { .Some(if own { q.at } else { here }) } else { .None }
+    let slows = (dt * q.drag).min(1.0)
+    let kept = 0u64
+    for k in 0u64..w.grains.len() {
+        let g = w.grains[k]
+        g.age += dt
+        let dead = !(g.age < g.life)
+        if g.fresh { g.fresh = false } else { g.at = g.at.add(follow) }
+        let way = g.way
+        g.at = g.at.add(way.times(dt))
+        g.at.z -= 0.5 * n.gravity * dt * dt
+        g.way.z -= n.gravity * dt
+        if q.drag != 0.0 { g.way = g.way.times(1.0 - slows) }
+        if middle is .Some(m) { if way.dot(g.at.sub(m)) > 0.0 { dead = true } }
+        // The order stays, for it is seen where they mix.
+        if !dead { w.grains[kept] = g; kept += 1 }
+    }
+    w.grains.truncate(kept)
+    owe(mut w, q.flags & 0x8000 != 0, n.rate, n.on, share, dt)
+    while w.owed >= 1.0 && w.grains.len() < MOST_GRAINS {
+        w.owed -= 1.0
+        let (p, way) = born(q, n, mut dice)
+        way = way.times(n.speed * (1.0 + n.speed_variation * roll_way(mut dice)))
+        if !own { p = at.point(p); way = at.turn(way) }
+        if q.flags & 0x40 != 0 && w.carried != models.ZERO {
+            let more = w.carried.times(1.0 + n.speed_variation * roll_way(mut dice))
+            way = way.add(if own { home_way(at, more) } else { more })
+        }
+        let seed = roll(mut dice)
+        // So that those of one step don't fly as one.
+        let age: f32 = if q.flags & 0x8000 != 0 { 0.0 } else { roll_one(mut dice) * dt }
+        w.grains.push(Grain { at: p, way, age, life: n.lifespan, seed, fresh: true })
+    }
+    // More than fits is lost, or it would all come later.
+    w.owed = w.owed.min(1.0)
+}
+
+/// A way in the world, in the axes of a model that is turned and has one size.
+priv fn home_way(at: models.Mat, v: models.Vec3) -> models.Vec3 {
+    let k = 1.0 / at.x.dot(at.x).max(1.0e-12)
+    models.Vec3 { x: at.x.dot(v) * k, y: at.y.dot(v) * k, z: at.z.dot(v) * k }
+}
+
+/// 128 numbers from 0 to 1 that make particles flicker.
+priv fn twinkles() -> [f32; 128] {
+    let s = 0xC0FF_EE11u32
+    let t = [0.0f32; 128]
+    for i in 0u64..128 { t[i] = roll_one(mut s) }
+    t
+}
+
+/// How far a particle has turned. Of those that turn backwards every other one turns forwards.
+priv fn turned_by(spin: f32, age: f32, seed: u32) -> f32 {
+    let a = spin * age
+    if a < 0.0 && seed & 0x20 != 0 { -a } else { a }
+}
+
+/// The squares of a swarm: six words a point, in yards from the eye.
+priv fn put_swarm(mut out: Vec<u32>, w: Swarm, q: models.Particles, at: models.Mat, s: Sight, twinkle: [f32; 128], alpha: f32, tint: [f32; 3]) {
+    let own = q.flags & 0x10 != 0
+    let (right, up) = (vec_of(s.right), vec_of(s.up))
+    let size: f32 = if q.flags & 0x20 != 0 { at.x.length().max(1.0e-4) } else { 1.0 }
+    // Some lie flat in the plane of their source.
+    let (across, along) = if q.flags & 0x1000 != 0 { (at.turn(models.UNMOVED.y), at.turn(models.UNMOVED.x).times(-1.0)) } else { (right, up) }
+    let (wide, high) = (1.0 / q.sheet_columns.to_f32(), 1.0 / q.sheet_rows.to_f32())
+    let eye = vec_of(s.at)
+    for g in w.grains {
+        let noise = twinkle[((q.twinkle_speed * g.age).clamp(0.0, 255.0).to_u32() + (g.seed & 127)).to_u64() & 127]
+        if q.twinkle_share < 1.0 && noise > q.twinkle_share { continue }
+        let now = q.life.at(if g.life > 0.0 { g.age / g.life } else { 1.0 })
+        let half: f32 = now.size * size * (if (q.twinkle_high - q.twinkle_low).abs() < 1.0e-6 { 1.0 } else { noise * (q.twinkle_high - q.twinkle_low) + q.twinkle_low })
+        let mid = (if own { at.point(g.at) } else { g.at }).sub(eye)
+        if !(mid.dot(mid) < 1.0e8) || !(half.abs() < 1.0e4) { continue }
+        let c = now.colour
+        let colour = shade_of(c[0] * tint[0]) | shade_of(c[1] * tint[1]) << 8 | shade_of(c[2] * tint[2]) << 16 | shade_of(c[3] * alpha) << 24
+        if q.look != 1 {
+            let (r, u) = (across.times(half), along.times(half))
+            if q.spin != 0.0 {
+                let a = turned_by(q.spin, g.age, g.seed)
+                let (sa, ca) = (a.sin(), a.cos())
+                r = across.times(ca * half).add(along.times(sa * half))
+                u = along.times(ca * half).sub(across.times(sa * half))
+            }
+            let (u0, v0) = cell_corner(now.head, q, wide, high)
+            put_square(mut out, [mid.sub(r).sub(u), mid.add(r).sub(u), mid.add(r).add(u), mid.sub(r).add(u)], [[u0, v0 + high], [u0 + wide, v0 + high], [u0 + wide, v0], [u0, v0]], colour)
+        }
+        if q.look == 0 { continue }
+        let (u0, v0) = cell_corner(now.tail, q, wide, high)
+        // Back along its flight, as far as it came in some time.
+        let long: f32 = if q.flags & 0x400 != 0 { q.tail.min(g.age) } else { q.tail }
+        let tail = (if own { at.turn(g.way) } else { g.way }).times(-long)
+        let (x, y) = (tail.dot(right), tail.dot(up))
+        let flat: f32 = x * x + y * y
+        if !(flat >= 7.7e-4) {
+            let (r, u) = (right.times(half), up.times(half))
+            put_square(mut out, [mid.sub(r).sub(u), mid.add(r).sub(u), mid.add(r).add(u), mid.sub(r).add(u)], [[u0, v0 + high], [u0 + wide, v0 + high], [u0 + wide, v0], [u0, v0]], colour)
+        } else {
+            let side = up.times(x).sub(right.times(y)).times(half / flat.sqrt())
+            put_square(mut out, [mid.sub(side), mid.add(side), mid.add(tail).add(side), mid.add(tail).sub(side)], [[u0, v0 + high], [u0, v0], [u0 + wide, v0], [u0 + wide, v0 + high]], colour)
+        }
+    }
+}
+
+/// A picture of a sheet. Past the last row the sheet begins again.
+priv fn cell_corner(cell: u16, q: models.Particles, wide: f32, high: f32) -> (f32, f32) {
+    ((cell & (q.sheet_columns - 1)).to_f32() * wide, (cell / q.sheet_columns).to_f32() * high)
+}
+@inline
+priv fn shade_of(v: f32) -> u32 { (v.clamp(0.0, 1.0) * 255.0).round().to_u32() }
+@inline
+priv fn put_square(mut out: Vec<u32>, p: [models.Vec3; 4], uv: [[f32; 2]; 4], colour: u32) {
+    for i in 0u64..4 { weather_point(mut out, list_of(p[i]), uv[i][0], uv[i][1], colour) }
+}

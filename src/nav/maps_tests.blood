@@ -1,0 +1,540 @@
+/// `Maps` over small meshes made here, so that no game files are needed.
+namespace nav
+
+/// How many cells a made tile has along each side.
+priv const SIDE: i32 = 8
+priv const YARD: f32 = 66.666664
+
+/// One square of ground in a made tile: `i` counts along WoW's y, `k` along its x. Squares of one
+/// layer that touch are linked, whatever their heights.
+@derive(Copy)
+priv struct Square { i: i32, k: i32, z: f32 = 0.0, kind: u16 = 1, layer: u32 = 0 }
+
+/// Every square of a tile for which `keep` says so.
+priv fn field(keep: fn(i32, i32) -> bool) -> Vec<Square> {
+    let out: Vec<Square> = []
+    for k in 0i32..SIDE { for i in 0i32..SIDE { if keep(i, k) { out.push(Square { i, k }) } } }
+    out
+}
+
+priv fn meadow(_i: i32, _k: i32) -> bool { true }
+/// Two rooms, x below 267 and above 333, and a door at y 400 to 467.
+priv fn rooms(i: i32, k: i32) -> bool { k != 4 || i == 6 }
+priv fn island(_i: i32, k: i32) -> bool { k != 4 }
+
+priv fn at_square(cells: [Square], i: i32, k: i32, layer: u32) -> u32 {
+    for n in 0u64..cells.len() { if cells[n].i == i && cells[n].k == k && cells[n].layer == layer { return (n + 1).to_u32() } }
+    0
+}
+
+priv fn put_f32(mut b: std.bytes.Bytes, v: f32) { b.push_u32_le(v.to_bits()) }
+
+/// The bytes of an .mmtile for the grid cell. With `hills` every other corner is that much higher.
+priv fn tile_file(gx: i32, gy: i32, cells: [Square], hills: f32) -> Vec<u8> {
+    let n = cells.len().to_u32()
+    let b = std.bytes.Bytes.new()
+    let (left, low) = ((31 - gy).to_f32() * GRID_SIZE, (31 - gx).to_f32() * GRID_SIZE)
+    let links = n * 8
+    let size = 100 + n * 4 * 12 + n * 32 + links * 16 + n * 12 + n * 2 * 4 + (n + 1) * 16
+    for v in [0x4d4d4150u32, 7, 20, size] { b.push_u32_le(v) }
+    for _ in 0u32..10 { b.push_u32_le(0) }
+    // Detour's header.
+    for v in [0x444e4156u32, 7, (53 - gy).to_u32(), (63 - gx).to_u32(), 0, 0, n, n * 4, links, n, 0, n * 2, n + 1, 0, n] { b.push_u32_le(v) }
+    for v in [1.6f32, 0.533, 1.6, left, -100.0, low, left + GRID_SIZE, 100.0, low + GRID_SIZE, 3.75] { put_f32(mut b, v) }
+    let corners: [(i32, i32); 4] = [(0, 0), (0, 1), (1, 1), (1, 0)]
+    for c in cells {
+        for (di, dk) in corners {
+            put_f32(mut b, left + (c.i + di).to_f32() * YARD)
+            put_f32(mut b, c.z + (if (c.i + di + c.k + dk) % 2 == 1 { hills } else { 0.0f32 }))
+            put_f32(mut b, low + (c.k + dk).to_f32() * YARD)
+        }
+    }
+    for at in 0u64..cells.len() {
+        let c = cells[at]
+        b.push_u32_le(0)
+        for v in 0u32..6 { b.push_u16_le(if v < 4 { (at * 4).to_u16() + v.to_u16() } else { 0u16 }) }
+        // The sides in the order of the corners: toward lower i, higher k, higher i, lower k.
+        for (di, dk, side) in [(-1i32, 0i32, 4u16), (0i32, 1i32, 2u16), (1i32, 0i32, 0u16), (0i32, -1i32, 6u16)] {
+            let (i, k) = (c.i + di, c.k + dk)
+            let border = i < 0 || k < 0 || i == SIDE || k == SIDE
+            b.push_u16_le(if border { if c.layer == 0 { 0x8000 | side } else { 0u16 } } else { at_square(cells, i, k, c.layer).to_u16() })
+        }
+        b.push_u32_le(0)
+        b.push_u16_le(c.kind)
+        b.push_byte(4)
+        b.push_byte(c.kind.to_u8())
+    }
+    for _ in 0u32..links * 4 { b.push_u32_le(0) }
+    for at in 0u32..n { b.push_u32_le(0); b.push_u32_le(at * 2); b.push_byte(0); b.push_byte(2); b.push_u16_le(0) }
+    for _ in 0u32..n { for v in [0u8, 1, 2, 0x05, 0, 2, 3, 0x14] { b.push_byte(v) } }
+    // The tree: a root that is skipped as a whole, and a leaf for each square.
+    for v in [0u16, 0, 0, 2000, 750, 2000] { b.push_u16_le(v) }
+    b.push_u32_le((0i32 - (n + 1).to_i32()).to_u32())
+    for at in 0u64..cells.len() {
+        let c = cells[at]
+        let (i, k) = ((c.i * 250).to_u16(), (c.k * 250).to_u16())
+        let z = ((c.z + 100.0) * 3.75).to_u16()
+        for v in [i, z, k, i + 250, z + (hills * 3.75).to_u16() + 1, k + 250] { b.push_u16_le(v) }
+        b.push_u32_le(at.to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The bytes of an .mmap whose tiles begin ten cells in from the east.
+priv fn map_file() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [GRID_SIZE * -22.0, -500.0, GRID_SIZE * -32.0, GRID_SIZE, GRID_SIZE] { put_f32(mut b, v) }
+    b.push_u32_le(4096)
+    b.push_u32_le(0x8000_0000)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ask_way(from: [f32; 3], to: [f32; 3]) -> Query { Query { map: 7, from, to } }
+
+priv fn passes(r: Route, x: f32, y: f32) -> bool {
+    for p in r.points { if (p[0] - x).abs() < 0.1 && (p[1] - y).abs() < 0.1 { return true } }
+    false
+}
+
+/// How near the lines between the corners come to a place.
+priv fn nearest_to(r: Route, x: f32, y: f32) -> f32 {
+    let best = 1.0e9f32
+    for i in 1u64..r.points.len() {
+        let (a, b) = (r.points[i - 1], r.points[i])
+        for k in 0u32..=100 {
+            let t = k.to_f32() / 100.0
+            best = std.num.min(best, level([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0], [x, y, 0.0]))
+        }
+    }
+    best
+}
+
+// wrathplus-nav, grid_cells_match_the_server_naming: Northshire Abbey is in 0004832.mmtile.
+test "grid cells match the server's naming" {
+    assert grid(-8913.0) == 48 && grid(-137.0) == 32
+    assert grid(0.0) == 32
+}
+
+test "a route goes through the door" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(rooms), 0.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let r = m.route(ask_way([100.0, 100.0, 1.0], [450.0, 100.0, 1.0]))?
+        assert r.complete && !r.steep && !r.cut
+        assert passes(r, 266.6667, 400.0) && passes(r, 333.3333, 400.0)
+        let last = r.points.len() - 1
+        assert r.points[0] == [100.0f32, 100.0, 0.0] && r.points[last] == [450.0f32, 100.0, 0.0]
+        // The shortest way is 732 yards. Detour goes by the squares' sides and turns once too often.
+        assert r.length() > 732.0 && r.length() < 770.0
+        // The way over the ground has every corner in it, at the feet's height.
+        assert r.marks.len() == r.points.len()
+        for i in 0u64..r.points.len() {
+            let g = r.ground[r.marks[i].to_u64()]
+            assert level(g, r.points[i]) < 0.01 && (g[2] + 0.4).abs() < 0.001
+        }
+        assert m.stats() == Stats { tiles: 1, bytes: m.stats().bytes, read: 1, dropped: 0, searches: 1 }
+        assert m.bad_tiles().is_empty()
+    }
+}
+
+test "an unreachable goal gives the way as far as it goes" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(island), 0.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let r = m.route(ask_way([100.0, 100.0, 1.0], [450.0, 100.0, 1.0]))?
+        assert !r.complete && !r.cut
+        let end = r.points[r.points.len() - 1]
+        // At the river, in the square that Detour found nearest to the goal.
+        assert (end[0] - 266.6667).abs() < 0.1 && (end[1] - 100.0).abs() < YARD
+        // Beside the ground, and far above it: the taller boxes find it.
+        assert (try m.route(ask_way([100.0, 100.0, 1.0], [300.0, 100.0, 1.0]))) is .Err(.NoGround)
+        assert m.route(ask_way([100.0, 100.0, 40.0], [200.0, 100.0, 300.0]))?.complete
+        assert (try m.route(ask_way([100.0, 100.0, 1.0], [200.0, 100.0, 900.0]))) is .Err(.NoGround)
+    }
+}
+
+test "a route goes round an avoided circle, or through when there is no other way" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(meadow), 0.0))?
+        std.sys.Fs.write("008.mmap", map_file())?
+        std.sys.Fs.write("0083131.mmtile", tile_file(31, 31, field(rooms), 0.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let q = ask_way([33.0, 233.0, 1.0], [500.0, 233.0, 1.0])
+        assert nearest_to(m.route(q)?, 266.0, 233.0) < 1.0
+        q.avoid = [Circle { x: 266.0, y: 233.0, r: 40.0 }]
+        let round = m.route(q)?
+        assert round.complete && nearest_to(round, 266.0, 233.0) > 25.0
+        // Circles that are none change nothing, and a question's circles are gone with it.
+        q.avoid = [Circle { x: 266.0, y: 233.0, r: 0.0 }, Circle { x: 266.0, y: 233.0, r: 0.0 / 0.0 }]
+        assert nearest_to(m.route(q)?, 266.0, 233.0) < 1.0
+        let door = Query { map: 8, from: [100.0, 433.0, 1.0], to: [450.0, 433.0, 1.0], avoid: [Circle { x: 300.0, y: 433.0, r: 30.0 }] }
+        assert m.route(door)?.complete
+    }
+}
+
+test "water is crossed only when there is no other way, steep ground after that" {
+    provide { std.sys.MemFs, Detour } {
+        // The door is water or steep; map 9 has a dry one far to the side as well.
+        for (map, kind, both) in [(7u32, WATER, false), (8u32, STEEP, false), (9u32, WATER, true)] {
+            let cells: Vec<Square> = []
+            for c in field(rooms) { if c.k == 4 { cells.push(Square { kind, ..c }) } else { cells.push(c) } }
+            if both { cells.push(Square { i: 0, k: 4 }) }
+            std.sys.Fs.write("00$map.mmap", map_file())?
+            std.sys.Fs.write("00${map}3131.mmtile", tile_file(31, 31, cells, 0.0))?
+        }
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let q = ask_way([233.0, 433.0, 1.0], [366.0, 433.0, 1.0])
+        let wet = m.route(q)?
+        assert wet.complete && !wet.steep && wet.points.len() == 2
+        q.map = 8
+        let steep = m.route(q)?
+        assert steep.complete && steep.steep
+        q.map = 9
+        assert passes(m.route(q)?, 266.6667, 66.6667)
+        // Magma is never crossed.
+        let cells: Vec<Square> = []
+        for c in field(rooms) { if c.k == 4 { cells.push(Square { kind: MAGMA, ..c }) } else { cells.push(c) } }
+        std.sys.Fs.write("010.mmap", map_file())?
+        std.sys.Fs.write("0103131.mmtile", tile_file(31, 31, cells, 0.0))?
+        q.map = 10
+        assert !m.route(q)?.complete
+    }
+}
+
+test "the ground between two corners rises and falls" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(meadow), 20.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let r = m.route(ask_way([33.0, 100.0, 10.0], [500.0, 100.0, 10.0]))?
+        assert r.points.len() == 2 && r.ground.len() >= 8
+        for i in 1u64..r.ground.len() {
+            let (a, b) = (r.ground[i - 1], r.ground[i])
+            assert b[0] > a[0] && (b[1] - 100.0).abs() < 0.01
+            for t in [0.0f32, 0.25, 0.5, 0.75] {
+                let p = [a[0] + (b[0] - a[0]) * t, 100.0f32, a[2] + (b[2] - a[2]) * t]
+                let assert .Some(z) = m.floor(7, p, 5.0)?
+                assert (z - p[2]).abs() < 0.25
+            }
+        }
+    }
+}
+
+test "a goal without a height is looked for on other levels" {
+    provide { std.sys.MemFs, Detour } {
+        // At the goal a cellar without a way in, and the floor 40 yards over it.
+        let cells: Vec<Square> = []
+        for c in field(meadow) { if c.i == 6 && c.k == 6 { cells.push(Square { z: 40.0, ..c }) } else { cells.push(c) } }
+        cells.push(Square { i: 6, k: 6, layer: 1 })
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, cells, 0.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let q = ask_way([100.0, 100.0, 0.0], [433.0, 433.0, 0.0])
+        assert !m.route(q)?.complete
+        q.any_height = true
+        let r = m.route(q)?
+        assert r.complete && (r.points[r.points.len() - 1][2] - 40.0).abs() < 0.01
+        // The plain question again, then each floor once, not each of the 20 heights.
+        assert m.stats().searches == 3
+        assert m.floors(7, [433.0, 433.0, 20.0], 25.0)?.len() == 2
+        assert m.floors(7, [433.0, 433.0, 20.0], 25.0)?[0] < 0.0
+        let assert .Some(upper) = m.floor(7, [433.0, 433.0, 25.0], 50.0)?
+        assert (upper - 39.6).abs() < 0.001
+        assert m.floor(7, [433.0, 433.0, 20.0], 5.0)? is .None
+        let assert .Some(p) = m.nearest(7, [433.0, 433.0, 38.0], 5.0)?
+        assert p == [433.0f32, 433.0, 40.0]
+        assert m.nearest(7, [433.0, 433.0, 20.0], 5.0)? is .None
+    }
+}
+
+test "tiles join, and a hole is walked round" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        // Two by two tiles, x and y from 0 to 1067.
+        for (x, y) in [(31i32, 31i32), (30i32, 31i32), (31i32, 30i32), (30i32, 30i32)] { std.sys.Fs.write("007$x$y.mmtile", tile_file(x, y, field(meadow), 0.0))? }
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let q = ask_way([100.0, 100.0, 0.0], [900.0, 100.0, 0.0])
+        let straight = m.route(q)?
+        assert straight.complete && (straight.length() - 800.0).abs() < 1.0
+        assert m.stats().tiles == 4
+        let gone = ask_way([500.0, 1000.0, 0.0], [900.0, 1000.0, 0.0])
+        gone.map = 8
+        assert (try m.route(gone)) is .Err(.NoMap)
+        std.sys.Fs.write("009.mmap", map_file())?
+        for (x, y) in [(31i32, 31i32), (31i32, 30i32), (30i32, 30i32)] { std.sys.Fs.write("009$x$y.mmtile", tile_file(x, y, field(meadow), 0.0))? }
+        std.sys.Fs.write("0093031.mmtile", [1, 2, 3])?
+        q.map = 9
+        q.to = [900.0, 600.0, 0.0]
+        let round = m.route(q)?
+        assert round.complete && passes(round, 533.3333, 533.3333)
+        assert m.bad_tiles().len() == 1
+        assert m.bad_tiles()[0] == BadTile { file: "0093031.mmtile", why: .CutShort }
+    }
+}
+
+test "a wider margin finds a longer way round" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        // Four tiles in a row along y, with a river through three of them.
+        for y in 28i32..32 { std.sys.Fs.write("00731$y.mmtile", tile_file(31, y, field(if y == 28 { meadow } else { island }), 0.0))? }
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let q = ask_way([100.0, 100.0, 0.0], [450.0, 100.0, 0.0])
+        assert !m.route(q)?.complete
+        q.margin = 3
+        assert m.route(q)?.complete
+        // And the narrow question gets the same answer as before, whatever is loaded now.
+        q.margin = 1
+        assert !m.route(q)?.complete
+        q.margin = 4_000_000_000
+        assert m.route(q)?.complete
+    }
+}
+
+/// Every tile is in the cell that says so, and the bytes add up.
+priv fn books_agree(m: Maps) -> bool {
+    let bytes = 0u64
+    for i in 0u64..m.tiles.len() {
+        let t = m.tiles[i]
+        bytes += t.bytes
+        if m.sheets[t.sheet.to_u64()].cells[t.cell.to_u64()] != (i + 1).to_u32() { return false }
+    }
+    m.stats.tiles == m.tiles.len() && m.stats.bytes == bytes
+}
+
+test "old tiles make room, and routes stay the same" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        for x in 20i32..32 { for y in 20i32..32 { std.sys.Fs.write("007$x$y.mmtile", tile_file(x, y, field(rooms), 3.0))? } }
+        let one = tile_file(20, 20, field(rooms), 3.0).len()
+        let limit = one * 20
+        let small = Maps.open("", limit)
+        defer Maps.close(move small)
+        let large = Maps.open("", 1_000_000_000)
+        defer Maps.close(move large)
+        for i in 0u32..60 {
+            let x = 200.0 + (i * 1237 % 5000).to_f32()
+            let y = 200.0 + (i * 2411 % 5000).to_f32()
+            let q = ask_way([x, y, 0.0], [x + 700.0, y + 300.0 - (i % 7).to_f32() * 90.0, 0.0])
+            let a = try small.route(q)
+            let b = try large.route(q)
+            match (a, b) {
+                (.Ok(p), .Ok(q)) => { assert p == q },
+                (.Err(p), .Err(q)) => { assert p == q },
+                _ => { assert false },
+            }
+            assert small.stats().bytes <= limit && books_agree(small)
+            assert small.stats().tiles == small.stats().read - small.stats().dropped
+        }
+        assert small.stats().dropped > 100
+        // A box that can't fit at all is refused without reading any of it, and the next question works.
+        let before = small.stats()
+        assert (try small.route(ask_way([100.0, 100.0, 0.0], [5000.0, 5000.0, 0.0]))) is .Err(.TooFar)
+        assert small.stats() == before
+        assert small.route(ask_way([100.0, 100.0, 0.0], [200.0, 100.0, 0.0]))?.complete
+        assert small.stats().bytes <= limit
+    }
+}
+
+test "a file that can't be read now is read later" {
+    provide { std.sys.MemFs, Detour } {
+        let q = ask_way([100.0, 100.0, 1.0], [450.0, 100.0, 1.0])
+        // A folder in its place is there but can't be read, like any file while descriptors are short.
+        std.sys.Fs.create_dir_mode("007.mmap", 448)?
+        std.sys.Fs.create_dir_mode("0073131.mmtile", 448)?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        assert (try m.route(q)) is .Err(.Unreadable)
+        std.sys.Fs.rename("007.mmap", "away1")?
+        std.sys.Fs.write("007.mmap", map_file())?
+        assert (try m.route(q)) is .Err(.Unreadable)
+        assert (try m.floors(7, [100.0, 100.0, 0.0], 5.0)) is .Err(.Unreadable)
+        assert m.bad_tiles().is_empty() && books_agree(m)
+        std.sys.Fs.rename("0073131.mmtile", "away2")?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(meadow), 0.0))?
+        assert m.route(q)?.complete
+        // What isn't there, or is damaged, is not asked for again.
+        assert (try m.route(Query { map: 8, from: q.from, to: q.to })) is .Err(.NoMap)
+        std.sys.Fs.write("008.mmap", map_file())?
+        assert (try m.route(Query { map: 8, from: q.from, to: q.to })) is .Err(.NoMap)
+    }
+}
+
+/// From the first point to the last over tiles of open ground, 46 in a row along y.
+test "a far route comes in legs and doesn't read the whole map" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        for y in 8i32..54 { std.sys.Fs.write("00731${pad(y.to_u32(), 2)}.mmtile", tile_file(31, y, field(meadow), 0.0))? }
+        let m = Maps.open("", 10_000_000)
+        defer Maps.close(move m)
+        let goal: [f32; 3] = [300.0, 12000.0, 0.0]
+        let at: [f32; 3] = [100.0, -11000.0, 0.0]
+        let q = ask_way(at, goal)
+        q.any_height = true
+        let r = m.route(q)?
+        assert r.cut && !r.complete
+        // Three cells wide and at most a hundred in all, and the goal's own.
+        assert m.stats().read == 34 && m.stats().searches == 1
+        let legs = 1u32
+        while !r.complete && legs < 9 {
+            let end = r.points[r.points.len() - 1]
+            assert r.cut && level(end, goal) < level(at, goal) - 5000.0
+            at = end
+            r = m.route(ask_way(at, goal))?
+            legs += 1
+        }
+        assert legs == 2 && level(r.points[r.points.len() - 1], goal) < 0.1
+        // Neither does a question for the widest margin, though its goal is near.
+        let wide = Maps.open("", 10_000_000)
+        defer Maps.close(move wide)
+        let near = ask_way([100.0, 0.0, 0.0], [100.0, 900.0, 0.0])
+        near.margin = 64
+        assert wide.route(near)?.complete && wide.stats().read == 9
+        // A goal at the edge of the cells is still in them.
+        near.margin = 0
+        near.to = [100.0, 533.0, 0.0]
+        let short = m.route(near)?
+        assert short.complete && !short.cut
+    }
+}
+
+test "places outside of the world are refused" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        std.sys.Fs.write("0073131.mmtile", tile_file(31, 31, field(meadow), 0.0))?
+        let m = Maps.open("", 1_000_000)
+        defer Maps.close(move m)
+        let nan = 0.0f32 / 0.0
+        let inf = 1.0f32 / 0.0
+        for bad in [nan, inf, 0.0 - inf, 1.0e30, 17067.0, -99999.0] {
+            for k in 0u64..3 {
+                let p = [100.0f32, 100.0, 0.0]
+                p[k] = bad
+                if k == 2 && bad.abs() < 20000.0 { continue }
+                assert (try m.route(ask_way(p, [200.0, 200.0, 0.0]))) is .Err(.OffTheMap)
+                assert (try m.route(ask_way([200.0, 200.0, 0.0], p))) is .Err(.OffTheMap)
+                assert (try m.floor(7, p, 5.0)) is .Err(.OffTheMap)
+                assert (try m.nearest(7, p, 5.0)) is .Err(.OffTheMap)
+            }
+        }
+        assert (try m.floor(7, [100.0, 100.0, 0.0], nan)) is .Err(.OffTheMap)
+        // The corner of the world has no tiles, and cells past it aren't looked for.
+        assert (try m.route(ask_way([17000.0, -17000.0, 0.0], [16900.0, -16900.0, 0.0]))) is .Err(.NoGround)
+        assert m.stats().read == 0
+    }
+}
+
+/// A made tile of four squares, small enough to damage at every byte.
+priv fn small_tile() -> Vec<u8> {
+    tile_file(31, 31, [Square { i: 0, k: 0 }, Square { i: 1, k: 0 }, Square { i: 1, k: 1 }, Square { i: 0, k: 1, z: 1.0 }], 0.0)
+}
+
+/// Loads a tile and walks on it, if it is taken at all.
+priv fn try_tile(file: [u8]) -> bool needs { Detour, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("0073131.mmtile", file.to_vec())?
+    let m = Maps.open("", 1_000_000)
+    let _ = try m.route(ask_way([20.0, 20.0, 0.0], [120.0, 100.0, 0.0]))
+    let _ = try m.route(Query { map: 7, from: [100.0, 20.0, 9.0], to: [20.0, 110.0, 50.0], any_height: true, avoid: [Circle { x: 60.0, y: 60.0, r: 9.0 }] })
+    let _ = try m.floors(7, [66.6, 66.6, 0.0], 100.0)
+    let taken = m.stats().tiles == 1
+    Maps.close(move m)
+    taken
+}
+
+test "a tile cut at any length is refused" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        let whole = small_tile()
+        assert try_tile(whole)?
+        for n in 0u64..whole.len() { assert !try_tile(whole.view_of()[0u64..n])? }
+    }
+}
+
+test "a tile damaged at any byte is refused or safe to walk on" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("007.mmap", map_file())?
+        let whole = small_tile()
+        let taken = 0u64
+        for at in 0u64..whole.len() {
+            for v in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let bad = whole.clone()
+                if bad[at] == v { continue }
+                bad[at] = v
+                if try_tile(bad)? { taken += 1 }
+            }
+        }
+        // Heights and costs may be wrong; a tile isn't judged by those.
+        assert taken > 1000
+    }
+}
+
+test "a map header cut or damaged is refused or safe" {
+    provide { std.sys.MemFs, Detour } {
+        std.sys.Fs.write("0073131.mmtile", small_tile())?
+        let whole = map_file()
+        for n in 0u64..whole.len() {
+            std.sys.Fs.write("007.mmap", whole.view_of()[0u64..n].to_vec())?
+            let m = Maps.open("", 1_000_000)
+            assert (try m.route(ask_way([20.0, 20.0, 0.0], [120.0, 100.0, 0.0]))) is .Err(.BadMap)
+            Maps.close(move m)
+            for v in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let bad = whole.clone()
+                bad[n] = v
+                std.sys.Fs.write("007.mmap", bad)?
+                let d = Maps.open("", 1_000_000)
+                let _ = try d.route(ask_way([20.0, 20.0, 0.0], [120.0, 100.0, 0.0]))
+                Maps.close(move d)
+            }
+        }
+    }
+}
+
+/// What a program does with it: one thread owns the meshes, and answers go back by channel.
+priv fn serve(dir: str, limit: u64, asked: std.sync.Channel<(u64, Query)>, answers: std.sync.Channel<(u64, Result<Route, Refused>)>) needs { Detour, std.sys.Fs } {
+    let m = Maps.open(dir, limit)
+    while true {
+        let next: Result<(u64, Query), std.sync.ChannelClosed> = try asked.recv()
+        let .Ok(q) = next else { break }
+        let (id, query) = move q
+        let _ = answers.send((id, try m.route(query)))
+    }
+    Maps.close(move m)
+}
+
+test "a nav thread answers questions" {
+    provide { std.sys.Host, Detour, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nav")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(dir.join("007.mmap")?, map_file())?
+        std.sys.Fs.write(dir.join("0073131.mmtile")?, tile_file(31, 31, field(rooms), 0.0))?
+        let asked: std.sync.Channel<(u64, Query)> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move asked)
+        let answers: std.sync.Channel<(u64, Result<Route, Refused>)> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move answers)
+        let folder = dir.path()
+        let whole = 0u64
+        scope {
+            let nav = fork { serve(folder, 1_000_000, asked, answers) }
+            for i in 0u64..4 {
+                let _ = asked.send((i, ask_way([100.0, 50.0 + i.to_f32() * 20.0, 1.0], [450.0, 100.0, 1.0])))
+            }
+            std.sync.Channel.close(asked)
+            std.tasks.Task.join_ok(move nav)
+        }
+        for i in 0u64..4 {
+            let (id, r) = answers.recv()?
+            if id == i && r is .Ok(_) { whole += 1 }
+        }
+        assert whole == 4
+    }
+}

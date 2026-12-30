@@ -1,0 +1,404 @@
+/// What a spell is and whether it can be cast: its cost, time, range and cooldown; and casting it.
+///
+/// From wrathplus-ui/src/script/{spell_info,spellbook,wrath_spell_use,wrath_spell_range,wrath_secure}.rs and
+/// wrathplus-app-ui/src/{ui_spellbook/caster,ui_action/spell_use,ui_action/toggle}.rs.
+///
+/// Left out: the icon of the weapon in hand for Attack and Shoot; the link of a profession,
+/// second answer of `GetSpellLink`, which is nil here; and ranges and costs of the pet's own spells, which
+/// are those of ours.
+namespace agentapi
+
+/// Casts a spell as a press of its button does. When it still wants a target, `SpellIsTargeting` is
+/// true until somebody names one. A refusal says why in red.
+fn cast_here(mut c: game.Call, mut m: Mind, spell: u32, aim: play.Aim) {
+    m.units.aiming = 0
+    cast_told(c.game.play.cast(spell, aim, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx), spell, mut c, mut m)
+}
+
+/// What the player hears of a cast.
+fn cast_told(what: play.Cast, spell: u32, mut c: game.Call, mut m: Mind) {
+    match what {
+        .NeedsAim { bits } => {
+            m.units.aiming = spell
+            m.units.aim_bits = bits
+            m.events.add("CURRENT_SPELL_CAST_CHANGED", c.now)
+        },
+        .Refused { reason, more } => m.cast_refused(spell, reason, more, mut c),
+        .NoAttack(why) => attack_refused(why, mut c, mut m),
+        .OpensCraft => want_craft(mut m, spell),
+        _ => (),
+    }
+}
+
+/// `GetSpellInfo(id | slot, book | name[, rank]) -> name, rank, icon, cost, each second, power, ms, least, most`
+fn get_spell_info(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell_or_id(c, mut m, vm, "GetSpellInfo", false) { .Ok(x) => x, .Err(n) => { return n } }
+    if c.see.spell(x.spell) is .Some(s) {
+        vm.push_bytes(s.name())
+        vm.push_bytes(s.rank())
+    } else { return 0 }
+    put_spell_icon(mut c, goods, vm, x.spell)
+    let .Some(s) = c.see.spell(x.spell) else { return 0 }
+    if vm.kind(-1) is .Nil {
+        vm.pop()
+        vm.push_text("")
+    }
+    let steady = s.mana_per_second() + s.mana_per_second_per_level() * std.num.min(c.see.level(c.see.me()), 255)
+    let cost = if steady > 0 { steady } else { c.game.play.cost(s, c.see) }
+    vm.push(shown_power(s.power_type(), cost).to_f64())
+    vm.push_bool(steady > 0)
+    vm.push(s.power_type().to_i32().to_f64())
+    vm.push(if s.attributes(0) & 0x40 != 0 { 0.0 } else { shown_cast_ms(c, s).to_f64() })
+    if c.see.me() == 0 { return 7 }
+    let (least, most) = own_range(c, s)
+    vm.push(least.to_f64())
+    vm.push(most.to_f64())
+    9
+}
+
+/// How long a cast takes. A shot has half a second on top, and then goes as fast as the ranged weapon.
+priv fn shown_cast_ms(c: game.Call, s: gamedata.Spell) -> i64 {
+    let ms = c.game.play.cast_ms(s, true, c.see).to_i64()
+    if s.attributes(0) & 0x2 == 0 { return ms }
+    ms += 500
+    let item = c.see.item_at(play.At { bag: play.OURSELVES, slot: play.RANGED })
+    let now = c.see.field(c.see.me(), fields.UNIT_RANGEDATTACKTIME)
+    if c.kit.shared.item(c.see.entry(item)) is .Some(t) && t.delay_ms != 0 && now != 0 { ms = std.num.min(ms.to_f64() * now.to_f64() / t.delay_ms.to_f64(), 1.0e9).to_i64() }
+    ms
+}
+
+/// A spell's reach by itself, 0 and 0 for one that needs to touch.
+priv fn own_range(c: game.Call, s: gamedata.Spell) -> (f32, f32) {
+    let row = c.see.tables.range(s.range_index())
+    if row is .Some(r) && r.flags & play.RANGE_MELEE != 0 { return (0.0, 0.0) }
+    play.range_limits(s, row, c.game.play.my_reach(c.see), .None, play.is_helpful(s), c.game.play.spells.change(s, play.MOD_RANGE, c.see.family()), ranged_reach(c))
+}
+
+/// The reach of the ranged weapon in per cent, when we carry one.
+priv fn ranged_reach(c: game.Call) -> Option<f32> {
+    let item = c.see.item_at(play.At { bag: play.OURSELVES, slot: play.RANGED })
+    if c.kit.shared.item(c.see.entry(item)) is .Some(t) { .Some(t.range) } else { .None }
+}
+
+/// Pushes a wait as `start, duration, 1`. 0, 0, 1 when there is none, and 0 for the last while it hasn't
+/// begun to run.
+fn put_wait(vm: luavm.Vm, w: play.Wait) needs { luavm.Lua } {
+    if w.left_ms == 0 && w.running {
+        vm.push(0.0)
+        vm.push(0.0)
+        vm.push(1.0)
+        return
+    }
+    vm.push(w.start.to_f64() / 1000.0)
+    vm.push(w.full_ms.to_f64() / 1000.0)
+    vm.push(if w.running { 1.0 } else { 0.0 })
+}
+
+/// `GetSpellCooldown(spell[, book]) -> start, duration, 1`, in the seconds of `GetTime`
+fn get_spell_cooldown(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell_or_id(c, mut m, vm, "GetSpellCooldown", false) { .Ok(x) => x, .Err(n) => { return n } }
+    let pet = x.pet || (!c.game.play.spells.has(x.spell) && x.spell != 0 && pet_word(c, x.spell) != 0)
+    if c.see.spell(x.spell) is .None {
+        put_wait(vm, play.Wait { start: 0, left_ms: 0, full_ms: 0, running: true })
+    } else { put_wait(vm, if pet { c.game.play.pets.wait(x.spell, c.now, c.see) } else { c.game.play.cooldowns.of(x.spell, 0, 0, c.now, c.see) }) }
+    3
+}
+
+/// Whether a spell is under way: cast, channelled, waiting for the next swing, or repeating.
+fn is_current(c: game.Call, spell: u32) -> bool {
+    let k = c.game.play.casting
+    if spell == 0 { return false }
+    if k.busy(c.now) == spell || k.waiting_strike() == spell || k.channels(c.now) == spell || k.repeat == spell { return true }
+    c.game.play.combat.victim != 0 && c.see.spell(spell) is .Some(s) && is_attack(s)
+}
+
+/// "Attack" itself.
+fn is_attack(s: gamedata.Spell) -> bool { s.effect(0) is .Some(e) && e.kind() == 78 }
+
+fn is_current_spell(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell_or_id(c, mut m, vm, "IsCurrentSpell", true) { .Ok(x) => x, .Err(n) => { return n } }
+    flag(vm, is_current(c, x.spell))
+}
+
+/// `GetSpellLink(spell[, book]) -> link, nil`
+fn get_spell_link(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell_or_id(c, mut m, vm, "GetSpellLink", false) { .Ok(x) => x, .Err(n) => { return n } }
+    if c.see.spell(x.spell) is .Some(s) { vm.push_text("|cff71d5ff|Hspell:${x.spell}|h[${std.text.from_utf8_lossy(s.name())}]|h|r") } else { vm.push_nil() }
+    vm.push_nil()
+    2
+}
+
+// --- A spell that waits for its target ----------------------------------------------------------
+
+/// `SpellStopTargeting() -> 1 | nil`
+fn stop_aiming(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let was = m.units.aiming != 0
+    m.units.aiming = 0
+    if was { m.events.add("CURRENT_SPELL_CAST_CHANGED", c.now) }
+    flag(vm, was)
+}
+
+/// Casts the waiting spell at something.
+fn aim_at(mut c: game.Call, mut m: Mind, aim: play.Aim) {
+    let spell = m.units.aiming
+    if spell == 0 { return }
+    cast_here(mut c, mut m, spell, aim)
+    m.events.add("CURRENT_SPELL_CAST_CHANGED", c.now)
+}
+
+/// `SpellTargetUnit(unit)`: silent when no spell waits.
+fn spell_target_unit(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.units.aiming == 0 { return 0 }
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "SpellTargetUnit(\"unit\")") }
+    if who != 0 { aim_at(mut c, mut m, .Unit(who)) }
+    0
+}
+
+/// `SpellCanTargetUnit(unit) -> 1 | nil`
+fn spell_can_target_unit(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "SpellCanTargetUnit(\"unit\")") }
+    flag(vm, m.units.aiming != 0 && who != 0 && c.see.spell(m.units.aiming) is .Some(s) && takes(c, s, who) is .Some(_))
+}
+
+/// What `spell_question` can be asked.
+@derive(Copy, Eq)
+enum SpellAsk { Passive, Attack, Repeats, Harmful, Helpful, Consumes, HasRange, Selected }
+
+/// Kinds of targets that are foes.
+const FOES: [u32; 9] = [2, 6, 15, 16, 24, 28, 53, 54, 93]
+
+/// 1 when a spell is aimed at friends, 2 at foes, 0 at neither.
+priv fn polarity(s: gamedata.Spell) -> u32 {
+    if play.is_helpful(s) { return 1 }
+    if s.targets() & 0x80 != 0 { return 2 }
+    for i in 0u64..3u64 { if s.effect(i) is .Some(e) { for x in FOES { if e.target_a() == x || e.target_b() == x { return 2 } } } }
+    0
+}
+
+/// `IsPassiveSpell(slot, book)` and the like: 1 or nil, and nothing for an unknown name.
+fn spell_question(mut c: game.Call, mut m: Mind, vm: luavm.Vm, f: str, ask: SpellAsk) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, f) { .Ok(x) => x, .Err(n) => { return n } }
+    let .Some(s) = c.see.spell(x.spell) else { return flag(vm, false) }
+    flag(vm, match ask {
+        .Passive => s.attributes(0) & 0x40 != 0,
+        .Attack => is_attack(s),
+        .Repeats => !x.pet && c.game.play.casting.repeat == x.spell,
+        .Harmful => polarity(s) == 2,
+        .Helpful => polarity(s) == 1,
+        .Consumes => consumes(s),
+        .HasRange => has_range(c, s),
+        .Selected => !x.pet && c.see.form(c.see.me()) != 0 && form_of(s) == c.see.form(c.see.me()),
+    })
+}
+
+priv fn consumes(s: gamedata.Spell) -> bool {
+    for i in 0u64..8u64 { if s.reagent(i) != 0 && s.reagent_count(i) > 0 { return true } }
+    false
+}
+
+fn has_range(c: game.Call, s: gamedata.Spell) -> bool {
+    let row = c.see.tables.range(s.range_index())
+    let (least, most) = play.range_limits(s, row, c.game.play.my_reach(c.see), .None, play.is_helpful(s), c.game.play.spells.change(s, play.MOD_RANGE, c.see.family()), ranged_reach(c))
+    least.abs() > 0.0000001 || most.abs() > 0.0000001
+}
+
+/// The shape a spell puts us in, 0 for none.
+fn form_of(s: gamedata.Spell) -> u32 {
+    for i in 0u64..3u64 { if s.effect(i) is .Some(e) && e.aura() == 36 { return e.misc().to_u32() } }
+    0
+}
+
+/// `IsUsableSpell(spell[, book]) -> usable, lacks power`
+fn is_usable_spell(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "IsUsableSpell") { .Ok(x) => x, .Err(n) => { return n } }
+    let (yes, poor) = if c.see.spell(x.spell) is .Some(s) { c.game.play.usable(s, c.see, c.kit.shared) } else { (false, false) }
+    put_flag(vm, yes)
+    put_flag(vm, poor)
+    2
+}
+
+/// How often what we carry lets us cast a spell that uses things up. 0 for others.
+fn casts_carried(c: game.Call, s: gamedata.Spell) -> u32 {
+    let least: Option<u32> = .None
+    for i in 0u64..8u64 {
+        let (id, n) = (s.reagent(i), s.reagent_count(i))
+        if id == 0 || id == 0xffff_fffe || n == 0 || n > 0x7fff_ffff { continue }
+        let have = c.see.count_item(id, .Carried) / n
+        if least is .None || (least is .Some(l) && have < l) { least = .Some(have) }
+    }
+    least ?? 0
+}
+
+fn get_spell_count(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "GetSpellCount") { .Ok(x) => x, .Err(n) => { return n } }
+    number(vm, if c.see.spell(x.spell) is .Some(s) { casts_carried(c, s).to_f64() } else { 0.0 })
+}
+
+// --- Range --------------------------------------------------------------------------------------
+
+/// `IsSpellInRange(spell[, unit]) -> 1 | 0`, nil when it can't be cast on that unit
+fn is_spell_in_range(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let x = match the_spell(c, mut m, vm, "IsSpellInRange") { .Ok(x) => x, .Err(n) => { return n } }
+    let unit = c.game.play.targets.now
+    if vm.bytes(x.next) is .Some(t) && !t.is_empty() { unit = resolve(c, m, t).unit() }
+    let near: Option<bool> = if c.see.spell(x.spell) is .Some(s) { in_range(c, s, unit) } else { .None }
+    if near is .Some(yes) { vm.push(if yes { 1.0 } else { 0.0 }) } else { vm.push_nil() }
+    1
+}
+
+/// Whether a unit is near enough for a spell, `.None` when the spell can't be cast on it.
+fn in_range(c: game.Call, s: gamedata.Spell, unit: u64) -> Option<bool> {
+    fits_range(c, s, takes(c, s, unit)?)
+}
+
+/// The same for whoever it would hit, without asking whether the spell takes such a one.
+fn fits_range(c: game.Call, s: gamedata.Spell, on: u64) -> Option<bool> {
+    let far = distance_to(c, on)?
+    let friend = c.game.play.can_assist(on, c.see, c.kit.shared, false)
+    let who = if on == c.see.me() { c.game.play.my_reach(c.see) } else { play.unit_reach(on, c.see) }
+    let (least, most) = play.range_limits(s, c.see.tables.range(s.range_index()), c.game.play.my_reach(c.see), .Some(who), friend,
+        c.game.play.spells.change(s, play.MOD_RANGE, c.see.family()), ranged_reach(c))
+    .Some(least * least <= far * far && far * far <= most * most)
+}
+
+/// The unit a spell would really hit when aimed at this one: the pet, or the target of the unit, for some
+/// spells. `.None` when it doesn't take such a one.
+priv fn takes(c: game.Call, s: gamedata.Spell, unit: u64) -> Option<u64> {
+    let (w, pet) = (s.targets() & 0xffff, false)
+    for i in 0u64..3u64 {
+        let .Some(e) = s.effect(i) else { continue }
+        match e.target_a() {
+            1 => w = w & ~0x400u32,
+            5 => {
+                pet = true
+                w = w & ~0x8000u32
+            },
+            6 | 0x35 => w = w | 0x80,
+            0x15 | 0x2d => w = w | 0x100,
+            0x17 => w = w | 0x800,
+            0x19 | 0x3f | 0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x47 | 0x4a | 0x4b => w = w | 2,
+            0x1a => w = w | 0x4000,
+            0x23 => w = w | 8,
+            0x39 | 0x3d => w = w | 4,
+            _ => (),
+        }
+    }
+    let on = unit
+    if pet && w & 2 == 0 {
+        on = my_pet_of(c, c.see.me())
+        w = w | 2
+    }
+    let p = c.game.play
+    let lenient = s.attributes(6) & 8 != 0
+    if s.attributes(5) & 0x800 != 0 {
+        let behind = c.see.guid(on, fields.UNIT_TARGET)
+        if !c.see.is_unit(on) { return .None }
+        if w & 0x10c == 0 {
+            if w & 0x80 != 0 && p.can_assist(on, c.see, c.kit.shared, lenient) {
+                if !p.can_attack(behind, c.see) { return .None }
+                on = behind
+            }
+        } else if p.can_attack(on, c.see) {
+            let fits = (w & 8 != 0 && is_party(c, behind)) || (w & 4 != 0 && is_ours(c, behind)) || w & 0x100 != 0
+            if !fits || !p.can_assist(behind, c.see, c.kit.shared, lenient) { return .None }
+            on = behind
+        }
+    }
+    if !c.see.is_unit(on) { return .None }
+    let flags = c.see.unit_flags(on)
+    if flags & 0x0001_0000 != 0 && s.attributes(6) & 0x0100_0000 == 0 { return .None }
+    if s.target_creature_types() != 0 {
+        let kind = c.see.creature_kind(on, c.kit.shared)
+        if kind == 0 || s.target_creature_types() & (1u32 << ((kind - 1) & 31)) == 0 { return .None }
+    }
+    let dead = c.see.health(on) == 0
+    if dead {
+        if c.see.field(on, fields.UNIT_DYNAMIC_FLAGS) & 0x20 == 0 && w & 0x8600 == 0 && s.attributes(2) & 1 == 0 { return .None }
+    } else if w & 0x400 != 0 { return .None }
+    let helps = p.can_assist(on, c.see, c.kit.shared, false)
+    if (w & 8 != 0 && is_party(c, on) && helps) || (w & 4 != 0 && is_ours(c, on) && helps)
+        || (w & 0x100 != 0 && p.can_assist(on, c.see, c.kit.shared, lenient)) || (w & 0x80 != 0 && p.can_attack(on, c.see))
+        || (w & 2 != 0 && flags & 0x100 == 0) { return .Some(on) }
+    if w & 0x8000 == 0 || !dead || (!c.see.is_player(on) && c.see.field(on, fields.UNIT_PETNUMBER) == 0) {
+        return if w & 0x200 != 0 && dead && c.see.is_player(on) && !helps { .Some(on) } else { .None }
+    }
+    if helps { .Some(on) } else { .None }
+}
+
+// --- Casting ------------------------------------------------------------------------------------
+
+/// Casts on a unit. The pet's spells go to the pet.
+priv fn cast_on(mut c: game.Call, mut m: Mind, spell: u32, pet: bool, unit: Option<u64>) {
+    if pet {
+        let _ = c.game.play.order_pet(spell | 0x0100_0000, unit ?? c.game.play.targets.now, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+        return
+    }
+    cast_here(mut c, mut m, spell, if unit is .Some(u) { if u == c.see.me() { .Ourselves } else { .Unit(u) } } else { .Selected })
+}
+
+/// `CastSpell(slot, book[, on ourselves])`
+fn cast_spell(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Spell(x) = spell_arg(c, mut m, vm, false) else { return vm.fail("CastSpell(): Invalid spell slot") }
+    let .Some(s) = c.see.spell(x.spell) else { return 0 }
+    if s.attributes(0) & 0x40 != 0 { return 0 }
+    cast_on(mut c, mut m, x.spell, x.pet, if switch(vm, 3, false) { .Some(c.see.me()) } else { .None })
+    0
+}
+
+/// `CastSpellByName("Name[(Rank n)]"[, unit])`. An unknown name does nothing.
+fn cast_spell_by_name(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(text) = vm.text(1) else { return usage(vm, "CastSpellByName(name[, target])") }
+    open_book(mut m, c)
+    let spell = castable(c, m, text)
+    if spell == 0 { return 0 }
+    let unit: Option<u64> = .None
+    if vm.bytes(2) is .Some(t) && !t.is_empty() {
+        let n = resolve(c, m, t)
+        unit = .Some(n.unit())
+        if unit is .Some(0) { return 0 }
+    }
+    cast_on(mut c, mut m, spell, false, unit)
+    0
+}
+
+/// Where a character stands first, or the length of the text.
+priv fn place_in(text: str, c: u8) -> u64 { std.bytes.of_str(text).find_index({ x => x == c }) ?? text.len() }
+
+/// The spell of our book with this name, spaces around it aside: the rank in brackets, or the highest. No
+/// passive one. 0 for none.
+fn castable(c: game.Call, m: Mind, text: str) -> u32 {
+    let (name, rank) = (text.trim(), "")
+    let at = place_in(text, 0x28u8)
+    if at < text.len() {
+        name = text[..at].trim()
+        let rest = text[at + 1..]
+        rank = rest[..place_in(rest, 0x29u8)].trim()
+    }
+    let best: Option<(u32, u32)> = .None
+    for w in m.units.book.spells {
+        let .Some(s) = c.see.spell(w & SPELL_BITS) else { continue }
+        if s.attributes(0) & 0x40 != 0 || !same_text(s.name(), std.bytes.of_str(name)) { continue }
+        if rank != "" && !same_text(s.rank(), std.bytes.of_str(rank)) { continue }
+        let n = rank_number(s.rank())
+        if best is .None || (best is .Some(b) && n > b.1) { best = .Some((w & SPELL_BITS, n)) }
+    }
+    if best is .Some(b) { b.0 } else { 0 }
+}
+
+/// `CastSpellByID(id[, unit])`
+fn cast_spell_by_id(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(id) = whole(vm.num(1)) else { return usage(vm, "CastSpellByID(spellID[, target])") }
+    if id <= 0 || !c.game.play.spells.has(id.to_u32()) { return 0 }
+    let unit: Option<u64> = .None
+    if vm.bytes(2) is .Some(t) && !t.is_empty() {
+        unit = .Some(resolve(c, m, t).unit())
+        if unit is .Some(0) { return 0 }
+    }
+    cast_on(mut c, mut m, id.to_u32(), false, unit)
+    0
+}
+
+/// `SpellStopCasting() -> 1 | nil`
+fn spell_stop_casting(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    flag(vm, c.game.play.stop_casting(c.now, mut c.kit.tx))
+}

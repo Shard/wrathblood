@@ -1,0 +1,260 @@
+/// A bzip2 decoder, because Blood has none and MPQ sectors use it.
+///
+/// Written for wrathblood from the format, not ported: WrathPlus calls the `bzip2` crate. It
+/// refuses the long-obsolete "randomised" blocks and stops at the end of the first stream.
+namespace archive
+
+@derive(Copy, Eq, Show)
+pub enum BzError { Magic, Truncated, Malformed, Checksum }
+
+/// Working memory that one reader reuses: about 3.6 MB once a level 9 stream has been read.
+pub struct BzScratch { priv links: Vec<u32>, priv picks: Vec<u8> }
+
+pub fn BzScratch.new() -> BzScratch { BzScratch { links: [], picks: [] } }
+
+priv const MAX_CODE: u64 = 20
+priv const MAX_TABLES: u64 = 6
+priv const MAX_SYMBOLS: u64 = 258
+/// Symbols decoded before the next table is picked.
+priv const RUN_PER_TABLE: u64 = 50
+
+/// Bits are taken from the top of the low `have` bits of `held`.
+@derive(Copy)
+priv struct BitReader { at: u64, held: u64, have: u64 }
+
+@inline
+priv fn fill(src: [u8], mut r: BitReader, want: u64) fails { BzError } {
+    while r.have < want {
+        if r.at >= src.len() { fail .Truncated }
+        r.held = ((r.held & 0x00FF_FFFF_FFFF_FFFF) << 8) | src[r.at].to_u64()
+        r.at += 1
+        r.have += 8
+    }
+}
+
+/// The next `n` bits, 32 at most.
+@inline
+priv fn take(src: [u8], mut r: BitReader, n: u64) -> u64 fails { BzError } {
+    fill(src, mut r, n)?
+    r.have -= n
+    (r.held >> r.have) & ((1u64 << n) - 1)
+}
+
+priv const BZ_CRC: [u32; 256] = bz_crc_table()
+
+@overflow(wrap)
+priv fn bz_crc_table() -> [u32; 256] {
+    let t = [0u32; 256]
+    for i in 0u64..256 {
+        let c = i.to_u32() << 24
+        for _ in 0u64..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 } }
+        t[i] = c
+    }
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn bz_crc_step(c: u32, b: u8) -> u32 { (c << 8) ^ BZ_CRC[((c >> 24) ^ b.to_u32()).to_u64()] }
+
+/// Unpacks `src` onto the end of `out`, stopping after `max_out` bytes. Every block that was
+/// touched is checked whole, the part that did not fit too. When it fails, `out` is as it was.
+@overflow(wrap)
+pub fn bunzip2_into(src: [u8], max_out: u64, mut s: BzScratch, mut out: Vec<u8>) fails { BzError } {
+    let start: u64 = out.len()
+    errdefer out.truncate(start)
+    if src.len() < 4 || src[0] != 'B' || src[1] != 'Z' || src[2] != 'h' { fail .Magic }
+    if src[3] < '1' || src[3] > '9' { fail .Magic }
+    let cap: u64 = (src[3] - '0').to_u64() * 100_000
+    let r = BitReader { at: 4, held: 0, have: 0 }
+    let stop: u64 = start + max_out
+    let all = 0u32
+    if s.links.len() < cap { s.links = Vec.filled<u32>(cap, 0) }
+    while out.len() < stop {
+        let high = take(src, mut r, 24)?
+        let low = take(src, mut r, 24)?
+        let crc = take(src, mut r, 32)?.to_u32()
+        if high == 0x17_7245 && low == 0x38_5090 {
+            if crc != all { fail .Checksum }
+            return
+        }
+        if high != 0x31_4159 || low != 0x26_5359 { fail .Malformed }
+        // The "randomised" bit.
+        if take(src, mut r, 1)? != 0 { fail .Malformed }
+        let first = take(src, mut r, 24)?
+        let n = read_block(src, cap, mut r, mut s)?
+        if first >= n { fail .Malformed }
+        if unwind(s.links.view_of(), n, first, stop, mut out) != crc { fail .Checksum }
+        all = ((all << 1) | (all >> 31)) ^ crc
+    }
+}
+
+/// Reads one block into `s.links`: the byte in the low 8 bits, the index of the next above it.
+/// Returns the block's length, `cap` at most.
+@overflow(wrap)
+priv fn read_block(src: [u8], cap: u64, mut r: BitReader, mut s: BzScratch) -> u64 fails { BzError } {
+    // Which bytes occur, as two levels of 16-bit maps.
+    let recent = [0u8; 256]
+    let used = 0u64
+    let groups = take(src, mut r, 16)?
+    for g in 0u64..16 {
+        if (groups >> (15 - g)) & 1 == 1 {
+            let members = take(src, mut r, 16)?
+            for k in 0u64..16 {
+                if (members >> (15 - k)) & 1 == 1 {
+                    recent[used] = (g * 16 + k).to_u8()
+                    used += 1
+                }
+            }
+        }
+    }
+    if used == 0 { fail .Malformed }
+
+    // Which Huffman table each run of 50 symbols uses, as move-to-front positions.
+    let tables = take(src, mut r, 3)?
+    let picks = take(src, mut r, 15)?
+    if tables < 2 || tables > MAX_TABLES || picks == 0 { fail .Malformed }
+    s.picks.clear()
+    let order: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    for _ in 0u64..picks {
+        let j = 0u64
+        while take(src, mut r, 1)? == 1 {
+            j += 1
+            if j >= tables { fail .Malformed }
+        }
+        let v = order[j]
+        while j > 0 { order[j] = order[j - 1]; j -= 1 }
+        order[0] = v
+        s.picks.push(v)
+    }
+
+    // Canonical codes. For a code of `len` bits: `limit` is the first 20-bit window past them,
+    // `base` turns the code into its rank, and `perm` turns the rank into the symbol.
+    let symbols = used + 2
+    let limit = [[0u32; 22]; 6]
+    let base = [[0u32; 22]; 6]
+    let perm = [[0u16; 258]; 6]
+    let shortest = [0u64; 6]
+    for t in 0u64..tables {
+        let lens = [0u8; 258]
+        let len = take(src, mut r, 5)?
+        for i in 0u64..symbols {
+            while true {
+                if len < 1 || len > MAX_CODE { fail .Malformed }
+                if take(src, mut r, 1)? == 0 { break }
+                if take(src, mut r, 1)? == 0 { len += 1 } else { len -= 1 }
+            }
+            lens[i] = len.to_u8()
+        }
+        let rank = 0u64
+        let code = 0u32
+        for l in 1u64..MAX_CODE + 1 {
+            base[t][l] = rank.to_u32() - code
+            for i in 0u64..symbols {
+                if lens[i].to_u64() == l {
+                    perm[t][rank] = i.to_u16()
+                    rank += 1
+                    code += 1
+                }
+            }
+            if shortest[t] == 0 && rank > 0 { shortest[t] = l }
+            limit[t][l] = code << (MAX_CODE - l).to_u32()
+            code = code << 1
+        }
+        // Ends the search below for a window that no code covers.
+        limit[t][MAX_CODE + 1] = 0xFFFF_FFFF
+    }
+
+    let count = [0u32; 256]
+    let n = 0u64
+    let pick = 0u64
+    let left = 0u64
+    let t = 0u64
+    let run = 0u64
+    let weight = 1u64
+    let last_symbol = symbols - 1
+    while true {
+        if left == 0 {
+            if pick >= s.picks.len() { fail .Malformed }
+            t = s.picks[pick].to_u64()
+            pick += 1
+            left = RUN_PER_TABLE
+        }
+        left -= 1
+        // Look at 20 bits. Past the end of the input they are zero, and using them fails.
+        while r.have < MAX_CODE && r.at < src.len() { fill(src, mut r, r.have + 8)? }
+        let window = (if r.have >= MAX_CODE { r.held >> (r.have - MAX_CODE) } else { r.held << (MAX_CODE - r.have) }).to_u32() & 0xF_FFFF
+        let l = shortest[t]
+        while window >= limit[t][l] { l += 1 }
+        if l > MAX_CODE { fail .Malformed }
+        if l > r.have { fail .Truncated }
+        r.have -= l
+        let rank = ((window >> (MAX_CODE - l).to_u32()) + base[t][l]).to_u64()
+        if rank >= symbols { fail .Malformed }
+        let sym = perm[t][rank].to_u64()
+        if sym < 2 {
+            // A repeat of the newest byte, its length in base 2 with digits 1 and 2.
+            run += weight << sym
+            weight = weight << 1
+            if run > cap { fail .Malformed }
+            continue
+        }
+        if run > 0 {
+            if n + run > cap { fail .Malformed }
+            let b = recent[0].to_u32()
+            count[b.to_u64()] = count[b.to_u64()] + run.to_u32()
+            for i in n..n + run { s.links[i] = b }
+            n += run
+            run = 0
+            weight = 1
+        }
+        if sym == last_symbol { break }
+        if n >= cap { fail .Malformed }
+        let j = sym - 1
+        let v = recent[j]
+        while j > 0 { recent[j] = recent[j - 1]; j -= 1 }
+        recent[0] = v
+        count[v.to_u64()] = count[v.to_u64()] + 1
+        s.links[n] = v.to_u32()
+        n += 1
+    }
+
+    // Undo the sort: the k-th byte `b` of the last column is the k-th `b` of the first.
+    let sum = 0u32
+    for i in 0u64..256 { let c = count[i]; count[i] = sum; sum += c }
+    for i in 0u64..n {
+        let b = (s.links[i] & 0xFF).to_u64()
+        let to = count[b].to_u64()
+        s.links[to] = s.links[to] | (i.to_u32() << 8)
+        count[b] = count[b] + 1
+    }
+    n
+}
+
+/// Follows the links from `first` and expands the inner run lengths, up to `stop` bytes in `out`.
+/// Returns the checksum of the whole block.
+priv fn unwind(links: [u32], n: u64, first: u64, stop: u64, mut out: Vec<u8>) -> u32 {
+    let p: u64 = (links[first] >> 8).to_u64()
+    let crc = 0xFFFF_FFFFu32
+    let same = 0u64
+    let last = 0u8
+    for _ in 0u64..n {
+        let e = links[p]
+        p = (e >> 8).to_u64()
+        let b = (e & 0xFF).to_u8()
+        if same == 4 {
+            // After four equal bytes comes how many more there are.
+            for _ in 0u64..b.to_u64() {
+                crc = bz_crc_step(crc, last)
+                if out.len() < stop { out.push(last) }
+            }
+            same = 0
+            continue
+        }
+        same = if same > 0 && b == last { same + 1 } else { 1 }
+        last = b
+        crc = bz_crc_step(crc, b)
+        if out.len() < stop { out.push(b) }
+    }
+    ~crc
+}

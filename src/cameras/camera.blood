@@ -1,0 +1,349 @@
+/// A camera: what it is asked for, its views, and its pictures on their way out.
+///
+/// Pictures are drawn one after the other into the painter's own. From there they go into a window or onto
+/// a wall with a shader that only copies, and back from the card into a `Ring`, which nobody waits for.
+/// Bytes that have arrived go to the feed or become a file.
+namespace cameras
+
+/// A single picture that somebody waits for.
+struct Wanted { how: feed.Still, whom: Whom, since: f64 }
+@derive(Eq, Show)
+enum Whom {
+    Web(Ticket)
+    Host { host: u64, ticket: u32 }
+    File(str)
+}
+
+/// A picture on its way back from the card.
+priv struct Ring { back: gfx.Readback, w: u32, h: u32, busy: bool, at_ms: u64, feeds: bool, wants: Vec<Wanted> }
+/// So many are on their way at most. A card that is farther behind gets no more to do.
+const RINGS: u64 = 3
+
+priv struct Pane { window: gfx.Window, surface: gfx.Surface, w: u32, h: u32 }
+
+struct Camera {
+    spec: Spec
+    /// Its number for the feed.
+    number: u64
+    /// Nobody asked for it: every client has one under its own name, so that its stream can be watched.
+    implied: bool
+    shots: Vec<Shot>
+    /// Of another place or client, until all that it needs is there. The old view goes on until then.
+    coming: Vec<Shot>
+    coming_since: f64
+    /// What a wall is put together on.
+    sheet: Option<(gfx.Texture, u32, u32)>
+    pane: Option<Pane>
+    /// A button is down over the window.
+    held: bool
+    rings: Vec<Ring>
+    wants: Vec<Wanted>
+    /// When somebody last wanted a picture of it.
+    used: f64
+    /// When the window wants its next one.
+    due_ns: u64
+    /// Something was missing: not before then again.
+    again_ns: u64
+    drawn: u64
+    /// For drawing, in milliseconds, all together.
+    spent: f64
+}
+
+/// How long the old view goes on at most while the new one loads.
+const COMING_MOST: f64 = 10.0
+/// A camera that nobody has watched for so long forgets its views, and its clients are left in peace.
+const RESTS_AFTER: f64 = 4.0
+/// For so long somebody waits for a single picture.
+const WANTED_MOST: f64 = 12.0
+
+fn Camera.new(spec: Spec, number: u64, implied: bool) -> Camera {
+    Camera { spec: spec.clone(), number, implied, shots: [], coming: [], coming_since: 0.0, sheet: .None, pane: .None, held: false, rings: [], wants: [], used: -100.0, due_ns: 0, again_ns: 0, drawn: 0, spent: 0.0 }
+}
+
+/// Everything goes but what it is asked for.
+fn Camera.rest(mut c: Camera, mut s: Stage, mut h: Hosts, mut t: Tapes) needs { gfx.Gpu } {
+    for x in move std.mem.take(mut c.shots) { x.close(mut s, mut h, mut t) }
+    for x in move std.mem.take(mut c.coming) { x.close(mut s, mut h, mut t) }
+    // What is still on its way arrives for nobody.
+    for r in c.rings { r.back.release() }
+    c.rings = []
+    if std.mem.take(mut c.sheet) is .Some((q, _, _)) { s.dev.release_texture(q) }
+}
+fn Camera.is_resting(c: Camera) -> bool { c.shots.is_empty() && c.coming.is_empty() }
+
+fn Camera.close(mut c: Camera, mut s: Stage, mut h: Hosts, mut t: Tapes) needs { gfx.Gpu } {
+    c.rest(mut s, mut h, mut t)
+    c.close_pane()
+}
+fn Camera.close_pane(mut c: Camera) needs { gfx.Gpu } { if std.mem.take(mut c.pane) is .Some(p) { p.surface.release(); p.window.close() } }
+
+/// Asks for something else, while it runs. `everyone` has the names of all clients. `jumps`: somebody named a
+/// moment of a recording, maybe the same as before.
+fn Camera.change(mut c: Camera, to: Spec, jumps: bool, everyone: [str], mut s: Stage, chain: archive.Chain, mut h: Hosts, mut t: Tapes, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    if (to.w, to.h) != (c.spec.w, c.spec.h) {
+        for r in c.rings { r.back.release() }
+        // Who waits for a picture of the old size gets one of the new.
+        for r in std.mem.take(mut c.rings) { for q in r.wants { c.wants.push(q.clone()) } }
+        if std.mem.take(mut c.sheet) is .Some((q, _, _)) { s.dev.release_texture(q) }
+    }
+    if !to.window { c.close_pane() }
+    let old = c.views(everyone)
+    c.spec = to.clone()
+    if c.is_resting() { return }
+    let new = c.views(everyone)
+    let goes_on = old.len() == 1 && new.len() == 1
+    if goes_on && old[0].look != new[0].look && !(same_tape(old[0].look, new[0].look)) {
+        for x in move std.mem.take(mut c.coming) { x.close(mut s, mut h, mut t) }
+        c.coming = [Shot.new(new[0], mut s, chain, now)?]
+        c.coming_since = now.seconds
+        return
+    }
+    for x in move std.mem.take(mut c.coming) { x.close(mut s, mut h, mut t) }
+    c.arrange(new, mut s, chain, mut h, mut t, now)?
+    if jumps { for i in 0u64..c.shots.len() { c.shots[i].jump(mut t) } }
+}
+priv fn same_tape(a: Look, b: Look) -> bool { if a is .Recording { path: p, .. } && b is .Recording { path: q, .. } { p == q } else { false } }
+
+/// What it shows, view by view.
+fn Camera.views(c: Camera, everyone: [str]) -> Vec<View> {
+    if !c.spec.everyone { return c.spec.views.clone() }
+    [View { look: .Session(n.clone()), aim: c.spec.aim } for n in everyone[0..std.num.min(everyone.len(), VIEWS_MAX)]]
+}
+
+/// Whether it shows this client, and only it.
+fn Camera.looks_at(c: Camera, name: str) -> bool { !c.spec.is_wall && c.spec.views.len() == 1 && (match c.spec.views[0].look { .Session(n) => n == name, _ => false }) }
+/// Whether it needs to know where the clients are.
+fn Camera.surveys(c: Camera) -> bool { c.shots.any({ x => x.of.look is .Place { .. } | .Eye { .. } }) || c.coming.any({ x => x.of.look is .Place { .. } | .Eye { .. } }) }
+/// Why it has no picture, or nothing.
+fn Camera.why(c: Camera) -> str {
+    for x in c.coming { if !x.why.is_empty() { return x.why.clone() } }
+    for x in c.shots { if !x.why.is_empty() { return x.why.clone() } }
+    ""
+}
+
+priv fn fits(shots: Vec<Shot>, views: Vec<View>) -> bool {
+    if shots.len() != views.len() { return false }
+    for i in 0u64..shots.len() { if shots[i].of.look != views[i].look { return false } }
+    true
+}
+
+/// Makes the shots fit the views. One that looks at the same as before keeps what it knows.
+priv fn Camera.arrange(mut c: Camera, views: Vec<View>, mut s: Stage, chain: archive.Chain, mut h: Hosts, mut t: Tapes, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let old = std.mem.take(mut c.shots)
+    let out: Vec<Shot> = []
+    for n in 0u64..views.len() {
+        let v = views[n]
+        // The one in this place first, or two of the same would change places.
+        let k: Option<u64> = if n < old.len() && old[n].of.look == v.look { .Some(n) } else { .None }
+        let found = k ?? old.find_index({ x => x.of.look == v.look }) ?? old.len()
+        if found < old.len() && !out.any({ x => x.scenery.sky == old[found].scenery.sky }) {
+            let blank = Shot.empty()
+            let x = std.mem.replace(mut old[found], move blank)
+            x.turn(v, mut h, mut t)
+            out.push(move x)
+        } else { out.push(Shot.new(v, mut s, chain, now)?) }
+    }
+    for x in move old { if !x.is_empty() { x.close(mut s, mut h, mut t) } }
+    c.shots = move out
+}
+
+/// Draws a picture if it can. `feeds`: somebody watches the stream or a pipe. `shows`: the window wants one.
+/// Returns whether it did. `why` says what was missing.
+fn Camera.draw(mut c: Camera, everyone: [str], feeds: bool, shows: bool, mut s: Stage, chain: archive.Chain, b: Blit, mut h: Hosts, mut t: Tapes, mut l: ground.Land, now: Now) -> bool needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let start = std.perf.now_ns()
+    c.used = now.seconds
+    let views = c.views(everyone)
+    if c.coming.is_empty() && !fits(c.shots, views) { c.arrange(views, mut s, chain, mut h, mut t, now)? }
+    if !shows && c.free_ring(s.dev)? is .None { return false }
+    let from = if c.spec.is_wall { c.draw_wall(mut s, chain, b, mut h, mut t, mut l, now)? } else { c.draw_one(mut s, chain, mut h, mut t, mut l, now)? }
+    let .Some(from) = from else { return false }
+    if shows { c.show(s.dev, b, from)? }
+    // A single picture is one of what was asked for last, with everything that belongs there.
+    let still = !c.wants.is_empty() && c.coming.is_empty() && (c.shots.all({ x => x.is_whole(s, h, now) }) || now.seconds > c.wants[0].since + WHOLE_MOST)
+    if feeds || still { if c.free_ring(s.dev)? is .Some(i) {
+        let f = s.dev.frame("out")?
+        f.copy_out(from, 0, 0, c.rings[i].back)
+        f.submit()?
+        c.rings[i].busy = true
+        c.rings[i].at_ms = now.ns / 1_000_000
+        c.rings[i].feeds = feeds
+        if still { c.rings[i].wants = std.mem.take(mut c.wants) }
+    } }
+    c.drawn += 1
+    c.spent += (std.perf.now_ns() - start).to_f64() / 1000000.0
+    true
+}
+/// Water that a loader hasn't brought by then is left out of a single picture.
+const WHOLE_MOST: f64 = 6.0
+
+priv fn Camera.draw_wall(mut c: Camera, mut s: Stage, chain: archive.Chain, b: Blit, mut h: Hosts, mut t: Tapes, mut l: ground.Land, now: Now) -> Option<gfx.Texture> needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let sheet = c.sheet_of(s.dev)?
+    let n = c.shots.len()
+    let first = true
+    for i in 0u64..n {
+        let (x, y, w, h2) = cell(i, n, c.spec.columns, c.spec.w, c.spec.h)
+        if c.shots[i].aim(mut s, mut h, mut t, mut l, chain, w, h2, now)? is .Some((patch, seconds)) {
+            s.painter.resize(w, h2)?
+            s.view(mut c.shots[i].scenery, patch, l, chain, seconds)?
+            s.painter.finish()?
+            b.put(s.painter.picture, sheet, [x.to_f32(), y.to_f32(), w.to_f32(), h2.to_f32()], first)?
+            first = false
+        }
+    }
+    // Nobody is there yet: the wall is black.
+    if first { b.clear(sheet)? }
+    .Some(sheet)
+}
+
+priv fn Camera.draw_one(mut c: Camera, mut s: Stage, chain: archive.Chain, mut h: Hosts, mut t: Tapes, mut l: ground.Land, now: Now) -> Option<gfx.Texture> needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    if !c.coming.is_empty() && (c.coming[0].aim(mut s, mut h, mut t, mut l, chain, c.spec.w, c.spec.h, now)? is .Some(_) || now.seconds - c.coming_since > COMING_MOST) {
+        for x in move std.mem.take(mut c.shots) { x.close(mut s, mut h, mut t) }
+        c.shots = std.mem.take(mut c.coming)
+    }
+    if c.shots.is_empty() { return .None }
+    let .Some((patch, seconds)) = c.shots[0].aim(mut s, mut h, mut t, mut l, chain, c.spec.w, c.spec.h, now)? else { return .None }
+    s.painter.resize(c.spec.w, c.spec.h)?
+    // Who waits for a single picture wants everyone dressed, however long that takes.
+    let still = !c.wants.is_empty() && c.coming.is_empty()
+    if still { s.costumes.files_at_once = 1000 }
+    let tries = 0u32
+    while true {
+        s.view(mut c.shots[0].scenery, patch, l, chain, seconds)?
+        tries += 1
+        if !still || !c.shots[0].scenery.cast.is_waiting() || tries > 20 { break }
+    }
+    s.costumes.files_at_once = FILES_AT_ONCE
+    s.painter.finish()?
+    .Some(s.painter.picture)
+}
+const FILES_AT_ONCE: u64 = 24
+
+priv fn Camera.sheet_of(mut c: Camera, d: gfx.Device) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    if c.sheet is .Some((t, _, _)) { return t }
+    let t = d.texture(gfx.TextureDesc { label: "wall", w: c.spec.w, h: c.spec.h, format: .Bgra8Srgb, usage: gfx.TARGET | gfx.SAMPLED | gfx.COPY_OUT })?
+    c.sheet = .Some((t, c.spec.w, c.spec.h))
+    t
+}
+
+priv fn Camera.free_ring(mut c: Camera, d: gfx.Device) -> Option<u64> needs { gfx.Gpu } fails { gfx.Failed } {
+    if c.rings.find_index({ r => !r.busy }) is .Some(i) { return .Some(i) }
+    if c.rings.len() == RINGS { return .None }
+    c.rings.push(Ring { back: d.readback("camera", c.spec.w, c.spec.h, .Bgra8Srgb)?, w: c.spec.w, h: c.spec.h, busy: false, at_ms: 0, feeds: false, wants: [] })
+    .Some(c.rings.len() - 1)
+}
+/// A picture for the feed is on its way, so there is no need of another.
+fn Camera.is_feeding(c: Camera) -> bool { c.rings.any({ r => r.busy && r.feeds }) }
+fn Camera.is_busy(c: Camera) -> bool { c.rings.any({ r => r.busy }) }
+
+/// Takes a picture that has come back from the card, if there is one: who waits for it, whether the feed does,
+/// and the picture.
+fn Camera.harvest(mut c: Camera) -> Option<(Vec<Wanted>, bool, feed.Picture)> needs { gfx.Gpu } fails { gfx.Failed } {
+    let best: Option<u64> = .None
+    for i in 0u64..c.rings.len() { if c.rings[i].busy && (best is .None || c.rings[i].at_ms < c.rings[best ?? 0].at_ms) { best = .Some(i) } }
+    let i = best?
+    if !c.rings[i].back.ready()? { return .None }
+    let pixels = c.rings[i].back.take()?
+    c.rings[i].busy = false
+    .Some((std.mem.take(mut c.rings[i].wants), c.rings[i].feeds, feed.Picture { w: c.rings[i].w, h: c.rings[i].h, bgra: true, pixels, at_ms: c.rings[i].at_ms }))
+}
+
+// ---- windows ----
+
+/// Opens the window if there should be one. Only the first thread can do that.
+fn Camera.open_pane(mut c: Camera, d: gfx.Device, hidden: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    if !c.spec.window || c.pane is .Some(_) { return }
+    let w = gfx.Window.open(.{ title: "wrathblood: ${c.spec.name}", w: c.spec.w, h: c.spec.h, place: if hidden { .Hidden } else { .Front } })?
+    let size = w.size()
+    let surface = d.surface(w, gfx.SurfaceDesc { w: size.w, h: size.h, sync: false })?
+    c.pane = .Some(Pane { window: w, surface, w: size.w, h: size.h })
+}
+/// Takes the window's events. Dragging turns the camera, the wheel changes how far it is. True when somebody
+/// has closed it.
+fn Camera.pump(mut c: Camera) -> bool needs { gfx.Gpu } fails { gfx.Failed } {
+    let .Some(p) = c.pane else { return false }
+    let (w, h, held) = (p.w, p.h, c.held)
+    let (dx, dy, wheel) = (0.0f32, 0.0f32, 0.0f32)
+    while p.window.next() is .Some(e) {
+        match e {
+            .Close => return true,
+            .Resized { .. } => { let z = p.window.size(); w = z.w; h = z.h },
+            .KeyDown { key, .. } => if key == 0x29 { return true },
+            .ButtonDown { .. } => { held = true; p.window.pointer(.Held) },
+            .ButtonUp { .. } => { held = false; p.window.pointer(.Shown) },
+            .Focus(ours) => if !ours { held = false; p.window.pointer(.Shown) },
+            .Moved { dx: x, dy: y, .. } => if held { dx += x; dy += y },
+            .Wheel { dy: y, .. } => wheel += y,
+            _ => (),
+        }
+    }
+    c.held = held
+    if dx != 0.0 || dy != 0.0 || wheel != 0.0 {
+        for i in 0u64..c.shots.len() { c.shots[i].of.aim = steered(c.shots[i].of.aim, dx, dy, wheel) }
+        for i in 0u64..c.spec.views.len() { c.spec.views[i].aim = steered(c.spec.views[i].aim, dx, dy, wheel) }
+        c.spec.aim = steered(c.spec.aim, dx, dy, wheel)
+    }
+    if (w, h) != (p.w, p.h) && w > 0 && h > 0 {
+        p.surface.set(gfx.SurfaceDesc { w, h, sync: false })?
+        c.pane = .Some(Pane { window: p.window, surface: p.surface, w, h })
+    }
+    false
+}
+
+/// WrathPlus's turn of the mouse, a fifth of a degree for each pixel or so.
+fn steered(a: Aim, dx: f32, dy: f32, wheel: f32) -> Aim {
+    let yaw = (a.yaw - dx * 0.17) % 360.0
+    Aim { eyes: a.eyes, yaw, pitch: (a.pitch - dy * 0.17).clamp(-PITCH_MAX, PITCH_MAX), distance: (a.distance - wheel).clamp(0.0, DISTANCE_MAX) }
+}
+
+priv fn Camera.show(mut c: Camera, d: gfx.Device, b: Blit, from: gfx.Texture) needs { gfx.Gpu } fails { gfx.Failed } {
+    let .Some(p) = c.pane else { return }
+    match p.surface.next()? {
+        .Picture(t) => { b.put(from, t, [0.0, 0.0, p.w.to_f32(), p.h.to_f32()], true)?; p.surface.show(t)? },
+        .Again => p.surface.set(gfx.SurfaceDesc { w: p.w, h: p.h, sync: false })?,
+        .Nothing => (),
+    }
+}
+
+// ---- copying on the card ----
+
+/// Puts one picture onto a part of another.
+struct Blit { dev: gfx.Device, pipe: gfx.Pipeline, layout: gfx.Layout, sampler: gfx.Sampler }
+
+const BLIT: str = "
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var pick: sampler;
+struct Corner { @builtin(position) at: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Corner {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Corner(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
+}
+@fragment fn fragment(c: Corner) -> @location(0) vec4<f32> { return vec4<f32>(textureSample(picture, pick, c.uv).rgb, 1.0); }
+"
+
+fn Blit.open(d: gfx.Device) -> Blit needs { gfx.Gpu } fails { gfx.Failed } {
+    let slots: Vec<gfx.Slot> = [gfx.Slot { group: 0, binding: 0, kind: .Texture, name: "picture" }, gfx.Slot { group: 0, binding: 1, kind: .Sampler, name: "pick" }]
+    let p = d.program("copy", gfx.Source { text: BLIT.clone(), slots: move slots }, [])?
+    let pipe = d.pipeline(p, gfx.PipelineDesc { label: "copy", targets: [gfx.Target { format: .Bgra8Srgb }] })?
+    Blit { dev: d, pipe, layout: p.layouts[0], sampler: d.sampler("copy", .{})? }
+}
+
+/// `to_part`: x, y, width and height in pixels. `first`: the rest becomes black.
+fn Blit.put(b: Blit, from: gfx.Texture, to: gfx.Texture, part: [f32; 4], first: bool) needs { gfx.Gpu } fails { gfx.Failed } {
+    let g = b.dev.group("copy", b.layout, [(0, .Texture(from)), (1, .Sampler(b.sampler))])?
+    let f = b.dev.frame("copy")?
+    let s = f.pass("copy", [gfx.Colour { to: to.whole(), clear: if first { .Some([0.0, 0.0, 0.0, 1.0]) } else { .None } }], .None)?
+    s.pipeline(b.pipe)
+    s.bind(0, g)
+    s.viewport(part[0], part[1], part[2], part[3])
+    s.draw(0, 3)
+    s.end()
+    f.submit()?
+    b.dev.release_group(g)
+}
+fn Blit.clear(b: Blit, to: gfx.Texture) needs { gfx.Gpu } fails { gfx.Failed } {
+    let f = b.dev.frame("black")?
+    let s = f.pass("black", [gfx.Colour { to: to.whole(), clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .None)?
+    s.end()
+    f.submit()?
+}
+fn Blit.close(b: Blit) needs { gfx.Gpu } { b.dev.release_pipeline(b.pipe); b.dev.release_sampler(b.sampler); b.dev.release_layout(b.layout) }

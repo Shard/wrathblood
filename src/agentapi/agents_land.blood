@@ -1,0 +1,392 @@
+/// Places: zones, graveyards, flight points, where a quest is done, the map and the instance.
+///
+/// From wrathplus-agent/src/{zones,graveyards,taxi,quest_poi}.rs and nav/services.rs, and from
+/// wrathplus-ui/src/script/{zone_text,worldmap,instance,player_facing}.rs with wrath_state_queries.rs.
+///
+/// Left out: `AgentServices` asks nobody, since our realm has no mod-agent-nav; the map shows the zone we
+/// are in and no other, so `SetMapZoom` and its kin aren't here; floors of dungeons.
+namespace agentapi
+
+/// What these functions remember.
+pub struct LandMind {
+    /// The flight points we know, as a flight master's map last said, and those learned since.
+    flown: bool = false,
+    known: [u32; 14] = [0; 14],
+    learned: Vec<u32> = [],
+    /// When the server was last asked where quests are done.
+    asked_places: u64 = 0,
+    /// The table of zones as of the last call. It is the same for all, but only who asks has it.
+    zones: Vec<ZoneRow> = [],
+}
+
+@derive(Copy)
+priv struct ZoneRow { id: u32, map: u32, min: i32, max: i32, x: f32, y: f32 }
+
+/// A quarter of a minute between two questions about the same quests.
+const PLACES_AGAIN_MS: u64 = 5_000
+/// How far a flight master stands from his point at most.
+const FLIGHT_SERVES: f32 = 60.0
+
+// --- Zones --------------------------------------------------------------------------------------
+
+/// The zones that have places with levels. Their band leaves out the lowest and highest tenth.
+priv fn zone_rows(see: play.See) -> Vec<ZoneRow> {
+    let areas = see.tables.data.table(.AreaTable)
+    // The levels of the places in each zone.
+    let levels: Vec<(u32, i32)> = []
+    for i in 0u64..areas.len() {
+        let .Some(row) = areas.at(i) else { break }
+        let (parent, level) = (row.u32(2), row.i32(10))
+        if parent == 0 || level < 1 || level > 80 { continue }
+        if see.tables.data.zone_of(parent) is .Some(top) { levels.push((top.id(), level)) }
+    }
+    levels.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let out: Vec<ZoneRow> = []
+    let maps = see.tables.table(.WorldMapAreas)
+    for i in 0u64..maps.len() {
+        let .Some(row) = maps.at(i) else { break }
+        let id = row.u32(2)
+        if id == 0 { continue }
+        let .Some(area) = see.tables.data.area(id) else { continue }
+        if area.parent() != 0 { continue }
+        let .Some(from) = levels.find_index({ l => l.0 == id }) else { continue }
+        let n: u64 = 0
+        while from + n < levels.len() && levels[from + n].0 == id { n += 1 }
+        out.push(ZoneRow {
+            id, map: row.u32(1), min: levels[from + (n - 1) * 10 / 100].1, max: levels[from + (n - 1) * 90 / 100].1,
+            x: (row.f32(6) + row.f32(7)) / 2.0, y: (row.f32(4) + row.f32(5)) / 2.0,
+        })
+    }
+    out.sort_by({ a, b => a.id.cmp(b.id) })
+    out
+}
+
+/// `AgentZones() -> { { id, name, map, faction, city, min, max, x, y }, .. }`
+fn agent_zones(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.agents.land.zones.is_empty() { m.agents.land.zones = zone_rows(c.see) }
+    vm.push_table()
+    for i in 0u64..m.agents.land.zones.len() {
+        let z = m.agents.land.zones[i]
+        let .Some(area) = c.see.tables.data.area(z.id) else { continue }
+        vm.push_table()
+        field_num(vm, "id", z.id.to_f64())
+        vm.push_bytes(area.name())
+        let _ = vm.put(-2, "name")
+        field_num(vm, "map", z.map.to_f64())
+        field_text(vm, "faction", match area.owner_mask() { 2 => "Alliance", 4 => "Horde", _ => "contested" })
+        field_bool(vm, "city", area.flags() & 0x100 != 0)
+        field_num(vm, "min", z.min.to_f64())
+        field_num(vm, "max", z.max.to_f64())
+        field_num(vm, "x", z.x.to_f64())
+        field_num(vm, "y", z.y.to_f64())
+        let _ = vm.put_at(-2, i.to_u32() + 1)
+    }
+    1
+}
+
+// --- Graveyards and flights ---------------------------------------------------------------------
+
+/// Whether our character stands somewhere: then `Play.stand` says where.
+fn is_there(c: game.Call) -> bool { c.see.me() != 0 && c.see.known(c.see.me()) }
+
+/// Rows of a table with map, x, y and z in a row from column 1, on our map, nearest first.
+priv fn rows_near(t: gamedata.Table, map: u32, x: f32, y: f32, keep: gamedata.Row -> bool) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = []
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { break }
+        if row.u32(1) != map || !keep(row) { continue }
+        let (dx, dy) = (row.f32(2) - x, row.f32(3) - y)
+        out.push((row.id(), (dx * dx + dy * dy).sqrt()))
+    }
+    out.sort_by({ (a: (u32, f32), b: (u32, f32)) -> std.Ordering => if a.1.to_bits() == b.1.to_bits() { a.0.cmp(b.0) } else { a.1.to_bits().cmp(b.1.to_bits()) } })
+    out
+}
+
+priv fn push_place(vm: luavm.Vm, row: gamedata.Row, name: u64, yards: f32) needs { luavm.Lua } {
+    vm.push_table()
+    field_num(vm, "id", row.id().to_f64())
+    vm.push_bytes(row.local(name))
+    let _ = vm.put(-2, "name")
+    field_num(vm, "map", row.u32(1).to_f64())
+    field_num(vm, "x", row.f32(2).to_f64())
+    field_num(vm, "y", row.f32(3).to_f64())
+    field_num(vm, "z", row.f32(4).to_f64())
+    field_num(vm, "distance", tenth(yards))
+}
+
+/// `AgentGraveyards([x, y[, limit]]) -> { { id, name, map, x, y, z, distance }, .. }`
+fn agent_graveyards(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    for at in [1i32, 2i32, 3i32] { if wrong_num(vm, at) is .Some(why) { return vm.fail(why) } }
+    let limit = vm.num(3) ?? 10.0
+    if limit < 0.0 || limit != limit { return vm.fail("bad argument #3: a limit is 0 or more") }
+    vm.push_table()
+    if !is_there(c) { return 1 }
+    let s = c.game.play.stand
+    let (x, y) = if vm.num(1) is .Some(a) && vm.num(2) is .Some(b) { (a.to_f32(), b.to_f32()) } else { (s.x, s.y) }
+    let t = c.see.tables.table(.SafeLocs)
+    let n: u32 = 0
+    for (id, yards) in rows_near(t, c.game.map, x, y, { _ => true }) {
+        if n.to_f64() >= limit { break }
+        let .Some(row) = t.find(id) else { continue }
+        push_place(vm, row, 5, yards)
+        n += 1
+        let _ = vm.put_at(-2, n)
+    }
+    1
+}
+
+fn LandMind.knows(l: LandMind, node: u32) -> bool {
+    if node == 0 { return false }
+    let bit = node - 1
+    if bit < 448 && l.known[(bit / 32).to_u64()] & (1u32 << (bit % 32)) != 0 { return true }
+    l.learned.contains(node)
+}
+
+/// A flight master's map is open: it lists all that we know.
+fn Mind.learn_flights(mut m: Mind, c: game.Call) {
+    m.agents.land.flown = true
+    m.agents.land.known = c.game.play.flights.map.known
+}
+
+/// A flight master who knows us came into sight. His point is the nearest within reach.
+fn Mind.learn_flight(mut m: Mind, master: u64, c: game.Call) {
+    let .Some(at) = c.see.objects.position(master) else { return }
+    let near = rows_near(c.see.tables.table(.TaxiNodes), c.game.map, at.x, at.y, { r => r.u32(22) != 0 || r.u32(23) != 0 })
+    if near.is_empty() || near[0].1 > FLIGHT_SERVES { return }
+    if !m.agents.land.learned.contains(near[0].0) { m.agents.land.learned.push(near[0].0) }
+}
+
+/// `AgentTaxiNodes() -> nodes, read`
+fn agent_taxi_nodes(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_table()
+    if !is_there(c) {
+        vm.push_bool(false)
+        return 2
+    }
+    let s = c.game.play.stand
+    let t = c.see.tables.table(.TaxiNodes)
+    let n: u32 = 0
+    for (id, yards) in rows_near(t, c.game.map, s.x, s.y, { r => r.u32(22) != 0 || r.u32(23) != 0 }) {
+        let known = m.agents.land.knows(id)
+        if !known && m.setting.contract is .Some(_) { continue }
+        let .Some(row) = t.find(id) else { continue }
+        push_place(vm, row, 5, yards)
+        field_bool(vm, "known", known)
+        field_bool(vm, "alliance", row.u32(23) != 0)
+        field_bool(vm, "horde", row.u32(22) != 0)
+        n += 1
+        let _ = vm.put_at(-2, n)
+    }
+    vm.push_bool(m.agents.land.flown)
+    2
+}
+
+// --- Quests and services ------------------------------------------------------------------------
+
+/// `AgentQuestPOI(id) -> { { objective, map, x, y, points }, .. } | nil`. Nil until the server has
+/// answered. It is asked about all quests of the log at once.
+fn agent_quest_poi(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if wrong_num(vm, 1) is .Some(why) { return vm.fail(why) }
+    let .Some(x) = vm.num(1) else { return vm.fail("bad argument #1: a quest's id is a number") }
+    let quest = if x >= 0.0 && x <= 4_294_967_295.0 { x.to_u32() } else { 0u32 }
+    if is_there(c) && play.log_slot(quest, c.see) is .Some(_) && c.now >= m.agents.land.asked_places {
+        // The answer is about the log as it was: quests taken since need another question.
+        if !knows_places(c, quest) {
+            m.agents.land.asked_places = c.now.saturating_add(PLACES_AGAIN_MS)
+            play.ask_places(c.see, mut c.kit.tx)
+        }
+    }
+    let .Some(all) = c.game.play.questlog.places() else {
+        vm.push_nil()
+        return 1
+    }
+    while all.next() is .Some(p) {
+        if p.quest != quest { continue }
+        vm.push_table()
+        let n: u32 = 0
+        let left = p.all
+        while left.next() is .Some(o) {
+            vm.push_table()
+            field_num(vm, "objective", o.goal.to_f64())
+            field_num(vm, "map", o.map.to_f64())
+            vm.push_table()
+            let (sx, sy, k) = (0.0f32, 0.0f32, 0u32)
+            let corners = o.corners
+            while corners.next() is .Some(q) {
+                sx += q.x.to_f32()
+                sy += q.y.to_f32()
+                k += 1
+                vm.push_table()
+                vm.push(q.x.to_f64())
+                let _ = vm.put_at(-2, 1)
+                vm.push(q.y.to_f64())
+                let _ = vm.put_at(-2, 2)
+                let _ = vm.put_at(-2, k)
+            }
+            let _ = vm.put(-2, "points")
+            let d = if k == 0 { 1.0f32 } else { k.to_f32() }
+            field_num(vm, "x", (sx / d).to_f64())
+            field_num(vm, "y", (sy / d).to_f64())
+            n += 1
+            let _ = vm.put_at(-2, n)
+        }
+        return 1
+    }
+    vm.push_nil()
+    1
+}
+
+priv fn knows_places(c: game.Call, quest: u32) -> bool {
+    let .Some(all) = c.game.play.questlog.places() else { return false }
+    while all.next() is .Some(p) { if p.quest == quest { return true } }
+    false
+}
+
+/// What `AgentServices` can be asked for.
+const SERVICE_KINDS: [str; 14] = [
+    "vendor", "repair", "trainer", "flightmaster", "innkeeper", "banker", "questgiver-hub", "trainer_cooking", "trainer_first_aid",
+    "trainer_profession", "auctioneer", "mailbox", "portal", "hunt",
+]
+
+/// `AgentServices([kinds[, radius]]) -> nil, why`. WrathPlus asks a realm with mod-agent-nav. Ours
+/// doesn't, so the answer is the one WrathPlus gives where that module is missing.
+fn agent_services(c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let asked: Vec<str> = []
+    match vm.kind(1) {
+        .None | .Nil => (),
+        .Table => {
+            let i: u32 = 1
+            while i <= 64 {
+                vm.get_at(1, i)
+                let t = vm.text(-1)
+                vm.pop(1)
+                if t is .Some(x) { asked.push(x.clone()) } else { break }
+                i += 1
+            }
+        },
+        .Text => if vm.text(1) is .Some(t) { for x in t.split(",") { if !x.trim().is_empty() { asked.push(x.trim().clone()) } } },
+        _ => return refuse(vm, "kinds: a list of names or a comma string"),
+    }
+    let known = ""
+    for k in SERVICE_KINDS { known = if known.is_empty() { k.clone() } else { "$known, $k" } }
+    for a in asked {
+        if SERVICE_KINDS.find_index({ k => k == a }) is .None { return refuse(vm, "unknown service kind \"$a\" (known: $known)") }
+    }
+    if m.setting.contract is .Some(k) { return refuse(vm, k.off(port.NO_SERVICES)) }
+    if !is_there(c) { return refuse(vm, "the realm is only asked once in the world") }
+    refuse(vm, "this realm does not say where services are (it has no mod-agent-nav)")
+}
+
+// --- The map ------------------------------------------------------------------------------------
+
+/// The zone's name, and that of the place in it.
+priv fn zone_name(c: game.Call) -> [u8] { if c.see.tables.data.zone_of(c.game.zone) is .Some(a) { a.name() } else { b"" } }
+
+fn get_zone_text(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push_bytes(zone_name(c))
+    1
+}
+
+/// The place in the zone. The realm often says none, and then it is empty.
+fn get_sub_zone_text(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if c.game.area != c.game.zone && c.see.tables.data.area(c.game.area) is .Some(a) { vm.push_bytes(a.name()) } else { vm.push_text("") }
+    1
+}
+
+fn get_minimap_zone_text(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if c.game.area != 0 && c.see.tables.data.area(c.game.area) is .Some(a) { vm.push_bytes(a.name()) } else { vm.push_bytes(zone_name(c)) }
+    1
+}
+
+/// Our zone's sheet of the map.
+priv fn map_sheet(c: game.Call) -> Option<gamedata.Row> {
+    let zone = c.see.tables.data.zone_of(c.game.zone)?.id()
+    let t = c.see.tables.table(.WorldMapAreas)
+    for i in 0u64..t.len() {
+        let row = t.at(i)?
+        if row.u32(2) == zone && row.u32(1) == c.game.map { return .Some(row) }
+    }
+    .None
+}
+
+/// `GetPlayerMapPosition(unit) -> x, y`: 0 to 1 from the left and the top of our zone's map. 0, 0 for
+/// whoever isn't on it, or isn't of our group.
+fn get_player_map_position(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if vm.text(1) is .None { return vm.fail("Usage: GetPlayerMapPosition(\"player\")") }
+    let who = unit_at(c, m, vm, 1)
+    let at: Option<(f32, f32)> = if who == 0 || !is_there(c) { .None } else if who == c.see.me() { .Some((c.game.play.stand.x, c.game.play.stand.y)) }
+        else if c.game.play.party.has(who) && c.see.objects.position(who) is .Some(p) { .Some((p.x, p.y)) } else { .None }
+    let (u, v) = (0.0f64, 0.0f64)
+    if at is .Some(p) && map_sheet(c) is .Some(row) {
+        let (left, right, top, bottom) = (row.f32(4), row.f32(5), row.f32(6), row.f32(7))
+        if left != right && top != bottom {
+            let (a, b) = ((left - p.1) / (left - right), (top - p.0) / (top - bottom))
+            if a >= 0.0 && a <= 1.0 && b >= 0.0 && b <= 1.0 {
+                u = a.to_f64()
+                v = b.to_f64()
+            }
+        }
+    }
+    vm.push(u)
+    vm.push(v)
+    2
+}
+
+fn get_player_facing(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let turn = 6.283_185_5f32
+    let f = if is_there(c) { c.game.play.stand.facing } else { 0.0f32 }
+    let r = f - (f / turn).floor() * turn
+    vm.push(if r >= 0.0 && r < turn { r.to_f64() } else { 0.0 })
+    1
+}
+
+/// Counts from 1, as the client numbers its sheets, one more than the row's id. 0 without one.
+fn get_current_map_area_id(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if map_sheet(c) is .Some(row) { row.id().to_f64() + 1.0 } else { 0.0 })
+    1
+}
+
+/// The continents as the client lists them: Kalimdor, Eastern Kingdoms, Outland, Northrend.
+fn get_current_map_continent(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(if !is_there(c) { 0.0 } else { match c.game.map { 1 => 1.0, 0 => 2.0, 530 => 3.0, 571 => 4.0, _ => -1.0 } })
+    1
+}
+
+fn is_in_instance(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let kind = if is_there(c) && c.see.tables.data.map(c.game.map) is .Some(x) { x.instance_type() } else { 0u32 }
+    if kind != 0 { vm.push(1.0) } else { vm.push_nil() }
+    vm.push_text(instance_word(kind))
+    2
+}
+
+/// `name, type, difficulty, difficultyName, maxPlayers, dynamic, isDynamic`. The fourth and fifth are
+/// words and numbers of MapDifficulty.dbc, which isn't loaded: nil in an instance.
+fn get_instance_info(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let map: Option<gamedata.Map> = if is_there(c) { c.see.tables.data.map(c.game.map) } else { .None }
+    let .Some(x) = map else {
+        vm.push_nil()
+        vm.push_text("none")
+        vm.push(0.0)
+        vm.push_text("")
+        vm.push(0.0)
+        vm.push(0.0)
+        vm.push_nil()
+        return 7
+    }
+    let (difficulty, heroic) = c.game.play.instances.here()
+    vm.push_bytes(x.name())
+    vm.push_text(instance_word(x.instance_type()))
+    vm.push(if x.instance_type() == 0 { 1.0 } else { difficulty.to_f64() + 1.0 })
+    if x.instance_type() == 0 {
+        vm.push_text("")
+        vm.push(0.0)
+    } else {
+        vm.push_nil()
+        vm.push_nil()
+    }
+    vm.push(if heroic { 1.0 } else { 0.0 })
+    vm.push_bool(x.flags() & 0x100 != 0)
+    7
+}
+
+fn instance_word(kind: u32) -> str { match kind { 1 => "party", 2 => "raid", 3 => "pvp", 4 => "arena", _ => "none" } }

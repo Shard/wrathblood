@@ -1,0 +1,556 @@
+/// The dungeon finder: what we may choose, the queue, roles, a proposed group, and votes.
+///
+/// From wrathplus-app-ui/src/ui_lfg/{l1,l2}.rs, wrathplus-ui/src/script/wrath_lfg/{requests,queue}.rs and
+/// wrathplus-formats/src/lfg.rs. The server keeps two states, ours and our group's, and which one counts
+/// follows from whether we are in a group. Left out: the tree of dungeons to choose from, the bosses of
+/// a dungeon already begun, and the rows of the raid browser.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum FinderNote {
+    /// What we may choose came (LFG_UPDATE_RANDOM_INFO), or what our group can't enter.
+    Choices, Locks,
+    /// LFG_UPDATE: we joined, left, or something about it changed.
+    Changed,
+    /// LFG_QUEUE_STATUS_UPDATE.
+    Waits,
+    /// The leader wants to queue. `RolesAsked` when we have to pick ours, `RolesOver` when not any more.
+    RolesChanged, RolesAsked, RolesOver,
+    /// Somebody picked his roles, `proto.finder.TANK` and so on.
+    RolePicked { player: u64, roles: u8 },
+    /// A group is ready, and waits for us: `answer`. It comes once for each group.
+    Proposed,
+    ProposalChanged, ProposalMade, ProposalFailed,
+    /// The group votes on putting someone out, or has.
+    Vote,
+    /// The dungeon is done: `Finder.with_reward`.
+    Reward,
+    /// Someone left the dungeon. The game asks whether to look for another.
+    GoOn { entry: u32 },
+    /// An NPC opens the window at a dungeon, by its id.
+    Opened { dungeon: u32 },
+    /// The raid browser lists us, or no longer.
+    Searching { on: bool },
+    Says(Line),
+    SaysWho { line: Line, player: u64 },
+}
+
+pub struct Finder { priv book: Option<Box<FinderBook>> }
+
+pub fn Finder.new() -> Finder { Finder { book: .None } }
+
+/// One of the server's two states.
+pub struct FinderSide {
+    /// There is a request. Of a group's it may be that it hasn't been sent yet: then it isn't `active`.
+    pub joined: bool,
+    pub active: bool,
+    pub queued: bool,
+    pub entries: Vec<u32>,
+    pub comment: Vec<u8>,
+}
+
+priv fn no_side() -> FinderSide { FinderSide { joined: false, active: false, queued: false, entries: [], comment: [] } }
+
+priv struct FinderBook {
+    alone: FinderSide,
+    group: FinderSide,
+    waits: Option<(proto.finder.Queue, u64)>,
+    /// The last packets of each kind as they came, empty when there is none.
+    choices: Vec<u8>,
+    locks: Vec<u8>,
+    roles: Vec<u8>,
+    proposal: Vec<u8>,
+    vote: Vec<u8>,
+    reward: Vec<u8>,
+    /// The last proposal that was told, which isn't told again.
+    told: u32,
+    /// We have answered the proposal.
+    answered: bool,
+    /// We have voted since the last packet about it.
+    voted: bool,
+    vote_ms: u64,
+    /// We asked to join and haven't left.
+    sent: bool,
+    gates: [Gate; 8],
+}
+
+/// The game lets three requests through, and then none until some seconds after the first.
+@derive(Copy)
+priv struct Gate { passed: u8 = 2, from_ms: u64 = 0 }
+
+priv fn Gate.opens(mut g: Gate, now_ms: u64, wait_ms: u64) -> bool {
+    g.passed = g.passed.saturating_add(1u8)
+    if g.passed <= 2u8 { return true }
+    if now_ms < g.from_ms { return false }
+    g.from_ms = later(now_ms, wait_ms)
+    g.passed = 0
+    true
+}
+
+const FINDER_WAIT_MS: u64 = 10_000
+const COMMENT_WAIT_MS: u64 = 2000
+
+const GATE_CHOICES: u64 = 0
+const GATE_LOCKS: u64 = 1
+const GATE_JOIN: u64 = 2
+const GATE_ROLES: u64 = 3
+const GATE_ANSWER: u64 = 4
+const GATE_TELEPORT: u64 = 5
+const GATE_VOTE: u64 = 6
+const GATE_COMMENT: u64 = 7
+
+/// A kind of dungeon, the highest byte of an entry: LFGDungeons.26.
+pub const FINDER_DUNGEON: u32 = 1
+pub const FINDER_RAID: u32 = 2
+pub const FINDER_HEROIC: u32 = 5
+pub const FINDER_RANDOM: u32 = 6
+
+/// The roles that each class can have, by class. Everyone can lead and deal damage.
+const CLASS_ROLES: [u8; 12] = [0, 0x0b, 0x0f, 0x09, 0x09, 0x0d, 0x0b, 0x0d, 0x09, 0x09, 0, 0x0f]
+
+pub fn class_roles(class: u32) -> u8 { if class < 12u32 { CLASS_ROLES[class.to_u64()] } else { 0u8 } }
+
+priv fn Finder.write(mut f: Finder, on: |mut FinderBook| -> ()) {
+    if f.book is .None {
+        f.book = .Some(Box.new(FinderBook {
+            alone: no_side(), group: no_side(), waits: .None, choices: [], locks: [], roles: [], proposal: [], vote: [], reward: [],
+            told: 0, answered: false, voted: false, vote_ms: 0, sent: false, gates: [Gate {}; 8],
+        }))
+    }
+    alter(mut f.book, on)
+}
+
+/// Forgets what was asked and what is over. While we are in the queue it does nothing.
+pub fn Finder.forget(mut f: Finder) {
+    let .Some(b) = f.book else { return }
+    let k = b.view_of()[0]
+    if !k.alone.joined && !k.group.joined && !k.sent && k.proposal.is_empty() { f.book = .None }
+}
+
+// --- Packets ------------------------------------------------------------------------------------
+
+pub fn Finder.packet(mut f: Finder, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared, party: Party) -> bool {
+    match op {
+        wire.SMSG_LFG_PLAYER_INFO => {
+            let .Some(c) = proto.finder.read_choices(body) else { return notes.spoiled() }
+            let randoms = c.randoms
+            let left = MOST_ASKED
+            while randoms.next() is .Some(r) { ask_prizes(r.prizes, mut left, now_ms, see, mut shared, mut notes) }
+            f.write({ mut k => k.choices = body.to_vec() })
+            notes.add(.Finder(.Choices))
+        },
+        wire.SMSG_LFG_PARTY_INFO => {
+            if proto.finder.read_party(body) is .None { return notes.spoiled() }
+            f.write({ mut k => k.locks = body.to_vec() })
+            notes.add(.Finder(.Locks))
+        },
+        wire.SMSG_LFG_QUEUE_STATUS => {
+            let .Some(q) = proto.finder.read_queue(body) else { return notes.spoiled() }
+            // A group that misses nobody waits for one who deals damage.
+            if q.tanks == 0u8 && q.healers == 0u8 && q.damagers == 0u8 { q.damagers = 1 }
+            f.write({ mut k => k.waits = .Some((q, now_ms)) })
+            notes.add(.Finder(.Waits))
+        },
+        wire.SMSG_LFG_ROLE_CHOSEN => {
+            let .Some(c) = proto.finder.read_chosen(body) else { return notes.spoiled() }
+            role_picked(proto.finder.Role { player: c.player, ready: c.ready, roles: c.roles, level: 0 }, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_LFG_ROLE_CHECK_UPDATE => {
+            let .Some(c) = proto.finder.read_role_check(body) else { return notes.spoiled() }
+            f.write({ mut k => k.roles = body.to_vec() })
+            f.roles_moved(c, now_ms, see, mut shared, mut notes)
+        },
+        wire.SMSG_LFG_JOIN_RESULT => {
+            let .Some(j) = proto.finder.read_joined(body) else { return notes.spoiled() }
+            if j.result != 0u32 && f.book is .Some(_) { f.write({ mut k => k.sent = false }) }
+            if joined_line(j.result, j.detail) is .Some(line) { notes.add(.Finder(.Says(line))) }
+        },
+        wire.SMSG_LFG_PROPOSAL_UPDATE => {
+            let .Some(p) = proto.finder.read_proposal(body) else { return notes.spoiled() }
+            f.proposed(p, body, mut notes)
+        },
+        wire.SMSG_LFG_UPDATE_PLAYER | wire.SMSG_LFG_UPDATE_PARTY => {
+            let for_group = op == wire.SMSG_LFG_UPDATE_PARTY
+            let .Some(u) = proto.finder.read_update(body, for_group) else { return notes.spoiled() }
+            // At login it says that there is nothing.
+            if f.book is .None && !u.known { return true }
+            f.updated(u, for_group, party.grouped(), mut notes)
+        },
+        wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE => {
+            let .Some(v) = proto.finder.read_vote(body) else { return notes.spoiled() }
+            f.write({ mut k =>
+                k.vote = if v.open { body.to_vec() } else { [] }
+                k.vote_ms = now_ms
+                k.voted = v.voted
+            })
+            let _ = shared.ask(.Player, v.victim, 0, see.who, now_ms, mut notes.tx)
+            if !v.open { notes.add(.Finder(.SaysWho { line: if v.agrees < v.needed { .VoteFailed } else { .VotePassed }, player: v.victim })) }
+            notes.add(.Finder(.Vote))
+        },
+        wire.SMSG_LFG_PLAYER_REWARD => {
+            let .Some(w) = proto.finder.read_reward(body) else { return notes.spoiled() }
+            let left = MOST_ASKED
+            ask_prizes(w.prizes, mut left, now_ms, see, mut shared, mut notes)
+            f.write({ mut k => k.reward = body.to_vec() })
+            notes.add(.Finder(.Reward))
+        },
+        wire.SMSG_LFG_OFFER_CONTINUE => {
+            let .Some(entry) = proto.finder.read_word(body) else { return notes.spoiled() }
+            notes.add(.Finder(.GoOn { entry }))
+        },
+        wire.SMSG_LFG_TELEPORT_DENIED => {
+            let .Some(why) = proto.finder.read_word(body) else { return notes.spoiled() }
+            // The game says nothing about the first eight reasons: it has checked them itself.
+            if why > 7u32 { notes.add(.Finder(.Says(.LockedOut))) }
+        },
+        wire.SMSG_OPEN_LFG_DUNGEON_FINDER => {
+            let .Some(dungeon) = proto.finder.read_word(body) else { return notes.spoiled() }
+            notes.add(.Finder(.Opened { dungeon }))
+        },
+        wire.SMSG_LFG_UPDATE_SEARCH => {
+            let .Some(on) = proto.finder.read_search(body) else { return notes.spoiled() }
+            notes.add(.Finder(.Searching { on }))
+        },
+        wire.SMSG_LFG_DISABLED => {
+            if !body.is_empty() { return notes.spoiled() }
+            f.book = .None
+            notes.add(.Finder(.Changed))
+            notes.add(.Finder(.Says(.FinderOff)))
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Asks what the prizes are, for `left` of them at most.
+priv fn ask_prizes(prizes: proto.npc.Rows<proto.finder.Prize>, mut left: u64, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let all = prizes
+    while left > 0 && all.next() is .Some(x) {
+        left -= 1
+        let _ = shared.ask(.Item, x.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
+    }
+}
+
+/// WrathPlus says nothing about a player whose name it doesn't know. Here the name is asked for.
+priv fn role_picked(r: proto.finder.Role, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    let _ = shared.ask(.Player, r.player, 0, see.who, now_ms, mut notes.tx)
+    if r.ready { notes.add(.Finder(.RolePicked { player: r.player, roles: (r.roles & 0xffu32).to_u8() })) } else {
+        notes.add(.Finder(.SaysWho { line: .FinderDeclinedRoles, player: r.player }))
+    }
+}
+
+priv fn Finder.roles_moved(mut f: Finder, c: proto.finder.RoleCheck, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes) {
+    // Our own row, or the first.
+    let ours: Option<proto.finder.Role> = .None
+    let first: Option<proto.finder.Role> = .None
+    let all = c.members
+    if c.begins { notes.add(.Finder(.Says(.FinderRolesBegun))) }
+    while all.next() is .Some(m) {
+        if first is .None { first = .Some(m) }
+        if m.player == see.me() { ours = .Some(m) }
+        if c.begins && m.ready { role_picked(m, now_ms, see, mut shared, mut notes) }
+    }
+    notes.add(.Finder(.RolesChanged))
+    let row = if ours is .Some(_) { ours } else { first }
+    if c.state == 2u32 && row is .Some(m) && !m.ready { notes.add(.Finder(.RolesAsked)) } else {
+        if c.state == 5u32 { notes.add(.Finder(.Says(.FinderRolesStopped))) }
+        if c.state != 2u32 { f.write({ mut k => k.roles = [] }) }
+        notes.add(.Finder(.RolesOver))
+    }
+}
+
+fn joined_line(result: u32, detail: u32) -> Option<Line> {
+    .Some(match result {
+        1 | 18 => if result == 1u32 && detail == 3u32 { Line.FinderRolesTimeout } else if result == 1u32 && detail == 4u32 { Line.FinderRolesUnfit } else { Line.FinderRolesFailed },
+        2 => Line.FinderFull,
+        4 => Line.FinderNoObject,
+        5 => Line.FinderNoSlots,
+        6 => Line.FinderNoSlotsGroup,
+        7 => Line.FinderMixed,
+        8 => Line.FinderRealms,
+        9 => Line.FinderAbsent,
+        10 => Line.FinderInfoTimeout,
+        11 => Line.FinderBadSlot,
+        12 => Line.FinderDeserter,
+        13 => Line.FinderDeserterGroup,
+        14 => Line.FinderCooldown,
+        15 => Line.FinderCooldownGroup,
+        16 => Line.FinderManyMembers,
+        17 => Line.FinderNoDungeons,
+        _ => return .None,
+    })
+}
+
+priv fn Finder.proposed(mut f: Finder, p: proto.finder.Proposal, body: [u8], mut notes: Notes) {
+    let (self_no, group_no) = (false, false)
+    let seats = p.seats
+    while seats.next() is .Some(s) {
+        if s.answered && !s.accepted { if s.me { self_no = true } else if s.ours { group_no = true } }
+    }
+    let fresh = false
+    f.write({ mut k =>
+        fresh = k.told != p.id
+        if fresh { k.answered = false }
+        k.told = p.id
+        k.proposal = if self_no || group_no { [] } else { body.to_vec() }
+    })
+    notes.add(.Finder(.ProposalChanged))
+    if fresh && !p.silent { notes.add(.Finder(.Proposed)) }
+    if self_no || group_no {
+        notes.add(.Finder(.Says(if group_no { .FinderDeclinedGroup } else { .FinderDeclinedSelf })))
+        notes.add(.Finder(.ProposalFailed))
+    }
+}
+
+/// SMSG_LFG_UPDATE_PLAYER (0x55c2c0) and SMSG_LFG_UPDATE_PARTY (0x55c5c0).
+priv fn Finder.updated(mut f: Finder, u: proto.finder.Update, for_group: bool, grouped: bool, mut notes: Notes) {
+    let next = no_side()
+    if u.known {
+        next = FinderSide { joined: true, active: !for_group || u.joined, queued: u.queued, entries: Vec.with_capacity(u.dungeons.len()), comment: u.comment.to_vec() }
+        let all = u.dungeons
+        while all.next() is .Some(e) { next.entries.push(e.entry) }
+    }
+    // Which of the two counts now.
+    let counts = for_group == grouped
+    f.write({ mut k =>
+        // A proposal ends when we leave the queue or are in it again.
+        if counts && !k.proposal.is_empty() && (!next.joined || next.queued) {
+            k.proposal = []
+            if next.joined { notes.add(.Finder(.Says(.FinderFailed))) }
+            let made = u.kind == 10u8 || (for_group && (u.kind == 1u8 || u.kind == 16u8))
+            notes.add(.Finder(if made { .ProposalMade } else { .ProposalFailed }))
+        }
+        if !next.joined && counts { k.sent = false }
+        let same = if for_group { next.same(k.group) } else { next.same(k.alone) }
+        if same { return }
+        if (if for_group { next.line(k.group, true, u.kind) } else { next.line(k.alone, false, u.kind) }) is .Some(l) { notes.add(.Finder(.Says(l))) }
+        let queued = next.queued
+        if for_group { std.mem.swap(mut k.group, mut next) } else { std.mem.swap(mut k.alone, mut next) }
+        if counts {
+            if !queued { k.waits = .None }
+            notes.add(.Finder(.Changed))
+        }
+    })
+}
+
+priv fn FinderSide.same(a: FinderSide, b: FinderSide) -> bool {
+    a.joined == b.joined && a.active == b.active && a.queued == b.queued && a.entries == b.entries && a.comment == b.comment
+}
+
+/// Whether it stands in the raid browser's list and not in a queue.
+priv fn FinderSide.is_list(s: FinderSide) -> bool { s.joined && s.entries.any({ e => (e >> 24u32) == FINDER_RAID }) }
+
+/// What the game says when `next` follows `was`.
+priv fn FinderSide.line(next: FinderSide, was: FinderSide, group: bool, kind: u8) -> Option<Line> {
+    if next.active && !was.active && (!group || !next.entries.is_empty()) { return .Some(if next.is_list() { .FinderJoinedList } else { .FinderJoined }) }
+    if ((!next.active && was.active) || (!next.queued && was.queued)) && (kind == 7u8 || kind == 15u8) {
+        return .Some(if was.is_list() { .FinderLeftList } else { .FinderLeft })
+    }
+    .None
+}
+
+// --- What there is to know ----------------------------------------------------------------------
+
+/// Where we stand: ourselves, or our group while we are in one.
+pub fn Finder.with_side(f: Finder, party: Party, on: |FinderSide| -> ()) {
+    let .Some(b) = f.book else { return }
+    if party.grouped() { on(b.view_of()[0].group) } else { on(b.view_of()[0].alone) }
+}
+
+/// The queue, and how long we have waited, in seconds.
+pub fn Finder.queue(f: Finder, now_ms: u64) -> Option<(proto.finder.Queue, u64)> {
+    let .Some(b) = f.book else { return .None }
+    let .Some((q, at)) = b.view_of()[0].waits else { return .None }
+    .Some((q, q.waited.to_u64() + now_ms.saturating_sub(at) / 1000))
+}
+
+pub fn Finder.with_choices(f: Finder, on: |proto.finder.Choices| -> ()) {
+    if f.book is .Some(b) && proto.finder.read_choices(b.view_of()[0].choices) is .Some(c) { on(c) }
+}
+
+/// What each of our group can't enter.
+pub fn Finder.each_locked(f: Finder, on: |proto.finder.Locked| -> ()) {
+    let .Some(b) = f.book else { return }
+    let .Some(all) = proto.finder.read_party(b.view_of()[0].locks) else { return }
+    while all.next() is .Some(x) { on(x) }
+}
+
+pub fn Finder.with_roles(f: Finder, on: |proto.finder.RoleCheck| -> ()) {
+    if f.book is .Some(b) && proto.finder.read_role_check(b.view_of()[0].roles) is .Some(c) { on(c) }
+}
+
+/// The group that is proposed to us, until it is made or fails.
+pub fn Finder.with_proposal(f: Finder, on: |proto.finder.Proposal| -> ()) {
+    if f.book is .Some(b) && proto.finder.read_proposal(b.view_of()[0].proposal) is .Some(p) { on(p) }
+}
+
+/// The vote that is open. Its seconds count from when it came: `Finder.vote_left`.
+pub fn Finder.with_vote(f: Finder, on: |proto.finder.Vote| -> ()) {
+    if f.book is .Some(b) && proto.finder.read_vote(b.view_of()[0].vote) is .Some(v) { on(v) }
+}
+
+/// How many seconds are left to vote. 0 without a vote.
+pub fn Finder.vote_left(f: Finder, now_ms: u64) -> u64 {
+    let .Some(b) = f.book else { return 0 }
+    let k = b.view_of()[0]
+    let .Some(v) = proto.finder.read_vote(k.vote) else { return 0 }
+    v.seconds.to_u64().saturating_sub(now_ms.saturating_sub(k.vote_ms) / 1000)
+}
+
+pub fn Finder.with_reward(f: Finder, on: |proto.finder.Reward| -> ()) {
+    if f.book is .Some(b) && proto.finder.read_reward(b.view_of()[0].reward) is .Some(w) { on(w) }
+}
+
+/// A dungeon's entry: its id with its kind in the highest byte. 0 when there is no such dungeon.
+pub fn finder_entry(id: u32, see: See) -> u32 {
+    if see.tables.table(.FinderDungeons).find(id) is .Some(r) { (r.u32(26) << 24u32) | proto.finder.id_of(id) } else { 0 }
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Whether a request may go out now. It counts as sent.
+priv fn Finder.may(mut f: Finder, gate: u64, now_ms: u64) -> bool {
+    let yes = false
+    f.write({ mut k => yes = k.gates[gate].opens(now_ms, if gate == GATE_COMMENT { COMMENT_WAIT_MS } else { FINDER_WAIT_MS }) })
+    yes
+}
+
+/// Asks what we may choose and win.
+pub fn Finder.ask_choices(mut f: Finder, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if !f.may(GATE_CHOICES, now_ms) { return .Some(.TooSoon) }
+    send_empty(mut tx, wire.CMSG_LFD_PLAYER_LOCK_INFO_REQUEST)
+    .None
+}
+
+/// Asks what the others of our group can't enter.
+pub fn Finder.ask_locks(mut f: Finder, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if !f.may(GATE_LOCKS, now_ms) { return .Some(.TooSoon) }
+    send_empty(mut tx, wire.CMSG_LFD_PARTY_LOCK_INFO_REQUEST)
+    .None
+}
+
+/// Joins the queue for dungeons, by their ids. `roles` as in `proto.finder`; what our class can't be
+/// is left out. Dungeons and heroic ones go together, raids only with raids, and a random dungeon
+/// alone. In a group its leader does it, and then everyone is asked for his roles.
+pub fn Play.join_finder(mut p: Play, roles: u8, dungeons: [u32], comment: [u8], now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let entries: Vec<u32> = []
+    for id in dungeons {
+        let entry = finder_entry(id, see)
+        if entry == 0u32 { return .Some(.NoSuch) }
+        if !entries.contains(entry) { entries.push(entry) }
+    }
+    if entries.is_empty() { return .Some(.Says(.FinderNoDungeon)) }
+    let kind = entries[0] >> 24u32
+    for e in entries {
+        let k = e >> 24u32
+        let fits = if kind == FINDER_RAID { k == FINDER_RAID } else if kind == FINDER_DUNGEON || kind == FINDER_HEROIC { k == FINDER_DUNGEON || k == FINDER_HEROIC } else { entries.len() == 1 }
+        if !fits { return .Some(.Says(.FinderMixed)) }
+    }
+    let mine = roles & class_roles(see.class(see.me()))
+    if (mine & ~proto.finder.LEADER) == 0u8 { return .Some(.Says(.FinderNoRole)) }
+    if p.party.grouped() && p.party.leader != see.me() { return .Some(.Says(.NotLeader)) }
+    if has_nul(comment) || comment.len() > MOST_COMMENT { return .Some(.BadText) }
+    if !p.finder.may(GATE_JOIN, now_ms) { return .Some(.TooSoon) }
+    let at = begin(mut tx, wire.CMSG_LFG_JOIN)
+    proto.finder.put_join(mut tx, mine, entries, comment)
+    end(mut tx, at)
+    p.finder.write({ mut k => k.sent = true })
+    .None
+}
+
+priv fn has_nul(text: [u8]) -> bool {
+    for x in text { if x == 0u8 { return true } }
+    false
+}
+
+/// The window has room for so many bytes about ourselves.
+pub const MOST_COMMENT: u64 = 255
+
+/// Leaves the queue, or the list of the raid browser.
+pub fn Finder.leave(mut f: Finder, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let .Some(b) = f.book else { return .Some(.NoSuch) }
+    let k = b.view_of()[0]
+    if !k.sent && !k.alone.joined && !k.group.joined { return .Some(.NoSuch) }
+    f.write({ mut k => k.sent = false })
+    send_empty(mut tx, wire.CMSG_LFG_LEAVE)
+    .None
+}
+
+/// Says what we play when the leader wants to queue. 0 declines.
+pub fn Finder.pick_roles(mut f: Finder, roles: u8, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let open = false
+    f.with_roles({ c => open = c.state == 2u32 })
+    if !open { return .Some(.NoSuch) }
+    let mine = roles & class_roles(see.class(see.me()))
+    if roles != 0u8 && (mine & ~proto.finder.LEADER) == 0u8 { return .Some(.Says(.FinderNoRole)) }
+    if !f.may(GATE_ROLES, now_ms) { return .Some(.TooSoon) }
+    let at = begin(mut tx, wire.CMSG_LFG_SET_ROLES)
+    tx.push_byte(mine)
+    end(mut tx, at)
+    .None
+}
+
+/// Goes with a proposed group, or doesn't.
+pub fn Finder.answer(mut f: Finder, yes: bool, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let id: Option<u32> = .None
+    f.with_proposal({ p => id = .Some(p.id) })
+    let .Some(proposal) = id else { return .Some(.NoSuch) }
+    let done = false
+    f.write({ mut k => done = k.answered })
+    if done { return .Some(.NoSuch) }
+    if !f.may(GATE_ANSWER, now_ms) { return .Some(.TooSoon) }
+    f.write({ mut k =>
+        k.answered = true
+        if !yes { k.proposal = [] }
+    })
+    let at = begin(mut tx, wire.CMSG_LFG_PROPOSAL_RESULT)
+    proto.finder.put_answer(mut tx, proposal, yes)
+    end(mut tx, at)
+    .None
+}
+
+/// Votes on putting someone out of the group. `Party.kick` begins such a vote.
+pub fn Finder.vote(mut f: Finder, yes: bool, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    let open = false
+    f.with_vote({ v => open = v.open })
+    if !open { return .Some(.NoSuch) }
+    f.write({ mut k => open = !k.voted })
+    if !open { return .Some(.NoSuch) }
+    if !f.may(GATE_VOTE, now_ms) { return .Some(.TooSoon) }
+    f.write({ mut k => k.voted = true })
+    let at = begin(mut tx, wire.CMSG_LFG_SET_BOOT_VOTE)
+    tx.push_byte(if yes { 1u8 } else { 0u8 })
+    end(mut tx, at)
+    .None
+}
+
+/// Goes into the dungeon our group was made for, or out of it. Someone who fights, is dead or falls
+/// can't.
+pub fn Play.finder_teleport(mut p: Play, out: bool, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if !p.party.grouped() || (p.party.kind & proto.group.KIND_LFG) == 0u8 { return .Some(.NoSuch) }
+    if p.cant_be_moved(see) is .Some(line) { return .Some(.Says(line)) }
+    if !p.finder.may(GATE_TELEPORT, now_ms) { return .Some(.TooSoon) }
+    let at = begin(mut tx, wire.CMSG_LFG_TELEPORT)
+    tx.push_byte(if out { 1u8 } else { 0u8 })
+    end(mut tx, at)
+    .None
+}
+
+/// Changes what we say about ourselves while we wait.
+pub fn Finder.comment(mut f: Finder, text: [u8], now_ms: u64, mut tx: std.bytes.Bytes) -> Option<Denial> {
+    if f.book is .None { return .Some(.NoSuch) }
+    if has_nul(text) || text.len() > MOST_COMMENT { return .Some(.BadText) }
+    if !f.may(GATE_COMMENT, now_ms) { return .Some(.TooSoon) }
+    send_text(mut tx, wire.CMSG_SET_LFG_COMMENT, text)
+    .None
+}
+
+/// Asks where we stand, as the game does when its window opens.
+pub fn Finder.ask_status(_f: Finder, mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_LFG_GET_STATUS) }
+
+pub fn Finder.heap(f: Finder) -> u64 {
+    let .Some(b) = f.book else { return 0 }
+    let k = b.view_of()[0]
+    let n = std.mem.size_of<FinderBook>() + (k.alone.entries.cap() + k.group.entries.cap()) * 4 + k.alone.comment.cap() + k.group.comment.cap()
+    n + k.choices.cap() + k.locks.cap() + k.roles.cap() + k.proposal.cap() + k.vote.cap() + k.reward.cap()
+}

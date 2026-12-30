@@ -1,0 +1,181 @@
+/// What Lua may do to the interface without harm: loops without end, frames without end, deep nests,
+/// handlers that change what is just being walked, and values no function expects.
+namespace ui
+
+test "a handler that never ends costs the others little" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("ran = 0 for i = 1, 40 do local f = CreateFrame('Frame', 'L' .. i) f:RegisterEvent('E') f:SetScript('OnUpdate', function() ran = ran + 1 end) f:SetScript('OnEvent', function() ran = ran + 1 end) end
+            L3:SetScript('OnUpdate', function() while true do end end) L3:SetScript('OnEvent', function() while true do end end)")
+        // Each handler has the whole budget, so one that loops takes only its own.
+        assert r.tick(0.1, 200_000) == .Budget
+        r.says([("ran", "39")])
+        assert r.run_with(.Event, "E", 200_000, { _id: u32, vm: luavm.Vm => vm.fail("no") }) == .Budget
+        r.says([("ran", "78")])
+        // Thirty that loop: all together have eight budgets, and the rest get theirs next time.
+        r.lua("ran = 0 seen = {} for i = 1, 40 do _G['L' .. i]:SetScript('OnUpdate', function() seen[i] = (seen[i] or 0) + 1 while i > 10 do end end) end")
+        for _ in 0u64..5 { assert r.tick(0.1, 200_000) == .Budget }
+        r.lua("local n = 0 for i = 1, 40 do if seen[i] then n = n + 1 end end ran = n")
+        r.says([("ran", "40")])
+        // It can't be caught either.
+        r.lua("caught = 0 L1:SetScript('OnShow', function() pcall(function() while true do end end) caught = caught + 1 end) L1:Hide()")
+        assert r.run(.Eval, "L1:Show() caught = 100", 200_000) == .Budget
+        r.says([("caught, L1:IsVisible()", "0,1")])
+        r.done()
+    }
+}
+
+test "what the interface has to do is done, though the budget is gone" {
+    provide { luavm.Lua } {
+        let r = rig()
+        // The OnHide of a child loops. Its parent and its sibling are hidden all the same.
+        r.lua("p = CreateFrame('Frame') for i = 1, 20 do local c = CreateFrame('Frame', 'K' .. i, p) c:SetScript('OnHide', function() while true do end end) end
+            p:RegisterEvent('GO') p:SetScript('OnEvent', function() p:Hide() end)")
+        assert r.run(.Event, "GO", 200_000) == .Budget
+        r.settle()
+        r.says([("p:IsVisible(), K1:IsVisible(), K20:IsVisible()", "null,null,null")])
+        r.done()
+    }
+}
+
+test "handlers that call each other" {
+    provide { luavm.Lua } {
+        let r = rig()
+        // Without end: Lua's own bound ends it as an error, and the walk goes on.
+        r.lua("n = 0 f = CreateFrame('Frame', 'Rec') f:SetScript('OnHide', function(self) n = n + 1 self:Show() end) f:SetScript('OnShow', function(self) self:Hide() end) f:Hide()")
+        assert r.errors().contains("overflow")
+        r.lua("assert(n > 20) f:SetScript('OnHide', nil) f:SetScript('OnShow', nil) f:Hide() f:Show()")
+        r.says([("f:IsShown()", "1")])
+        // A handler that makes many calls while others still wait for the event.
+        r.lua("b, k = CreateFrame('Button'), 0 b:SetScript('OnClick', function() k = k + 1 end) for i = 1, 3 do local f = CreateFrame('Frame') f:RegisterEvent('E') f:SetScript('OnEvent', function() for i = 1, 5000 do b:Click() end end) end")
+        assert r.fire("E") { _vm => () } == .Ok
+        r.says([("k", "15000")])
+        assert r.u.agenda.args.cap() < 100 && r.u.agenda.args.len() == 0
+        // In a coroutine it's the same, and a handler can't leave through a yield.
+        r.lua("co = '' c = CreateFrame('Frame') c:SetScript('OnHide', function() co = co .. 'h' end) c:SetScript('OnShow', function() co = co .. 's' coroutine.yield(1) co = co .. '!' end)
+            local w = coroutine.wrap(function() c:Hide() co = co .. '1' c:Show() co = co .. '2' coroutine.yield() c:Hide() end) w() co = co .. '3' w()")
+        assert r.errors().contains("yield")
+        r.says([("co", "\"h1s23h\"")])
+        r.lua("g = CreateFrame('Frame') g:SetScript('OnAttributeChanged', function(self, k, v) if v < 1e6 then self:SetAttribute(k, v + 1) end end) g:SetAttribute('a', 1)")
+        let _ = r.errors()
+        r.says([("g:GetAttribute('a') > 20", "true")])
+        r.done()
+    }
+}
+
+test "frames deep in each other" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("top = CreateFrame('Frame', 'D0') local p = top local n = 0 while true do local ok, f = pcall(CreateFrame, 'Frame', nil, p) if not ok then why = f break end p = f n = n + 1 end depth = n
+            low = p shows = 0 low:SetScript('OnShow', function() shows = shows + 1 end) top:Hide() top:Show() top:SetScale(0.5) top:SetAlpha(0.5) top:SetFrameLevel(5)
+            other = CreateFrame('Frame') x = CreateFrame('Frame', nil, other)")
+        r.says([
+            ("depth, shows, low:GetFrameLevel(), low:GetEffectiveScale()", "254,1,259,0.5"),
+            ("why", "\"CreateFrame: too many frames, or more than 255 inside each other\""),
+            ("(pcall(top.SetParent, top, x)), (pcall(x.SetParent, x, low))", "false,false"),
+            ("low:GetLeft(), top:IsMouseOver()", "null,false"),
+        ])
+        // Anchored to each other in a chain far longer than the stack would hold.
+        r.lua("local p = CreateFrame('Frame') p:SetPoint('CENTER') p:SetSize(1, 1) for i = 1, 5000 do local f = CreateFrame('Frame') f:SetSize(1, 1) f:SetPoint('LEFT', p, 'RIGHT') p = f end last = p")
+        let _ = r.eval("return last:GetLeft()")
+        assert r.eval("return 1") == "[1]"
+        r.done()
+    }
+}
+
+test "frames by the million" {
+    provide { luavm.Lua } {
+        let r = rig()
+        // The state's memory, the budget or the number of widgets ends it. All leave a session that
+        // works.
+        let _ = r.run(.Eval, "all = {} while true do local f = CreateFrame('Frame') f:SetScript('OnShow', print) f:CreateTexture('T' .. #all) all[#all + 1] = 1 end", 400_000_000)
+        let made = r.u.store.count()
+        assert made > 20_000
+        r.lua("all = nil local ok = pcall(CreateFrame, 'Frame')")
+        assert r.eval("return 1") == "[1]"
+        assert r.tick(0.1) == .Ok
+        assert r.fire("E") { _vm => () } == .Ok
+        r.done()
+    }
+}
+
+test "handlers that change what is being walked" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("p = CreateFrame('Frame', 'P') for i = 1, 6 do local c = CreateFrame('Frame', 'C' .. i, p)
+                c:SetScript('OnHide', function() if i % 2 == 0 then c:SetParent(nil) end if i == 3 then C5:SetParent(C1) p:Show() end end)
+                c:SetScript('OnShow', function() if i == 4 then P:SetParent(C4) end p:Hide() end) end
+            for i = 1, 5 do p:Hide() p:Show() end
+            q = CreateFrame('Frame') q:SetScript('OnHide', function() q:SetParent(p) end) q:SetParent(C1) q:SetParent(nil)
+            u = {} for i = 1, 50 do u[i] = CreateFrame('Frame') u[i]:SetScript('OnUpdate', function(self) self:SetScript('OnUpdate', nil) u[51 - i]:SetScript('OnUpdate', nil) u[51 - i]:SetParent(self) self:RegisterEvent('E') end) end")
+        let _ = r.errors()
+        for _ in 0u64..3 { let _ = r.tick(0.1); let _ = r.fire("E") { _vm => () } }
+        // Every frame is where its parent says, and visible exactly when all above it are shown.
+        r.lua("local f = EnumerateFrames() while f do local up, on = f, true while up do if not up:IsShown() then on = false end up = up:GetParent() end
+            assert((f:IsVisible() == 1) == on, tostring(f:GetName()))
+            for _, c in ipairs({ f:GetChildren() }) do assert(c:GetParent() == f) end f = EnumerateFrames(f) end")
+        r.done()
+    }
+}
+
+/// Values that nobody expects, for every method of every class. The large ones aren't constants,
+/// because Lua's own compiler casts those to int, which the check for undefined behaviour reports.
+const JUNK: str = "local N = tonumber local V = { nil, true, false, 0, -1, N'1e300', N'-1e300', 0/0, 1/0, N'2147483648', N'9007199254740992', '', 'x', 'CENTER', 'TOPLEFT', 'OnShow', 'OVERLAY', 'DIALOG', string.rep('y', 5000), '\\255\\0', {}, { [0] = 5 }, print, coroutine.create(function() end), '$$parent' }
+    local n = #V + 1 V[n] = CreateFrame('Frame') V[n + 1] = V[n]:CreateTexture() V[n + 2] = CreateFrame('Frame', nil, V[n]) V[n + 3] = { [0] = V[n][0] } n = n + 4
+    local kinds = { 'Frame', 'Button', 'CheckButton', 'EditBox', 'GameTooltip', 'Model', 'StatusBar', 'Slider', 'ScrollFrame', 'ColorSelect', 'SimpleHTML', 'MessageFrame', 'ScrollingMessageFrame', 'Minimap', 'Cooldown', 'MovieFrame', 'QuestPOIFrame', 'PlayerModel', 'DressUpModel', 'TabardModel', 'LootButton' }
+    local s = SEED local function rnd(n) s = (s * 16807) % 2147483647 return s % n + 1 end
+    local function all(o) local calls = 0 local names = {} for k in pairs(getmetatable(o).__index) do names[#names + 1] = k end table.sort(names)
+        for _, k in ipairs(names) do local f = o[k] for i = 1, 12 do local a, b, c, d, e = V[rnd(n)], V[rnd(n)], V[rnd(n)], V[rnd(n)], V[rnd(n)]
+            pcall(f, o, a, b, c, d, e) pcall(f, a, b, c) pcall(f, o, a) pcall(f) calls = calls + 4 end end return calls end
+    local calls = 0
+    for _, k in ipairs(kinds) do local o = CreateFrame(k) calls = calls + all(o) calls = calls + all(o:CreateTexture()) + all(o:CreateFontString()) end
+    for i = 1, 200 do pcall(CreateFrame, V[rnd(n)], V[rnd(n)], V[rnd(n)], V[rnd(n)], V[rnd(n)]) pcall(EnumerateFrames, V[rnd(n)]) pcall(GetFramesRegisteredForEvent, V[rnd(n)]) end
+    total = calls"
+
+test "values that no method expects" {
+    provide { luavm.Lua } {
+        for seed in 1..=6 {
+            let r = rig()
+            r.lua("SEED = $seed")
+            let how = r.run(.Eval, JUNK, 2_000_000_000)
+            if how != .Ok { let _ = dbg(std.text.from_utf8_lossy(r.vm.reply())) }
+            assert how == .Ok
+            r.says([("total > 20000", "true")])
+            let _ = r.tick(0.1)
+            for e in ["", "x", "CENTER"] { let _ = r.run(.Event, e) }
+            let _ = r.u.quads(r.stock).len()
+            r.u.mouse_to(r.stock, 500.0, 300.0)
+            let _ = r.settle()
+            r.done()
+        }
+    }
+}
+
+test "a region that has gone" {
+    provide { luavm.Lua } {
+        let r = rig()
+        r.lua("f = CreateFrame('Frame', 'F') held = f:CreateTexture('Held') f:CreateTexture('Unread') f:SetPoint('LEFT', held)")
+        for n in ["Held", "Unread"] { let it = r.u.named(r.vm, n); r.u.remove(r.vm, it); assert r.u.store.find(it.raw) == NONE }
+        // Its table is still there under its name, and does nothing any more.
+        r.says([
+            ("Held == held, (pcall(held.GetName, held)), type(Unread), (pcall(held.GetName, Unread)), f:GetNumRegions()", "true,false,\"table\",false,0"),
+            ("f:GetPoint()", "\"LEFT\",null,\"LEFT\",0,0"),
+        ])
+        // What comes next takes its place, but isn't it.
+        r.lua("new = f:CreateTexture('New') assert(new ~= held and not pcall(held.Show, held) and new:GetName() == 'New')")
+        // Animations have handlers, though they are no frames.
+        r.lua("g = f:CreateAnimationGroup()")
+        let g = r.u.parts.grouped[0]
+        for code in ["return function() ran = 1 end", "return function() ran = 2 end"] {
+            assert r.vm.compile("=test", code, true)
+            r.u.set_script(r.vm, g, .OnPlay)
+        }
+        r.u.fire(g, .OnPlay)
+        assert r.settle() == .Ok
+        r.says([("ran", "2")])
+        r.u.remove(r.vm, g)
+        r.u.fire(g, .OnPlay)
+        assert r.settle() == .Ok && r.errors() == ""
+        r.done()
+    }
+}

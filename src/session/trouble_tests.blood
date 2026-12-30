@@ -1,0 +1,293 @@
+namespace session
+
+/// Long enough for every deadline, and for a silent world server to be noticed.
+const LONG: u64 = 300_000
+
+test "a server that falls silent anywhere is noticed" {
+    let whole = entered(login(2), Script {}).given
+    let seen: Vec<Stage> = []
+    for n in 0u64..whole {
+        let p = play(login(2), Script {})
+        p.credit = n
+        p.wait(LONG)
+        let .Some(.Silent { stage }) = p.last() else { assert false; return }
+        assert p.ends.len() == 1 && p.s.stage() == .Closed && p.s.due() is .None
+        // 10 seconds for an answer, 60 for the character to appear.
+        assert p.ends[0].1 - 1_000_000 <= 60_000
+        if !seen.contains(stage) { seen.push(stage) }
+    }
+    assert seen == [Stage.Challenge, .Proof, .Realms, .Seed, .Admission, .Characters, .Entering]
+}
+
+test "a line that breaks anywhere ends one session" {
+    let whole = entered(login(2), Script {}).given
+    let seen: Vec<Stage> = []
+    for n in 0u64..whole {
+        let p = play(login(2), Script {})
+        p.credit = n
+        p.hangs_up = true
+        p.wait(0)
+        let .Some(.Lost { stage }) = p.last() else { assert false; return }
+        assert p.ends.len() == 1 && p.s.stage() == .Closed
+        // Neither half a reply nor the session key outlives the connection.
+        assert p.s.held.is_empty() && p.s.proof is .None
+        if !seen.contains(stage) { seen.push(stage) }
+    }
+    assert seen == [Stage.Challenge, .Proof, .Realms, .Seed, .Admission, .Characters, .Entering]
+}
+
+test "each wait has its own limit" {
+    // Dials that never answer, one stage at a time. The shard may give a dial its time back.
+    let p = play(login(1), Script {})
+    p.s.timer(p.now, mut p.out)
+    assert p.s.stage() == .LogonDial && p.s.due() == .Some(p.now + 10_000)
+    p.s.dialing(p.now + 9_000)
+    assert p.s.due() == .Some(p.now + 19_000)
+    p.s.timer(p.now + 19_000, mut p.out)
+    assert p.s.why() == .Some(.Silent { stage: .LogonDial })
+    for (op, stage, limit) in [
+        (wire.CMSG_AUTH_SESSION, Stage.Admission, 10_000u64), (wire.CMSG_CHAR_ENUM, Stage.Characters, 10_000u64),
+        (wire.CMSG_PLAYER_LOGIN, Stage.Entering, 60_000u64), (wire.CMSG_LOGOUT_REQUEST, Stage.LoggingOut, 10_000u64),
+    ] {
+        let p = play(login(1), Script { mute: [op] })
+        p.wait(0)
+        if stage == .LoggingOut { p.s.logout(p.now, mut p.out); p.run() }
+        assert p.s.stage() == stage
+        // Other packets don't count as an answer.
+        p.wait(limit - 1)
+        p.say(wire.SMSG_MESSAGECHAT, [0u8; 9])
+        assert p.s.stage() == stage && p.ends.is_empty()
+        p.wait(1)
+        assert p.last() == .Some(.Silent { stage })
+    }
+    for (op, body, stage, limit) in [
+        (wire.SMSG_TRANSFER_PENDING, [1u8, 0u8, 0u8, 0u8].to_vec(), Stage.Transfer, 60_000u64),
+        (wire.SMSG_NEW_WORLD, wire.verify_world(place(1)).to_vec(), Stage.Entering, 60_000u64),
+    ] {
+        let p = entered(login(1), Script { mute: [0xdcu32] })
+        p.say(op, body)
+        p.wait(limit - 1)
+        assert p.s.stage() == stage
+        p.wait(1)
+        assert p.last() == .Some(.Silent { stage })
+    }
+    // Agreed to, but never done.
+    let q = entered(login(1), Script {})
+    q.s.logout(q.now, mut q.out)
+    q.run()
+    q.wait(29_999)
+    assert q.s.stage() == .LoggingOut
+    q.wait(1)
+    assert q.last() == .Some(.Silent { stage: .LoggingOut })
+}
+
+test "a world server that dies without a word is noticed" {
+    let p = entered(login(1), Script { mute: [wire.CMSG_PING] })
+    p.wait(50_000)
+    // Anything it says will do. Then three pings go unanswered, and the fourth isn't sent.
+    p.say(wire.SMSG_MESSAGECHAT, [])
+    p.wait(99_999)
+    assert p.s.stage() == .InWorld && p.count(wire.CMSG_PING) == 4
+    p.wait(1)
+    assert p.last() == .Some(.Silent { stage: .InWorld }) && p.count(wire.CMSG_PING) == 4
+}
+
+test "a packet must be whole within ten seconds" {
+    let p = entered(login(1), Script {})
+    let b = std.bytes.Bytes.new()
+    p.server.say(wire.SMSG_MESSAGECHAT, [1u8; 100], mut b)
+    p.server.say(wire.SMSG_MESSAGECHAT, [1u8; 100], mut b)
+    // One byte, more bytes, the end of that packet with the start of the next.
+    p.s.bytes(b.view_range(0, 1), p.now, mut p.out)
+    assert p.s.due() == .Some(p.now + 10_000)
+    p.s.bytes(b.view_range(1, 50), p.now + 6_000, mut p.out)
+    assert p.s.due() == .Some(p.now + 10_000)
+    p.s.bytes(b.view_range(50, 110), p.now + 9_000, mut p.out)
+    assert p.s.due() == .Some(p.now + 19_000)
+    p.s.bytes(b.view_range(110, 208), p.now + 18_999, mut p.out)
+    assert p.s.due() == .Some(p.now + 30_000) && p.s.stats().skipped == 5
+    p.server.say(wire.SMSG_MESSAGECHAT, [], mut b)
+    p.s.bytes(b.view_range(208, 211), p.now + 19_000, mut p.out)
+    p.s.timer(p.now + 28_999, mut p.out)
+    assert p.s.stage() == .InWorld
+    p.s.timer(p.now + 29_000, mut p.out)
+    assert p.s.why() == .Some(.Silent { stage: .InWorld })
+}
+
+priv fn delays(p: Play) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..p.ends.len() - 1 { out.push(p.dials[i + 1].2 - p.ends[i].1) }
+    out
+}
+
+test "only an unattended login comes back, and ever more slowly" {
+    let once = play(login(1), Script { down: true })
+    once.wait(36_000_000)
+    assert once.dials.len() == 1 && once.s.due() is .None
+    let first: Vec<u64> = []
+    for seed in 0u64..8u64 {
+        let l = login(seed)
+        l.unattended = true
+        let p = play(l.clone(), Script { down: true })
+        p.wait(7_200_000)
+        let d = delays(p)
+        assert d.len() > 12 && p.s.stats().logons == p.dials.len().to_u32()
+        let base: u64 = 3_000
+        for x in d {
+            assert x >= base && x < 2 * base
+            base = std.num.min(base * 2, 240_000)
+        }
+        // The same seed waits the same, and another one doesn't.
+        let q = play(move l, Script { down: true })
+        q.wait(7_200_000)
+        assert delays(q) == d
+        assert !first.contains(d[0])
+        first.push(d[0])
+    }
+}
+
+test "a session comes back into the world after a loss" {
+    let l = login(1)
+    l.unattended = true
+    let p = entered(move l, Script {})
+    let draws = p.s.draws
+    for round in 0u64..3u64 {
+        p.say(wire.SMSG_UPDATE_OBJECT, creates([UNIT], 0))
+        p.s.lost(p.now, mut p.out)
+        p.run()
+        assert p.s.stage() == .Waiting && p.s.world.objects.count() == 0 && p.s.whole_by == NEVER
+        p.wait(3_000 << (round + 1))
+        assert p.s.stage() == .InWorld && p.s.world.objects.count() == 1
+    }
+    assert p.s.stats().logons == 4 && p.s.stats().entered == 4
+    // New secrets every time.
+    assert p.s.draws >= draws + 9
+    // Short logins never clear the slate.
+    assert p.s.losses == 3
+    p.wait(p.s.since + 599_999 - p.now)
+    p.s.lost(p.now, mut p.out)
+    p.run()
+    p.wait(48_000)
+    assert p.s.losses == 4 && p.s.stage() == .InWorld
+    p.wait(p.s.since + 600_000 - p.now)
+    p.s.lost(p.now, mut p.out)
+    p.run()
+    assert p.s.losses == 1
+    p.wait(6_000)
+    assert p.s.stage() == .InWorld
+}
+
+test "each session has a secret of its own for its object table" {
+    let known = world.World.new().objects.secret
+    let seen: Vec<[u64; 2]> = [known]
+    for seed in 0u64..8u64 {
+        let l = login(seed)
+        l.unattended = true
+        let p = entered(move l, Script {})
+        assert !seen.contains(p.s.world.objects.secret)
+        seen.push(p.s.world.objects.secret)
+        p.s.lost(p.now, mut p.out)
+        p.run()
+        p.wait(6_000)
+        assert p.s.stage() == .InWorld && p.s.world.objects.secret != known
+    }
+}
+
+test "a realm that sleeps is asked again only unattended" {
+    let l = login(1)
+    l.unattended = true
+    let p = play(move l, Script { realms: [("Frostmourne", wire.REALM_OFFLINE)] })
+    p.wait(0)
+    assert p.last() == .Some(.RealmOffline) && p.s.stage() == .Waiting
+    p.server.script.realms = one_realm()
+    p.wait(6_000)
+    assert p.s.stage() == .InWorld
+}
+
+/// Whether a session is in one of the places where it may stay for good.
+priv fn settled(p: Play) -> bool {
+    match p.s.stage() {
+        .InWorld => p.s.due() is .Some(_),
+        .Closed => p.s.due() is .None && p.s.why() is .Some(_),
+        _ => false,
+    }
+}
+
+test "changed bytes never trap or hang a session" (seed: u64) {
+    for i in 0u64..60u64 {
+        let p = play(login(seed), Script { queue: if i % 5 == 0 { 1u32 } else { 0u32 } })
+        p.dice.s = seed * 1000 + i
+        p.piece = if i % 2 == 0 { 65536 } else { 30 }
+        // From one byte in 8 to one in 1024.
+        p.noise = 8u64 << (i % 8)
+        p.wait(0)
+        // In the world, keep talking.
+        for k in 0u32..20u32 {
+            if !p.open || !p.server.world { break }
+            p.say(wire.SMSG_UPDATE_OBJECT, creates([ME, UNIT, OTHER], ME))
+            p.say(wire.SMSG_UPDATE_OBJECT, health(UNIT, k))
+            p.say(wire.SMSG_NEW_WORLD, wire.verify_world(place(k)))
+        }
+        p.noise = 0
+        // The end of the queue, for those who got that far.
+        if p.s.stage() == .Queued { p.say(wire.SMSG_AUTH_RESPONSE, wire.auth_ok(2)) }
+        p.wait(LONG)
+        assert settled(p)
+    }
+}
+
+test "junk at any stage never traps or hangs a session" (seed: u64) {
+    let whole = entered(login(2), Script {}).given
+    for i in 0u64..100u64 {
+        // A good server up to some byte, and noise from there on.
+        let p = play(login(2), Script {})
+        let d = Dice { s: seed * 1000 + i }
+        p.credit = d.below(whole + 1)
+        p.s.timer(p.now, mut p.out)
+        p.run()
+        for _k in 0u64..20u64 {
+            let b: Vec<u8> = []
+            for _j in 0u64..d.below(300) { b.push(d.next().to_u8()) }
+            p.s.bytes(b, p.now, mut p.out)
+            p.out.tx.clear()
+            p.out.want = .Nothing
+        }
+        p.credit = 0
+        p.wait(LONG)
+        assert settled(p) && p.s.stage() == .Closed
+    }
+}
+
+/// Every opcode a session reads, with noise and cut or padded bodies behind good headers.
+test "junk packets never trap or hang a session" (seed: u64) {
+    let ops = [
+        wire.SMSG_AUTH_CHALLENGE, wire.SMSG_AUTH_RESPONSE, wire.SMSG_CHAR_ENUM, wire.SMSG_PONG, wire.SMSG_TIME_SYNC_REQ, wire.SMSG_LOGIN_VERIFY_WORLD,
+        wire.SMSG_CHARACTER_LOGIN_FAILED, wire.SMSG_TRANSFER_PENDING, wire.SMSG_NEW_WORLD, wire.SMSG_TRANSFER_ABORTED, wire.SMSG_LOGOUT_RESPONSE,
+        wire.SMSG_LOGOUT_COMPLETE, wire.SMSG_LOGOUT_CANCEL_ACK, wire.SMSG_UPDATE_OBJECT, wire.SMSG_COMPRESSED_UPDATE_OBJECT, wire.SMSG_DESTROY_OBJECT,
+    ]
+    let d = Dice { s: seed + 5 }
+    for op in [wire.CMSG_AUTH_SESSION, wire.CMSG_CHAR_ENUM, wire.CMSG_PLAYER_LOGIN, wire.CMSG_LOGOUT_REQUEST] {
+        for round in 0u64..40u64 {
+            let l = login(seed)
+            l.unattended = true
+            let p = play(move l, Script { mute: [op, 0xdcu32] })
+            p.wait(0)
+            if round % 4 == 0 { p.s.logout(p.now, mut p.out); p.run() }
+            for _k in 0u64..60u64 {
+                if !p.open { break }
+                let good = if d.below(2) == 0 { creates([UNIT, ME], ME).view_of().to_vec() } else { wire.verify_world(place(1)).to_vec() }
+                good.truncate(d.below(good.len() + 1))
+                for _j in 0u64..d.below(4) { if !good.is_empty() { good[d.below(good.len())] = d.next().to_u8() } }
+                p.say(ops[d.below(16)], good)
+                if d.below(20) == 0 { p.wait(d.below(20_000)) }
+            }
+            // Unattended it goes on trying, so end it ourselves.
+            p.server.script.mute = []
+            p.wait(LONG)
+            p.s.logout(p.now, mut p.out)
+            p.run()
+            p.wait(LONG)
+            assert p.s.stage() == .Closed
+        }
+    }
+}

@@ -1,0 +1,618 @@
+/// Tooltips: a stack of lines with a text on the left and perhaps one on the right, as large as its
+/// lines need, next to the frame that owns it. What an item or a spell says is in tooltip_item.blood
+/// and tooltip_spell.blood.
+///
+/// From WrathPlus's crates/wrathplus-ui/src/script/tooltip/*.rs, wrath_tooltip.rs, `add_texture` in
+/// wrath_character.rs and widget/kinds/tooltip.rs. The methods that show something of the game's
+/// (`SetBagItem`, `SetUnit` ..) are agentapi's, which knows it: they return the lines, see
+/// `Ui.tooltip_lines`.
+namespace ui
+
+/// Which side of its owner a tooltip is on.
+@derive(Copy, Eq, Show)
+pub enum Seat { TopLeft, TopRight, BottomLeft, BottomRight, Left, Right, Cursor, Alone, Preserve }
+
+const SEATS: [str; 9] = [
+    "ANCHOR_TOPLEFT", "ANCHOR_TOPRIGHT", "ANCHOR_BOTTOMLEFT", "ANCHOR_BOTTOMRIGHT", "ANCHOR_LEFT", "ANCHOR_RIGHT", "ANCHOR_CURSOR",
+    "ANCHOR_NONE", "ANCHOR_PRESERVE",
+]
+priv const SEAT_OF: [Seat; 9] = [.TopLeft, .TopRight, .BottomLeft, .BottomRight, .Left, .Right, .Cursor, .Alone, .Preserve]
+priv fn Seat.name(s: Seat) -> str {
+    SEATS[match s { .TopLeft => 0u64, .TopRight => 1, .BottomLeft => 2, .BottomRight => 3, .Left => 4, .Right => 5, .Cursor => 6, .Alone => 7, .Preserve => 8 }].clone()
+}
+
+/// What a tooltip has. Its place in `Ui.tips` is `Thing.state`.
+pub struct Tip {
+    /// Lines that are in use. The font strings of more may be there, hidden.
+    pub count: u64,
+    left: Vec<Id>,
+    right: Vec<Id>,
+    pub owner: Id,
+    seat: Seat,
+    least: f32,
+    padding: f32,
+    /// When it began to fade.
+    fades: Option<f64>,
+    /// Its first line came with its XML: new ones look as the last, not as the stock ones.
+    declared: bool,
+    /// The lines that have a picture before them, by place.
+    pictured: Vec<u64>,
+    /// What it shows, for GetItem, GetSpell and GetUnit.
+    item: Word,
+    link: Word,
+    equipped: bool,
+    spell: Word,
+    rank: Word,
+    number: u32,
+    unit: Word,
+    unit_name: Word,
+}
+
+/// Left and top of the lines within it, and between two of them.
+const TIP_PAD: f32 = 10.0
+const TIP_GAP: f32 = 2.0
+/// The least between a left and a right text.
+const TIP_MIDDLE: f32 = 40.0
+/// How wide a line that wraps gets.
+const TIP_WRAP: f32 = 260.0
+/// Seconds that fading takes.
+const TIP_FADE: f64 = 0.5
+/// The pictures of stock tooltips, and how far one is from its line.
+const TIP_PICTURES: u64 = 10
+const PICTURE_GAP: f32 = 5.12
+/// Lines one tooltip may have.
+const MAX_TIP: u64 = 1000
+
+pub const GOLD: [f32; 4] = [1.0, 210.0 / 255.0, 0.0, 1.0]
+
+/// One line of a tooltip, as the functions for items and spells give them.
+pub struct TipLine {
+    pub left: str,
+    pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+    pub right: Option<str> = .None,
+    pub right_color: [f32; 4] = [1.0, 1.0, 1.0, 1.0],
+    pub wrap: bool = false,
+}
+
+fn Ui.tip_of(mut u: Ui, it: Id) -> u32 {
+    if u.store.thing(it).state == 0 {
+        let n = u.parts.tips.take(move Tip {
+            count: 0, left: [], right: [], owner: NONE, seat: .Alone, least: 0.0, padding: 0.0, fades: .None, declared: false, pictured: [],
+            item: NO_WORD, link: NO_WORD, equipped: false, spell: NO_WORD, rank: NO_WORD, number: 0, unit: NO_WORD, unit_name: NO_WORD,
+        })
+        let t = u.store.edit(it)
+        t[0].state = n
+        u.parts.tipped.push(it)
+    }
+    u.store.thing(it).state
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum TipFn {
+    SetOwner, GetOwner, IsOwned, GetAnchorType, SetAnchorType, SetText, AppendText, AddLine, AddDoubleLine, AddTexture, AddFontStrings,
+    ClearLines, NumLines, SetMinimumWidth, GetMinimumWidth, SetPadding, FadeOut, Show, Hide, SetFrameStack, GetItem, GetSpell, GetUnit,
+    IsUnit, IsEquippedItem,
+}
+
+fn TipFn.call(f: TipFn, mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let n = u.tip_of(it)
+    match f {
+        .SetOwner => {
+            if vm.kind(2) != .Table { return u.usage(vm, it, "SetOwner(frame)") }
+            let owner = u.widget(vm, 2)
+            if owner == NONE { return vm.fail("${u.who(it)}:SetOwner(): Couldn't find 'this' in frame object") }
+            if !u.store.is_frame(owner) { return vm.fail("${u.who(it)}:SetOwner(): Wrong object type, expected frame") }
+            if owner == it { return vm.fail("${u.who(it)}:SetOwner(): Can't set owner to self") }
+            u.clear_tip(vm, it)
+            u.stop_fade(it)
+            let e = u.parts.tips.edit(n)
+            e[0].owner = owner
+            u.seat_tip(it, owner, if texty(vm, 3) { bytes_at(vm, 3) } else { std.bytes.Bytes.new() }, vm.num(4), vm.num(5))
+            u.fire(it, .OnTooltipCleared)
+            0
+        }
+        .GetOwner => { let t = u.parts.tips.look(n); u.push(vm, t[0].owner); 1 }
+        .IsOwned => {
+            if vm.kind(2) != .Table { return u.usage(vm, it, "IsOwned(frame)") }
+            let who = u.widget(vm, 2)
+            let t = u.parts.tips.look(n)
+            vm.push_bool(who != NONE && t[0].owner == who)
+            1
+        }
+        .GetAnchorType => { let t = u.parts.tips.look(n); vm.push_text(t[0].seat.name()); 1 }
+        .SetAnchorType => {
+            if !texty(vm, 2) { return u.usage(vm, it, "SetAnchorType( anchorType [,Xoffset] [,Yoffset] )") }
+            let owner = { let t = u.parts.tips.look(n); t[0].owner }
+            if owner != NONE { u.seat_tip(it, owner, bytes_at(vm, 2), vm.num(3), vm.num(4)) }
+            0
+        }
+        .SetText => {
+            if !texty(vm, 2) { return vm.fail("Usage: SetText(\"text\" [, color])") }
+            u.clear_tip(vm, it)
+            u.fire(it, .OnTooltipCleared)
+            let c = tip_color(vm, 3)
+            if vm.kind(6) == .Num { c[3] = number(vm, 6) } else { c[3] = 1.0 }
+            let wrap = tip_switch(vm, 7)
+            u.then(.Methods(.TipText { it, text: vm.keep(2), color: c, wrap }))
+            0
+        }
+        .AppendText => {
+            let first = { let t = u.parts.tips.look(n); if t[0].count == 0 { return 0 }; t[0].left[0] }
+            let text = u.line_text(first)
+            text.push_bytes(bytes_at(vm, 2))
+            u.write_cell(first, text, u.text_color(first))
+            u.size_tip(stock, it)
+            0
+        }
+        .AddLine => {
+            let good = u.add_tip_line(vm, it, bytes_at(vm, 2), tip_color(vm, 3), .None, GOLD, tip_switch(vm, 6))
+            u.size_tip(stock, it)
+            if good { 0 } else { vm.fail("not enough memory") }
+        }
+        .AddDoubleLine => {
+            let good = u.add_tip_line(vm, it, bytes_at(vm, 2), tip_color(vm, 4), .Some(bytes_at(vm, 3)), tip_color(vm, 7), false)
+            u.size_tip(stock, it)
+            if good { 0 } else { vm.fail("not enough memory") }
+        }
+        .AddTexture => u.add_tip_picture(stock, vm, it),
+        .AddFontStrings => {
+            let (l, r) = (u.widget(vm, 2), u.widget(vm, 3))
+            if l == NONE || r == NONE || u.store.kind(l) != .FontString || u.store.kind(r) != .FontString {
+                return u.usage(vm, it, "AddFontStrings(left, right)")
+            }
+            u.seat_cells(it, l, r)
+            0
+        }
+        .ClearLines => { u.clear_tip(vm, it); u.fire(it, .OnTooltipCleared); 0 }
+        .NumLines => { let t = u.parts.tips.look(n); answer(vm, t[0].count.to_f64()) }
+        .SetMinimumWidth => {
+            if vm.num(2) is .None { return u.usage(vm, it, "SetMinimumWidth(width)") }
+            let w = most(number(vm, 2), 0.0)
+            let e = u.parts.tips.edit(n)
+            e[0].least = if std.f32.is_finite(w) { w } else { 0.0 }
+            u.size_tip(stock, it)
+            0
+        }
+        .GetMinimumWidth => { let t = u.parts.tips.look(n); let w = t[0].least; vm.push(w.to_f64()); let _ = flag(vm, w > 0.0); 2 }
+        .SetPadding => {
+            let w = most(number(vm, 2), 0.0)
+            let e = u.parts.tips.edit(n)
+            e[0].padding = if std.f32.is_finite(w) { w } else { 0.0 }
+            u.size_tip(stock, it)
+            0
+        }
+        .FadeOut => { let now = u.ticking.now; let e = u.parts.tips.edit(n); if e[0].fades is .None { e[0].fades = .Some(now) }; 0 }
+        .Show => {
+            u.stop_fade(it)
+            let live = { let t = u.parts.tips.look(n); t[0].owner != NONE && t[0].count > 0 }
+            if live { u.size_tip(stock, it); u.set_shown(it, true) } else { u.hide_tip(vm, it) }
+            0
+        }
+        .Hide => { u.hide_tip(vm, it); 0 }
+        .SetFrameStack => {
+            u.clear_tip(vm, it)
+            u.fire(it, .OnTooltipCleared)
+            let hidden = truthy(vm, 2)
+            let at = u.input.hover
+            while at != NONE {
+                if hidden || u.store.has(at, VISIBLE) {
+                    let name = u.store.thing(at).name
+                    let _ = u.add_tip_line(vm, it, if name == NO_WORD { "<Anon>" } else { u.words.text(name) }, GOLD, .None, GOLD, false)
+                }
+                at = u.store.thing(at).parent
+            }
+            u.then(.Methods(.TipDone { it, script: .OnTooltipSetFrameStack }))
+            0
+        }
+        .GetItem => {
+            let t = u.parts.tips.look(n)
+            if t[0].item == NO_WORD { return 0 }
+            vm.push_bytes(u.words.bytes(t[0].item))
+            vm.push_bytes(u.words.bytes(t[0].link))
+            2
+        }
+        .GetSpell => {
+            let t = u.parts.tips.look(n)
+            if t[0].spell == NO_WORD { return 0 }
+            vm.push_bytes(u.words.bytes(t[0].spell))
+            vm.push_bytes(u.words.bytes(t[0].rank))
+            vm.push(t[0].number.to_f64())
+            3
+        }
+        .GetUnit => {
+            let t = u.parts.tips.look(n)
+            if t[0].unit == NO_WORD { return 0 }
+            vm.push_bytes(u.words.bytes(t[0].unit_name))
+            vm.push_bytes(u.words.bytes(t[0].unit))
+            2
+        }
+        .IsUnit => {
+            if vm.kind(2) != .Text { return u.usage(vm, it, "IsUnit(\"unit\")") }
+            let t = u.parts.tips.look(n)
+            flag(vm, t[0].unit != NO_WORD && same_letters(u.words.text(t[0].unit), bytes_at(vm, 2)))
+        }
+        .IsEquippedItem => { let t = u.parts.tips.look(n); flag(vm, t[0].item != NO_WORD && t[0].equipped) }
+    }
+}
+
+/// A colour from a place on. Without a red it's gold.
+priv fn tip_color(vm: luavm.Vm, at: i32) -> [f32; 4] needs { luavm.Lua } {
+    if vm.num(at) is .None { return GOLD }
+    [number(vm, at), number(vm, at + 1), number(vm, at + 2), 1.0]
+}
+
+/// A switch as tooltips read it: any text but "0", "off" and "disabled" is on.
+priv fn tip_switch(vm: luavm.Vm, at: i32) -> bool needs { luavm.Lua } {
+    match vm.kind(at) {
+        .Nil | .None => false,
+        .Bool => vm.truth(at),
+        .Num => vm.num(at) != .Some(0.0),
+        .Text => { let b = bytes_at(vm, at); !(vm.is(at, "0") || same_letters("off", b) || same_letters("disabled", b)) }
+        _ => true,
+    }
+}
+
+// ---- its lines ----
+
+/// The font strings of line `count + 1`: those that its XML has under the name, or new ones.
+priv fn Ui.make_cells(mut u: Ui, vm: luavm.Vm, it: Id) -> bool needs { luavm.Lua } {
+    let n = u.tip_of(it)
+    let (have, declared) = { let t = u.parts.tips.look(n); (t[0].left.len(), t[0].declared) }
+    if have >= MAX_TIP { return false }
+    let own = u.store.thing(it).name
+    let made: [Id; 2] = [NONE, NONE]
+    for side in 0u64..2 {
+        let name = if own == NO_WORD { NO_WORD } else { let s = "${u.words.text(own)}Text${["Left", "Right"][side]}${have + 1}"; u.words.keep(s) }
+        let old = if name == NO_WORD { NONE } else { u.named(vm, u.words.bytes(name).to_vec()) }
+        if old != NONE && u.store.kind(old) == .FontString && u.store.thing(old).parent == it {
+            made[side] = old
+            if have == 0 && side == 0 { let e = u.parts.tips.edit(n); e[0].declared = true }
+            continue
+        }
+        let line = u.make(vm, .FontString, it, name)
+        if line == NONE { return false }
+        made[side] = line
+        let before = if declared { let t = u.parts.tips.look(n); if side == 0 { t[0].left[have - 1] } else { t[0].right[have - 1] } } else { NONE }
+        if before != NONE { u.copy_line(line, before) }
+        else { let font = u.font_called(if have == 0 { "GameTooltipHeaderText" } else { "GameTooltipText" }); if font != NONE { u.wear(line, font) } }
+    }
+    u.seat_cells(it, made[0], made[1])
+    true
+}
+
+/// Two font strings become its next line: the left one under the last, the right one beside it.
+priv fn Ui.seat_cells(mut u: Ui, it: Id, left: Id, right: Id) {
+    let n = u.tip_of(it)
+    let last = { let t = u.parts.tips.look(n); if t[0].left.is_empty() { NONE } else { t[0].left[t[0].left.len() - 1] } }
+    u.show_part(left, false)
+    u.show_part(right, false)
+    let _ = u.set_justify(left, "LEFT", false)
+    let _ = u.set_justify(right, "RIGHT", false)
+    u.clear_points(left)
+    u.set_point(left, if last == NONE { Anchor { point: .TopLeft, to_point: .TopLeft, to: it, x: TIP_PAD, y: 0.0 - TIP_PAD } }
+        else { Anchor { point: .TopLeft, to_point: .BottomLeft, to: last, x: 0.0, y: 0.0 - TIP_GAP } })
+    u.clear_points(right)
+    u.set_point(right, Anchor { point: .Right, to_point: .Right, to: left })
+    let e = u.parts.tips.edit(n)
+    e[0].left.push(left)
+    e[0].right.push(right)
+}
+
+priv fn Ui.write_cell(mut u: Ui, line: Id, text: [u8], color: [f32; 4]) {
+    let _ = u.set_text(line, text)
+    u.set_text_color(line, color, true)
+    u.show_part(line, true)
+}
+
+fn Ui.add_tip_line(mut u: Ui, vm: luavm.Vm, it: Id, left: [u8], color: [f32; 4], right: Option<std.bytes.Bytes>, right_color: [f32; 4], wrap: bool) -> bool needs { luavm.Lua } {
+    let n = u.tip_of(it)
+    let count = { let t = u.parts.tips.look(n); t[0].count }
+    while count >= { let t = u.parts.tips.look(n); t[0].left.len() } { if !u.make_cells(vm, it) { return false } }
+    let (l, r) = { let t = u.parts.tips.look(n); (t[0].left[count], t[0].right[count]) }
+    u.write_cell(l, left, color)
+    u.set_size(l, .Some(if wrap { TIP_WRAP } else { 0.0 }), .Some(0.0))
+    if right is .Some(text) { u.write_cell(r, text, right_color) }
+    let e = u.parts.tips.edit(n)
+    e[0].count = count + 1
+    if e[0].fades is .Some(_) { e[0].fades = .None; u.set_alpha(it, 1.0) }
+    true
+}
+
+/// Nothing is in it any more. Its font strings stay for the next lines.
+priv fn Ui.clear_tip(mut u: Ui, vm: luavm.Vm, it: Id) needs { luavm.Lua } {
+    let n = u.tip_of(it)
+    let (lines, pictures) = { let t = u.parts.tips.look(n); (t[0].left.len(), t[0].pictured.len()) }
+    for k in 0u64..lines {
+        let (l, r) = { let t = u.parts.tips.look(n); (t[0].left[k], t[0].right[k]) }
+        for c in [l, r] { if u.store.find(c.raw) != NONE { let _ = u.set_text(c, []); u.show_part(c, false) } }
+    }
+    u.work += lines * 4
+    let own = u.store.thing(it).name
+    if pictures > 0 {
+        for k in 1..=pictures {
+            let p = u.named(vm, "${u.words.text(own)}Texture$k")
+            if p != NONE && u.store.kind(p) == .Texture { u.show_part(p, false) }
+        }
+        for k in 1..lines { let l = { let t = u.parts.tips.look(n); t[0].left[k] }; u.shift_line(l, 0.0) }
+    }
+    let e = u.parts.tips.edit(n)
+    e[0].count = 0
+    e[0].least = 0.0
+    e[0].pictured.clear()
+    e[0].item = NO_WORD
+    e[0].link = NO_WORD
+    e[0].equipped = false
+    e[0].spell = NO_WORD
+    e[0].rank = NO_WORD
+    e[0].number = 0
+    e[0].unit = NO_WORD
+    e[0].unit_name = NO_WORD
+    // The health bar of a unit.
+    if own != NO_WORD {
+        let bar = u.named(vm, "${u.words.text(own)}StatusBar")
+        if bar != NONE && u.store.is_frame(bar) { u.set_shown(bar, false) }
+    }
+}
+
+/// AddTexture(file [, minx, maxx, miny, maxy]): a small picture before the line added last, one of the
+/// ten that the tooltip's XML has. The line moves aside, and the next one back.
+priv fn Ui.add_tip_picture(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id) -> i32 needs { luavm.Lua } {
+    let usage = "Usage: GameTooltip:AddTexture(\"filename\" [, minx, maxx, miny, maxy])"
+    let part: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+    if vm.num(3) is .Some(_) {
+        for k in 0i32..4 { if vm.num(3 + k) is .None { return vm.fail(usage) }; part[k.to_u64()] = plain(vm, 3 + k) }
+    }
+    let n = u.tip_of(it)
+    let own = u.store.thing(it).name
+    let (count, used, joined) = { let t = u.parts.tips.look(n); let p = t[0].pictured; (t[0].count, p.len(), p.len() > 0 && t[0].count >= 2 && p[p.len() - 1] == t[0].count - 2) }
+    if used >= TIP_PICTURES || count < 2 || own == NO_WORD { return 0 }
+    let last = count - 1
+    let p = u.named(vm, "${u.words.text(own)}Texture${used + 1}")
+    if p == NONE || u.store.kind(p) != .Texture { return 0 }
+    let (line, next) = { let t = u.parts.tips.look(n); (t[0].left[last], if last + 1 < t[0].left.len() { t[0].left[last + 1] } else { NONE }) }
+    let aside = u.size(stock, p)[0] + PICTURE_GAP
+    u.shift_line(line, if joined { 0.0 } else { aside })
+    if next != NONE { u.shift_line(next, 0.0 - aside) }
+    let e = u.parts.tips.edit(n)
+    e[0].pictured.push(last)
+    let path = if texty(vm, 2) { u.keep_word(vm, 2) } else { NO_WORD }
+    u.show_picture(p, path)
+    let a = u.edit_art(p)
+    a[0].corners = [part[0], part[2], part[0], part[3], part[1], part[2], part[1], part[3]]
+    u.clear_points(p)
+    u.set_point(p, Anchor { point: .TopRight, to_point: .TopLeft, to: line, x: 0.0 - PICTURE_GAP, y: 0.0 })
+    u.show_part(p, true)
+    u.size_tip(stock, it)
+    0
+}
+
+priv fn Ui.shift_line(mut u: Ui, line: Id, x: f32) {
+    let .Some(a) = u.store.anchor(line, 0) else { return }
+    if a.x != x { u.set_point(line, Anchor { x, ..a }) }
+}
+
+// ---- where it is, and how large ----
+
+/// Puts it beside its owner. No name for a side is the left one, and so is a wrong name.
+priv fn Ui.seat_tip(mut u: Ui, it: Id, owner: Id, side: [u8], x: Option<f64>, y: Option<f64>) {
+    let seat = if place_of(SEATS, side) is .Some(i) { SEAT_OF[i] } else { Seat.Left }
+    let n = u.tip_of(it)
+    let e = u.parts.tips.edit(n)
+    e[0].seat = seat
+    let (own, to): (Point, Point) = match seat {
+        .Right => (Point.BottomLeft, Point.TopRight),
+        .Left => (.BottomRight, .TopLeft),
+        .TopRight => (.BottomRight, .TopRight),
+        .TopLeft => (.BottomLeft, .TopLeft),
+        .BottomRight => (.TopLeft, .BottomRight),
+        .BottomLeft => (.TopRight, .BottomLeft),
+        // The one follows the mouse, the other waits for its SetPoint.
+        .Cursor | .Alone => { u.clear_points(it); return }
+        .Preserve => return,
+    }
+    let a = Anchor { point: own, to_point: to, to: owner, x: (x ?? 0.0).to_f32(), y: (y ?? 0.0).to_f32() }
+    if u.store.anchor_count(it) == 1 && u.store.anchor(it, 0) is .Some(old) && old.same(a) { return }
+    u.clear_points(it)
+    u.set_point(it, a)
+}
+
+const NO_SIZE: f32 = 1.0e9
+
+/// The size of a text as it lies in its line, `.None` when it isn't shown.
+priv fn Ui.cell_size(mut u: Ui, stock: Stock, line: Id) -> Option<[f32; 2]> {
+    if u.store.find(line.raw) == NONE || !u.store.has(line, SHOWN) { return .None }
+    let z = u.text_size(stock, line)
+    // Without fonts there is no telling.
+    if z[0] == 0.0 && stock.faces.count() == 0 && !u.line_text(line).is_empty() { return .Some([NO_SIZE, NO_SIZE]) }
+    // An empty one is a dot.
+    .Some([most(z[0], 1.0), most(z[1], 1.0)])
+}
+
+/// As wide as its widest line and as tall as all of them, and every right text at the right edge.
+fn Ui.size_tip(mut u: Ui, stock: Stock, it: Id) {
+    let n = u.tip_of(it)
+    let (count, least, padding) = { let t = u.parts.tips.look(n); (t[0].count, t[0].least, t[0].padding) }
+    if count == 0 { return }
+    let (wide, tall, aside) = (0.0f32, 0.0f32, 0.0f32)
+    let rows: u64 = 0
+    for k in 0u64..count {
+        let (l, r) = { let t = u.parts.tips.look(n); (t[0].left[k], t[0].right[k]) }
+        if k > 0 && u.store.find(l.raw) != NONE && u.store.anchor(l, 0) is .Some(a) { aside += a.x }
+        let (a, b) = (u.cell_size(stock, l), u.cell_size(stock, r))
+        if a is .None && b is .None { continue }
+        let x = a ?? [0.0, 0.0]
+        let y = if b is .Some(z) { [TIP_MIDDLE + z[0], z[1]] } else { [0.0f32, 0.0] }
+        if rows > 0 { tall += TIP_GAP }
+        rows += 1
+        tall += most(x[1], y[1])
+        wide = most(wide, x[0] + most(aside, 0.0) + y[0])
+    }
+    u.work += count * 4
+    if rows == 0 || wide >= NO_SIZE { return }
+    wide = most(wide, least)
+    if !(wide > 0.0) || !(tall > 0.0) { return }
+    u.set_size(it, .Some(wide + 2.0 * TIP_PAD + padding), .Some(tall + 2.0 * TIP_PAD))
+    for k in 0u64..count {
+        let (l, r) = { let t = u.parts.tips.look(n); (t[0].left[k], t[0].right[k]) }
+        if u.cell_size(stock, r) is .None { continue }
+        let own = if u.cell_size(stock, l) is .Some(z) { z[0] } else { 0.0f32 }
+        u.shift_line(r, wide - own)
+    }
+}
+
+/// Lines from a function such as `item_lines`.
+pub fn Ui.fill_tip(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, lines: [TipLine]) needs { luavm.Lua } {
+    for l in lines {
+        let right: Option<std.bytes.Bytes> = if l.right is .Some(t) { let b = std.bytes.Bytes.new(); b.push_str(t); .Some(move b) } else { .None }
+        if !u.add_tip_line(vm, it, l.left, l.color, right, l.right_color, l.wrap) { return }
+    }
+    u.size_tip(stock, it)
+}
+
+// ---- hiding and fading ----
+
+priv fn Ui.stop_fade(mut u: Ui, it: Id) {
+    let n = u.tip_of(it)
+    let e = u.parts.tips.edit(n)
+    e[0].fades = .None
+    u.set_alpha(it, 1.0)
+}
+
+/// Hide: it's empty then and belongs to nobody.
+fn Ui.hide_tip(mut u: Ui, vm: luavm.Vm, it: Id) needs { luavm.Lua } {
+    u.stop_fade(it)
+    let n = u.tip_of(it)
+    let e = u.parts.tips.edit(n)
+    e[0].owner = NONE
+    u.clear_tip(vm, it)
+    u.set_shown(it, false)
+    u.fire(it, .OnTooltipCleared)
+}
+
+/// After a content of the game's is in: its handler, and then it's shown, or hidden when nothing came.
+fn Ui.tip_done(mut u: Ui, stock: Stock, it: Id, script: Script) {
+    u.size_tip(stock, it)
+    let n = u.tip_of(it)
+    let any = { let t = u.parts.tips.look(n); t[0].count > 0 }
+    if any { u.fire(it, script) }
+    u.then(.Methods(.TipShown(it)))
+}
+
+/// After the handlers of a tick: fading goes on, the size follows its lines, whoever wrote them, and
+/// one that hangs at the mouse goes there.
+fn Ui.tick_tips(mut u: Ui, stock: Stock, vm: luavm.Vm) needs { luavm.Lua } {
+    for k in 0u64..u.parts.tipped.len() {
+        let it = u.parts.tipped[k]
+        let n = u.store.thing(it).state
+        let (fades, seat) = { let t = u.parts.tips.look(n); (t[0].fades, t[0].seat) }
+        if fades is .Some(from) {
+            let left = 1.0 - (u.ticking.now - from) / TIP_FADE
+            if left <= 0.0 || !u.store.has(it, SHOWN) { u.hide_tip(vm, it); continue }
+            u.set_alpha(it, left)
+        }
+        if !u.store.has(it, SHOWN) { continue }
+        u.size_tip(stock, it)
+        if seat == .Cursor { u.tip_to_mouse(it) }
+    }
+}
+
+fn Ui.tip_to_mouse(mut u: Ui, it: Id) {
+    let s = u.scale(it)
+    let a = Anchor { point: .Bottom, to_point: .BottomLeft, to: NONE, x: u.cursor[0] / s, y: u.cursor[1] / s }
+    if u.store.anchor_count(it) == 1 && u.store.anchor(it, 0) is .Some(old) && old.same(a) { return }
+    u.clear_points(it)
+    u.set_point(it, a)
+}
+
+// ---- what the game has to say ----
+
+/// Answers `luavm.UI_LINES`. A method such as `GameTooltip:SetBagItem` belongs to agentapi, which
+/// knows the items. It returns one table, which comes here as argument 2, the tooltip as argument 1.
+/// Its list part has a line each: a text, or `{left, right, r, g, b, r2, g2, b2, wrap}`, all but the
+/// first optional and white when nothing is said. And of these fields what there is:
+///
+/// - `item` (its name), `link`, `equipped`; or `spell`, `rank`, `id`; or `unit` (as in "target"),
+///   `name`; or `quest = true`: what GetItem and the like answer, and which OnTooltipSet.. runs
+/// - `money`: for OnTooltipAddMoney, after the lines
+/// - `add = true`: after what is there already, instead of in its place
+fn Ui.tooltip_lines(mut u: Ui, stock: Stock, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let it = u.widget(vm, 1)
+    if it == NONE || u.store.kind(it) != .GameTooltip || vm.kind(2) != .Table { return 0 }
+    vm.get(2, "add")
+    let adds = vm.truth(-1)
+    vm.pop()
+    if !adds { u.clear_tip(vm, it); u.fire(it, .OnTooltipCleared) }
+    // What OnTooltipCleared does comes first.
+    u.then(.Methods(.TipLines { it, table: vm.keep(2) }))
+    0
+}
+
+/// A field of the table that is a text.
+priv fn Ui.tip_word(mut u: Ui, vm: luavm.Vm, table: i32, key: str) -> Word needs { luavm.Lua } {
+    vm.get(table, key)
+    let w = if texty(vm, -1) && vm.len(-1) > 0 { u.keep_word(vm, -1) } else { NO_WORD }
+    vm.pop()
+    w
+}
+
+priv fn row_color(vm: luavm.Vm, from: i32) -> [f32; 4] needs { luavm.Lua } {
+    if vm.num(from) is .Some(_) { [number(vm, from), number(vm, from + 1), number(vm, from + 2), 1.0] } else { [1.0, 1.0, 1.0, 1.0] }
+}
+
+/// After its handler: one without lines goes away.
+fn Ui.tip_shown(mut u: Ui, vm: luavm.Vm, it: Id) needs { luavm.Lua } {
+    let n = u.tip_of(it)
+    let any = { let t = u.parts.tips.look(n); t[0].count > 0 }
+    if any { u.set_shown(it, true) } else { u.hide_tip(vm, it) }
+}
+
+/// The second half of SetText: OnTooltipCleared has run.
+fn Ui.tip_text(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, text: u32, color: [f32; 4], wrap: bool) needs { luavm.Lua } {
+    vm.push_kept(text)
+    vm.drop_kept(text)
+    let _ = u.add_tip_line(vm, it, bytes_at(vm, -1), color, .None, GOLD, wrap)
+    vm.pop()
+    u.size_tip(stock, it)
+    u.set_shown(it, true)
+}
+
+fn Ui.take_tip_lines(mut u: Ui, stock: Stock, vm: luavm.Vm, it: Id, table: u32) needs { luavm.Lua } {
+    vm.push_kept(table)
+    vm.drop_kept(table)
+    let at = vm.count()
+    for i in 1..=std.num.min(vm.len(at), 200) {
+        vm.get_at(at, i.to_u32())
+        if vm.kind(-1) != .Table {
+            if texty(vm, -1) { let _ = u.add_tip_line(vm, it, bytes_at(vm, -1), [1.0, 1.0, 1.0, 1.0], .None, GOLD, false) }
+            vm.pop()
+            continue
+        }
+        let row = vm.count()
+        for k in 1u32..=9 { vm.get_at(row, k) }
+        let right: Option<std.bytes.Bytes> = if texty(vm, row + 2) { .Some(bytes_at(vm, row + 2)) } else { .None }
+        let _ = u.add_tip_line(vm, it, bytes_at(vm, row + 1), row_color(vm, row + 3), right, row_color(vm, row + 6), vm.truth(row + 9))
+        vm.pop(10)
+    }
+    let i = u.tip_word(vm, at, "item")
+    let l = u.tip_word(vm, at, "link")
+    let s = u.tip_word(vm, at, "spell")
+    let r = u.tip_word(vm, at, "rank")
+    let w = u.tip_word(vm, at, "unit")
+    let m = u.tip_word(vm, at, "name")
+    vm.get(at, "id")
+    let id = whole(vm.num(-1) ?? 0.0, 0, 0xffff_ffff).to_u32()
+    vm.get(at, "equipped")
+    let worn = vm.truth(-1)
+    vm.get(at, "quest")
+    let quest = vm.truth(-1)
+    vm.get(at, "money")
+    if vm.num(-1) is .Some(copper) { u.fire(it, .OnTooltipAddMoney, move [.Num(copper)]) }
+    vm.pop(5)
+    let n = u.tip_of(it)
+    let e = u.parts.tips.edit(n)
+    if i != NO_WORD { e[0].item = i; e[0].link = l; e[0].equipped = worn }
+    if s != NO_WORD { e[0].spell = s; e[0].rank = r; e[0].number = id }
+    if w != NO_WORD { e[0].unit = w; e[0].unit_name = m }
+    let script: Script = if i != NO_WORD { .OnTooltipSetItem } else if s != NO_WORD { .OnTooltipSetSpell } else if w != NO_WORD { .OnTooltipSetUnit } else if quest { .OnTooltipSetQuest } else { .OnTooltipSetDefaultAnchor }
+    u.then(.Methods(.TipDone { it, script }))
+}

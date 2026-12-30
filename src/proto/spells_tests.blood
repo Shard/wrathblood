@@ -1,0 +1,269 @@
+// Expected values are WrathPlus's, from wrath_session_tests.rs, wrath_spell_control_tests.rs and
+// wrath_spell_failure.rs.
+namespace proto.spells
+
+const ME: u64 = 0x42
+const PET: u64 = 0xf140_0000_0100_0007
+
+/// Every decoder of the file, walking whatever it returns.
+priv fn read_all(d: [u8]) {
+    let n: u64 = 0
+    if read_book(d) is .Some(b) {
+        b.each_spell({ x => n = n + x.to_u64() })
+        b.each_cooldown({ c => n = n + c.ms.to_u64() })
+    }
+    if read_unlearned(d) is .Some(u) { u.each({ x => n = n + x.to_u64() }) }
+    if read_go(d) is .Some(g) {
+        g.each_hit({ x => n = n ^ x })
+        g.each_miss({ m => n = n ^ m.unit })
+    }
+    if read_cooldowns(d) is .Some(c) { c.each({ spell, ms => n = n + spell.to_u64() + ms.to_u64() }) }
+    if read_runes(d) is .Some(s) { s.each({ x => n = n + x.value.to_u64() }) }
+    let _ = (read_spell(d), read_superseded(d), read_modifier(d), read_start(d), read_refused(d), read_broken(d))
+    let _ = (read_caster_time(d), read_channel(d), read_auto_repeat_end(d), read_spell_of(d), read_shifted(d))
+    let _ = (read_totem(d), read_converted_rune(d), read_ready_runes(d))
+}
+
+test "the book keeps ids past 16 bits" {
+    let d = proto.kit.body([.B(0), .H(2), .W(6603), .H(0), .W(70_000), .H(0), .H(0)])
+    let .Some(b) = read_book(d) else { assert false }
+    let got: Vec<u32> = []
+    b.each_spell({ x => got.push(x) })
+    assert got == [6603u32, 70_000u32] && b.spells == 2
+    b.each_cooldown({ _c => got.clear() })
+    assert got.len() == 2
+}
+
+test "the book tells of running cooldowns, also when it counts too many" {
+    let d = proto.kit.body([.B(0), .H(1), .W(59752), .H(0), .H(2), .W(59752), .H(0), .H(0), .W(95_000), .W(0)])
+    let .Some(b) = read_book(d) else { assert false }
+    let got: Vec<Cooldown> = []
+    b.each_cooldown({ c => got.push(c) })
+    assert got == [Cooldown { spell: 59752, item: 0, category: 0, ms: 95_000, category_ms: 0 }]
+    // A potion's: the item, then the category.
+    let potion = proto.kit.body([.B(0), .H(0), .H(1), .W(17534), .H(13446), .H(4), .W(0), .W(120_000)])
+    let .Some(p) = read_book(potion) else { assert false }
+    got.clear()
+    p.each_cooldown({ c => got.push(c) })
+    assert got == [Cooldown { spell: 17534, item: 13446, category: 4, ms: 0, category_ms: 120_000 }]
+    // The spells themselves must all be there. The cooldowns need not be.
+    for n in 0u64..9u64 { assert read_book(d.view_of()[0..n]) is .None }
+    for n in 9u64..d.len() + 1 { assert read_book(d.view_of()[0..n]) is .Some(_) }
+}
+
+test "spells come and go" {
+    assert read_spell(proto.kit.body([.W(772)])) == Option.Some(772u32)
+    assert read_spell(proto.kit.body([.W(772), .H(0)])) == Option.Some(772u32)
+    let s = proto.kit.body([.W(772), .W(6546)])
+    assert read_superseded(s) == Option.Some(Superseded { old: 772, new: 6546 })
+    assert proto.kit.cuts(proto.kit.body([.W(772)]), { d => read_spell(d) is .Some(_) })
+    assert proto.kit.cuts(s, { d => read_superseded(d) is .Some(_) })
+    let u = proto.kit.body([.W(2), .W(100), .W(200)])
+    let .Some(list) = read_unlearned(u) else { assert false }
+    let got: Vec<u32> = []
+    list.each({ x => got.push(x) })
+    assert got == [100u32, 200u32]
+    assert proto.kit.strict(u, { d => read_unlearned(d) is .Some(_) })
+    assert read_unlearned([3u8, 0u8, 0u8, 0u8]) is .None
+    assert read_unlearned([0u8, 0u8, 0u8, 0u8]) is .Some(_)
+    // Bit 70 is in the third word of 3.3.5a's family flags.
+    let m = proto.kit.body([.B(70), .B(10), .I(-15)])
+    assert read_modifier(m) == Option.Some(Modifier { family_bit: 70, op: 10, value: -15 })
+    assert proto.kit.strict(m, { d => read_modifier(d) is .Some(_) })
+}
+
+/// Heroic Strike by 0x10 at unit 5, which it hits.
+priv fn heroic_strike() -> std.bytes.Bytes {
+    proto.kit.body([.Q(0x10), .Q(0x10), .B(1), .W(78), .W(0x100), .W(0), .B(1), .G(5), .B(0), .W(AT_UNIT), .Q(5)])
+}
+
+test "a cast that is through names its caster, hits and target" {
+    let d = heroic_strike()
+    let .Some(g) = read_go(d) else { assert false }
+    assert g.caster == 0x10 && g.item is .None && g.count == 1u8 && g.spell == 78u32
+    assert g.hits == 1 && g.misses == 0 && g.aim.unit == Option.Some(5u64)
+    let hit: Vec<u64> = []
+    g.each_hit({ x => hit.push(x) })
+    assert hit == [5u64]
+    assert proto.kit.cuts(d, { x => read_go(x) is .Some(_) })
+}
+
+test "misses say why, and a reflected one has a byte more" {
+    let d = proto.kit.body([
+        .Q(7), .Q(0x10), .B(3), .W(133), .W(0), .W(99), .B(2), .G(5), .G(6), .B(3), .G(1), .B(2), .G(2), .B(MISS_REFLECT), .B(1), .G(3), .B(4),
+        .W(AT_SOURCE | AT_DEST | AT_ITEM), .Q(77), .Q(0), .F(1.0), .F(2.0), .F(3.0), .Q(9), .F(4.0), .F(5.0), .F(6.0),
+    ])
+    let .Some(g) = read_go(d) else { assert false }
+    assert g.caster == 0x10 && g.item == Option.Some(7u64) && g.time_ms == 99u32
+    let hit: Vec<u64> = []
+    g.each_hit({ x => hit.push(x) })
+    assert hit == [5u64, 6u64]
+    let miss: Vec<Miss> = []
+    g.each_miss({ m => miss.push(m) })
+    assert miss == [Miss { unit: 1, why: 2 }, Miss { unit: 2, why: 11 }, Miss { unit: 3, why: 4 }]
+    assert g.aim.item == Option.Some(77u64) && g.aim.unit is .None
+    assert g.aim.from == Option.Some([1.0f32, 2.0f32, 3.0f32]) && g.aim.to == Option.Some([4.0f32, 5.0f32, 6.0f32])
+    assert proto.kit.cuts(d, { x => read_go(x) is .Some(_) })
+}
+
+/// A death knight's Plague Strike on itself: runes 0 and 2 went down, with 0 and 51 of 255 run.
+test "a cast spends runes" {
+    let d = proto.kit.body([.Q(0x10), .Q(0x10), .B(1), .W(45462), .W(0x100 | HAS_POWER | HAS_RUNES), .W(0), .B(0), .B(0), .W(0), .W(100), .B(0b11_1111), .B(0b11_1010), .B(0), .B(51)])
+    let .Some(g) = read_go(d) else { assert false }
+    assert g.power == Option.Some(100u32)
+    assert g.runes == Option.Some(Spent { before: 0b11_1111, after: 0b11_1010, passed: [0u8, 0u8, 51u8, 0u8, 0u8, 0u8] })
+    // A tail cut short loses the runes and never the cast.
+    let .Some(cut) = read_go(d.view_of()[0..d.len() - 1]) else { assert false }
+    assert cut.runes is .None && cut.power == Option.Some(100u32) && cut.spell == 45462u32
+}
+
+/// A hunter's Auto Shot: the power left, then the arrow, display 5996 of inventory type 24.
+test "shots carry the arrow, when they start and when they fly" {
+    let go = proto.kit.body([.Q(0x10), .Q(0x10), .B(0), .W(75), .W(0x100 | HAS_AMMO | HAS_POWER), .W(0), .B(1), .G(5), .B(0), .W(AT_UNIT), .Q(5), .W(100), .W(5996), .W(24)])
+    let .Some(g) = read_go(go) else { assert false }
+    assert g.ammo == Option.Some(5996u32) && g.power == Option.Some(100u32)
+    let start = proto.kit.body([.Q(0x10), .Q(0x10), .B(0), .W(75), .W(0x100 | HAS_AMMO | HAS_POWER), .W(1500), .W(AT_UNIT), .Q(5), .W(100), .W(5996), .W(24)])
+    let .Some(s) = read_start(start) else { assert false }
+    assert s.ammo == Option.Some(5996u32) && s.power == Option.Some(100u32) && s.cast_ms == 1500u32 && s.aim.unit == Option.Some(5u64)
+    // Each flag brings its own words: the arrow alone, and the power alone.
+    let .Some(arrow) = read_start(proto.kit.body([.Q(0x10), .Q(0x10), .B(0), .W(75), .W(HAS_AMMO), .W(0), .W(0), .W(5996), .W(24)])) else { assert false }
+    assert arrow.ammo == Option.Some(5996u32) && arrow.power is .None
+    let .Some(power) = read_go(proto.kit.body([.Q(0x10), .Q(0x10), .B(0), .W(75), .W(HAS_POWER), .W(0), .B(0), .B(0), .W(0), .W(100), .W(5996), .W(24)])) else { assert false }
+    assert power.power == Option.Some(100u32) && power.ammo is .None
+    // Without the tail it is still a cast.
+    let .Some(bare) = read_start(start.view_of()[0..start.len() - 12]) else { assert false }
+    assert bare.ammo is .None && bare.power is .None && bare.spell == 75u32
+    assert proto.kit.cuts(start.view_of()[0..start.len() - 12], { x => read_start(x) is .Some(_) })
+}
+
+priv fn aimed(mask: u32, guid: u64) -> std.bytes.Bytes {
+    proto.kit.body([.Q(0), .Q(0x10), .B(1), .W(1), .W(0), .W(0), .W(mask), .Q(guid)])
+}
+
+test "targets of every kind" {
+    let .Some(chest) = read_start(aimed(AT_OBJECT, 8)) else { assert false }
+    assert chest.aim.object == Option.Some(8u64) && chest.aim.unit is .None
+    for mask in [AT_UNIT, AT_ENEMY_CORPSE, AT_ALLY_CORPSE, AT_COMPANION] {
+        let .Some(s) = read_start(aimed(mask, 8)) else { assert false }
+        assert s.aim.unit == Option.Some(8u64) && s.aim.object is .None && s.aim.mask == mask
+    }
+    // A unit that is nobody.
+    let .Some(none) = read_start(aimed(AT_UNIT, 0)) else { assert false }
+    assert none.aim.unit is .None
+    // Text is read past, so what follows it stays right.
+    let b = proto.kit.body([.Q(0x10), .Q(0x10), .B(1), .W(1), .W(HAS_POWER), .W(0), .W(AT_TEXT), .S("open"), .W(55)])
+    let .Some(told) = read_start(b) else { assert false }
+    assert told.power == Option.Some(55u32)
+    // An object casts: it has no caster of its own.
+    let .Some(trap) = read_start(proto.kit.body([.Q(0x99), .Q(0), .B(0), .W(1), .W(0), .W(0), .W(0)])) else { assert false }
+    assert trap.caster == 0x99 && trap.item is .None
+}
+
+test "a refused cast has up to two arguments, whatever the reason" {
+    for reason in [0u8, 29u8, 100u8, 255u8] {
+        for extra in 0u64..14u64 {
+            let b = proto.kit.body([.B(7), .W(123), .B(reason)])
+            for _i in 0u64..extra { b.push_byte(0xa5u8) }
+            let got = read_refused(b)
+            assert got is .Some(_) == (extra == 0 || extra == 4 || extra == 8)
+            if got is .Some(c) {
+                assert c.count == 7u8 && c.spell == 123u32 && c.reason == reason
+                assert c.first is .Some(_) == (extra >= 4) && c.second is .Some(_) == (extra == 8)
+                assert (c.first ?? 0xa5a5_a5a5u32) == 0xa5a5_a5a5u32
+            }
+        }
+    }
+    let .Some(c) = read_refused(proto.kit.body([.B(7), .W(123), .B(29), .W(2), .W(0x8000_0000)])) else { assert false }
+    assert c.first == Option.Some(2u32) && c.second == Option.Some(0x8000_0000u32)
+    for n in 0u64..6u64 { assert read_refused(proto.kit.body([.B(7), .W(123), .B(29)]).view_of()[0..n]) is .None }
+}
+
+test "a broken cast keeps its number and reason" {
+    let far = proto.kit.body([.Q(0x1200_0000_0000_0034), .B(7), .W(123), .B(255)])
+    assert read_broken(far) == Option.Some(Broken { caster: 0x1200_0000_0000_0034, count: 7, spell: 123, reason: 255 })
+    let other = proto.kit.body([.Q(0x42), .B(3), .W(133), .B(0x28)])
+    assert read_broken(other) == Option.Some(Broken { caster: 0x42, count: 3, spell: 133, reason: 0x28 })
+    assert proto.kit.strict(far, { d => read_broken(d) is .Some(_) })
+    assert proto.kit.strict(other, { d => read_broken(d) is .Some(_) })
+}
+
+test "channels of every caster" {
+    for caster in [ME, PET] {
+        let start = proto.kit.body([.Q(caster), .W(5143), .W(5000)])
+        assert read_channel(start) == Option.Some(Channel { caster, spell: 5143, ms: 5000 })
+        assert proto.kit.strict(start, { d => read_channel(d) is .Some(_) })
+        let left = proto.kit.body([.Q(caster), .W(1200)])
+        assert read_caster_time(left) == Option.Some(CasterTime { caster, ms: 1200 })
+        assert proto.kit.strict(left, { d => read_caster_time(d) is .Some(_) })
+        let end = proto.kit.body([.Q(caster)])
+        assert read_auto_repeat_end(end) == Option.Some(caster)
+        assert proto.kit.strict(end, { d => read_auto_repeat_end(d) is .Some(_) })
+    }
+}
+
+test "cooldowns start, end and shift" {
+    let d = proto.kit.body([.G(ME), .B(1), .W(2136), .W(8000), .W(133), .W(0)])
+    let .Some(c) = read_cooldowns(d) else { assert false }
+    assert c.unit == ME && c.flags == 1u8
+    let got: Vec<(u32, u32)> = []
+    c.each({ spell, ms => got.push((spell, ms)) })
+    assert got == [(2136u32, 8000u32), (133u32, 0u32)]
+    // It has no count, so every whole number of rows is good.
+    for n in 0u64..d.len() + 1 { assert read_cooldowns(d.view_of()[0..n]) is .Some(_) == (n >= 9 && (n - 9) % 8 == 0) }
+    let started = proto.kit.body([.W(5384), .G(ME)])
+    assert read_spell_of(started) == Option.Some(SpellOf { spell: 5384, unit: ME })
+    assert proto.kit.strict(started, { x => read_spell_of(x) is .Some(_) })
+    let shifted = proto.kit.body([.W(133), .G(ME), .I(-2000)])
+    assert read_shifted(shifted) == Option.Some(Shifted { spell: 133, unit: ME, ms: -2000 })
+    assert proto.kit.strict(shifted, { x => read_shifted(x) is .Some(_) })
+}
+
+test "totems and runes" {
+    let t = proto.kit.body([.B(1), .G(PET), .W(120_000), .W(8071)])
+    assert read_totem(t) == Option.Some(Totem { slot: 1, totem: PET, ms: 120_000, spell: 8071 })
+    assert proto.kit.strict(t, { d => read_totem(d) is .Some(_) })
+    // The rune's number comes first, and then its new kind.
+    assert read_converted_rune([4u8, 3u8]) == Option.Some(Rune { kind: 3, value: 4 })
+    assert proto.kit.strict([4u8, 3u8], { d => read_converted_rune(d) is .Some(_) })
+    let s = proto.kit.body([.W(2), .B(0), .B(255), .B(2), .B(51)])
+    let .Some(runes) = read_runes(s) else { assert false }
+    let got: Vec<Rune> = []
+    runes.each({ x => got.push(x) })
+    assert got == [Rune { kind: 0, value: 255 }, Rune { kind: 2, value: 51 }] && runes.count == 2
+    assert proto.kit.strict(s, { d => read_runes(d) is .Some(_) })
+    assert read_runes([3u8, 0u8, 0u8, 0u8, 0u8, 0u8]) is .None
+    assert read_ready_runes(proto.kit.body([.W(0x24)])) == Option.Some(0x24u32)
+    assert proto.kit.strict(proto.kit.body([.W(0x24)]), { d => read_ready_runes(d) is .Some(_) })
+}
+
+priv fn cast(count: u8, spell: u32, at: Target) -> Vec<u8> { proto.kit.wrote({ mut b => put_cast(mut b, count, spell, at) }) }
+
+test "casts are written as servers read them" {
+    assert cast(1, 78, .Unit(5)) == [1u8, 78u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 5u8]
+    assert cast(2, 6603, .Implied) == [2u8, 0xcbu8, 0x19u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert cast(3, 2006, .AllyCorpse(0xf100_0000_0000_0007)) == [3u8, 0xd6u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0x81u8, 7u8, 0xf1u8]
+    assert cast(3, 2006, .EnemyCorpse(7)) == [3u8, 0xd6u8, 7u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 1u8, 7u8]
+    assert cast(1, 1, .Object(7))[6..12] == [0u8, 8u8, 0u8, 0u8, 1u8, 7u8]
+    assert cast(1, 1, .Item(7))[6..12] == [0x10u8, 0u8, 0u8, 0u8, 1u8, 7u8]
+    let place: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let floats = proto.kit.body([.F(1.0), .F(2.0), .F(3.0)])
+    // No transport: a packed GUID of 0.
+    let dest = cast(7, 31707, .Dest(place))
+    assert dest[5..11] == [0u8, 0x40u8, 0u8, 0u8, 0u8, 0u8] && dest[11..23] == floats.view_of() && dest.len() == 23
+    assert cast(7, 31707, .Source(place))[6..11] == [0x20u8, 0u8, 0u8, 0u8, 0u8]
+    assert proto.kit.wrote({ mut b => put_cancel_cast(mut b, 0, 133) }) == [0u8, 133u8, 0u8, 0u8, 0u8]
+    assert proto.kit.wrote({ mut b => put_spell(mut b, 5143) }) == [0x17u8, 0x14u8, 0u8, 0u8]
+    assert proto.kit.wrote({ mut b => put_spell_click(mut b, PET) }) == [7u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0x40u8, 0xf1u8]
+    assert proto.kit.wrote({ mut b => put_totem_gone(mut b, 2) }) == [2u8]
+}
+
+test "junk never traps" {
+    proto.kit.check_survives([
+        heroic_strike(),
+        proto.kit.body([.B(0), .H(2), .W(6603), .H(0), .W(70_000), .H(0), .H(1), .W(5), .H(0), .H(0), .W(1), .W(0)]),
+        proto.kit.body([.Q(7), .Q(0x10), .B(3), .W(133), .W(0x20_0820), .W(99), .B(1), .G(5), .B(2), .G(1), .B(2), .G(2), .B(11), .B(1), .W(0x2060), .Q(0), .F(1.0), .F(2.0), .F(3.0), .Q(9), .F(4.0), .F(5.0), .F(6.0), .S("x"), .W(1), .B(63), .B(3), .B(1), .B(2), .B(3), .B(4), .W(5), .W(6)]),
+        proto.kit.body([.G(ME), .B(1), .W(2136), .W(8000), .W(133), .W(0)]),
+        proto.kit.body([.W(2), .B(0), .B(255), .B(2), .B(51)]),
+        proto.kit.body([.W(2), .W(100), .W(200)]),
+    ], { d => read_all(d) })
+}

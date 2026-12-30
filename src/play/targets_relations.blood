@@ -1,0 +1,138 @@
+/// Who is a friend and who can be attacked.
+///
+/// From wrathplus-app-world/src/target/{wrath_reaction,wrath_relations,relations}.rs, which follow
+/// the client's `UnitReaction`, `CanAttack` and `CanAssist`. Left out: vehicles that guard their
+/// riders (`UNIT_FIELD_FLAGS_2` 0x10000), which need Vehicle.dbc and who rides what. Such a vehicle
+/// counts as attackable here and the server refuses.
+namespace play
+
+/// Unit flags. A unit that a player controls has the first.
+const PLAYER_LED: u32 = 0x8
+const NOT_SELECTABLE: u32 = 0x0200_0000
+
+/// The bits of `UNIT_FIELD_BYTES_2`'s second byte.
+const PVP: u32 = 0x0100
+const FREE_FOR_ALL: u32 = 0x0400
+const SANCTUARY: u32 = 0x0800
+
+const RAID_UNIT: u32 = 0x0400_0000
+
+priv fn See.pvp(s: See, guid: u64, bit: u32) -> bool { s.field(guid, fields.UNIT_BYTES2) & bit != 0 }
+
+/// A creature's template flags. 0 for a player and until the answer is there.
+priv fn See.kind_flags(s: See, guid: u64, shared: Shared) -> u32 {
+    if s.is_player(guid) { return 0 }
+    if shared.creature(s.entry(guid)) is .Some(c) { c.flags } else { 0 }
+}
+
+/// How `from` feels about `to`: 0 hated to 7 exalted, 3 neutral, 4 and more friendly.
+pub fn Play.reaction(p: Play, from: u64, to: u64, see: See) -> u32 {
+    if from == to { return 4 }
+    if !see.known(from) || !see.known(to) { return 3 }
+    let me = see.me()
+    if see.unit_flags(from) & see.unit_flags(to) & PLAYER_LED != 0 {
+        let (a, b) = (see.controller(from), see.controller(to))
+        if a != 0 && b != 0 {
+            let (team_a, team_b) = (see.field(a, fields.PLAYER_DUEL_TEAM), see.field(b, fields.PLAYER_DUEL_TEAM))
+            if team_a != 0 && team_b != 0 && see.guid(a, fields.PLAYER_DUEL_ARBITER) == see.guid(b, fields.PLAYER_DUEL_ARBITER) {
+                return if team_a != team_b { 1 } else { 4 }
+            }
+            if a == b { return 4 }
+            if (a == me && p.in_group(b)) || (b == me && p.in_group(a)) { return p.by_template(from, to, see) }
+        }
+        if see.pvp(from, FREE_FOR_ALL) && see.pvp(to, FREE_FOR_ALL) { return 1 }
+    }
+    if see.unit_flags(from) & PLAYER_LED != 0 && see.controller(from) == me {
+        // We and what is ours go by our reputation: at war or not, never by how much.
+        if see.tables.data.faction_template(see.field(to, fields.UNIT_FACTION_TEMPLATE)) is .Some(t) {
+            if p.progress.forced_rank(t.faction()) is .Some(rank) { return rank }
+            if see.field(me, fields.UNIT_FLAGS2) & 0x4 == 0 && p.progress.reputation(t.faction(), see) is .Some(r) {
+                if t.flags() & gamedata.TEMPLATE_CONTESTED_GUARD != 0 && see.field(me, fields.PLAYER_FLAGS) & 0x100 != 0 { return 1 }
+                return if r.0 & AT_WAR != 0 { 1 } else { 4 }
+            }
+        }
+    }
+    p.by_template(from, to, see)
+}
+
+/// By their faction templates, where a faction that keeps a reputation with us goes by that.
+priv fn Play.by_template(p: Play, from: u64, to: u64, see: See) -> u32 {
+    let .Some(a) = see.tables.data.faction_template(see.field(from, fields.UNIT_FACTION_TEMPLATE)) else { return 3 }
+    let .Some(b) = see.tables.data.faction_template(see.field(to, fields.UNIT_FACTION_TEMPLATE)) else { return 3 }
+    let me = see.me()
+    if see.unit_flags(to) & PLAYER_LED != 0 && me != 0 && see.controller(to) == me {
+        if a.flags() & gamedata.TEMPLATE_CONTESTED_GUARD != 0 && see.field(me, fields.PLAYER_FLAGS) & 0x100 != 0 { return 1 }
+        if p.progress.forced_rank(a.faction()) is .Some(rank) { return rank }
+        if see.field(to, fields.UNIT_FLAGS2) & 0x4 == 0 && p.progress.reputation(a.faction(), see) is .Some(r) {
+            return gamedata.reputation_rank(r.1)
+        }
+    }
+    a.toward(b).code()
+}
+
+/// Whether we may attack a unit. This is no matter of reactions alone: an enemy player without the
+/// PvP flag is hostile and yet can't be attacked, and a friend in a duel can.
+pub fn Play.can_attack(p: Play, guid: u64, see: See) -> bool {
+    let me = see.me()
+    if me == 0 || guid == me || !see.is_unit(guid) || !see.known(me) { return false }
+    let (a, t) = (see.unit_flags(me), see.unit_flags(guid))
+    let (our, their) = (a & PLAYER_LED != 0, t & PLAYER_LED != 0)
+    // An uber player flag of game masters, and ghosts.
+    if see.field(me, fields.PLAYER_FLAGS) & 0x0008_0000 != 0 || see.is_ghost(guid) { return false }
+    // Not attackable in five ways: 1 << 1, taxi flight, not attackable, by its kind, not selectable.
+    if t & (0x2 | 0x0010_0000 | 0x80 | 0x0001_0000 | NOT_SELECTABLE) != 0 { return false }
+    // Out of combat with players (0x100) or with creatures (0x200).
+    if t & (if our { 0x100u32 } else { 0x200u32 }) != 0 || a & (if their { 0x100u32 } else { 0x200u32 }) != 0 { return false }
+    let toward = p.reaction(me, guid, see)
+    let safe = see.pvp(me, SANCTUARY) || see.pvp(guid, SANCTUARY)
+    if !our && !their { return toward < 2 || p.reaction(guid, me, see) < 2 }
+    if our && their {
+        if toward >= 4 { return false }
+        let (mine, other) = (see.controller(me), see.controller(guid))
+        if mine != 0 && other != 0 {
+            let (x, y) = (see.field(mine, fields.PLAYER_DUEL_TEAM), see.field(other, fields.PLAYER_DUEL_TEAM))
+            if x != 0 && y != 0 && see.guid(mine, fields.PLAYER_DUEL_ARBITER) == see.guid(other, fields.PLAYER_DUEL_ARBITER) { return true }
+            if see.pvp(guid, PVP) { return !safe }
+            if see.pvp(me, FREE_FOR_ALL) && see.pvp(guid, FREE_FOR_ALL) { return true }
+            if !see.pvp(me, 0x0200) && !see.pvp(guid, 0x0200) { return false }
+        }
+        return !safe
+    }
+    !(if our { see.pvp(guid, SANCTUARY) } else { see.pvp(me, SANCTUARY) }) && toward < 4
+}
+
+/// Whether we may help a unit. `lenient` asks only for a friendly reaction, as range checks do.
+pub fn Play.can_assist(p: Play, guid: u64, see: See, shared: Shared, lenient: bool) -> bool {
+    let me = see.me()
+    if me == 0 || !see.is_unit(guid) || !see.known(me) { return false }
+    let t = see.unit_flags(guid)
+    let our = see.unit_flags(me) & PLAYER_LED != 0
+    if t & NOT_SELECTABLE != 0 || (!lenient && t & (if our { 0x100u32 } else { 0x200u32 }) != 0) { return false }
+    if p.reaction(me, guid, see) < 4 { return false }
+    if t & PLAYER_LED != 0 {
+        let (mine, other) = (see.controller(me), see.controller(guid))
+        if mine != 0 && other != 0 {
+            let theirs = see.field(other, fields.PLAYER_DUEL_TEAM)
+            if theirs != 0 && (theirs != see.field(mine, fields.PLAYER_DUEL_TEAM)
+                || see.guid(mine, fields.PLAYER_DUEL_ARBITER) != see.guid(other, fields.PLAYER_DUEL_ARBITER)) { return false }
+        }
+        if see.pvp(guid, FREE_FOR_ALL) && !see.pvp(me, FREE_FOR_ALL) { return false }
+        return !(see.pvp(me, SANCTUARY) && !see.pvp(guid, SANCTUARY) && see.pvp(guid, PVP))
+    }
+    lenient || !our || see.pvp(guid, PVP) || see.kind_flags(guid, shared) & (0x1000 | RAID_UNIT) != 0
+}
+
+/// Whether a click on a unit talks to it: it has something to say, and neither side minds.
+pub fn Play.can_talk(p: Play, guid: u64, see: See) -> bool {
+    if see.unit_flags(guid) & NOT_SELECTABLE != 0 || see.field(guid, fields.UNIT_NPC_FLAGS) == 0 { return false }
+    p.reaction(guid, see.me(), see) >= 3 && p.reaction(see.me(), guid, see) >= 3
+}
+
+/// Whether a player is in our party, which in a raid is our subgroup.
+pub fn Play.in_party(p: Play, guid: u64) -> bool {
+    for m in p.party.members { if m.who == guid { return m.subgroup == p.party.subgroup } }
+    false
+}
+
+/// Whether a player is in our party or raid.
+pub fn Play.in_group(p: Play, guid: u64) -> bool { p.party.has(guid) }

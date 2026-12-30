@@ -1,0 +1,190 @@
+/// Choosing targets, attacking, duels and how we stand.
+///
+/// From wrathplus-ui/src/script/{unit/bindings,input_verbs,duel,wrath_chat_verbs}.rs and
+/// wrathplus-app-world/src/target/{nearest,attack_gate}.rs.
+///
+/// Left out: going back through the nearest ones, so `TargetNearestEnemy(1)` goes on like
+/// `TargetNearestEnemy()`; and choosing by direction, which needs a camera.
+namespace agentapi
+
+/// Selects a unit, or lets go for 0.
+fn choose(mut c: game.Call, guid: u64) -> bool {
+    if guid == 0 { return c.game.play.deselect(c.now, c.see, mut c.kit.notes, mut c.kit.tx) }
+    c.game.play.select(guid, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+}
+
+/// `TargetUnit(unit)`: with a spell waiting for its target, casts it there. Nobody lets go of the target.
+fn target_unit(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(t) = vm.bytes(1) else { return 0 }
+    if t.is_empty() { return 0 }
+    let n = resolve(c, m, t)
+    if !n.ok { return 0 }
+    if m.units.aiming != 0 && n.unit() != 0 { aim_at(mut c, mut m, .Unit(n.unit())) } else { let _ = choose(mut c, n.unit()) }
+    0
+}
+
+/// `ClearTarget() -> 1 | nil`
+fn clear_target(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let had = c.game.play.targets.now != 0
+    let _ = choose(mut c, 0)
+    flag(vm, had)
+}
+
+/// The unit of argument 1, or the target when it names none.
+priv fn unit_or_target(c: game.Call, m: Mind, vm: luavm.Vm) -> u64 needs { luavm.Lua } {
+    if vm.bytes(1) is .Some(t) && !t.is_empty() { resolve(c, m, t).unit() } else { c.game.play.targets.now }
+}
+
+/// `AssistUnit([unit])`: its target becomes ours.
+fn assist_unit(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = unit_or_target(c, m, vm)
+    if who != 0 { let _ = c.game.play.assist(who, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) }
+    0
+}
+
+/// `FocusUnit([unit])`, `ClearFocus()`
+fn set_focus(mut c: game.Call, mut m: Mind, guid: u64) -> i32 {
+    if m.units.focus == guid { return 0 }
+    m.units.focus = guid
+    m.events.add("PLAYER_FOCUS_CHANGED", c.now)
+    0
+}
+
+fn target_near(mut c: game.Call, side: play.Side) -> i32 {
+    let _ = c.game.play.target_near(side, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+    0
+}
+
+/// `TargetNearestPartyMember`, `TargetNearestRaidMember`: the nearest of the group in view.
+fn target_member(mut c: game.Call, raid: bool) -> i32 {
+    let best: Option<(u64, f32)> = .None
+    for x in c.game.play.party.members {
+        if (!raid && !c.game.play.in_party(x.who)) || !c.see.is_unit(x.who) || x.who == c.game.play.targets.now { continue }
+        if distance_to(c, x.who) is .Some(d) && (best is .None || (best is .Some(b) && d < b.1)) { best = .Some((x.who, d)) }
+    }
+    if best is .Some(b) { let _ = choose(mut c, b.0) }
+    0
+}
+
+/// `TargetLastEnemy`, `TargetLastFriend`
+fn target_again(mut c: game.Call, guid: u64) -> i32 {
+    if guid != 0 { let _ = choose(mut c, guid) }
+    0
+}
+
+/// `TargetLastTarget()`: with none before this one, nobody.
+fn target_last(mut c: game.Call) -> i32 {
+    let _ = choose(mut c, c.game.play.targets.last)
+    0
+}
+
+/// `TargetByName(name[, exact])`: the nearest unit of that name, or else whose name begins like it.
+fn target_by_name(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(name) = vm.bytes(1) else { return usage(vm, "TargetByName(\"name\")") }
+    let exact = switch(vm, 2, false)
+    let best: Option<(u64, u64, f32)> = .None
+    let all: Vec<u64> = []
+    c.see.objects.each(.Player, { g => all.push(g) })
+    c.see.objects.each(.Unit, { g => all.push(g) })
+    for g in all {
+        let shared = shared_letters(c, g, name)
+        if shared == 0 || (exact && shared != WHOLE_NAME) { continue }
+        let far = distance_to(c, g) ?? 1.0e9
+        if best is .None || (best is .Some(b) && (shared > b.1 || (shared == b.1 && far < b.2))) { best = .Some((g, shared, far)) }
+    }
+    if best is .Some(b) { let _ = choose(mut c, b.0) }
+    0
+}
+
+const WHOLE_NAME: u64 = 0xffff_ffff
+
+/// How many letters a unit's name has in common with a text at its start, or `WHOLE_NAME`. 0 unless the
+/// whole text is in it.
+priv fn shared_letters(c: game.Call, guid: u64, text: [u8]) -> u64 {
+    let name: [u8] = if c.see.is_player(guid) { if c.kit.shared.player(guid) is .Some(p) { p.name } else { [] } }
+        else if c.kit.shared.creature(c.see.entry(guid)) is .Some(k) { k.name } else { [] }
+    if text.is_empty() || name.len() < text.len() || !same_text(name[..text.len()], text) { return 0 }
+    if name.len() == text.len() { WHOLE_NAME } else { text.len() }
+}
+
+// --- Attacking ----------------------------------------------------------------------------------
+
+/// The red line for an attack that can't begin.
+fn attack_refused(why: play.AttackRefusal, mut c: game.Call, mut m: Mind) {
+    let key = match why {
+        .Dead => "ERR_ATTACK_DEAD", .Charmed => "ERR_ATTACK_CHARMED", .Stunned => "ERR_ATTACK_STUNNED", .Pacified => "ERR_ATTACK_PACIFIED",
+        .Fleeing => "ERR_ATTACK_FLEEING", .Confused => "ERR_ATTACK_CONFUSED", .Mounted => "ERR_ATTACK_MOUNTED",
+        .NoTarget => "ERR_GENERIC_NO_TARGET", .BadTarget => "ERR_INVALID_ATTACK_TARGET", .OutOfView => "",
+    }
+    if key != "" { m.line(key, [], c.now) }
+}
+
+/// Begins to attack a unit, 0 for the target or the nearest enemy.
+fn begin_attack(mut c: game.Call, mut m: Mind, whom: u64) {
+    if c.game.play.attack(whom, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) is .Some(why) { attack_refused(why, mut c, mut m) }
+}
+
+/// `StartAttack([unit])`: goes on when we attack already.
+fn start_attack(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let whom = c.game.play.targets.now
+    if vm.bytes(1) is .Some(t) && !t.is_empty() {
+        whom = resolve(c, m, t).unit()
+        if whom == 0 { return 0 }
+    }
+    if whom != 0 && c.game.play.combat.victim == whom { return 0 }
+    begin_attack(mut c, mut m, whom)
+    0
+}
+
+fn stop_attack(mut c: game.Call) -> i32 {
+    c.game.play.stop_attack(mut c.kit.tx)
+    0
+}
+
+/// `AttackTarget()`: begins, or stops when we attack already.
+fn attack_target(mut c: game.Call, mut m: Mind) -> i32 {
+    if c.game.play.combat.victim != 0 { return stop_attack(mut c) }
+    begin_attack(mut c, mut m, c.game.play.targets.now)
+    0
+}
+
+/// `ToggleSheath()`: weapons out, or away.
+fn toggle_sheath(mut c: game.Call) -> i32 {
+    let out = c.see.field(c.see.me(), fields.UNIT_BYTES2) & 0xff
+    let bow = c.see.item_at(play.At { bag: play.OURSELVES, slot: play.RANGED }) != 0
+    play.draw(match out { 0 => .Melee, 1 => if bow { .Ranged } else { .None }, _ => .None }, c.see, mut c.kit.tx)
+    0
+}
+
+/// `SitOrStand()`
+fn sits_or_stands(mut c: game.Call) -> i32 {
+    let sits = c.see.field(c.see.me(), fields.UNIT_BYTES1) & 0xff != 0
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(if sits { 0 } else { 1 })
+    c.send(wire.CMSG_STANDSTATECHANGE, b)
+    0
+}
+
+// --- Duels --------------------------------------------------------------------------------------
+
+/// The spell by which one asks another for a duel.
+const DUEL: u32 = 7266
+
+/// `StartDuel([name])`, `StartDuelUnit(unit)`
+fn start_duel(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let who = unit_or_target(c, m, vm)
+    if who == 0 { return 0 }
+    if c.see.spell(DUEL) is .None { return vm.fail("StartDuel: the client's tables have no spell for it") }
+    cast_here(mut c, mut m, DUEL, .Unit(who))
+    0
+}
+
+/// `AcceptDuel()`, `CancelDuel()`: answers by the flag that stands between the two.
+fn answer_duel(mut c: game.Call, yes: bool) -> i32 {
+    let arbiter = c.see.guid(c.see.me(), fields.PLAYER_DUEL_ARBITER)
+    if arbiter == 0 { return 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(arbiter)
+    c.send(if yes { wire.CMSG_DUEL_ACCEPTED } else { wire.CMSG_DUEL_CANCELLED }, b)
+    0
+}

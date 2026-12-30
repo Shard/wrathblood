@@ -1,0 +1,295 @@
+/// The relay between clients and two real hubs, whose answers must come through unchanged.
+namespace port
+
+/// One of a line's two connections: to a worker's hub.
+struct Wire { line: u64, lane: u64, conn: u64 }
+
+struct Switch {
+    r: Relay,
+    out: RelayOut,
+    /// The workers. Alice lives with the first, and nobody with the second at first.
+    hubs: Vec<Rig>,
+    wires: Vec<Wire>,
+    heard: Vec<Heard>,
+    /// How many bytes come at a time from a worker.
+    crumb: u64,
+    now: u64,
+    orders: Vec<str>,
+    /// A worker that takes no connection.
+    dead: Option<u64>,
+}
+
+fn Switch.new(contract: Option<Contract>, crumb: u64) -> Switch fails { NotFound } {
+    let r = Relay.new(OPERATOR).ok().get()?
+    r.place("alice", .Some(0))
+    r.place("ghost", .None)
+    Switch { r, out: RelayOut.new(), hubs: [Rig.new(contract)?, Rig.new(contract)?], wires: [], heard: [], crumb, now: 1000, orders: [], dead: .None }
+}
+
+fn Switch.wire(s: Switch, line: u64) -> Option<u64> { s.wires.find_index({ w => w.line == line }) }
+
+/// Does what the relay wants, as the host would.
+fn Switch.settle(mut s: Switch) {
+    while !s.out.moves.is_empty() || !s.out.orders.is_empty() {
+        let tx = s.out.tx.view_of().to_vec()
+        let moves = std.mem.take(mut s.out.moves)
+        let orders: Vec<Order> = []
+        while s.out.orders.pop_front() is .Some(o) { orders.push(o) }
+        s.out.clear()
+        for m in moves {
+            match m {
+                .Reply { line, from, to, close } => {
+                    let i = s.heard.find_index({ h => h.conn == line }) ?? s.heard.len()
+                    if i == s.heard.len() { s.heard.push(Heard { conn: line, bytes: [], ended: false }) }
+                    assert !s.heard[i].ended
+                    s.heard[i].bytes.push_bytes(tx[from..to])
+                    s.heard[i].ended = close
+                },
+                .Pass { line, lane, from, to } => {
+                    if s.dead == .Some(lane.to_u64()) {
+                        s.r.cut_off(line, s.now, mut s.out)
+                        continue()
+                    }
+                    if s.wire(line) is .None { s.wires.push(Wire { line, lane: lane.to_u64(), conn: s.hubs[lane.to_u64()].open(FLEET) }) }
+                    let .Some(k) = s.wire(line) else { continue() }
+                    assert s.wires[k].lane == lane.to_u64()
+                    let conn = s.wires[k].conn
+                    s.hubs[lane.to_u64()].send(conn, tx[from..to])
+                },
+                .Drop { line } => if s.wire(line) is .Some(k) {
+                    let lane = s.wires[k].lane
+                    let conn = s.wires[k].conn
+                    s.hubs[lane].h.lost(conn)
+                    let _ = try s.wires.swap_remove(k)
+                },
+            }
+        }
+        for o in move orders {
+            let (status, body) = match o.what {
+                .List => (200u16, "{\"sessions\":[]}"),
+                .Start { login } => {
+                    s.orders.push("start ${login.name}")
+                    (201u16, "{\"name\":\"${login.name}\"}")
+                },
+                .Stop { name } => {
+                    s.orders.push("stop $name")
+                    (200u16, "{}")
+                },
+            }
+            s.r.answer(o.line, status, body, s.now, mut s.out)
+        }
+    }
+}
+
+/// Brings what the workers have said since the last call.
+fn Switch.bring(mut s: Switch) {
+    let more = true
+    while more {
+        more = false
+        let k: u64 = 0
+        while k < s.wires.len() {
+            let w = Wire { line: s.wires[k].line, lane: s.wires[k].lane, conn: s.wires[k].conn }
+            k = k + 1
+            let d = s.hubs[w.lane].take(w.conn)
+            let ended = s.hubs[w.lane].ended(w.conn)
+            if d.is_empty() && !ended { continue() }
+            more = true
+            let b: [u8] = d
+            let at: u64 = 0
+            while at < b.len() {
+                let end = std.num.min(at + s.crumb, b.len())
+                s.r.heard(w.line, b[at..end], s.now, mut s.out)
+                at = end
+            }
+            if ended {
+                if s.wire(w.line) is .Some(i) && s.wires[i].conn == w.conn { let _ = try s.wires.swap_remove(i) }
+                s.r.cut_off(w.line, s.now, mut s.out)
+            }
+            s.settle()
+            // The list may have changed.
+            break
+        }
+    }
+}
+
+fn Switch.open(mut s: Switch) -> u64 { s.r.open(s.now) ?? 0 }
+
+fn Switch.send(mut s: Switch, line: u64, d: [u8]) {
+    s.r.bytes(line, d, s.now, mut s.out)
+    s.settle()
+    s.bring()
+}
+
+fn Switch.wait(mut s: Switch, ms: u64) {
+    s.now = s.now + ms
+    for k in 0u64..s.hubs.len() { s.hubs[k].wait(ms) }
+    s.bring()
+    s.r.timer(s.now, mut s.out)
+    s.settle()
+}
+
+fn Switch.take(mut s: Switch, line: u64) -> str {
+    let i = s.heard.find_index({ h => h.conn == line }) ?? s.heard.len()
+    if i == s.heard.len() { return "" }
+    let b = std.mem.take(mut s.heard[i].bytes)
+    std.text.from_utf8_lossy(b)
+}
+
+fn Switch.ended(s: Switch, line: u64) -> bool { s.heard.any({ h => h.conn == line && h.ended }) }
+
+fn Switch.call(mut s: Switch, request: [u8]) -> (u16, str) {
+    let line = s.open()
+    s.send(line, request)
+    let got = first(s.take(line))
+    s.r.lost(line, mut s.out)
+    s.settle()
+    got
+}
+
+test "the requests of the mcp server get the same bytes through the relay" {
+    let all = std.text.join(from_mcp(), "")
+    let want = play(all, all.len(), 30_000)?
+    for (step, crumb) in [(all.len(), 100_000u64), (1u64, 100_000u64), (7u64, 3u64), (64u64, 1u64), (1461u64, 100u64)] {
+        let s = Switch.new(.Some(.WrathBench), crumb)?
+        let line = s.open()
+        let d: [u8] = all
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.num.min(d.len(), at + step)
+            s.send(line, d[at..end])
+            at = end
+        }
+        // Those that wait for events hold up the ones behind them.
+        for ms in [25_000u64, 10, 10] { s.wait(ms) }
+        assert s.take(line) == want && !s.ended(line)
+        assert s.wires.len() == 1
+        s.r.lost(line, mut s.out)
+        s.settle()
+        assert s.wires.is_empty() && s.r.due() is .None
+    }
+}
+
+test "sessions are found with their worker, and a line changes from one to the other" {
+    let s = Switch.new(.None, 1000)?
+    let now = s.now
+    let _ = s.hubs[1].h.add(Member { name: "bob", token: "token-of-bob-0123456", folder: "/bob" }, now)
+    s.r.place("bob", .Some(1))
+    let line = s.open()
+    s.send(line, req("GET /s/alice/files", TOKEN, "", ""))
+    assert first(s.take(line)).1.contains("/home/alice/scripts") && s.wires[0].lane == 0
+    s.send(line, req("GET /s/bob/files", "token-of-bob-0123456", "", ""))
+    assert first(s.take(line)).1 == "{\"folder\":\"/bob\",\"modules\":[]}" && s.wires.len() == 1 && s.wires[0].lane == 1
+    // Each token opens its own session only. The operator's opens all.
+    assert s.call(req("GET /s/bob/status", TOKEN, "", "")).0 == 401 && s.call(req("GET /s/bob/status", OPERATOR, "", "")).0 == 200
+    assert s.call(req("GET /s/nobody/status", TOKEN, "", "")) == (401u16, "{\"error\":\"$NO_TOKEN\"}")
+    assert s.call(req("GET /s/nobody/status", OPERATOR, "", "")) == (404u16, "{\"error\":\"no session nobody\"}")
+    s.r.forget("bob")
+    assert s.call(req("GET /s/bob/status", OPERATOR, "", "")).0 == 404
+}
+
+test "a session whose worker is gone answers 503 until it is back" {
+    let s = Switch.new(.None, 1000)?
+    let gone = "{\"error\":\"$NO_WORKER\"}"
+    assert s.call(req("GET /s/ghost/status", OPERATOR, "", "")) == (503u16, gone.clone())
+    // It goes while somebody waits for an event, and the line is good for more.
+    let line = s.open()
+    s.send(line, req("GET /s/alice/events?wait_ms=20000", TOKEN, "", ""))
+    assert s.take(line).is_empty()
+    s.wires.clear()
+    s.r.cut_off(line, s.now, mut s.out)
+    s.settle()
+    assert first(s.take(line)) == (503u16, gone.clone()) && !s.ended(line)
+    s.dead = .Some(0)
+    s.send(line, req("GET /s/alice/status", TOKEN, "", ""))
+    assert first(s.take(line)) == (503u16, gone.clone())
+    s.dead = .None
+    s.send(line, req("GET /s/alice/status", TOKEN, "", ""))
+    assert first(s.take(line)).0 == 200
+    // In the middle of an answer only the end of the connection can tell.
+    s.crumb = 5
+    s.r.bytes(line, req("GET /s/alice/status", TOKEN, "", ""), s.now, mut s.out)
+    s.settle()
+    s.r.heard(line, b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", s.now, mut s.out)
+    s.r.cut_off(line, s.now, mut s.out)
+    s.settle()
+    assert s.take(line).ends_with("abc") && s.ended(line)
+}
+
+test "the host's own routes need its token" {
+    let s = Switch.new(.None, 1000)?
+    for line in ["GET /sessions", "POST /sessions", "DELETE /sessions/alice", "GET /", "GET /status"] {
+        assert s.call(req(line, TOKEN, "", "")) == (401u16, "{\"error\":\"$NO_TOKEN\"}")
+    }
+    assert s.call(req("GET /sessions", OPERATOR, "", "")) == (200u16, "{\"sessions\":[]}")
+    assert s.call(req("GET /status", OPERATOR, "", "")).0 == 404 && s.call(req("PUT /sessions", OPERATOR, "", "")).0 == 405
+    assert s.call(req("POST /sessions", OPERATOR, "", "{\"name\":\"bob\",\"port\":7000}")) == (201u16, "{\"name\":\"bob\"}")
+    assert s.call(req("POST /sessions", OPERATOR, "", "{\"name\":\"alice\"}")).0 == 409
+    assert s.call(req("POST /sessions", OPERATOR, "", "{\"port\":70000}")) == (400u16, "{\"error\":\"port is a number up to 65535\"}")
+    let huge = std.text.from_utf8_lossy(Vec.filled<u8>(70_000, ' '))
+    assert s.call(req("POST /sessions", OPERATOR, "", huge)).0 == 413
+    let chunked = "POST /sessions HTTP/1.1\r\nAuthorization: Bearer $OPERATOR\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert s.call("${chunked}e\r\n{\"name\":\"carl\"\r\n1\r\n}\r\n0\r\n\r\n").0 == 201
+    assert s.call(req("GET /sessions/alice", OPERATOR, "", "")).0 == 405 && s.call(req("DELETE /sessions/nobody", OPERATOR, "", "")).0 == 404
+    assert s.call(req("DELETE /sessions/alice", OPERATOR, "", "")) == (200u16, "{}")
+    assert std.text.join(s.orders, ",") == "start bob,start carl,stop alice"
+}
+
+test "the relay ends what the worker ends, and what is broken" {
+    let s = Switch.new(.None, 1000)?
+    let line = s.open()
+    s.send(line, req("GET /s/alice/status", TOKEN, "Connection: close\r\n", ""))
+    assert first(s.take(line)).0 == 200 && s.ended(line)
+    let head = s.open()
+    s.send(head, "HEAD /s/alice/status HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\n\r\n${req("GET /s/alice/quests", TOKEN, "", "")}")
+    let text = s.take(head)
+    assert text.starts_with("HTTP/1.1 404 ") && text.ends_with("{\"count\":0,\"quests\":[]}")
+    for bad in ["GET /s/alice/status HTTP/9.9\r\n\r\n", "nonsense\r\n\r\n", "POST /s/alice/lua HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"] {
+        let c = s.open()
+        s.send(c, bad)
+        assert first(s.take(c)).0 >= 400u16 && s.ended(c)
+    }
+    // A module of the greatest size, and one that is too long, whose refusal comes before its end.
+    let most = std.text.from_utf8_lossy(Vec.filled<u8>(BODY_MAX, '-'))
+    assert s.call(req("PUT /s/alice/files/big", TOKEN, "", most)).0 == 200
+    assert s.call(req("GET /s/alice/files/big", TOKEN, "", "")).1.len() == BODY_MAX
+    let over = s.open()
+    s.send(over, req("PUT /s/alice/files/big", TOKEN, "", "$most-"))
+    assert first(s.take(over)).0 == 413
+    s.send(over, req("GET /s/alice/status", TOKEN, "", ""))
+    assert first(s.take(over)).0 == 200
+    // Slow ones are let go.
+    let slow = s.open()
+    s.send(slow, "GET /s/al")
+    let idle = s.open()
+    s.wait(31_000)
+    assert first(s.take(slow)).0 == 408 && s.ended(slow) && !s.ended(idle)
+    s.wait(300_000)
+    assert s.ended(idle)
+}
+
+test "junk through the relay never traps" (seed: u64) {
+    let dice = seed + 5
+    let s = Switch.new(.None, 50)?
+    let pieces = from_mcp()
+    for more in ["GET ", " HTTP/1.1\r\n", "\r\n\r\n", "Content-Length: 9\r\n", "Transfer-Encoding: chunked\r\n", "5\r\n", "/s/", "/s/ghost/x", req("GET /sessions", OPERATOR, "", ""), req("POST /sessions", OPERATOR, "", "{\"name\":\"z\"}")] { pieces.push(more.clone()) }
+    for _round in 0u64..150u64 {
+        let line = s.open()
+        for _i in 0u64..roll(mut dice) % 8 {
+            let d = std.bytes.of_str(pieces[roll(mut dice) % pieces.len()])
+            if roll(mut dice) % 3 == 0 { d[roll(mut dice) % d.len()] = (roll(mut dice) % 256).to_u8() }
+            s.send(line, d)
+            if roll(mut dice) % 16 == 0 { s.wait(roll(mut dice) % 40_000) }
+            // And a worker that has lost its mind.
+            if roll(mut dice) % 16 == 0 {
+                s.r.heard(line, d, s.now, mut s.out)
+                s.settle()
+            }
+        }
+        if roll(mut dice) % 2 == 0 {
+            s.r.lost(line, mut s.out)
+            s.settle()
+        }
+    }
+    for _n in 0u32..5u32 { s.wait(200_000) }
+    assert s.r.free.len() == s.r.lines.len() && s.r.due() is .None && s.wires.is_empty()
+}

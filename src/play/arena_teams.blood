@@ -1,0 +1,304 @@
+/// Our arena teams, one of each size: members, how they do, and invitations.
+///
+/// From WrathPlus's wrathplus-app-ui/src/ui_arena_team.rs and ui_battlefield_arena_lines.rs. Our own
+/// fields say which teams we are in, in the order of 2, 3 and 5. Differences:
+/// - Who a team is gets asked for once. Its members are asked for only on order; WrathPlus asks as
+///   soon as it hears of a team.
+/// - An answer about a team that isn't ours is dropped, as there.
+/// Left out: queues for a fight, which are in battlefields, and other people's teams, in inspecting.blood.
+///
+/// Somebody without a team pays for the empty struct, and for looking at three fields when objects
+/// change.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TeamNote {
+    /// The game says this. `words` is the number of its words for `ArenaTeams.words`, or 0.
+    Says { line: GuildSay, words: u32 },
+    /// ARENA_TEAM_UPDATE: another team in this slot or none, or our own games and rating changed.
+    Ours { slot: u8 },
+    /// Its name and banner are here.
+    Named { slot: u8 },
+    /// ARENA_TEAM_ROSTER_UPDATE. `stale` when the server should be asked for the list again.
+    Roster { slot: u8, stale: bool },
+    Stats { slot: u8 },
+    /// ARENA_TEAM_INVITE_REQUEST. See `ArenaTeams.page`.
+    Invited,
+    /// `proto.arena_team.Event.what`.
+    Event { what: u8, who: u64 },
+    /// How a request went: `proto.arena_team.Outcome`, 0 for well.
+    Answer { asked: u32, result: u32 },
+}
+
+pub struct ArenaTeams { book: Vec<TeamBook> }
+
+pub struct TeamBook {
+    pub slots: [TeamSlot; 3],
+    /// Who invites us, and into which team. Empty when nobody does.
+    pub inviter: str,
+    pub invited_to: str,
+    said: Sayings,
+}
+
+pub struct TeamSlot {
+    /// Our own seven words: the team, its size, 0 if we are the captain, games this week, games and
+    /// wins this season, and our rating.
+    pub own: [u32; 7],
+    /// Empty until the server says.
+    pub name: str,
+    pub banner: [u32; 5],
+    /// All 0 until the server says. It does with the list of members.
+    pub stats: proto.arena_team.Stats,
+    roster: Vec<u8>,
+    /// No list is asked for before.
+    roster_at_ms: u64,
+}
+
+const OWN_WORDS: u16 = 7
+const TEAM_ROSTER_MS: u64 = 10_000
+const NO_STATS: proto.arena_team.Stats = proto.arena_team.Stats { team: 0, rating: 0, week_games: 0, week_wins: 0, season_games: 0, season_wins: 0, rank: 0 }
+
+pub fn ArenaTeams.new() -> ArenaTeams { ArenaTeams { book: [] } }
+
+priv fn TeamSlot.new() -> TeamSlot { TeamSlot { own: [0u32; 7], name: "", banner: [0u32; 5], stats: NO_STATS, roster: [], roster_at_ms: 0 } }
+
+priv fn ArenaTeams.start(mut a: ArenaTeams) {
+    if !a.book.is_empty() { return }
+    a.book = Vec.with_capacity(1)
+    a.book.push(TeamBook { slots: [TeamSlot.new(), TeamSlot.new(), TeamSlot.new()], inviter: "", invited_to: "", said: Sayings.new() })
+}
+
+pub fn ArenaTeams.page(a: ArenaTeams) -> Option<view TeamBook> { if a.book.is_empty() { .None } else { .Some(a.book[0]) } }
+
+/// Our team in a slot: 0 for two, 1 for three and 2 for five. 0 for none.
+pub fn ArenaTeams.team(a: ArenaTeams, slot: u8) -> u32 { if a.book.is_empty() || slot >= 3 { 0 } else { a.book[0].slots[slot.to_u64()].own[0] } }
+
+pub fn ArenaTeams.is_captain(a: ArenaTeams, slot: u8) -> bool { a.team(slot) != 0u32 && a.book[0].slots[slot.to_u64()].own[2] == 0u32 }
+
+/// The last list of a team's members.
+pub fn ArenaTeams.roster(a: ArenaTeams, slot: u8) -> Option<proto.arena_team.Roster> {
+    if a.team(slot) == 0u32 { return .None }
+    proto.arena_team.roster(a.book[0].slots[slot.to_u64()].roster)
+}
+
+/// The words of a line, by the number in its note.
+pub fn ArenaTeams.words(a: ArenaTeams, number: u32) -> Option<view Saying> { if a.book.is_empty() { .None } else { a.book[0].said.of(number) } }
+
+priv fn ArenaTeams.slot_of(a: ArenaTeams, team: u32) -> Option<u8> {
+    if team == 0u32 { return .None }
+    for slot in 0u8..3u8 { if a.team(slot) == team { return .Some(slot) } }
+    .None
+}
+
+pub fn ArenaTeams.packet(mut a: ArenaTeams, op: u16, body: [u8], _now_ms: u64, mut notes: Notes, see: See, shared: Shared) -> bool {
+    match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => {
+            a.look(mut notes, see)
+            return false
+        },
+        wire.SMSG_ARENA_TEAM_QUERY_RESPONSE => {
+            let .Some(i) = proto.arena_team.identity(body) else { return notes.spoiled() }
+            let .Some(slot) = a.slot_of(i.team) else { return true }
+            a.book[0].slots[slot.to_u64()].name = kept(i.name, NAME_KEPT)
+            a.book[0].slots[slot.to_u64()].banner = i.banner
+            notes.add(.Teams(.Named { slot }))
+        },
+        wire.SMSG_ARENA_TEAM_ROSTER => {
+            if body.len() > LIST_KEPT { return notes.spoiled() }
+            let .Some(r) = proto.arena_team.roster(body) else { return notes.spoiled() }
+            let .Some(slot) = a.slot_of(r.team) else { return true }
+            a.book[0].slots[slot.to_u64()].roster = body.to_vec()
+            notes.add(.Teams(.Roster { slot, stale: false }))
+        },
+        wire.SMSG_ARENA_TEAM_STATS => {
+            let .Some(s) = proto.arena_team.stats(body) else { return notes.spoiled() }
+            let .Some(slot) = a.slot_of(s.team) else { return true }
+            a.book[0].slots[slot.to_u64()].stats = s
+            notes.add(.Teams(.Stats { slot }))
+        },
+        wire.SMSG_ARENA_TEAM_INVITE => {
+            let .Some(i) = proto.arena_team.invitation(body) else { return notes.spoiled() }
+            a.start()
+            a.book[0].inviter = kept(i.from, NAME_KEPT)
+            a.book[0].invited_to = kept(i.team, NAME_KEPT)
+            notes.add(.Teams(.Invited))
+        },
+        wire.SMSG_ARENA_TEAM_COMMAND_RESULT => {
+            let .Some(o) = proto.arena_team.outcome(body) else { return notes.spoiled() }
+            a.start()
+            a.say_outcome(o, mut notes)
+            notes.add(.Teams(.Answer { asked: o.asked, result: o.result }))
+        },
+        wire.SMSG_ARENA_TEAM_EVENT => {
+            let .Some(e) = proto.arena_team.event(body) else { return notes.spoiled() }
+            a.start()
+            a.say_event(e, mut notes, see, shared)
+            notes.add(.Teams(.Event { what: e.what, who: e.who }))
+            for slot in 0u8..3u8 {
+                if a.team(slot) == 0u32 { continue }
+                a.book[0].slots[slot.to_u64()].roster_at_ms = 0
+                notes.add(.Teams(.Roster { slot, stale: true }))
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Follows our own fields.
+priv fn ArenaTeams.look(mut a: ArenaTeams, mut notes: Notes, see: See) {
+    let me = see.me()
+    if a.book.is_empty() {
+        let any = false
+        for slot in 0u16..3u16 { if see.field(me, fields.PLAYER_ARENA_TEAM_INFO11 + slot * OWN_WORDS) != 0u32 { any = true } }
+        if !any { return }
+    }
+    if !see.known(me) { return }
+    a.start()
+    for slot in 0u8..3u8 {
+        let i = slot.to_u64()
+        let was = a.book[0].slots[i].own[0]
+        let changed = false
+        for w in 0u16..OWN_WORDS {
+            let x = see.field(me, fields.PLAYER_ARENA_TEAM_INFO11 + slot.to_u16() * OWN_WORDS + w)
+            if a.book[0].slots[i].own[w.to_u64()] == x { continue }
+            a.book[0].slots[i].own[w.to_u64()] = x
+            changed = true
+        }
+        if !changed { continue }
+        let now = a.book[0].slots[i].own[0]
+        if now != was {
+            let own = a.book[0].slots[i].own
+            a.book[0].slots[i] = TeamSlot.new()
+            a.book[0].slots[i].own = own
+            if now != 0u32 { send_u32(mut notes.tx, wire.CMSG_ARENA_TEAM_QUERY, now) }
+        }
+        notes.add(.Teams(.Ours { slot }))
+    }
+}
+
+priv fn ArenaTeams.say_outcome(mut a: ArenaTeams, o: proto.arena_team.Outcome, mut notes: Notes) {
+    let (line, words): (GuildSay, u8) = match o.result {
+        0 => match o.asked {
+            proto.arena_team.ASKED_CREATE => (.TeamCreated, 2),
+            proto.arena_team.ASKED_INVITE => (.TeamInvited, 3),
+            proto.arena_team.ASKED_QUIT => (.TeamQuit, 2),
+            proto.arena_team.ASKED_FOUND => (.TeamFounded, 2),
+            _ => return,
+        },
+        1 => (.TeamInternal, 0),
+        2 => (.WeHaveTeam, 0),
+        3 => (.HasTeam, 1),
+        4 => (.WeAreInvitedToTeam, 0),
+        5 => (.IsInvitedToTeam, 1),
+        6 => (.TeamNameBad, 0),
+        7 => (.TeamNameTaken, 2),
+        8 => if o.asked == proto.arena_team.ASKED_QUIT { (.CaptainCantLeave, 2) } else { (.TeamNotAllowed, 0) },
+        9 => (.WeHaveNoTeam, 0),
+        10 => (.NotInTeam, 3),
+        11 => (.TeamNotFoundPlayer, 1),
+        12 => (.TeamWrongFaction, 0),
+        19 => (.IgnoresUs, 1),
+        21 => (.TooLowForTeam, 1),
+        22 => (.TooHighForTeam, 1),
+        23 => (.TeamFull, 2),
+        27 => (.TeamNotFound, 0),
+        30 => (.TeamsLocked, 0),
+        _ => return,
+    }
+    // 1 the player, 2 the team, 3 both.
+    let n = match words {
+        1 => a.book[0].said.keep([o.who]),
+        2 => a.book[0].said.keep([o.team]),
+        3 => a.book[0].said.keep([o.who, o.team]),
+        _ => 0u32,
+    }
+    notes.add(.Teams(.Says { line, words: n }))
+}
+
+priv fn ArenaTeams.say_event(mut a: ArenaTeams, e: proto.arena_team.Event, mut notes: Notes, see: See, shared: Shared) {
+    let words = e.words
+    let line: GuildSay = match e.what {
+        proto.arena_team.JOINED => {
+            // It says so of us in another way.
+            if words.next() is .Some(who) && words.next() is .Some(team) && shared.player(see.me()) is .Some(me) && same_name(me.name, who.text) {
+                let n = a.book[0].said.keep([team.text])
+                notes.add(.Teams(.Says { line: .TeamWeJoined, words: n }))
+                return
+            }
+            .TeamJoined
+        },
+        proto.arena_team.LEFT => .TeamLeft,
+        proto.arena_team.REMOVED => .TeamRemoved,
+        proto.arena_team.LEADER_IS => .CaptainIs,
+        proto.arena_team.LEADER_CHANGED => .CaptainChanged,
+        proto.arena_team.DISBANDED => .TeamDisbanded,
+        _ => {
+            notes.add(.Teams(.Says { line: .Internal, words: 0 }))
+            return
+        },
+    }
+    let n = a.book[0].said.keep_event(e.words)
+    notes.add(.Teams(.Says { line, words: n }))
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks for a team's members and how it does. The game does so at most every 10 seconds, or once
+/// `Roster { stale }` came.
+pub fn ArenaTeams.ask_roster(mut a: ArenaTeams, slot: u8, now_ms: u64, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    let team = a.team(slot)
+    if team == 0u32 { return .Some(.NoGuild) }
+    if now_ms < a.book[0].slots[slot.to_u64()].roster_at_ms { return .Some(.TooSoon) }
+    a.book[0].slots[slot.to_u64()].roster_at_ms = later(now_ms, TEAM_ROSTER_MS)
+    send_u32(mut tx, wire.CMSG_ARENA_TEAM_ROSTER, team)
+    .None
+}
+
+priv fn ArenaTeams.named_order(a: ArenaTeams, op: u32, slot: u8, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if a.team(slot) == 0u32 { return .Some(.NoGuild) }
+    if !names_somebody(name) { return .Some(.BadText) }
+    let at = begin(mut tx, op)
+    proto.arena_team.put_named(mut tx, a.team(slot), name)
+    end(mut tx, at)
+    .None
+}
+
+/// Whether the server lets us is its to say.
+pub fn ArenaTeams.invite(a: ArenaTeams, slot: u8, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { a.named_order(wire.CMSG_ARENA_TEAM_INVITE, slot, name, mut tx) }
+pub fn ArenaTeams.remove(a: ArenaTeams, slot: u8, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { a.named_order(wire.CMSG_ARENA_TEAM_REMOVE, slot, name, mut tx) }
+/// Makes somebody else the captain.
+pub fn ArenaTeams.hand_over(a: ArenaTeams, slot: u8, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> { a.named_order(wire.CMSG_ARENA_TEAM_LEADER, slot, name, mut tx) }
+
+pub fn ArenaTeams.quit(a: ArenaTeams, slot: u8, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if a.team(slot) == 0u32 { return .Some(.NoGuild) }
+    send_u32(mut tx, wire.CMSG_ARENA_TEAM_LEAVE, a.team(slot))
+    .None
+}
+
+/// Ends the team, for good and for everybody.
+pub fn ArenaTeams.disband(a: ArenaTeams, slot: u8, mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if a.team(slot) == 0u32 { return .Some(.NoGuild) }
+    send_u32(mut tx, wire.CMSG_ARENA_TEAM_DISBAND, a.team(slot))
+    .None
+}
+
+pub fn ArenaTeams.accept(mut a: ArenaTeams, mut tx: std.bytes.Bytes) { a.answer(wire.CMSG_ARENA_TEAM_ACCEPT, mut tx) }
+pub fn ArenaTeams.decline(mut a: ArenaTeams, mut tx: std.bytes.Bytes) { a.answer(wire.CMSG_ARENA_TEAM_DECLINE, mut tx) }
+
+priv fn ArenaTeams.answer(mut a: ArenaTeams, op: u32, mut tx: std.bytes.Bytes) {
+    send_empty(mut tx, op)
+    if a.book.is_empty() { return }
+    a.book[0].inviter = ""
+    a.book[0].invited_to = ""
+}
+
+/// Bytes on the heap.
+pub fn ArenaTeams.heap(a: ArenaTeams) -> u64 {
+    let n = a.book.cap() * std.mem.size_of<TeamBook>()
+    for b in a.book {
+        n += b.inviter.len() + b.invited_to.len() + b.said.heap()
+        for i in 0u64..3u64 { n += b.slots[i].name.len() + b.slots[i].roster.cap() }
+    }
+    n
+}

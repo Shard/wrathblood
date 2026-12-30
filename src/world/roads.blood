@@ -1,0 +1,208 @@
+/// Where things are while they move.
+///
+/// A create says where a unit is, and after that the server only says which way it goes. A session
+/// that plays gives those packets to `Objects.follow` and `Objects.moved`, and `Objects.position` then
+/// answers for the present moment. Nobody else pays for it: without them there is no `Roads`.
+///
+/// From wrathplus-app-world/src/motion/remote.rs and motion/spline.rs, which move every unit on every
+/// frame. Here a unit's place is worked out when somebody asks. Left out: collision, and all
+/// smoothing between what was shown and what is true. Ships and whoever is on one: decks.blood.
+namespace world
+
+/// A unit in motion: on a path of the server's, or on its own as the last packet about it said.
+struct Going {
+    /// 0 for a free entry, which keeps its memory for the next.
+    guid: u64,
+    track: motion.path.Track = motion.path.Track {},
+    free: proto.movement.Info = proto.movement.Info {},
+    since_ms: u64 = 0,
+}
+
+struct Roads { now_ms: u64 = 0, all: Vec<Going> = [], rounds: Vec<Round> = [] }
+
+/// Someone we have heard nothing from for this long has stopped where he is then.
+const SILENCE_MS: u64 = 2000
+
+/// In `PLACED`, the number of a unit's entry in `Roads.all` plus this.
+const ROAD: u32 = 2
+
+/// Makes `Objects.position` answer for this moment, and later ones for paths under way.
+pub fn Objects.clock(mut o: Objects, now_ms: u64) {
+    o.change({ mut r => r.now_ms = now_ms })
+}
+
+/// Lets `on` change the roads, which are made when there are none yet.
+fn Objects.change(mut o: Objects, on: |mut Roads| -> ()) {
+    let b = std.mem.take(mut o.roads) ?? Box.new(Roads {})
+    let r = b.view_of_mut()
+    on(mut r[0])
+    o.roads = .Some(move b)
+}
+
+/// Puts a unit on the path `p`, which was read from `body`, or stops it. False when it isn't in view.
+/// A path in the frame of a ship or a vehicle brings it aboard.
+pub fn Objects.follow(mut o: Objects, p: proto.monster_move.Path, body: [u8]) -> bool {
+    let .Some(s) = o.spot(p.guid) else { return false }
+    if SHAPES[s.shape].head == 0 { return false }
+    if p.deck != 0 { return o.follow_aboard(s, p, body) }
+    let was = o.position(p.guid)
+    o.off_road(s)
+    let facing = if was is .Some(w) { w.facing } else { 0.0 }
+    if !p.stop && !p.plain() { facing = motion.path.ending_facing(p.ending, p.start, o.look_at(p.ending)) ?? facing }
+    o.pose_at(s, Pose { x: p.start[0], y: p.start[1], z: p.start[2], facing })
+    if p.plain() { o.on_road(s, p.guid, p, body, proto.movement.Info {}) }
+    true
+}
+
+/// Another player moves on his own, as he said himself. `i` is in the world's frame, or aboard.
+pub fn Objects.moved(mut o: Objects, guid: u64, i: proto.movement.Info) -> bool {
+    let .Some(s) = o.spot(guid) else { return false }
+    if SHAPES[s.shape].head == 0 { return false }
+    o.off_road(s)
+    o.pose_at(s, Pose { x: i.x, y: i.y, z: i.z, facing: motion.facing(i.facing) })
+    if SHAPES[s.shape].head > SPEEDS {
+        let slab = s.slab()
+        o.pools[s.shape].slabs[slab][s.at() + FLAGS] = i.flags
+        if (i.flags & (proto.movement.MOVING | proto.movement.TURN)) != 0u32 || is_aboard(i) {
+            o.on_road(s, guid, proto.monster_move.Path {}, [], i)
+        }
+    }
+    true
+}
+
+/// Puts an object where the caller knows it to be. For our own character.
+pub fn Objects.stands(mut o: Objects, guid: u64, at: Pose) {
+    let .Some(s) = o.spot(guid) else { return }
+    if SHAPES[s.shape].head == 0 { return }
+    o.off_road(s)
+    o.pose_at(s, at)
+}
+
+/// One of a player's nine speeds changed.
+pub fn Objects.speed(mut o: Objects, guid: u64, kind: proto.speeds.Kind, speed: f32) {
+    let .Some(s) = o.spot(guid) else { return }
+    if SHAPES[s.shape].head <= SPEEDS { return }
+    // From here on he goes at the new speed.
+    let was = o.going(s)
+    if was is .Some(k) && o.free_of(k) is .Some(i) { let _ = o.moved(guid, i) }
+    let slab = s.slab()
+    o.pools[s.shape].slabs[slab][s.at() + SPEEDS + kind.at()] = speed.to_bits()
+}
+
+/// When the path of a unit ends that is on one, and its number.
+pub fn Objects.arrives(o: Objects, guid: u64) -> Option<(u64, u32)> {
+    let s = o.spot(guid)?
+    let k = o.going(s)?
+    let .Some(b) = o.roads else { return .None }
+    let g = b.view()
+    if g.all[k].track.under_way() { .Some((g.all[k].track.ends(), g.all[k].track.id)) } else { .None }
+}
+
+/// Whether a unit is on its way somewhere now.
+pub fn Objects.moves(o: Objects, guid: u64) -> bool {
+    let .Some(s) = o.spot(guid) else { return false }
+    let .Some(k) = o.going(s) else { return false }
+    let .Some(b) = o.roads else { return false }
+    let r = b.view()
+    if r.all[k].track.under_way() { return r.now_ms < r.all[k].track.ends() }
+    r.now_ms < r.all[k].since_ms + SILENCE_MS && r.all[k].free.has(proto.movement.MOVING | proto.movement.TURN)
+}
+
+/// Which entry of `Roads` belongs to this block.
+fn Objects.going(o: Objects, s: Spot) -> Option<u64> {
+    if SHAPES[s.shape].head == 0 { return .None }
+    let w = o.pools[s.shape].slabs[s.slab()][s.at() + PLACED]
+    if w >= ROAD { .Some((w - ROAD).to_u64()) } else { .None }
+}
+
+/// Where someone who moves on his own is now.
+fn Objects.free_of(o: Objects, k: u64, deep: u32 = 0) -> Option<proto.movement.Info> {
+    let .Some(b) = o.roads else { return .None }
+    let r = b.view()
+    if r.all[k].track.under_way() { return .None }
+    let speeds: [f32; 9] = motion.SPEEDS
+    if o.gait(r.all[k].guid) is .Some(g) { speeds = g.1 }
+    let ms = std.num.min(r.now_ms.saturating_sub(r.all[k].since_ms), SILENCE_MS)
+    if is_aboard(r.all[k].free) { return .Some(o.carried(r.all[k].free, speeds, ms, deep)) }
+    .Some(motion.glide(r.all[k].free, speeds, ms))
+}
+
+/// The place of a unit in motion.
+fn Objects.on_the_way(o: Objects, k: u64, was: Pose, deep: u32 = 0) -> Pose {
+    if o.free_of(k, deep) is .Some(i) { return Pose { x: i.x, y: i.y, z: i.z, facing: i.facing } }
+    let .Some(b) = o.roads else { return was }
+    let r = b.view()
+    if r.all[k].track.deck != 0 { return o.walks_aboard(r.all[k].track, r.now_ms, was, deep) }
+    let step = r.all[k].track.at(r.now_ms)
+    let facing = step.facing ?? was.facing
+    if r.now_ms >= r.all[k].track.ends() { facing = r.all[k].track.last_facing(o.look_at(r.all[k].track.ending)) ?? facing }
+    Pose { x: step.at[0], y: step.at[1], z: step.at[2], facing }
+}
+
+/// Where the unit stands that someone wants to face once he has arrived.
+priv fn Objects.look_at(o: Objects, e: proto.monster_move.Ending) -> Option<[f32; 3]> {
+    let .Target { guid } = e else { return .None }
+    let s = o.spot(guid)?
+    let .Some(k) = o.going(s) else {
+        let p = o.position(guid)?
+        return .Some([p.x, p.y, p.z])
+    }
+    // Two who face each other would ask in turns forever, so here nobody's facing is asked for.
+    if o.free_of(k) is .Some(i) { return .Some([i.x, i.y, i.z]) }
+    let .Some(b) = o.roads else { return .None }
+    if b.view().all[k].track.deck != 0 { return .None }
+    .Some(b.view().all[k].track.at(b.view().now_ms).at)
+}
+
+fn Objects.pose_at(mut o: Objects, s: Spot, p: Pose) {
+    let at = s.at()
+    let slab = s.slab()
+    if o.pools[s.shape].slabs[slab][at + PLACED] == 0u32 { o.pools[s.shape].slabs[slab][at + PLACED] = 1u32 }
+    for (i, v) in [(0u64, p.x), (1u64, p.y), (2u64, p.z), (3u64, p.facing)] { o.pools[s.shape].slabs[slab][at + POSE + i] = v.to_bits() }
+}
+
+/// Frees the unit's entry, if it has one. Its pose stays the one it set out from.
+fn Objects.off_road(mut o: Objects, s: Spot) {
+    let .Some(k) = o.going(s) else { return }
+    let slab = s.slab()
+    o.pools[s.shape].slabs[slab][s.at() + PLACED] = 1u32
+    o.change({ mut r =>
+        r.all[k].guid = 0
+        r.all[k].free = proto.movement.Info {}
+        r.all[k].track.stop()
+    })
+}
+
+fn Objects.on_road(mut o: Objects, s: Spot, guid: u64, p: proto.monster_move.Path, body: [u8], i: proto.movement.Info) {
+    let k = o.free_road()
+    o.change({ mut r =>
+        r.all[k].guid = guid
+        r.all[k].since_ms = r.now_ms
+        r.all[k].free = i
+        if p.points > 0 { let _ = r.all[k].track.set(p, body, r.now_ms) }
+    })
+    let slab = s.slab()
+    o.pools[s.shape].slabs[slab][s.at() + PLACED] = k.to_u32() + ROAD
+}
+
+/// An entry that is free. When none is, those who have arrived give theirs back.
+priv fn Objects.free_road(mut o: Objects) -> u64 {
+    let ended: Vec<u64> = []
+    if o.roads is .Some(b) {
+        let r = b.view()
+        if r.all.find_index({ g => g.guid == 0 }) is .Some(k) { return k }
+        for g in r.all {
+            // Whoever is aboard goes where the ship goes, even if he does nothing.
+            if g.track.deck != 0 || is_aboard(g.free) { continue }
+            let over = if g.track.under_way() { r.now_ms >= g.track.ends() } else { r.now_ms >= g.since_ms + SILENCE_MS }
+            if over { ended.push(g.guid) }
+        }
+    }
+    for guid in ended { if o.position(guid) is .Some(p) { o.stands(guid, p) } }
+    let free: u64 = 0
+    o.change({ mut r =>
+        free = r.all.find_index({ g => g.guid == 0 }) ?? r.all.len()
+        if free == r.all.len() { r.all.push(Going { guid: 0 }) }
+    })
+    free
+}

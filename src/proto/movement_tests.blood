@@ -1,0 +1,282 @@
+// Expected values are WrathPlus's, from wrath_ground.rs and wrath_relay.rs.
+namespace proto.movement
+
+// Helpers that the tests of the other movement files use too.
+
+fn hex(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in s.split(" ") {
+        let v: Vec<u8> = []
+        if part.len() > 0 { let _ = v.push_hex_decoded(part) ?? 0 }
+        out.push_bytes(v)
+    }
+    out
+}
+
+/// Whether `read` takes the whole body, and refuses it at every shorter length and with a byte more.
+fn exact(body: [u8], read: |[u8]| -> bool) -> bool {
+    if !read(body) { return false }
+    for n in 0u64..body.len() { if read(body[0..n]) { return false } }
+    let more = std.bytes.Bytes.new()
+    more.push_bytes(body)
+    more.push_byte(0u8)
+    !read(more)
+}
+
+@overflow(wrap)
+fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+/// Feeds `read` noise, and a good body with a few bytes changed. A trap ends the test.
+fn check_junk(seed: u64, good: [u8], read: |[u8]| -> bool) {
+    let state = seed * 0x9e37_79b9 + 1
+    for round in 0u64..2000u64 {
+        let b = std.bytes.Bytes.new()
+        if round % 2 == 0 {
+            for _i in 0u64..next(mut state) % 90 { b.push_byte(next(mut state).to_u8()) }
+        } else {
+            b.push_bytes(good)
+            for _i in 0u64..1 + next(mut state) % 3 { b.set(next(mut state) % good.len(), next(mut state).to_u8()) }
+        }
+        let _ = read(b)
+    }
+}
+
+const GUID: u64 = 0x0500_0001
+const START_FORWARD: u32 = 0x0b5
+const JUMP: u32 = 0x0bb
+const HEARTBEAT: u32 = 0x0ee
+
+priv fn sent(op: u32, i: Info) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    assert put_move(mut b, op, GUID, i)
+    b
+}
+
+/// WrathPlus's relay fixture.
+priv fn moved(flags: u32) -> Info {
+    Info { flags, time: 77, x: 1.0, y: 2.0, z: 3.0, facing: 0.5, arc: Arc { up: 7.0, sin: 0.6, cos: 0.8, speed: 7.0 } }
+}
+
+priv fn relay(op: u16, i: Info) -> Option<Move> {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, GUID)
+    put(mut b, i)
+    relayed(op, b)
+}
+
+test "a step forward and a standing jump are WrathPlus's bytes" {
+    let i = Info { flags: FORWARD, time: 0x1122_3344, x: 1.0, y: 2.0, z: 3.0, facing: 0.5 }
+    assert sent(START_FORWARD, i).view_of() == hex("09 01 05 01000000 0000 44332211 0000803f 00000040 00004040 0000003f 00000000")
+    i.flags = FALLING
+    i.arc = Arc { up: 7.0, sin: 0.0, cos: 1.0, speed: 0.0 }
+    assert sent(JUMP, i).view_of() == hex("09 01 05 00100000 0000 44332211 0000803f 00000040 00004040 0000003f 00000000 0000e040 00000000 0000803f 00000000")
+    // Facing alone carries no flags, and a landing still says how long the fall was.
+    assert sent(0x0da, Info { time: 9, facing: 1.0 }).view_of()[3..9] == [0u8; 6]
+    let landing = sent(0x0c9, Info { flags: FORWARD, time: 10, x: 4.0, y: 5.0, z: 6.0, facing: 0.25, fall_ms: 1234 })
+    let .Some(m) = relayed(0x0c9, landing) else { assert false }
+    assert m.guid == GUID && m.info.flags == FORWARD && m.info.fall_ms == 1234u32
+}
+
+test "a passenger says where on the deck it stands" {
+    let deck = Deck { guid: 0x1fc0_0000_0000_0042, x: 1.0, y: 2.0, z: 3.0, facing: 0.5, time: 77 }
+    let i = Info { flags: ON_TRANSPORT | FORWARD, time: 5, x: 10.0, y: 20.0, z: 30.0, facing: 0.25, deck }
+    let b = sent(HEARTBEAT, i)
+    assert b.view_of() == hex("09 01 05 01020000 0000 05000000 00002041 0000a041 0000f041 0000803e c142 c01f 0000803f 00000040 00004040 0000003f 4d000000 ff 00000000")
+    assert relayed(0x0ee, b) == .Some(Move { guid: GUID, info: i })
+}
+
+test "every optional part comes back, and is there only with its flag" {
+    let full = Info {
+        flags: 0, time: 0xaabb_ccdd, x: 1.5, y: -2.5, z: 3.5, facing: 1.0,
+        deck: Deck { guid: 77, x: 1.0, y: 2.0, z: 3.0, facing: 4.0, time: 9, seat: 2, time2: 11 },
+        pitch: 0.25, fall_ms: 500, arc: Arc { up: 7.0, sin: 0.5, cos: 0.25, speed: 6.0 }, elevation: 0.75,
+    }
+    for more in [0u16, ALWAYS_PITCH, INTERPOLATED, ALWAYS_PITCH | INTERPOLATED] {
+        for flags in [0u32, ON_TRANSPORT, SWIMMING, FLYING, FALLING, SPLINE_ELEVATION, ON_TRANSPORT | SWIMMING | FALLING | SPLINE_ELEVATION] {
+            let want = full
+            want.flags = flags
+            want.more = more
+            let b = std.bytes.Bytes.new()
+            put(mut b, want)
+            assert exact(b, { body =>
+                let r = std.bytes.Reader.new(body)
+                read(mut r) is .Some(_) && r.is_empty()
+            })
+            let r = std.bytes.Reader.new(b)
+            let .Some(got) = read(mut r) else { assert false }
+            if !want.has(ON_TRANSPORT) { want.deck = Deck {} } else if (more & INTERPOLATED) == 0u16 { want.deck.time2 = 0 }
+            if !pitched(flags, more) { want.pitch = 0.0 }
+            if !want.has(FALLING) { want.arc = Arc {} }
+            if !want.has(SPLINE_ELEVATION) { want.elevation = 0.0 }
+            assert got == want
+        }
+    }
+    // The one flag nobody has a meaning for.
+    let b = std.bytes.Bytes.new()
+    put(mut b, Info { flags: 0x8000_0000 })
+    let r = std.bytes.Reader.new(b)
+    assert read(mut r) is .None
+}
+
+test "the optional parts lie where WrathPlus writes them" {
+    let i = Info { time: 0x1122_3344, x: 1.0, y: 2.0, z: 3.0, facing: 0.5, fall_ms: 600 }
+    let deck = Deck { guid: 0x42, x: 4.0, y: 5.0, z: 6.0, facing: 0.25, time: 77, seat: 2, time2: 88 }
+    let arc = Arc { up: 7.0, sin: 0.6, cos: 0.8, speed: 6.0 }
+    // Printed by OutboundMovement::to_bytes. All have the time, the place and the facing in common.
+    let pose = "44332211 0000803f 00000040 00004040 0000003f"
+    for (flags, more, tail) in [
+        // A swimmer and a flier: the pitch, then the fall time.
+        (0x20_0001u32, 0u16, "000080be 58020000"), (0x300_0001u32, 0u16, "000080be 58020000"),
+        // A passenger: the seat, then the second time.
+        (0x200u32, 0x400u16, "0142 00008040 0000a040 0000c040 0000803e 4d000000 02 58000000 58020000"),
+        // The arc, then the elevation.
+        (0x400_1000u32, 0u16, "58020000 0000e040 9a99193f cdcc4c3f 0000c040 0000c03f"),
+        // A pitch by the second word alone, and a path, which has nothing of its own here.
+        (0x1u32, 0x20u16, "000080be 58020000"), (0x800_0101u32, 0u16, "58020000"),
+        (0x420_1201u32, 0x400u16, "0142 00008040 0000a040 0000c040 0000803e 4d000000 02 58000000 000080be 58020000 0000e040 9a99193f cdcc4c3f 0000c040 0000c03f"),
+    ] {
+        let want = std.bytes.Bytes.new()
+        want.push_u32_le(flags)
+        want.push_u16_le(more)
+        want.push_bytes(hex("$pose $tail"))
+        let full = i
+        full.flags = flags
+        full.more = more
+        full.deck = deck
+        full.arc = arc
+        full.pitch = -0.25
+        full.elevation = 1.5
+        let b = std.bytes.Bytes.new()
+        put(mut b, full)
+        assert b.view_of() == want
+        let r = std.bytes.Reader.new(want)
+        let .Some(got) = read(mut r) else { assert false }
+        assert r.is_empty() && got.fall_ms == 600u32
+        assert got.deck == (if (flags & 0x200u32) != 0u32 { deck } else { Deck {} }) && got.arc == (if (flags & 0x1000u32) != 0u32 { arc } else { Arc {} })
+        assert got.elevation == (if (flags & 0x400_0000u32) != 0u32 { 1.5 } else { 0.0 })
+        assert got.pitch == (if (flags & 0x220_0000u32) != 0u32 || more == 0x20u16 { -0.25 } else { 0.0 })
+    }
+}
+
+test "our client says nothing that contradicts itself" {
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let flying = CAN_FLY | FLYING
+    // Opposite keys, an opcode without its flag, flags of no use here, a packet we never send.
+    for (op, flags) in [
+        (HEARTBEAT, FORWARD | BACKWARD), (HEARTBEAT, STRAFE_LEFT | STRAFE_RIGHT), (HEARTBEAT, TURN_LEFT | TURN_RIGHT),
+        (START_FORWARD, 0u32), (0x0b6u32, FORWARD), (0x0b7u32, BACKWARD), (0x0bau32, STRAFE_LEFT), (0x0beu32, TURN_LEFT),
+        (HEARTBEAT, SPLINE_ENABLED), (HEARTBEAT, SPLINE_ELEVATION), (HEARTBEAT, HOVER), (HEARTBEAT, NO_GRAVITY),
+        (0x0c2u32, WALKING), (0x0c3u32, 0u32), (0x0b4u32, 0u32),
+        // Water.
+        (0x0cbu32, SWIMMING), (0x0cau32, 0u32), (HEARTBEAT, SWIMMING | FALLING),
+        // Falls.
+        (JUMP, 0u32), (0x0c9u32, FALLING), (HEARTBEAT, FALLING_FAR),
+        // Flight.
+        (0x359u32, flying), (0x3a7u32, flying | ASCENDING), (0x35au32, flying | DESCENDING), (0x35au32, CAN_FLY),
+        (HEARTBEAT, FLYING), (HEARTBEAT, flying | SWIMMING), (HEARTBEAT, flying | FALLING), (HEARTBEAT, CAN_FLY | ASCENDING),
+        (HEARTBEAT, flying | VERTICAL), (HEARTBEAT, PITCH_UP), (HEARTBEAT, SWIMMING | PITCH), (0x0bfu32, SWIMMING), (0x0c1u32, SWIMMING | PITCH_UP),
+        // Roots.
+        (HEARTBEAT, ROOT | FORWARD), (HEARTBEAT, ROOT | FALLING), (HEARTBEAT, ROOT | flying | ASCENDING),
+    ] { assert !sendable(op, Info { flags }) }
+    for (op, flags) in [
+        (START_FORWARD, FORWARD | STRAFE_LEFT | WALKING), (0x0b7u32, STRAFE_LEFT), (JUMP, FORWARD | FALLING), (HEARTBEAT, FALLING | FALLING_FAR),
+        (0x0cau32, SWIMMING), (0x0cbu32, 0u32), (0x346u32, flying | FORWARD), (0x346u32, CAN_FLY), (HEARTBEAT, CAN_FLY),
+        (0x359u32, flying | ASCENDING), (0x3a7u32, flying | DESCENDING), (0x35au32, flying), (0x359u32, SWIMMING | ASCENDING),
+        (0x0bfu32, SWIMMING | PITCH_UP), (0x0c1u32, SWIMMING), (HEARTBEAT, ROOT | TURN_LEFT), (0x0bcu32, ROOT | TURN_LEFT),
+        (HEARTBEAT, WATER_WALKING | FEATHER_FALL | FORWARD),
+    ] { assert sendable(op, Info { flags }) }
+    assert !sendable(JUMP, Info { flags: FALLING, fall_ms: 1 })
+    assert !sendable(HEARTBEAT, Info { more: INTERPOLATED })
+    assert !sendable(HEARTBEAT, Info { x: nan }) && !sendable(HEARTBEAT, Info { flags: SWIMMING, pitch: nan })
+    assert !sendable(HEARTBEAT, Info { flags: FALLING, fall_ms: 1, arc: Arc { up: nan } })
+    assert !sendable(HEARTBEAT, Info { flags: ON_TRANSPORT, deck: Deck { guid: 1, z: nan } })
+    // A refused packet leaves nothing behind.
+    let b = std.bytes.Bytes.new()
+    assert !put_move(mut b, HEARTBEAT, GUID, Info { facing: nan }) && b.len() == 0
+}
+
+test "the relays are WrathPlus's list" {
+    for op in 0x0b5u16..0x0c4u16 { assert is_relay(op) }
+    for op in [0x0c5u16, 0x0c9u16, 0x0cau16, 0x0cbu16, 0x0dau16, 0x0dbu16, 0x0ecu16, 0x0edu16, 0x0eeu16, 0x0f1u16, 0x0f7u16, 0x2b0u16, 0x2b1u16, 0x359u16, 0x35au16, 0x3a7u16, 0x3adu16, 0x4d2u16, 0x518u16] { assert is_relay(op) }
+    // A time skip is no pose, and has a reader of its own.
+    for op in [0x0b4u16, 0x0c4u16, 0x0c7u16, 0x0efu16, 0x38du16, 0x319u16, 0x0ddu16] { assert !is_relay(op) }
+}
+
+test "other players' movement keeps its flags" {
+    for (op, flags) in [
+        (0x0bbu16, FALLING), (0x0eeu16, FORWARD | FALLING | FALLING_FAR), (0x0ecu16, ROOT), (0x0edu16, 0u32),
+        (0x359u16, CAN_FLY | FLYING | ASCENDING), (0x0cau16, SWIMMING | FORWARD), (0x4d2u16, NO_GRAVITY | HOVER),
+        (0x0eeu16, WATER_WALKING | FEATHER_FALL | WALKING | FORWARD), (0x0eeu16, ON_TRANSPORT | FORWARD),
+    ] {
+        let i = moved(flags)
+        if i.has(AFLOAT) { i.pitch = -0.25 }
+        if i.has(ON_TRANSPORT) { i.deck = Deck { guid: 0x1fc0_0000_0000_0042, x: 1.5, y: -2.0, z: 3.0, facing: 0.25, time: 9 } }
+        if !i.has(FALLING) { i.arc = Arc {} }
+        assert relay(op, i) == .Some(Move { guid: GUID, info: i })
+    }
+    let loose = moved(0)
+    loose.more = ALWAYS_PITCH
+    assert relay(0x0ee, loose) is .Some(_)
+    for flags in [SPLINE_ELEVATION, SPLINE_ENABLED, FALLING_FAR] { assert relay(0x0ee, moved(flags)) is .None }
+    let nowhere = moved(0)
+    nowhere.y = std.f32.INFINITY
+    assert relay(0x0ee, nowhere) is .None
+}
+
+test "a key that waits for the landing doesn't hide a jumping player" {
+    for waiting in [0x4000u32, 0x8000u32, 0x1_0000u32, 0x2_0000u32, 0x4_0000u32, 0x8_0000u32, 0x10_0000u32, 0x1f_c000u32] {
+        // The bits say nothing that anyone here asks for, so nobody sees them.
+        assert relay(0x0ee, moved(FORWARD | FALLING | waiting)) == .Some(Move { guid: GUID, info: moved(FORWARD | FALLING) })
+    }
+}
+
+test "relays with more behind the block" {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, GUID)
+    put(mut b, moved(0))
+    assert relayed(0x0f1, b) is .None && relayed(0x518, b) is .None
+    let knock = b.clone()
+    for _i in 0u64..4u64 { knock.push_u32_le(0u32) }
+    assert exact(knock, { body => relayed(0x0f1, body) is .Some(_) })
+    let height = b.clone()
+    height.push_u32_le((2.0f32).to_bits())
+    assert exact(height, { body => relayed(0x518, body) is .Some(_) })
+    assert relayed_height(height) == .Some(2.0f32) && relayed_height([1u8]) is .None
+}
+
+test "skipped time" {
+    let b = hex("01 05 fa000000")
+    assert time_skipped(b) == .Some((5u64, 250u32))
+    assert exact(b, { body => time_skipped(body) is .Some(_) })
+    let out = std.bytes.Bytes.new()
+    put_time_skipped(mut out, 5, 250)
+    assert out.view_of() == b
+}
+
+test "a relay is read whole or not at all" (seed: u64) {
+    let i = moved(ON_TRANSPORT | FALLING | SWIMMING)
+    i.deck.guid = 0x1fc0_0000_0000_0042
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, GUID)
+    put(mut b, i)
+    assert exact(b, { body => relayed(0x0ee, body) is .Some(_) })
+    check_junk(seed, b, { body =>
+        for op in [0x0eeu16, 0x0f1u16, 0x518u16] {
+            // What is read can be written again.
+            if relayed(op, body) is .Some(m) { put(mut std.bytes.Bytes.new(), m.info) }
+        }
+        let _ = relayed_height(body)
+        time_skipped(body) is .Some(_)
+    })
+}
+
+test "a change of pitch alone is no packet of ours" {
+    // WrathPlus's encoder refuses it too: the pitch goes out with the next heartbeat.
+    let i = Info { flags: SWIMMING | FORWARD, pitch: 0.5f32, ..Info {} }
+    assert sendable(wire.MSG_MOVE_HEARTBEAT.to_u32(), i)
+    assert !sendable(wire.MSG_MOVE_SET_PITCH.to_u32(), i)
+    assert is_relay(wire.MSG_MOVE_SET_PITCH)
+}

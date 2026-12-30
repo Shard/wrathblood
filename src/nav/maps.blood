@@ -1,0 +1,460 @@
+/// The meshes of all maps, for the whole process: tiles are read when a question needs them and
+/// dropped, the longest unused first, when they pass the memory limit.
+namespace nav
+
+/// Which cells of a map have been tried, by `gx * 64 + gy`: 0 for not yet, `HOLE` for nothing
+/// there, else the row in `Maps.tiles` plus one.
+priv struct Sheet { map: u32, mesh: Option<Mesh>, bad: bool, cells: Vec<u32> }
+
+priv const CELLS: i32 = 64
+priv const HOLE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Tile { sheet: u32, cell: u32, id: u64, bytes: u64, steep: bool, used: u64 }
+
+/// Why a tile file was refused, as in the shim. A refused tile is a hole in the mesh.
+@derive(Copy, Eq, Show)
+pub enum Damage { NotATile, OtherVersion, CutShort, WrongPlace, BadCounts, BadVertex, BadPolygon, BadDetail, BadTree, BadConnection }
+
+/// The shim's word for having no memory for a tile, which says nothing about the tile.
+priv const NO_ROOM: i32 = 11
+
+priv fn damage(why: i32) -> Damage {
+    match why {
+        1 => .NotATile,
+        2 => .OtherVersion,
+        3 => .CutShort,
+        4 => .WrongPlace,
+        5 => .BadCounts,
+        6 => .BadVertex,
+        7 => .BadPolygon,
+        8 => .BadDetail,
+        9 => .BadTree,
+        _ => .BadConnection,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BadTile { pub file: str, pub why: Damage }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// In memory now.
+    pub tiles: u64
+    pub bytes: u64
+    /// Since the start.
+    pub read: u64
+    pub dropped: u64
+    pub searches: u64
+}
+
+pub linear struct Maps {
+    priv dir: str
+    priv limit: u64
+    priv finder: Option<Finder>
+    priv sheets: Vec<Sheet>
+    priv tiles: Vec<Tile>
+    /// Counts questions, to tell what was used last.
+    priv turn: u64
+    priv stats: Stats
+    priv bad: Vec<BadTile>
+    /// Reused by every search.
+    priv corners: Vec<f32>
+    priv ground: Vec<f32>
+    priv marks: Vec<u32>
+}
+
+/// WrathPlus's 512 corners.
+priv const MAX_CORNERS: u64 = 512
+priv const MAX_GROUND: u64 = 8192
+/// Bounds the sum of file sizes. The largest tile of a stock map has 3 MB.
+priv const MAX_FILE: u64 = 1_000_000_000
+/// How many refused tiles are remembered by name.
+priv const MAX_BAD: u64 = 64
+
+/// `dir` is the server's mmaps folder. `limit` is how many bytes of tiles to keep; the largest
+/// continent is 493 MB, and a zone with its surroundings about 30 MB. Nothing is read yet.
+pub fn Maps.open(dir: str, limit: u64) -> Maps {
+    Maps {
+        dir: dir.clone(),
+        limit,
+        finder: .None,
+        sheets: [],
+        tiles: [],
+        turn: 0,
+        stats: Stats { tiles: 0, bytes: 0, read: 0, dropped: 0, searches: 0 },
+        bad: [],
+        corners: Vec.filled<f32>(MAX_CORNERS * 3, 0.0),
+        ground: Vec.filled<f32>(MAX_GROUND * 3, 0.0),
+        marks: Vec.filled<u32>(MAX_CORNERS, 0),
+    }
+}
+
+pub fn Maps.close(move m: Maps) needs { Detour } {
+    let Maps { finder, sheets, .. } = move m
+    for s in sheets { if s.mesh is .Some(mesh) { Detour.mesh_free(mesh) } }
+    if finder is .Some(f) { Detour.finder_free(f) }
+}
+
+pub fn Maps.stats(m: Maps) -> Stats { m.stats }
+
+/// The first tiles that were refused. Routes go round them as if nothing were there.
+pub fn Maps.bad_tiles(m: Maps) -> [BadTile] { m.bad }
+
+/// The server grid cells a question may use.
+@derive(Copy)
+priv struct Box { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+/// Both ends and some cells of margin.
+priv fn box_of(a: [f32; 3], b: [f32; 3], margin: u32) -> Box {
+    let more = std.num.min(margin, 64).to_i32()
+    let (ax, ay, bx, by) = (grid(a[0]), grid(a[1]), grid(b[0]), grid(b[1]))
+    Box {
+        x0: std.num.max(std.num.min(ax, bx) - more, 0),
+        y0: std.num.max(std.num.min(ay, by) - more, 0),
+        x1: std.num.min(std.num.max(ax, bx) + more, CELLS - 1),
+        y1: std.num.min(std.num.max(ay, by) + more, CELLS - 1),
+    }
+}
+
+priv fn cells(b: Box) -> i32 { (b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1) }
+
+/// What is left of a box when a question may only use `MOST_CELLS`: those nearest to its start.
+priv fn near_start(b: Box, from: [f32; 3]) -> Box {
+    let near = b
+    let (x, y) = (grid(from[0]), grid(from[1]))
+    let far = CELLS
+    while cells(near) > MOST_CELLS {
+        far -= 1
+        near = Box { x0: std.num.max(b.x0, x - far), y0: std.num.max(b.y0, y - far), x1: std.num.min(b.x1, x + far), y1: std.num.min(b.y1, y + far) }
+    }
+    near
+}
+
+/// The cells within 3 yards of a place.
+priv fn around(at: [f32; 3]) -> Box {
+    Box {
+        x0: std.num.max(grid(at[0] + LEVEL), 0),
+        y0: std.num.max(grid(at[1] + LEVEL), 0),
+        x1: std.num.min(grid(at[0] - LEVEL), CELLS - 1),
+        y1: std.num.min(grid(at[1] - LEVEL), CELLS - 1),
+    }
+}
+
+priv fn holds(b: Box, at: [f32; 3]) -> bool {
+    let (x, y) = (grid(at[0]), grid(at[1]))
+    x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1
+}
+
+/// Whether an error says that there is no such file, and not only that it couldn't be had.
+priv fn absent(e: std.sys.IoError) -> bool { e.kind is .NotFound }
+
+/// Half the width of a map, and more than any height. A NaN is not in the world either.
+priv fn in_world(p: [f32; 3]) -> bool {
+    p[0].abs() < 17066.666 && p[1].abs() < 17066.666 && p[2].abs() < 20000.0
+}
+
+/// The row of a map in `sheets`, opened on first use.
+priv fn Maps.sheet(mut m: Maps, map: u32) -> u64 needs { Detour, std.sys.Fs } fails { Refused } {
+    let row = m.sheets.len()
+    for i in 0u64..m.sheets.len() { if m.sheets[i].map == map { row = i } }
+    if row == m.sheets.len() {
+        let bad = false
+        let mesh: Option<Mesh> = .None
+        let head: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(std.path.join(m.dir, "${pad(map, 3)}.mmap"))
+        match head {
+            .Ok(params) => {
+                mesh = Detour.mesh_new(params)
+                bad = mesh is .None
+            }
+            .Err(e) => { if !absent(e) { fail .Unreadable } }
+        }
+        let cells: Vec<u32> = if mesh is .Some(_) { Vec.filled<u32>(CELLS.to_u64() * CELLS.to_u64(), 0) } else { [] }
+        m.sheets.push(Sheet { map, mesh, bad, cells: move cells })
+    }
+    if m.sheets[row].mesh is .None { fail if m.sheets[row].bad { Refused.BadMap } else { Refused.NoMap } }
+    if m.finder is .None { m.finder = Detour.finder_new() }
+    if m.finder is .None { fail .NoMemory }
+    row
+}
+
+/// `MMMXXYY.mmtile`.
+priv fn tile_name(map: u32, cell: u32) -> str { "${pad(map, 3)}${pad(cell / 64, 2)}${pad(cell % 64, 2)}.mmtile" }
+
+priv fn pad(n: u32, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+/// Makes room for `wanted` bytes by dropping tiles this question doesn't use.
+priv fn Maps.make_room(mut m: Maps, wanted: u64) needs { Detour } {
+    while m.stats.bytes + wanted > m.limit {
+        let oldest: Option<u64> = .None
+        for i in 0u64..m.tiles.len() {
+            if m.tiles[i].used == m.turn { continue }
+            if oldest is .Some(o) { if m.tiles[o].used <= m.tiles[i].used { continue } }
+            oldest = .Some(i)
+        }
+        let .Some(row) = oldest else { return }
+        m.drop_tile(row)
+    }
+}
+
+priv fn Maps.drop_tile(mut m: Maps, row: u64) needs { Detour } {
+    let t = m.tiles[row]
+    let sheet = t.sheet.to_u64()
+    if m.sheets[sheet].mesh is .Some(mesh) { Detour.tile_drop(mesh, t.id) }
+    m.sheets[sheet].cells[t.cell.to_u64()] = 0
+    // The last row moves into the gap.
+    let last = m.tiles.len() - 1
+    if row != last {
+        let moved = m.tiles[last]
+        m.tiles[row] = moved
+        m.sheets[moved.sheet.to_u64()].cells[moved.cell.to_u64()] = (row + 1).to_u32()
+    }
+    m.tiles.truncate(last)
+    m.stats.tiles -= 1
+    m.stats.bytes -= t.bytes
+    m.stats.dropped += 1
+}
+
+/// Loads what is missing of a box and of a second one, in WrathPlus's order. True when any of it has
+/// steep ground. What couldn't be read is not remembered, only what isn't there or is damaged.
+priv fn Maps.load(mut m: Maps, row: u64, b: Box, also: Box) -> bool needs { Detour, std.sys.Fs } fails { Refused } {
+    let .Some(mesh) = m.sheets[row].mesh else { fail .NoMap }
+    // Mark first, so that making room never drops a tile of this box. And look at the sizes before
+    // reading anything: a question that can't fit must not push everyone else's tiles out.
+    let missing: Vec<u32> = []
+    let steep = false
+    let wanted = 0u64
+    let mine = 0u64
+    for part in [b, also] { for gx in part.x0..=part.x1 {
+        for gy in part.y0..=part.y1 {
+            let cell = (gx * CELLS + gy).to_u32()
+            let at = m.sheets[row].cells[cell.to_u64()]
+            if at == HOLE { continue }
+            if at == 0 {
+                if missing.contains(cell) { continue }
+                let file: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(m.dir, tile_name(m.sheets[row].map, cell))))
+                match file {
+                    .Ok(f) => { missing.push(cell); wanted += std.num.min(f.len, MAX_FILE) }
+                    // Most cells of a map are open sea and have no file.
+                    .Err(e) => { if absent(e) { m.sheets[row].cells[cell.to_u64()] = HOLE } else { fail .Unreadable } }
+                }
+                continue
+            }
+            let r: u64 = (at - 1).to_u64()
+            if m.tiles[r].used != m.turn { mine += m.tiles[r].bytes }
+            m.tiles[r].used = m.turn
+            steep = steep || m.tiles[r].steep
+        }
+    } }
+    if mine + wanted > m.limit { fail .TooFar }
+    m.make_room(wanted)
+    for cell in missing {
+        let name = tile_name(m.sheets[row].map, cell)
+        let bytes = 0u32
+        let uphill = 0u32
+        let why = 0i32
+        let id = 0u64
+        let file: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(std.path.join(m.dir, name))
+        let .Ok(data) = file else { fail .Unreadable }
+        // One that has grown since doesn't fit any more. The next question sees its new size.
+        if m.stats.bytes + data.len() > m.limit { fail .Unreadable }
+        id = Detour.tile_add(mesh, data, (cell / 64).to_i32(), (cell % 64).to_i32(), mut bytes, mut uphill, mut why)
+        m.stats.read += 1
+        if id == 0 && why == NO_ROOM { fail .NoMemory }
+        if id == 0 {
+            m.sheets[row].cells[cell.to_u64()] = HOLE
+            if m.bad.len() < MAX_BAD { m.bad.push(BadTile { file: move name, why: damage(why) }) }
+            continue
+        }
+        m.tiles.push(Tile { sheet: row.to_u32(), cell, id, bytes: bytes.to_u64(), steep: uphill != 0, used: m.turn })
+        m.sheets[row].cells[cell.to_u64()] = m.tiles.len().to_u32()
+        m.stats.tiles += 1
+        m.stats.bytes += bytes.to_u64()
+        steep = steep || uphill != 0
+    }
+    steep
+}
+
+/// The boxes in which an end is looked for: the server's first; its second, for a point above or
+/// below the mesh; and a much taller one, for a height that is simply wrong.
+priv const TALL: [f32; 3] = [5.0, 50.0, 400.0]
+priv const LEVEL: f32 = 3.0
+
+/// Detour's status bits.
+priv const FAILED: u32 = 0x8000_0000
+priv const TOO_SMALL: u32 = 0x10
+priv const OUT_OF_NODES: u32 = 0x20
+priv const PARTIAL: u32 = 0x40
+
+/// A walkable route: Detour's straight path through the tiles that span both ends, plus the margin.
+/// It never depends on what else is loaded.
+///
+/// Like the server's own bots it keeps off steep ground. Only when no gentle route reaches the end
+/// does it take one over steep ground.
+pub fn Maps.route(mut m: Maps, q: Query) -> Route needs { Detour, std.sys.Fs } fails { Refused } {
+    if !in_world(q.from) || !in_world(q.to) { fail .OffTheMap }
+    let row = m.sheet(q.map)?
+    m.turn += 1
+    let whole = box_of(q.from, q.to, q.margin)
+    let b = near_start(whole, q.from)
+    // With the goal outside of its cells the answer is a leg toward it. Detour still wants to know
+    // where the goal is on the mesh.
+    let leg = !holds(b, q.to)
+    let steep = m.load(row, b, if leg { around(q.to) } else { b })?
+    let zones: Vec<f32> = Vec.with_capacity<f32>(q.avoid.len() * 3)
+    for c in q.avoid { zones.push(c.x); zones.push(c.y); zones.push(c.r) }
+    let seen: Vec<(bool, u64, u64)> = []
+    let first: Result<Option<Route>, Refused> = try m.gentle_or_steep(row, b, q.from, q.to, zones, steep, mut seen)
+    if leg {
+        // No other height would make it whole.
+        let r = m.or_nothing(move first)?
+        r.cut = true
+        return r
+    }
+    if !q.any_height { return m.or_nothing(move first)? }
+    if first is .Ok(.Some(r)) { if r.complete { return m.or_nothing(move first)? } }
+    // Many heights lead to the same floor, and a floor is only searched once.
+    for i in 1u32..=HEIGHT_TRIES {
+        for up in [1.0f32, -1.0f32] {
+            let z = q.to[2] + up * HEIGHT_STEP * i.to_f32()
+            let r: Result<Option<Route>, Refused> = try m.gentle_or_steep(row, b, q.from, [q.to[0], q.to[1], z], zones, steep, mut seen)
+            if r is .Ok(.Some(found)) { if found.complete { return m.or_nothing(move r)? } }
+        }
+    }
+    m.or_nothing(move first)?
+}
+
+/// How far apart, and how many each way, the heights tried for a goal given without one.
+priv const HEIGHT_STEP: f32 = 15.0
+priv const HEIGHT_TRIES: u32 = 10
+
+priv fn Maps.or_nothing(_m: Maps, move r: Result<Option<Route>, Refused>) -> Route fails { Refused } {
+    match move r {
+        .Ok(.Some(route)) => route,
+        .Ok(.None) => fail .NoGround,
+        .Err(e) => fail e,
+    }
+}
+
+/// `None` when these ends were searched before for the same question.
+priv fn Maps.gentle_or_steep(mut m: Maps, row: u64, b: Box, from: [f32; 3], to: [f32; 3], zones: [f32], has_steep: bool, mut seen: Vec<(bool, u64, u64)>) -> Option<Route> needs { Detour } fails { Refused } {
+    let gentle: Result<Option<Route>, Refused> = try m.search(row, b, from, to, zones, false, mut seen)
+    if gentle is .Ok(.Some(r)) { if r.complete { return gentle? } }
+    // Without steep ground the second search could only find the same.
+    if !has_steep { return gentle? }
+    let steep: Result<Option<Route>, Refused> = try m.search(row, b, from, to, zones, true, mut seen)
+    if steep is .Ok(.Some(r)) { if r.complete { return steep? } }
+    if gentle is .Ok(_) { gentle? } else { steep? }
+}
+
+priv fn Maps.search(mut m: Maps, row: u64, b: Box, from: [f32; 3], to: [f32; 3], zones: [f32], steep: bool, mut seen: Vec<(bool, u64, u64)>) -> Option<Route> needs { Detour } fails { Refused } {
+    let .Some(mesh) = m.sheets[row].mesh else { fail .NoMap }
+    let .Some(finder) = m.finder else { fail .NoMemory }
+    for tall in TALL {
+        let a = ask(b, from, to, steep, tall)
+        let e = Ends { from_poly: 0, to_poly: 0, from: [0.0; 3], to: [0.0; 3] }
+        if holds(b, to) {
+            if !Detour.ends(finder, mesh, a, mut e) { continue }
+        } else {
+            // Each end in its own cells.
+            let goal = e
+            if !Detour.ends(finder, mesh, ask(b, from, from, steep, tall), mut e) { continue }
+            if !Detour.ends(finder, mesh, ask(around(to), to, to, steep, tall), mut goal) { continue }
+            e.to_poly = goal.to_poly
+            e.to = goal.to
+        }
+        // The two polygons decide the route, so one that fell short will again.
+        if seen.contains((steep, e.from_poly, e.to_poly)) { return .None }
+        m.stats.searches += 1
+        let f = Found { status: 0, corners: 0, ground: 0, polys: 0 }
+        Detour.route(finder, mesh, a, e, zones, mut m.corners, mut m.ground, mut m.marks, mut f)
+        if (f.status & FAILED) != 0 || f.corners == 0 { continue }
+        let points = points_of(m.corners, f.corners)
+        let end = points[points.len() - 1]
+        let reached = level(end, to) < 2.0
+        let complete = (f.status & PARTIAL) == 0 && reached
+        if !complete { seen.push((steep, e.from_poly, e.to_poly)) }
+        let marks: Vec<u32> = []
+        let ground = points_of(m.ground, f.ground)
+        if f.ground == 0 {
+            // Too bumpy for the buffer: straight from corner to corner then.
+            ground = points.clone()
+            for i in 0u32..f.corners { marks.push(i) }
+        } else {
+            marks = m.marks.view_of()[0u64..f.corners.to_u64()].to_vec()
+        }
+        return .Some(Route { points: move points, ground: move ground, marks: move marks, complete, steep, cut: (f.status & (TOO_SMALL | OUT_OF_NODES)) != 0 })
+    }
+    fail .NoGround
+}
+
+priv fn ask(b: Box, from: [f32; 3], to: [f32; 3], steep: bool, tall: f32) -> Ask {
+    Ask {
+        from,
+        to,
+        level: LEVEL,
+        tall,
+        gx0: b.x0,
+        gy0: b.y0,
+        gx1: b.x1,
+        gy1: b.y1,
+        include: if steep { GROUND | STEEP | WATER } else { GROUND | WATER },
+        exclude: if steep { MAGMA | SLIME } else { MAGMA | SLIME | STEEP },
+        water: WATER_COST,
+        avoid: AVOID_COST,
+    }
+}
+
+priv fn points_of(flat: [f32], n: u32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(n.to_u64())
+    for i in 0u64..n.to_u64() { out.push([flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2]]) }
+    out
+}
+
+/// The point of the mesh nearest to a place, at most 3 yards away on the ground and `tall` up or
+/// down. Steep ground and water count.
+pub fn Maps.nearest(mut m: Maps, map: u32, at: [f32; 3], tall: f32) -> Option<[f32; 3]> needs { Detour, std.sys.Fs } fails { Refused } {
+    let (a, mesh, finder) = m.about(map, at, tall)?
+    let e = Ends { from_poly: 0, to_poly: 0, from: [0.0; 3], to: [0.0; 3] }
+    if !Detour.ends(finder, mesh, a, mut e) { return .None }
+    // Detour's order is y, z, x.
+    .Some([e.from[2], e.from[0], e.from[1]])
+}
+
+/// The heights at which feet stand on all floors at a place, within `tall` of its z, lowest first.
+/// Empty over a hole.
+pub fn Maps.floors(mut m: Maps, map: u32, at: [f32; 3], tall: f32) -> Vec<f32> needs { Detour, std.sys.Fs } fails { Refused } {
+    let (a, mesh, finder) = m.about(map, at, tall)?
+    let buffer: [f32; 32] = [0.0; 32]
+    let n = Detour.floors(finder, mesh, a, mut buffer)
+    let out: Vec<f32> = []
+    for i in 0u64..n.to_u64() { if (buffer[i] - at[2]).abs() <= tall { out.push(buffer[i]) } }
+    out.sort_by({ (x: f32, y: f32) -> std.Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+    out
+}
+
+/// The height of the floor nearest to a place's z.
+pub fn Maps.floor(mut m: Maps, map: u32, at: [f32; 3], tall: f32) -> Option<f32> needs { Detour, std.sys.Fs } fails { Refused } {
+    let best: Option<f32> = .None
+    for z in m.floors(map, at, tall)? {
+        if best is .Some(b) { if (b - at[2]).abs() <= (z - at[2]).abs() { continue } }
+        best = .Some(z)
+    }
+    best
+}
+
+/// A question about one place, with its cell and the ones next to it loaded.
+priv fn Maps.about(mut m: Maps, map: u32, at: [f32; 3], tall: f32) -> (Ask, Mesh, Finder) needs { Detour, std.sys.Fs } fails { Refused } {
+    if !in_world(at) || !(tall >= 0.0 && tall < 20000.0) { fail .OffTheMap }
+    let row = m.sheet(map)?
+    m.turn += 1
+    let b = around(at)
+    let _ = m.load(row, b, b)?
+    let .Some(mesh) = m.sheets[row].mesh else { fail .NoMap }
+    let .Some(finder) = m.finder else { fail .NoMemory }
+    (ask(b, at, at, true, tall), mesh, finder)
+}

@@ -1,0 +1,255 @@
+/// Loot: the window over a corpse or a chest, money, and rolling for items in a group.
+///
+/// From wrathplus-protocol/src/{wrath_loot,wrath_roll,wrath_progress,wrath_exchange,
+/// wrath_world_objects}.rs. What arrives in the bags is `items.Push`.
+namespace proto.loot
+
+/// More would not fit the game's window.
+const MAX_ROWS: u8 = 18
+
+/// SMSG_LOOT_RESPONSE: what `from` holds, or why we may not have it.
+@derive(Copy)
+pub enum Reply { Open(Window), Refused { from: u64, why: u8 } }
+
+@derive(Copy)
+pub struct Window {
+    pub from: u64,
+    /// 1 a corpse or chest, 2 pickpocketing, 3 fishing, 4 disenchanting, 6 skinning,
+    /// 7 prospecting, 8 milling.
+    pub kind: u8,
+    pub copper: u32,
+    pub count: u8,
+    priv rows: std.bytes.Reader,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Row {
+    /// Goes into `put_take`. It isn't always the row's number.
+    pub slot: u8,
+    pub item: u32,
+    pub count: u32,
+    pub display: u32,
+    pub suffix: u32,
+    pub property: i32,
+    pub access: Access,
+}
+
+/// `Free` and `Ours` rows can be taken. The others wait for a roll, belong to the master looter to
+/// give, or are not for us.
+@derive(Copy, Eq, Show)
+pub enum Access { Free, Rolling, Master, Locked, Ours }
+
+pub fn read_reply(body: [u8]) -> Option<Reply> {
+    let r = std.bytes.Reader.new(body)
+    let from = r.u64_le()?
+    let kind = r.u8()?
+    if kind == 0u8 {
+        let why = r.u8()?
+        // The errors the game has a text for.
+        if !(why is 0 | 4 | 5 | 6) && (why < 8u8 || why > 16u8) { return .None }
+        return done(r, Reply.Refused { from, why })
+    }
+    if kind == 5u8 || kind > 8u8 { return .None }
+    let w = Window { from, kind, copper: r.u32_le()?, count: r.u8()?, rows: r }
+    w.rows = r
+    if w.count > MAX_ROWS { return .None }
+    for _i in 0u8..w.count { let _ = row(mut r)? }
+    done(r, Reply.Open(w))
+}
+
+pub fn Window.each(w: Window, on: |Row| -> ()) {
+    let r = w.rows
+    while row(mut r) is .Some(x) { on(x) }
+}
+
+priv fn row(mut r: std.bytes.Reader) -> Option<Row> {
+    .Some(Row {
+        slot: r.u8()?, item: r.u32_le()?, count: r.u32_le()?, display: r.u32_le()?, suffix: r.u32_le()?, property: r.i32_le()?,
+        access: match r.u8()? { 0 => .Free, 1 => .Rolling, 2 => .Master, 3 => .Locked, 4 => .Ours, _ => return .None },
+    })
+}
+
+/// SMSG_LOOT_RELEASE_RESPONSE: the window over this is closed.
+pub fn read_closed(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let from = r.u64_le()?
+    if r.u8()? != 1u8 { return .None }
+    done(r, from)
+}
+
+/// SMSG_LOOT_REMOVED: this slot is empty now, whoever took it.
+pub fn read_removed(body: [u8]) -> Option<u8> {
+    let r = std.bytes.Reader.new(body)
+    let slot = r.u8()?
+    done(r, slot)
+}
+
+/// SMSG_LOOT_MONEY_NOTIFY: our copper. `alone` is false when it is our share of the group's.
+@derive(Copy, Eq, Show)
+pub struct Money { pub copper: u32, pub alone: bool }
+
+pub fn read_money(body: [u8]) -> Option<Money> {
+    let r = std.bytes.Reader.new(body)
+    let copper = r.u32_le()?
+    let alone = flag(mut r)?
+    done(r, Money { copper, alone })
+}
+
+/// SMSG_LOOT_CLEAR_MONEY: the window's money is taken. It has no body.
+pub fn read_money_gone(body: [u8]) -> Option<()> { if body.is_empty() { .Some(()) } else { .None } }
+
+/// SMSG_LOOT_LIST: who may loot this corpse. Each is 0 when it is nobody in particular.
+@derive(Copy, Eq, Show)
+pub struct Owners { pub corpse: u64, pub master: u64, pub looter: u64 }
+
+pub fn read_owners(body: [u8]) -> Option<Owners> {
+    let r = std.bytes.Reader.new(body)
+    let o = Owners { corpse: r.u64_le()?, master: wire.packed(mut r)?, looter: wire.packed(mut r)? }
+    done(r, o)
+}
+
+// --- Rolls --------------------------------------------------------------------------------------
+
+/// What a roll is about. `from` and `slot` name the roll.
+@derive(Copy, Eq, Show)
+pub struct Prize { pub from: u64, pub slot: u32, pub item: u32, pub suffix: u32, pub property: i32 }
+
+/// SMSG_LOOT_START_ROLL: we have `ms` to answer with `put_vote`.
+@derive(Copy, Eq, Show)
+pub struct Roll {
+    pub prize: Prize,
+    pub map: u32,
+    pub count: u32,
+    pub ms: u32,
+    /// The votes we may give, as bits: 1 pass, 2 need, 4 greed, 8 disenchant.
+    pub votes: u8,
+}
+
+pub fn read_roll(body: [u8]) -> Option<Roll> {
+    let r = std.bytes.Reader.new(body)
+    let from = r.u64_le()?
+    let map = r.u32_le()?
+    let slot = r.u32_le()?
+    let x = Roll { prize: prize(mut r, from, slot)?, map, count: r.u32_le()?, ms: r.u32_le()?, votes: r.u8()? }
+    done(r, x)
+}
+
+/// SMSG_LOOT_ROLL: what a player chose or threw. `number` is 1 to 100 for a throw. A choice is 0
+/// for need and 128 for anything else.
+@derive(Copy, Eq, Show)
+pub struct Vote {
+    pub prize: Prize,
+    pub player: u64,
+    pub number: u8,
+    pub kind: u8,
+    /// The player passes on everything.
+    pub automatic: bool,
+}
+
+pub fn read_vote(body: [u8]) -> Option<Vote> {
+    let r = std.bytes.Reader.new(body)
+    let from = r.u64_le()?
+    let slot = r.u32_le()?
+    let player = r.u64_le()?
+    let v = Vote { prize: prize(mut r, from, slot)?, player, number: r.u8()?, kind: r.u8()?, automatic: flag(mut r)? }
+    done(r, v)
+}
+
+/// SMSG_LOOT_ROLL_WON.
+@derive(Copy, Eq, Show)
+pub struct Won { pub prize: Prize, pub player: u64, pub number: u8, pub kind: u8 }
+
+pub fn read_won(body: [u8]) -> Option<Won> {
+    let r = std.bytes.Reader.new(body)
+    let from = r.u64_le()?
+    let slot = r.u32_le()?
+    let w = Won { prize: prize(mut r, from, slot)?, player: r.u64_le()?, number: r.u8()?, kind: r.u8()? }
+    done(r, w)
+}
+
+/// SMSG_LOOT_ALL_PASSED: nobody wants it, so anyone may take it.
+pub fn read_all_passed(body: [u8]) -> Option<Prize> {
+    let r = std.bytes.Reader.new(body)
+    let p = Prize { from: r.u64_le()?, slot: r.u32_le()?, item: r.u32_le()?, suffix: 0, property: r.i32_le()? }
+    // Only here does the property come first.
+    p.suffix = r.u32_le()?
+    done(r, p)
+}
+
+priv fn prize(mut r: std.bytes.Reader, from: u64, slot: u32) -> Option<Prize> {
+    .Some(Prize { from, slot, item: r.u32_le()?, suffix: r.u32_le()?, property: r.i32_le()? })
+}
+
+/// SMSG_LOOT_MASTER_LIST: the players a master looter may give items to.
+@derive(Copy)
+pub struct Candidates { pub count: u64, priv rows: std.bytes.Reader }
+
+pub fn read_candidates(body: [u8]) -> Option<Candidates> {
+    let r = std.bytes.Reader.new(body)
+    let count = r.u8()?.to_u64()
+    if r.remaining() != count * 8 { return .None }
+    .Some(Candidates { count, rows: r })
+}
+
+pub fn Candidates.each(c: Candidates, on: |u64| -> ()) {
+    let r = c.rows
+    while r.u64_le() is .Some(player) { on(player) }
+}
+
+// --- Objects ------------------------------------------------------------------------------------
+
+/// SMSG_GAMEOBJECT_CUSTOM_ANIM: an object moved. For our fishing bobber: a fish bites.
+/// SMSG_FISH_NOT_HOOKED and SMSG_FISH_ESCAPED, which have no body, say that we were too early or
+/// not good enough.
+@derive(Copy, Eq, Show)
+pub struct Moved { pub object: u64, pub animation: u32 }
+
+pub fn read_moved(body: [u8]) -> Option<Moved> {
+    let r = std.bytes.Reader.new(body)
+    let m = Moved { object: r.u64_le()?, animation: r.u32_le()? }
+    done(r, m)
+}
+
+/// SMSG_GAMEOBJECT_DESPAWN_ANIM: this object is about to vanish. SMSG_GAMEOBJECT_PAGETEXT: it has
+/// a text to read, which its template names.
+pub fn read_object(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let object = r.u64_le()?
+    done(r, object)
+}
+
+// --- What we send -------------------------------------------------------------------------------
+// CMSG_LOOT_MONEY has no body.
+
+/// CMSG_LOOT and CMSG_LOOT_RELEASE: opens and closes the window over this. CMSG_GAMEOBJ_USE and
+/// then CMSG_GAMEOBJ_REPORT_USE: uses an object, such as a chest, a door or a herb.
+pub fn put_guid(mut b: std.bytes.Bytes, guid: u64) { b.push_u64_le(guid) }
+
+/// CMSG_AUTOSTORE_LOOT_ITEM: takes a row.
+pub fn put_take(mut b: std.bytes.Bytes, slot: u8) { b.push_byte(slot) }
+
+@derive(Copy, Eq, Show)
+pub enum Choice { Pass, Need, Greed, Disenchant }
+
+/// CMSG_LOOT_ROLL.
+pub fn put_vote(mut b: std.bytes.Bytes, from: u64, slot: u32, c: Choice) {
+    b.push_u64_le(from)
+    b.push_u32_le(slot)
+    b.push_byte(match c { .Pass => 0u8, .Need => 1u8, .Greed => 2u8, .Disenchant => 3u8 })
+}
+
+/// CMSG_LOOT_MASTER_GIVE.
+pub fn put_give(mut b: std.bytes.Bytes, from: u64, slot: u8, player: u64) {
+    b.push_u64_le(from)
+    b.push_byte(slot)
+    b.push_u64_le(player)
+}
+
+/// CMSG_OPT_OUT_OF_LOOT: passes on everything from now on, or no longer.
+pub fn put_pass_all(mut b: std.bytes.Bytes, on: bool) { b.push_u32_le(if on { 1u32 } else { 0u32 }) }
+
+priv fn flag(mut r: std.bytes.Reader) -> Option<bool> {
+    match r.u8()? { 0 => .Some(false), 1 => .Some(true), _ => .None }
+}
+
+priv fn done<T>(r: std.bytes.Reader, move x: T) -> Option<T> { if r.is_empty() { .Some(x) } else { .None } }

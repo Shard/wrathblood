@@ -1,0 +1,109 @@
+/// The ground: heights, water, areas and what is solid.
+///
+/// Three layers, each usable without the next:
+///
+/// - Readers. `Adt`, `Wdt`, `Wdl`, `WmoRoot` and `WmoGroup` look into a file's bytes and copy
+///   next to nothing. A renderer takes normals, layers, alpha maps and shadows from here.
+/// - Shared ground. `Tile`, `Building` and `Hull` hold what a mover needs of one file, never
+///   change, and are counted: every session of the process looks at the same ones. A `Store` makes
+///   them, once each, and drops the longest unused beyond a memory limit.
+/// - Questions. A `Land` holds the tiles round some sessions, on their thread and without a lock.
+///   It answers for heights, water, areas, rooms and sight, and moves a body along a floor.
+///
+/// Positions are the game's own: x north, y west, z up, in yards. Files are read by the caller, so
+/// this package needs no caps. It never traps on a file's contents.
+namespace ground
+
+pub const TILE: f32 = 533.3333
+pub const CHUNK: f32 = 33.333332
+/// Between two heights of a chunk's outer lattice.
+pub const UNIT: f32 = 4.1666665
+/// Tiles to a side of a map.
+pub const TILES: u32 = 64
+/// From the middle of a map to its edges.
+priv const EDGE: f32 = 17066.666
+
+priv const TILE_64: f64 = 1600.0 / 3.0
+priv const UNIT_64: f64 = 1600.0 / 384.0
+
+/// The tile under a place, x then y as in its file's name: x counts from the west, y from the
+/// north. Places beyond the map get the tile at the edge.
+pub fn tile_of(x: f32, y: f32) -> (u32, u32) {
+    (std.num.min(((EDGE - y) / TILE).to_u32(), 63), std.num.min(((EDGE - x) / TILE).to_u32(), 63))
+}
+
+/// `World\Maps\Azeroth\Azeroth_32_48.adt`
+pub fn tile_file(folder: str, tx: u32, ty: u32) -> str { "World\\Maps\\$folder\\${folder}_${tx}_${ty}.adt" }
+
+pub fn map_file(folder: str, ending: str) -> str { "World\\Maps\\$folder\\$folder.$ending" }
+
+/// Where line `n` of the lattice of heights lies, counted from the north or west edge of the map.
+/// Two tiles compute the same bits for the line they share.
+@inline
+priv fn line_at(n: i64) -> f32 { (32.0 * TILE_64 - n.to_f64() * UNIT_64).to_f32() }
+
+/// The lattice line nearest to a coordinate, or `.None` for no place on a map.
+priv fn line_of(at: f32) -> Option<i64> {
+    let n: f64 = ((32.0 * TILE_64 - at.to_f64()) / UNIT_64).round()
+    if n >= -64.0 && n <= 8256.0 { .Some(n.to_i64()) } else { .None }
+}
+
+/// A place or a direction. Public questions take `[f32; 3]`.
+@derive(Copy)
+priv struct V { x: f32, y: f32, z: f32 }
+
+@inline
+priv fn vec(p: [f32; 3]) -> V { V { x: p[0], y: p[1], z: p[2] } }
+@inline
+priv fn arr(p: V) -> [f32; 3] { [p.x, p.y, p.z] }
+@inline
+priv fn add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline
+priv fn sub(a: V, b: V) -> V { V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline
+priv fn mul(a: V, k: f32) -> V { V { x: a.x * k, y: a.y * k, z: a.z * k } }
+/// `a + d * k`
+@inline
+priv fn along(a: V, d: V, k: f32) -> V { V { x: a.x + d.x * k, y: a.y + d.y * k, z: a.z + d.z * k } }
+@inline
+priv fn up(a: V, by: f32) -> V { V { x: a.x, y: a.y, z: a.z + by } }
+@inline
+priv fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+priv fn cross(a: V, b: V) -> V { V { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline
+priv fn size(a: V) -> f32 { dot(a, a).sqrt() }
+@inline
+priv fn low(a: V, b: V) -> V { V { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) } }
+@inline
+priv fn high(a: V, b: V) -> V { V { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) } }
+@inline
+priv fn flat(a: V) -> V { V { x: a.x, y: a.y, z: 0.0 } }
+@inline
+priv fn unit(a: V) -> Option<V> {
+    let n = size(a)
+    if n > 1.0e-12 && n < 1.0e30 { .Some(mul(a, 1.0 / n)) } else { .None }
+}
+@inline
+priv fn finite(a: V) -> bool { a.x.abs() < 1.0e30 && a.y.abs() < 1.0e30 && a.z.abs() < 1.0e30 }
+
+priv const ZERO: V = V { x: 0.0, y: 0.0, z: 0.0 }
+
+/// A box with sides along the axes; empty when `lo` is above `hi`.
+@derive(Copy)
+priv struct Box { lo: V, hi: V }
+
+priv const NOWHERE: Box = Box { lo: V { x: 1.0e30, y: 1.0e30, z: 1.0e30 }, hi: V { x: -1.0e30, y: -1.0e30, z: -1.0e30 } }
+
+@inline
+priv fn holding(b: Box, p: V) -> Box { Box { lo: low(b.lo, p), hi: high(b.hi, p) } }
+@inline
+priv fn join(a: Box, b: Box) -> Box { Box { lo: low(a.lo, b.lo), hi: high(a.hi, b.hi) } }
+@inline
+priv fn grown(b: Box, by: f32) -> Box {
+    Box { lo: V { x: b.lo.x - by, y: b.lo.y - by, z: b.lo.z - by }, hi: V { x: b.hi.x + by, y: b.hi.y + by, z: b.hi.z + by } }
+}
+@inline
+priv fn meets(a: Box, b: Box) -> bool {
+    a.lo.x <= b.hi.x && b.lo.x <= a.hi.x && a.lo.y <= b.hi.y && b.lo.y <= a.hi.y && a.lo.z <= b.hi.z && b.lo.z <= a.hi.z
+}

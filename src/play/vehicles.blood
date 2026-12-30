@@ -1,0 +1,428 @@
+/// Vehicles: who sits where, which unit we steer instead of ourselves, and the way out.
+///
+/// From wrathplus-app-net/src/net/wrath_vehicle.rs, wrathplus-app-ui/src/ui_vehicle.rs,
+/// wrathplus-ui/src/script/wrath_vehicle.rs, wrathplus-formats/src/vehicles.rs and the claims in
+/// wrathplus-app-world/src/player/wire_in.rs. A vehicle's action bar is the pet's bar, see `Pets`.
+/// Left out: steering itself, which belongs to whoever moves our body, the list of vehicles on a
+/// battlefield, and the pictures of seats.
+///
+/// Nothing is held until a vehicle comes into view or we steer something.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum VehicleNote {
+    /// We sit in another seat, or in none when `vehicle` is 0. UNIT_ENTERED_VEHICLE and
+    /// UNIT_EXITED_VEHICLE.
+    Seated { vehicle: u64, seat: i8 },
+    /// Somebody got on or off our vehicle. VEHICLE_PASSENGERS_CHANGED.
+    Passengers,
+    /// We steer `unit` from now on, or ourselves again when it is 0.
+    Steers { unit: u64 },
+    /// We can't get on what we clicked.
+    NoSeat,
+}
+
+/// What we know of a unit: that it is a vehicle, or that it sits in one, or both.
+@derive(Copy)
+priv struct Seating {
+    unit: u64,
+    /// The vehicle it sits in, or 0.
+    on: u64,
+    /// The row of `Vehicle`, or 0.
+    id: u32,
+    seat: i8,
+    /// It is a vehicle, whether or not we know which.
+    carries: bool,
+}
+
+pub struct Vehicles {
+    all: Vec<Seating>,
+    /// The unit we steer instead of ourselves, or 0.
+    pub steers: u64,
+    /// The angle we aim at, in radians. It goes with the movement of the vehicle.
+    pub pitch: f32,
+}
+
+pub fn Vehicles.new() -> Vehicles { Vehicles { all: [], steers: 0, pitch: 0.0 } }
+
+/// Units and seats that we remember. A battle for a fortress has a few dozen.
+const MAX_SEATED: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub struct Seat {
+    pub vehicle: u64,
+    /// The row of `Vehicle`, 0 while nobody knows.
+    pub id: u32,
+    /// From 0, -1 while nobody knows.
+    pub seat: i8,
+}
+
+priv fn Vehicles.find(v: Vehicles, unit: u64) -> Option<Seating> {
+    for x in v.all { if x.unit == unit { return .Some(x) } }
+    .None
+}
+
+/// Which vehicle a unit is, 0 for none that we know.
+pub fn Vehicles.id_of(v: Vehicles, unit: u64) -> u32 { if v.find(unit) is .Some(x) { x.id } else { 0 } }
+
+/// Where a unit sits.
+pub fn Vehicles.seat_of(v: Vehicles, unit: u64) -> Option<Seat> {
+    let x = v.find(unit)?
+    if x.on == 0 { .None } else { .Some(Seat { vehicle: x.on, id: v.id_of(x.on), seat: x.seat }) }
+}
+
+/// Where we sit. One who steers a vehicle sits in it, even if nobody told us in which seat.
+pub fn Vehicles.mine(v: Vehicles, see: See) -> Option<Seat> {
+    if v.seat_of(see.me()) is .Some(s) { return .Some(s) }
+    // Whoever possesses a mere creature stays on foot. Some servers give vehicles GUIDs of creatures.
+    let is_one = wire.kind_of(v.steers) is .Some(k) && k == .Vehicle
+    if v.steers == 0 || !(is_one || v.carries(v.steers)) { return .None }
+    .Some(Seat { vehicle: v.steers, id: v.id_of(v.steers), seat: -1 })
+}
+
+/// Whether we steer the vehicle that we sit in.
+pub fn Vehicles.drives(v: Vehicles, see: See) -> bool { v.steers != 0 && v.mine(see) is .Some(s) && s.vehicle == v.steers }
+
+/// The unit that we possess, which is no vehicle of ours, or 0.
+pub fn Vehicles.possessed(v: Vehicles, see: See) -> u64 { if v.drives(see) { 0 } else { v.steers } }
+
+/// Everyone who sits in a vehicle, and in which seat.
+pub fn Vehicles.each_rider(v: Vehicles, vehicle: u64, on: |u64, i8| -> ()) {
+    for x in v.all { if x.on == vehicle && vehicle != 0 { on(x.unit, x.seat) } }
+}
+
+/// The vehicle that carries this one, up to the last. A turret sits in a tank.
+pub fn Vehicles.root(v: Vehicles, vehicle: u64) -> u64 {
+    let at = vehicle
+    // Nobody can lead us round in a circle.
+    for _i in 0u32..8u32 { if v.seat_of(at) is .Some(s) { at = s.vehicle } }
+    at
+}
+
+/// One of the seats that a vehicle and those it carries have together.
+@derive(Copy, Eq, Show)
+pub struct SeatView { pub vehicle: u64, pub seat: u8, pub flags: SeatFlags, pub rider: u64 }
+
+/// What a seat allows.
+@derive(Copy, Eq, Show)
+pub struct SeatFlags { pub word: u32, pub more: u32 }
+
+pub fn SeatFlags.steers(f: SeatFlags) -> bool { f.word & 0x0000_0800 != 0 }
+/// We may attack, cast and use items from it.
+pub fn SeatFlags.attacks(f: SeatFlags) -> bool { f.word & 0x0000_4000 != 0 }
+/// We may leave it of our own will.
+pub fn SeatFlags.leaves(f: SeatFlags) -> bool { f.word & 0x0200_0000 != 0 }
+/// We may change from it, and to it, into another.
+pub fn SeatFlags.switches(f: SeatFlags) -> bool { f.word & 0x0400_0000 != 0 }
+/// It has a bar of its own instead of ours.
+pub fn SeatFlags.has_bar(f: SeatFlags) -> bool { f.word & 0x2000_0000 != 0 }
+/// Whoever steers can throw out who sits there.
+pub fn SeatFlags.ejects(f: SeatFlags) -> bool { f.more & 0x20 != 0 }
+
+/// What a seat of a kind of vehicle allows, `.None` for one that it doesn't have.
+pub fn Tables.seat(t: Tables, vehicle: u32, seat: i8) -> Option<SeatFlags> {
+    if seat < 0 || seat > 7 { return .None }
+    let id = t.table(.Vehicles).find(vehicle)?.u32(6 + seat.to_u64())
+    if id == 0 { return .None }
+    let r = t.table(.VehicleSeats).find(id)?
+    .Some(SeatFlags { word: r.u32(1), more: r.u32(45) })
+}
+
+/// Every seat of a vehicle in the order in which the game counts them: what sits in a seat and is a
+/// vehicle itself stands for its own seats.
+pub fn Vehicles.each_seat(v: Vehicles, vehicle: u64, see: See, on: SeatView -> ()) { v.seats_below(vehicle, 0, see, on) }
+
+priv fn Vehicles.seats_below(v: Vehicles, vehicle: u64, depth: u32, see: See, on: SeatView -> ()) {
+    for seat in 0i8..8i8 {
+        let rider = 0u64
+        v.each_rider(vehicle, { unit, at => if at == seat { rider = unit } })
+        if rider != 0 && depth < 4 && !see.is_player(rider) && v.find(rider) is .Some(x) && x.carries {
+            v.seats_below(rider, depth + 1, see, on)
+        } else if see.tables.seat(v.id_of(vehicle), seat) is .Some(flags) { on(SeatView { vehicle, seat: seat.to_u8(), flags, rider }) }
+    }
+}
+
+// --- What we hear -------------------------------------------------------------------------------
+
+priv fn Vehicles.row(mut v: Vehicles, unit: u64) -> Option<u64> {
+    if v.all.find_index({ x => x.unit == unit }) is .Some(i) { return .Some(i) }
+    if v.all.len() >= MAX_SEATED { return .None }
+    v.all.push(Seating { unit, on: 0, id: 0, seat: -1, carries: false })
+    .Some(v.all.len() - 1)
+}
+
+/// A unit is a vehicle: a row of `Vehicle`, or 0 when it is none any more.
+pub fn Vehicles.is_vehicle(mut v: Vehicles, unit: u64, id: u32) {
+    if id == 0 && v.find(unit) is .None { return }
+    let .Some(i) = v.row(unit) else { return }
+    v.all[i].id = id
+    v.all[i].carries = id != 0
+    v.drop_empty()
+}
+
+/// A unit took a seat, or left it when `vehicle` is 0.
+pub fn Vehicles.takes_seat(mut v: Vehicles, unit: u64, vehicle: u64, seat: i8, see: See, mut notes: Notes) {
+    let was = v.seat_of(unit)
+    if vehicle == 0 && was is .None { return }
+    if was is .Some(w) && w.vehicle == vehicle && w.seat == seat { return }
+    let ours = if v.mine(see) is .Some(m) { m.vehicle } else { 0 }
+    let .Some(i) = v.row(unit) else { return }
+    v.all[i].on = vehicle
+    v.all[i].seat = if vehicle == 0 { -1i8 } else { seat }
+    v.drop_empty()
+    if unit == see.me() { notes.add(.Vehicles(.Seated { vehicle, seat: if vehicle == 0 { -1i8 } else { seat } })) }
+    else if ours != 0 && (vehicle == ours || was is .Some(old) && old.vehicle == ours) { notes.add(.Vehicles(.Passengers)) }
+}
+
+/// A unit set out along a path of the server's: that is how somebody gets on or off. For every
+/// `SMSG_MONSTER_MOVE` and `SMSG_MONSTER_MOVE_TRANSPORT`, our own too, from whoever reads them.
+@inline
+pub fn Vehicles.moves(mut v: Vehicles, p: proto.monster_move.Path, see: See, mut notes: Notes) {
+    // Nearly all of them are about people on foot, in places without vehicles.
+    if p.deck == 0 && v.all.is_empty() { return }
+    let sits = p.deck != 0 && p.seat >= 0
+    v.takes_seat(p.guid, if sits { p.deck } else { 0 }, p.seat, see, mut notes)
+}
+
+priv fn Vehicles.drop_empty(mut v: Vehicles) {
+    v.all.retain({ x => x.carries || x.on != 0 })
+    if v.all.is_empty() { v.all = [] }
+}
+
+/// A create block takes a hundred bytes at least.
+const SHORTEST_CREATE: u64 = 100
+
+/// After objects changed. A vehicle tells which one it is only when it comes into view, in a part of
+/// the packet that the world leaves out, so one with a new vehicle in it is read again.
+fn Vehicles.settle(mut v: Vehicles, op: u16, body: [u8], see: See, mut notes: Notes) {
+    if !v.all.is_empty() {
+        let mine = v.mine(see)
+        let count = v.all.len()
+        v.all.retain({ x => x.unit == see.me() || see.known(x.unit) })
+        // Whoever sat in one that is gone sits nowhere.
+        for i in 0u64..v.all.len() { if v.all[i].on != 0 && !see.known(v.all[i].on) { v.all[i].on = 0 } }
+        v.drop_empty()
+        if mine is .Some(m) && m.seat >= 0 && v.seat_of(see.me()) is .None { notes.add(.Vehicles(.Seated { vehicle: 0, seat: -1 })) }
+        else if mine is .Some(_) && v.all.len() != count { notes.add(.Vehicles(.Passengers)) }
+    }
+    if op == wire.SMSG_DESTROY_OBJECT || body.len() < SHORTEST_CREATE { return }
+    let anew = v.mine(see) is .Some(_)
+    see.objects.each(.Unit, { guid => if wire.kind_of(guid) is .Some(k) && k == .Vehicle && !v.carries(guid) { anew = true } })
+    if !anew { return }
+    let seen: Vec<proto.vehicles.Sight> = []
+    let _ = if op == wire.SMSG_COMPRESSED_UPDATE_OBJECT { proto.vehicles.sights_packed(body, { s => seen.push(s) }) } else { proto.vehicles.sights(body, { s => seen.push(s) }) }
+    for s in seen {
+        match s {
+            .Vehicle { unit, id } => if see.known(unit) { v.is_vehicle(unit, id) },
+            .Seat { unit, vehicle, seat } => if see.known(unit) && unit != see.me() { v.takes_seat(unit, vehicle, seat, see, mut notes) },
+        }
+    }
+    // One that we still know nothing of isn't looked for again.
+    see.objects.each(.Unit, { guid =>
+        if wire.kind_of(guid) is .Some(k) && k == .Vehicle && !v.carries(guid) && v.row(guid) is .Some(i) { v.all[i].carries = true }
+    })
+}
+
+priv fn Vehicles.carries(v: Vehicles, unit: u64) -> bool { v.find(unit) is .Some(x) && x.carries }
+
+pub fn Vehicles.packet(mut v: Vehicles, op: u16, body: [u8], stand: Stand, now_ms: u64, mut notes: Notes, see: See) -> bool {
+    match op {
+        wire.SMSG_PLAYER_VEHICLE_DATA => {
+            let .Some((player, id)) = proto.authority.vehicle(body) else { return notes.spoiled() }
+            v.is_vehicle(player, id)
+        },
+        wire.SMSG_CLIENT_CONTROL_UPDATE => {
+            // Whoever moves our body reads it too.
+            if proto.authority.control(body) is .Some((unit, ours)) && ours { v.hands_over(unit, stand, now_ms, see, mut notes) }
+            return false
+        },
+        wire.SMSG_ON_CANCEL_EXPECTED_RIDE_VEHICLE_AURA => {
+            if !body.is_empty() { return notes.spoiled() }
+            notes.add(.Vehicles(.NoSeat))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+/// The server lets us move this unit. It listens to nobody before we have claimed it, and our own
+/// body stays where we say we left it.
+priv fn Vehicles.hands_over(mut v: Vehicles, unit: u64, stand: Stand, now_ms: u64, see: See, mut notes: Notes) {
+    let me = see.me()
+    let next = if unit == me { 0u64 } else { unit }
+    if next == v.steers { return }
+    // In a seat our body goes where the vehicle goes, and has no place of its own to give up.
+    if v.steers == 0 && v.seat_of(me) is .None {
+        let i = proto.movement.Info { flags: stand.flags & ~proto.movement.ON_TRANSPORT, time: now_ms.to_u32(), x: stand.x, y: stand.y, z: stand.z, facing: stand.facing }
+        let before = notes.tx.len()
+        let at = begin(mut notes.tx, wire.CMSG_MOVE_NOT_ACTIVE_MOVER)
+        if proto.authority.put_let_go(mut notes.tx, me, proto.authority.halted(i)) { end(mut notes.tx, at) } else { notes.tx.truncate(before) }
+    }
+    v.steers = next
+    v.pitch = 0.0
+    send_guid(mut notes.tx, wire.CMSG_SET_ACTIVE_MOVER, unit)
+    notes.add(.Vehicles(.Steers { unit: next }))
+}
+
+/// We go to another map, and steer ourselves there.
+fn Vehicles.left_map(mut v: Vehicles, mut notes: Notes) {
+    if v.steers != 0 { notes.add(.Vehicles(.Steers { unit: 0 })) }
+    v = Vehicles.new()
+}
+
+/// The bytes it holds beside itself.
+pub fn Vehicles.heap(v: Vehicles) -> u64 { v.all.cap() * std.mem.size_of<Seating>() }
+
+// --- Orders -------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum VehicleRefusal {
+    /// We sit in no vehicle.
+    OnFoot,
+    /// Our seat doesn't let us. SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW when we wanted out.
+    NotFromHere,
+    /// There is no such seat, or it lets nobody in.
+    NoSuchSeat,
+    Taken,
+    /// Only who steers can do that, and not to everyone.
+    NotAllowed,
+    /// It isn't in view, or nobody can get on.
+    NoVehicle,
+}
+
+/// What our seat allows, and everything while we don't know our seat: then the server decides.
+priv fn Vehicles.my_flags(v: Vehicles, see: See) -> Option<SeatFlags> {
+    let s = v.mine(see)?
+    // Whoever possesses something else has his hands full.
+    if v.possessed(see) != 0 { return .Some(SeatFlags { word: 0, more: 0 }) }
+    .Some(see.tables.seat(s.id, s.seat) ?? SeatFlags { word: 0xffff_ffff, more: 0 })
+}
+
+/// Whether we may leave, and whether we may change our seat.
+pub fn Vehicles.may(v: Vehicles, see: See) -> (bool, bool) { if v.my_flags(see) is .Some(f) { (f.leaves(), f.switches()) } else { (false, false) } }
+
+/// Where the vehicle that we steer stands, for the orders that say so.
+priv fn halted_at(vehicle: u64, now_ms: u64, see: See) -> proto.movement.Info {
+    let i = proto.movement.Info { time: now_ms.to_u32() }
+    if see.objects.position(vehicle) is .Some(p) {
+        i.x = p.x
+        i.y = p.y
+        i.z = p.z
+        i.facing = p.facing
+    }
+    i
+}
+
+/// Gets off.
+pub fn Vehicles.leave(v: Vehicles, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
+    let .Some(f) = v.my_flags(see) else { return .Some(.OnFoot) }
+    if !f.leaves() { return .Some(.NotFromHere) }
+    if v.drives(see) {
+        let before = tx.len()
+        let at = begin(mut tx, wire.CMSG_DISMISS_CONTROLLED_VEHICLE)
+        if proto.authority.put_let_go(mut tx, v.steers, halted_at(v.steers, now_ms, see)) {
+            end(mut tx, at)
+            return .None
+        }
+        tx.truncate(before)
+    }
+    send_empty(mut tx, wire.CMSG_REQUEST_VEHICLE_EXIT)
+    .None
+}
+
+/// Takes the next free seat, or the one before ours.
+pub fn Vehicles.next_seat(v: Vehicles, forward: bool, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
+    let .Some(f) = v.my_flags(see) else { return .Some(.OnFoot) }
+    if !f.switches() { return .Some(.NotFromHere) }
+    send_empty(mut tx, if forward { wire.CMSG_REQUEST_VEHICLE_NEXT_SEAT } else { wire.CMSG_REQUEST_VEHICLE_PREV_SEAT })
+    .None
+}
+
+/// Takes a certain seat of our vehicle, or of another one that it carries.
+pub fn Vehicles.switch_seat(v: Vehicles, vehicle: u64, seat: u8, now_ms: u64, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
+    let .Some(f) = v.my_flags(see) else { return .Some(.OnFoot) }
+    if !f.switches() { return .Some(.NotFromHere) }
+    if seat > 7u8 { return .Some(.NoSuchSeat) }
+    let taken = false
+    v.each_rider(vehicle, { _unit, at => if at == seat.to_i8() { taken = true } })
+    if taken { return .Some(.Taken) }
+    if v.id_of(vehicle) != 0 && !(see.tables.seat(v.id_of(vehicle), seat.to_i8()) is .Some(there) && there.switches()) { return .Some(.NoSuchSeat) }
+    let before = tx.len()
+    if v.drives(see) && vehicle != v.steers {
+        let at = begin(mut tx, wire.CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE)
+        if !proto.authority.put_change_seat(mut tx, v.steers, halted_at(v.steers, now_ms, see), vehicle, seat.to_i8()) {
+            tx.truncate(before)
+            return .Some(.NoVehicle)
+        }
+        end(mut tx, at)
+    } else {
+        let at = begin(mut tx, wire.CMSG_REQUEST_VEHICLE_SWITCH_SEAT)
+        proto.authority.put_switch_seat(mut tx, vehicle, seat)
+        end(mut tx, at)
+    }
+    .None
+}
+
+/// Throws somebody out of the vehicle that we steer.
+pub fn Vehicles.eject(v: Vehicles, passenger: u64, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
+    if v.mine(see) is .None { return .Some(.OnFoot) }
+    let .Some(s) = v.seat_of(passenger) else { return .Some(.NoSuchSeat) }
+    let drives = v.drives(see) && v.root(v.steers) == v.steers && v.root(s.vehicle) == v.steers
+    if !drives || !(see.tables.seat(s.id, s.seat) is .Some(f) && f.ejects()) { return .Some(.NotAllowed) }
+    send_guid(mut tx, wire.CMSG_CONTROLLER_EJECT_PASSENGER, passenger)
+    .None
+}
+
+/// Uses a unit that does something to whoever clicks it: gets on a vehicle, or a player's mount
+/// that has a seat free.
+pub fn Play.board(p: Play, unit: u64, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
+    let .Some(there) = see.objects.position(unit) else { return .Some(.NoVehicle) }
+    if apart(p.stand.pose(), there) > SERVICE_RANGE + see.reach_beyond(unit) { return .Some(.NotFromHere) }
+    if see.is_player(unit) {
+        if p.vehicles.id_of(unit) == 0 { return .Some(.NoVehicle) }
+        send_guid(mut tx, wire.CMSG_PLAYER_VEHICLE_ENTER, unit)
+        return .None
+    }
+    let more = see.field(unit, fields.UNIT_FLAGS2)
+    let clicks = see.field(unit, fields.UNIT_NPC_FLAGS) & NPC_SPELL_CLICK != 0 && more & 0x2000 == 0
+    // Some are only for the group of whoever brought them.
+    if !clicks || (more & 0x1000 != 0 && !(p.in_group(see.controller(unit)) || see.controller(unit) == see.me())) { return .Some(.NoVehicle) }
+    send_guid(mut tx, wire.CMSG_SPELLCLICK, unit)
+    .None
+}
+
+pub const NPC_SPELL_CLICK: u32 = 0x0100_0000
+
+/// Large vehicles are clicked from farther away.
+priv fn See.reach_beyond(s: See, unit: u64) -> f32 {
+    let reach = std.f32.from_bits(s.field(unit, fields.UNIT_COMBATREACH))
+    if reach > 0.0 && reach < 100.0 { reach } else { 0.0 }
+}
+
+// --- Aiming -------------------------------------------------------------------------------------
+
+/// How a kind of vehicle aims: the lowest and the highest angle in radians, whether we can choose
+/// it, and whether we can choose how hard it shoots.
+@derive(Copy)
+pub struct Sights { pub low: f32, pub high: f32, pub angle: bool, pub power: bool }
+
+pub fn Tables.sights(t: Tables, vehicle: u32) -> Option<Sights> {
+    let r = t.table(.Vehicles).find(vehicle)?
+    let flags = r.u32(1)
+    let (low, high) = if flags & 0x40 != 0 { (r.f32(4), r.f32(5)) } else { (-1.5707964f32, 1.5707964f32) }
+    .Some(Sights { low, high, angle: flags & 0x400 != 0, power: flags & 0x800 != 0 })
+}
+
+/// Raises or lowers the aim of the vehicle that we steer to this angle, or as near as it goes. The
+/// new angle, `.None` when it has none. There is no packet for it: the angle goes out with the
+/// vehicle's movement.
+pub fn Vehicles.aim(mut v: Vehicles, pitch: f32, see: See) -> Option<f32> {
+    if !v.drives(see) || !pitch.is_finite() { return .None }
+    let s = see.tables.sights(v.id_of(v.steers))?
+    if !s.angle { return .None }
+    v.pitch = if pitch < s.low { s.low } else if s.high <= pitch { s.high } else { pitch }
+    .Some(v.pitch)
+}
+
+/// The angle as a part of what the vehicle can do, from 0 to 1.
+pub fn Sights.part(s: Sights, pitch: f32) -> f32 { if (s.high - s.low).abs() <= 0.0001 { 0.0 } else { (pitch - s.low) / (s.high - s.low) } }

@@ -1,0 +1,669 @@
+/// Quests: what givers offer and want, the quest log, progress, and sharing.
+///
+/// From wrathplus-protocol/src/wrath_npc.rs, wrath_quest.rs, wrath_quests_completed.rs and
+/// types/quest/. Four things differ:
+/// - A giver's mark keeps its native number, see `MARK_*`. There it becomes a 1.12 one.
+/// - Reputation rewards and the emotes at the end of a packet are read. There they are ignored.
+/// - A packet must end where its layout does. There some may be longer.
+/// - A finished quest's honor, talents and arena points are kept.
+///
+/// SMSG_QUESTLOG_FULL has no body. SMSG_QUESTUPDATE_FAILED, _FAILEDTIMER and _COMPLETE are one quest
+/// id, and SMSG_QUESTGIVER_QUEST_INVALID one reason: `proto.npc.only_u32` reads them.
+///
+/// These requests are one value, or nothing:
+/// - whole GUID of the giver: CMSG_QUESTGIVER_HELLO, CMSG_QUESTGIVER_STATUS_QUERY
+/// - quest id as u32: CMSG_QUEST_QUERY, CMSG_PUSHQUESTTOPARTY, CMSG_QUEST_CONFIRM_ACCEPT
+/// - place in the log as u8: CMSG_QUESTLOG_REMOVE_QUEST
+/// - nothing: CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY, CMSG_QUERY_QUESTS_COMPLETED,
+///   CMSG_QUESTGIVER_CANCEL
+namespace proto.quest
+
+// What stands over a quest giver's head. "Low" is a quest far below us, which shows no mark.
+pub const MARK_NONE: u8 = 0
+/// Grey "!": a quest for later.
+pub const MARK_LATER: u8 = 1
+pub const MARK_LOW: u8 = 2
+pub const MARK_LOW_REPEAT_REWARD: u8 = 3
+pub const MARK_LOW_REPEAT: u8 = 4
+/// Grey "?": we have the quest and it isn't done.
+pub const MARK_UNFINISHED: u8 = 5
+/// Blue "?".
+pub const MARK_REPEAT_REWARD: u8 = 6
+/// Blue "!".
+pub const MARK_REPEAT: u8 = 7
+/// Yellow "!".
+pub const MARK_NEW: u8 = 8
+/// Yellow "?". Only the second shows on the minimap.
+pub const MARK_REWARD_NEAR: u8 = 9
+pub const MARK_REWARD: u8 = 10
+
+// Quest flags, from `Template` and most giver packets.
+pub const FLAG_STAY_ALIVE: u32 = 0x0001
+/// When one accepts, the rest of the party is asked: SMSG_QUEST_CONFIRM_ACCEPT.
+pub const FLAG_PARTY_ACCEPT: u32 = 0x0002
+pub const FLAG_SHARABLE: u32 = 0x0008
+/// Rewards are shown only when the quest is handed in.
+pub const FLAG_HIDDEN_REWARDS: u32 = 0x0200
+/// Accepted and done in one step. Never in the log.
+pub const FLAG_AUTO_REWARDED: u32 = 0x0400
+/// Accepted as soon as its details are shown.
+pub const FLAG_AUTO_ACCEPT: u32 = 0x0008_0000
+
+// What a party member did with a quest we shared, or we with theirs.
+pub const SHARE_SENT: u8 = 0
+pub const SHARE_CANNOT_TAKE: u8 = 1
+pub const SHARE_ACCEPTED: u8 = 2
+/// The one answer a player gives.
+pub const SHARE_DECLINED: u8 = 3
+pub const SHARE_BUSY: u8 = 4
+pub const SHARE_LOG_FULL: u8 = 5
+pub const SHARE_HAS_QUEST: u8 = 6
+pub const SHARE_FINISHED: u8 = 7
+pub const SHARE_NOT_TODAY: u8 = 8
+pub const SHARE_TIMED_OUT: u8 = 9
+pub const SHARE_NO_PARTY: u8 = 10
+
+/// The high bit of `Goal.target` and `Kill.target`: the rest is an object's entry, not a creature's.
+pub const TARGET_IS_OBJECT: u32 = 0x8000_0000
+
+/// Most quests one CMSG_QUEST_POI_QUERY may name, which is the size of the log.
+pub const PLACES_MAX: u64 = 25
+
+/// The mark of one quest giver, one of `MARK_*`.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub npc: u64, pub mark: u8 }
+
+impl proto.npc.Row for Mark {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Mark { npc: r.u64_le()?, mark: r.u8()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_QUESTGIVER_STATUS.
+pub fn mark(d: [u8]) -> Option<Mark> {
+    let at: u64 = 0
+    let row = Mark.read(d, mut at)?
+    if at != d.len() { return .None }
+    .Some(row)
+}
+
+/// Reads SMSG_QUESTGIVER_STATUS_MULTIPLE.
+pub fn marks(d: [u8]) -> Option<proto.npc.Rows<Mark>> { proto.npc.counted<Mark>(d) }
+
+/// A quest in a giver's list.
+@derive(Copy)
+pub struct Offer {
+    pub quest: u32,
+    /// One of `MARK_*`: whether it is new, unfinished or ready to hand in.
+    pub mark: u32,
+    /// -1 is always the player's own level.
+    pub level: i32,
+    pub flags: u32,
+    pub repeatable: bool,
+    pub title: [u8],
+}
+
+impl proto.npc.Row for Offer {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Offer {
+            quest: r.u32_le()?, mark: r.u32_le()?, level: r.i32_le()?, flags: r.u32_le()?,
+            repeatable: r.u8()? != 0u8, title: proto.npc.text(d, mut r)?,
+        }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// The list of a giver that has several quests and no menu.
+@derive(Copy)
+pub struct Offers {
+    pub npc: u64,
+    pub greeting: [u8],
+    pub emote: proto.npc.Emote,
+    pub quests: proto.npc.Rows<Offer>,
+}
+
+/// Reads SMSG_QUESTGIVER_QUEST_LIST.
+pub fn offers(d: [u8]) -> Option<Offers> {
+    let r = std.bytes.Reader.new(d)
+    let npc = r.u64_le()?
+    let greeting = proto.npc.text(d, mut r)?
+    let emote = proto.npc.Emote { delay: r.u32_le()?, emote: r.u32_le()? }
+    let count = r.u8()?.to_u32()
+    let at = r.pos()
+    let quests = proto.npc.rows<Offer>(d, mut at, count)?
+    if at != d.len() { return .None }
+    .Some(Offers { npc, greeting, emote, quests })
+}
+
+/// So many of one item, as a giver shows them.
+@derive(Copy, Eq, Show)
+pub struct Item { pub item: u32, pub count: u32, pub display: u32 }
+
+impl proto.npc.Row for Item {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Item { item: r.u32_le()?, count: r.u32_le()?, display: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reputation from a quest. `value` is a column of QuestFactionReward; `exact` counts hundredths of
+/// a point and wins when it isn't 0.
+@derive(Copy, Eq, Show)
+pub struct Standing { pub faction: u32, pub value: i32, pub exact: i32 }
+
+/// What a quest gives besides items.
+@derive(Copy)
+pub struct Pay {
+    /// In copper. Below 0, the quest costs money.
+    pub money: i32,
+    pub xp: u32,
+    /// Ten times the honor.
+    pub honor: u32,
+    pub honor_factor: f32,
+    /// The spell to show, and the one that is cast.
+    pub spell: u32,
+    pub cast: i32,
+    pub title: u32,
+    pub talents: u32,
+    pub arena: u32,
+    pub reputation_mask: u32,
+    pub reputation: [Standing; 5],
+}
+
+/// Reads a `Pay`. SMSG_QUESTGIVER_OFFER_REWARD has one more word in it than the details do.
+priv fn pay(mut r: std.bytes.Reader, extra: bool) -> Option<Pay> {
+    let p = Pay {
+        money: r.i32_le()?, xp: r.u32_le()?, honor: r.u32_le()?, honor_factor: proto.npc.float(mut r)?,
+        spell: 0, cast: 0, title: 0, talents: 0, arena: 0, reputation_mask: 0,
+        reputation: [Standing { faction: 0, value: 0, exact: 0 }; 5],
+    }
+    // Always 8.
+    if extra { r.skip(4)? }
+    p.spell = r.u32_le()?
+    p.cast = r.i32_le()?
+    p.title = r.u32_le()?
+    p.talents = r.u32_le()?
+    p.arena = r.u32_le()?
+    p.reputation_mask = r.u32_le()?
+    p.reputation = standings(mut r)?
+    .Some(p)
+}
+
+/// Five factions, then five values, then five exact values.
+priv fn standings(mut r: std.bytes.Reader) -> Option<[Standing; 5]> {
+    let all = [Standing { faction: 0, value: 0, exact: 0 }; 5]
+    for i in 0u64..5u64 { all[i].faction = r.u32_le()? }
+    for i in 0u64..5u64 { all[i].value = r.i32_le()? }
+    for i in 0u64..5u64 { all[i].exact = r.i32_le()? }
+    .Some(all)
+}
+
+/// A quest on offer, before we take it.
+@derive(Copy)
+pub struct Details {
+    /// The giver: an NPC, an object, an item, or the player who shares it.
+    pub npc: u64,
+    pub sharer: u64,
+    pub quest: u32,
+    pub title: [u8],
+    pub text: [u8],
+    pub objectives: [u8],
+    /// Servers set it for details opened from a menu. It isn't `FLAG_AUTO_ACCEPT`.
+    pub from_menu: bool,
+    pub flags: u32,
+    pub players: u32,
+    pub finished: bool,
+    /// We get one of these, and all of `rewards`.
+    pub choices: proto.npc.Rows<Item>,
+    pub rewards: proto.npc.Rows<Item>,
+    pub pay: Pay,
+    /// Here `emote` comes before `delay` in the packet; the fields are right.
+    pub emotes: proto.npc.Rows<EmoteFirst>,
+}
+
+/// A gesture written the other way round from `proto.npc.Emote`.
+@derive(Copy, Eq, Show)
+pub struct EmoteFirst { pub emote: u32, pub delay: u32 }
+
+impl proto.npc.Row for EmoteFirst {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = EmoteFirst { emote: r.u32_le()?, delay: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_QUESTGIVER_QUEST_DETAILS.
+pub fn details(d: [u8]) -> Option<Details> {
+    let r = std.bytes.Reader.new(d)
+    let npc = r.u64_le()?
+    let sharer = r.u64_le()?
+    let quest = r.u32_le()?
+    let title = proto.npc.text(d, mut r)?
+    let story = proto.npc.text(d, mut r)?
+    let objectives = proto.npc.text(d, mut r)?
+    let from_menu = r.u8()? != 0u8
+    let flags = r.u32_le()?
+    let players = r.u32_le()?
+    let finished = r.u8()? != 0u8
+    let choices = items(d, mut r)?
+    let rewards = items(d, mut r)?
+    let pay = pay(mut r, false)?
+    let count = r.u32_le()?
+    let at = r.pos()
+    let emotes = proto.npc.rows<EmoteFirst>(d, mut at, count)?
+    if at != d.len() { return .None }
+    .Some(Details { npc, sharer, quest, title, text: story, objectives, from_menu, flags, players, finished, choices, rewards, pay, emotes })
+}
+
+/// A list of items behind its count.
+priv fn items(d: [u8], mut r: std.bytes.Reader) -> Option<proto.npc.Rows<Item>> {
+    let count = r.u32_le()?
+    let at = r.pos()
+    let all = proto.npc.rows<Item>(d, mut at, count)?
+    r.seek(at)?
+    .Some(all)
+}
+
+/// What a giver still wants before we can hand a quest in.
+@derive(Copy)
+pub struct Progress {
+    pub npc: u64,
+    pub quest: u32,
+    pub title: [u8],
+    pub text: [u8],
+    pub emote: proto.npc.Emote,
+    /// Closing this closes the whole conversation.
+    pub closes: bool,
+    pub flags: u32,
+    pub players: u32,
+    pub money: u32,
+    pub items: proto.npc.Rows<Item>,
+    /// We have it all, so CMSG_QUESTGIVER_REQUEST_REWARD will be answered.
+    pub complete: bool,
+}
+
+/// Reads SMSG_QUESTGIVER_REQUEST_ITEMS.
+pub fn progress(d: [u8]) -> Option<Progress> {
+    let r = std.bytes.Reader.new(d)
+    let npc = r.u64_le()?
+    let quest = r.u32_le()?
+    let title = proto.npc.text(d, mut r)?
+    let story = proto.npc.text(d, mut r)?
+    let emote = proto.npc.Emote { delay: r.u32_le()?, emote: r.u32_le()? }
+    let closes = r.u32_le()? != 0u32
+    let flags = r.u32_le()?
+    let players = r.u32_le()?
+    let money = r.u32_le()?
+    let items = items(d, mut r)?
+    let complete = r.u32_le()? != 0u32
+    // Always 4, 8 and 16.
+    r.skip(12)?
+    if !r.is_empty() { return .None }
+    .Some(Progress { npc, quest, title, text: story, emote, closes, flags, players, money, items, complete })
+}
+
+/// What a finished quest pays, before we take it.
+@derive(Copy)
+pub struct Reward {
+    pub npc: u64,
+    pub quest: u32,
+    pub title: [u8],
+    pub text: [u8],
+    /// The next quest opens right after.
+    pub leads_on: bool,
+    pub flags: u32,
+    pub players: u32,
+    pub emotes: proto.npc.Rows<proto.npc.Emote>,
+    pub choices: proto.npc.Rows<Item>,
+    pub rewards: proto.npc.Rows<Item>,
+    pub pay: Pay,
+}
+
+/// Reads SMSG_QUESTGIVER_OFFER_REWARD.
+pub fn reward(d: [u8]) -> Option<Reward> {
+    let r = std.bytes.Reader.new(d)
+    let npc = r.u64_le()?
+    let quest = r.u32_le()?
+    let title = proto.npc.text(d, mut r)?
+    let story = proto.npc.text(d, mut r)?
+    let leads_on = r.u8()? != 0u8
+    let flags = r.u32_le()?
+    let players = r.u32_le()?
+    let count = r.u32_le()?
+    let at = r.pos()
+    let emotes = proto.npc.rows<proto.npc.Emote>(d, mut at, count)?
+    r.seek(at)?
+    let choices = items(d, mut r)?
+    let rewards = items(d, mut r)?
+    let pay = pay(mut r, true)?
+    if !r.is_empty() { return .None }
+    .Some(Reward { npc, quest, title, text: story, leads_on, flags, players, emotes, choices, rewards, pay })
+}
+
+/// What a handed-in quest gave. Items come by their own packets.
+@derive(Copy, Eq, Show)
+pub struct Done { pub quest: u32, pub xp: u32, pub money: u32, pub honor: u32, pub talents: u32, pub arena: u32 }
+
+/// Reads SMSG_QUESTGIVER_QUEST_COMPLETE.
+pub fn done(d: [u8]) -> Option<Done> {
+    let r = std.bytes.Reader.new(d)
+    let q = Done {
+        quest: r.u32_le()?, xp: r.u32_le()?, money: r.u32_le()?, honor: r.u32_le()?, talents: r.u32_le()?,
+        arena: r.u32_le()?,
+    }
+    if !r.is_empty() { return .None }
+    .Some(q)
+}
+
+/// A reward we could not take. `reason` is an inventory error.
+@derive(Copy, Eq, Show)
+pub struct Refusal { pub quest: u32, pub reason: u32 }
+
+/// Reads SMSG_QUESTGIVER_QUEST_FAILED.
+pub fn refused(d: [u8]) -> Option<Refusal> {
+    let r = std.bytes.Reader.new(d)
+    let q = Refusal { quest: r.u32_le()?, reason: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(q)
+}
+
+/// So many of one item. 0 of item 0 is none.
+@derive(Copy, Eq, Show)
+pub struct Stack { pub item: u32, pub count: u32 }
+
+/// Something to kill, use or talk to, and what it drops for the quest.
+@derive(Copy)
+pub struct Goal {
+    /// A creature's entry, or an object's with `TARGET_IS_OBJECT`. 0 is no goal.
+    pub target: u32,
+    pub count: u32,
+    pub drop: Stack,
+    /// Empty when the target's own name says enough.
+    pub text: [u8],
+}
+
+/// All that the quest log knows of a quest. Decode it when it comes, and keep what you need: it is
+/// some 500 bytes and borrows its texts from the packet.
+@derive(Copy)
+pub struct Template {
+    pub quest: u32,
+    /// 0 is a quest that is done as soon as it is taken, 2 a normal one.
+    pub method: u32,
+    pub level: i32,
+    pub min_level: u32,
+    /// An area when above 0, or a row of QuestSort when below.
+    pub zone_or_sort: i32,
+    pub kind: u32,
+    pub players: u32,
+    /// Reputation to reach, and one not to pass. Faction 0 is none.
+    pub at_least: (u32, i32),
+    pub at_most: (u32, i32),
+    pub next: u32,
+    /// A column of QuestXP, not an amount.
+    pub xp_column: u32,
+    pub money: i32,
+    pub money_max_level: u32,
+    pub spell: u32,
+    pub cast: i32,
+    pub honor: u32,
+    pub honor_factor: f32,
+    /// An item the giver hands us for the quest.
+    pub given: u32,
+    pub flags: u32,
+    pub title_reward: u32,
+    /// Players to kill.
+    pub players_slain: u32,
+    pub talents: u32,
+    pub arena: u32,
+    pub reputation_mask: u32,
+    pub rewards: [Stack; 4],
+    pub choices: [Stack; 6],
+    pub reputation: [Standing; 5],
+    pub map: u32,
+    pub x: f32,
+    pub y: f32,
+    pub point: u32,
+    pub title: [u8],
+    pub objectives: [u8],
+    pub text: [u8],
+    /// What to do in a quest about a place or an event.
+    pub area: [u8],
+    /// Shown when all is done.
+    pub ending: [u8],
+    pub goals: [Goal; 4],
+    pub items: [Stack; 6],
+}
+
+/// Reads SMSG_QUEST_QUERY_RESPONSE.
+pub fn template(d: [u8]) -> Option<Template> {
+    let r = std.bytes.Reader.new(d)
+    let no = Stack { item: 0, count: 0 }
+    let t = Template {
+        quest: r.u32_le()?, method: r.u32_le()?, level: r.i32_le()?, min_level: r.u32_le()?,
+        zone_or_sort: r.i32_le()?, kind: r.u32_le()?, players: r.u32_le()?,
+        at_least: (r.u32_le()?, r.i32_le()?), at_most: (r.u32_le()?, r.i32_le()?),
+        next: r.u32_le()?, xp_column: r.u32_le()?, money: r.i32_le()?, money_max_level: r.u32_le()?,
+        spell: r.u32_le()?, cast: r.i32_le()?, honor: r.u32_le()?, honor_factor: proto.npc.float(mut r)?,
+        given: r.u32_le()?, flags: r.u32_le()?, title_reward: r.u32_le()?, players_slain: r.u32_le()?,
+        talents: r.u32_le()?, arena: r.u32_le()?, reputation_mask: r.u32_le()?,
+        rewards: [stack(mut r)?, stack(mut r)?, stack(mut r)?, stack(mut r)?],
+        choices: [no; 6],
+        reputation: [Standing { faction: 0, value: 0, exact: 0 }; 5],
+        map: 0, x: 0.0, y: 0.0, point: 0, title: d[0..0], objectives: d[0..0], text: d[0..0], area: d[0..0], ending: d[0..0],
+        goals: [Goal { target: 0, count: 0, drop: no, text: d[0..0] }; 4],
+        items: [no; 6],
+    }
+    for i in 0u64..6u64 { t.choices[i] = stack(mut r)? }
+    t.reputation = standings(mut r)?
+    t.map = r.u32_le()?
+    t.x = proto.npc.float(mut r)?
+    t.y = proto.npc.float(mut r)?
+    t.point = r.u32_le()?
+    t.title = proto.npc.text(d, mut r)?
+    t.objectives = proto.npc.text(d, mut r)?
+    t.text = proto.npc.text(d, mut r)?
+    t.area = proto.npc.text(d, mut r)?
+    t.ending = proto.npc.text(d, mut r)?
+    for i in 0u64..4u64 {
+        t.goals[i].target = r.u32_le()?
+        t.goals[i].count = r.u32_le()?
+        t.goals[i].drop = stack(mut r)?
+    }
+    for i in 0u64..6u64 { t.items[i] = stack(mut r)? }
+    for i in 0u64..4u64 { t.goals[i].text = proto.npc.text(d, mut r)? }
+    if !r.is_empty() { return .None }
+    .Some(t)
+}
+
+priv fn stack(mut r: std.bytes.Reader) -> Option<Stack> { .Some(Stack { item: r.u32_le()?, count: r.u32_le()? }) }
+
+/// One more kill, object used or person spoken to.
+@derive(Copy, Eq, Show)
+pub struct Kill {
+    pub quest: u32,
+    /// As `Goal.target`.
+    pub target: u32,
+    pub count: u32,
+    pub needed: u32,
+    pub who: u64,
+}
+
+/// Reads SMSG_QUESTUPDATE_ADD_KILL.
+pub fn killed(d: [u8]) -> Option<Kill> {
+    let r = std.bytes.Reader.new(d)
+    let k = Kill { quest: r.u32_le()?, target: r.u32_le()?, count: r.u32_le()?, needed: r.u32_le()?, who: r.u64_le()? }
+    if !r.is_empty() { return .None }
+    .Some(k)
+}
+
+/// Reads SMSG_QUESTUPDATE_ADD_ITEM. AzerothCore sends it empty, which is 0 of item 0: count the bags.
+pub fn gained(d: [u8]) -> Option<Stack> {
+    if d.len() == 0 { return .Some(Stack { item: 0, count: 0 }) }
+    let r = std.bytes.Reader.new(d)
+    let s = stack(mut r)?
+    if !r.is_empty() { return .None }
+    .Some(s)
+}
+
+/// One more player killed for a quest.
+@derive(Copy, Eq, Show)
+pub struct PlayerKill { pub quest: u32, pub count: u32, pub needed: u32 }
+
+/// Reads SMSG_QUESTUPDATE_ADD_PVP_KILL.
+pub fn player_killed(d: [u8]) -> Option<PlayerKill> {
+    let r = std.bytes.Reader.new(d)
+    let k = PlayerKill { quest: r.u32_le()?, count: r.u32_le()?, needed: r.u32_le()? }
+    if !r.is_empty() { return .None }
+    .Some(k)
+}
+
+/// A party member took a quest that the whole party may join.
+@derive(Copy)
+pub struct Joint { pub quest: u32, pub title: [u8], pub who: u64 }
+
+/// Reads SMSG_QUEST_CONFIRM_ACCEPT. Only a yes is answered.
+pub fn joint(d: [u8]) -> Option<Joint> {
+    let r = std.bytes.Reader.new(d)
+    let j = Joint { quest: r.u32_le()?, title: proto.npc.text(d, mut r)?, who: r.u64_le()? }
+    if !r.is_empty() { return .None }
+    .Some(j)
+}
+
+/// What came of sharing a quest with `who`, one of `SHARE_*`.
+@derive(Copy, Eq, Show)
+pub struct Shared { pub who: u64, pub answer: u8 }
+
+/// Reads MSG_QUEST_PUSH_RESULT.
+pub fn shared(d: [u8]) -> Option<Shared> {
+    let r = std.bytes.Reader.new(d)
+    let s = Shared { who: r.u64_le()?, answer: r.u8()? }
+    if !r.is_empty() { return .None }
+    .Some(s)
+}
+
+/// Where one quest is done.
+@derive(Copy)
+pub struct Places { pub quest: u32, pub all: proto.npc.Rows<Place> }
+
+/// An outline on the map.
+@derive(Copy)
+pub struct Place {
+    pub id: u32,
+    /// Which goal it is for. -1 is where to hand the quest in.
+    pub goal: i32,
+    pub map: u32,
+    pub area: u32,
+    pub floor: u32,
+    pub unknown: [u32; 2],
+    pub corners: proto.npc.Rows<Corner>,
+}
+
+/// World x and y, in whole yards.
+@derive(Copy, Eq, Show)
+pub struct Corner { pub x: i32, pub y: i32 }
+
+impl proto.npc.Row for Corner {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Corner { x: r.i32_le()?, y: r.i32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+impl proto.npc.Row for Place {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let id = r.u32_le()?
+        let goal = r.i32_le()?
+        let map = r.u32_le()?
+        let area = r.u32_le()?
+        let floor = r.u32_le()?
+        let unknown = [r.u32_le()?, r.u32_le()?]
+        let count = r.u32_le()?
+        at = r.pos()
+        .Some(Place { id, goal, map, area, floor, unknown, corners: proto.npc.rows<Corner>(d, mut at, count)? })
+    }
+}
+
+impl proto.npc.Row for Places {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let quest = r.u32_le()?
+        let count = r.u32_le()?
+        at = r.pos()
+        .Some(Places { quest, all: proto.npc.rows<Place>(d, mut at, count)? })
+    }
+}
+
+/// Reads SMSG_QUEST_POI_QUERY_RESPONSE.
+pub fn places(d: [u8]) -> Option<proto.npc.Rows<Places>> { proto.npc.counted<Places>(d) }
+
+/// A quest we have finished before.
+@derive(Copy, Eq, Show)
+pub struct Past { pub quest: u32 }
+
+impl proto.npc.Row for Past {
+    fn read(d: [u8], mut at: u64) -> Option<Self> {
+        let r = proto.npc.from(d, at)?
+        let row = Past { quest: r.u32_le()? }
+        at = r.pos()
+        .Some(row)
+    }
+}
+
+/// Reads SMSG_QUERY_QUESTS_COMPLETED_RESPONSE.
+pub fn finished(d: [u8]) -> Option<proto.npc.Rows<Past>> { proto.npc.counted<Past>(d) }
+
+/// Writes CMSG_QUESTGIVER_QUERY_QUEST, which asks for `Details`.
+pub fn put_ask(mut b: std.bytes.Bytes, npc: u64, quest: u32) {
+    put_hand_in(mut b, npc, quest)
+    b.push_byte(0u8)
+}
+
+/// Writes CMSG_QUESTGIVER_ACCEPT_QUEST.
+pub fn put_accept(mut b: std.bytes.Bytes, npc: u64, quest: u32) {
+    put_hand_in(mut b, npc, quest)
+    b.push_u32_le(0)
+}
+
+/// Writes CMSG_QUESTGIVER_COMPLETE_QUEST, or CMSG_QUESTGIVER_REQUEST_REWARD, which is the same.
+pub fn put_hand_in(mut b: std.bytes.Bytes, npc: u64, quest: u32) {
+    b.push_u64_le(npc)
+    b.push_u32_le(quest)
+}
+
+/// Writes CMSG_QUESTGIVER_CHOOSE_REWARD. `choice` counts from 0, and is 0 when there is none.
+pub fn put_choose(mut b: std.bytes.Bytes, npc: u64, quest: u32, choice: u32) {
+    put_hand_in(mut b, npc, quest)
+    b.push_u32_le(choice)
+}
+
+/// Writes CMSG_QUESTLOG_SWAP_QUEST.
+pub fn put_swap(mut b: std.bytes.Bytes, one: u8, other: u8) {
+    b.push_byte(one)
+    b.push_byte(other)
+}
+
+/// Writes our MSG_QUEST_PUSH_RESULT to whoever shared a quest with us.
+pub fn put_answer(mut b: std.bytes.Bytes, sharer: u64, quest: u32, answer: u8) {
+    put_hand_in(mut b, sharer, quest)
+    b.push_byte(answer)
+}
+
+/// Writes CMSG_QUEST_POI_QUERY. False, with nothing written, for more than `PLACES_MAX` quests.
+pub fn put_places_query(mut b: std.bytes.Bytes, quests: [u32]) -> bool {
+    if quests.len() > PLACES_MAX { return false }
+    b.push_u32_le(quests.len().to_u32())
+    for q in quests { b.push_u32_le(q) }
+    true
+}

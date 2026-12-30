@@ -1,0 +1,130 @@
+namespace record
+
+/// Two blocks, of two records and one.
+priv fn small() -> Vec<u8> {
+    let z = std.compress.zstd.CompressScratch.new()
+    let (b, plain) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    b.push_bytes(HEADER)
+    put_begin(mut plain, 0, Begin { guid: ME, unix_ms: 1_767_000_000_000, late: false })
+    put_record(mut plain, 5_000, wire.SMSG_PONG, [1u8, 2u8, 3u8, 4u8])
+    put_block(mut b, 0, Head { until_us: 5_000, count: 2, begins: true }, plain, mut z)
+    plain.clear()
+    put_record(mut plain, 9_000_000, wire.MSG_MOVE_HEARTBEAT | SENT, [9u8])
+    put_block(mut b, 9_000_000, Head { until_us: 9_000_000, count: 1, begins: false }, plain, mut z)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "a recording comes back as it was written" {
+    let assert .Some(r) = Recording.open(small())
+    assert !r.torn && r.marks.len() == 2 && r.length_ms() == 9_000
+    assert r.marks[0].begins && !r.marks[1].begins && r.marks[0].count == 2 && r.marks[0].until_ms == 5 && r.marks[1].from_ms == 9_000
+    assert r.begin(0) == .Some(Begin { guid: ME, unix_ms: 1_767_000_000_000, late: false }) && r.begin(1) is .None && r.begin(9) is .None
+    let all: Vec<(u64, u16, bool, u64)> = []
+    r.each({ us, op, sent, body => all.push((us, op, sent, body.len())) })
+    assert all == [(5_000u64, wire.SMSG_PONG, false, 4u64), (9_000_000, wire.MSG_MOVE_HEARTBEAT, true, 1)]
+}
+
+/// WrathPlus's reader, wrath_capture.rs `read`: a strict walk over whole records.
+priv fn walk(d: [u8]) -> Option<(u32, bool)> {
+    if d.len() < 12 || d[0..8] != b"AZBWRPK1" || std.bytes.load_u32_le(d, 8) != 12340 { return .None }
+    let at: u64 = 12
+    let n: u32 = 0
+    while at < d.len() {
+        if at + 14 > d.len() { return .Some((n, true)) }
+        let size = std.bytes.load_u32_le(d, at + 10).to_u64()
+        if at + 14 + size > d.len() { return .Some((n, true)) }
+        n += 1
+        at += 14 + size
+    }
+    .Some((n, false))
+}
+
+test "WrathPlus's reader finds whole records in ours, and what it can read in the plain form" {
+    assert walk(small()) == .Some((2, false))
+    let assert .Some(r) = Recording.open(small())
+    let b = std.bytes.Bytes.new()
+    r.plain(mut b)
+    // Only the server's packet, and it is as WrathPlus's recorder writes it.
+    assert b.len() == 12 + 14 + 4 && walk(b) == .Some((1, false))
+    assert std.bytes.load_u64_le(b, 12) == 5_000 && std.bytes.load_u16_le(b, 20) == wire.SMSG_PONG && std.bytes.load_u32_le(b, 22) == 4
+    // It plays here too.
+    let assert .Some(again) = Recording.open(std.bytes.Bytes.into_vec(move b))
+    assert again.marks.len() == 1 && again.marks[0].begins && !again.torn
+}
+
+test "a file that was cut anywhere reads up to its last whole block" {
+    let d = small()
+    let first = 12 + 14 + std.bytes.load_u32_le(d, 12 + 10).to_u64()
+    for n in 0u64..d.len() {
+        let r = Recording.open(d[0..n].to_vec())
+        if n < first {
+            assert r is .None
+            continue
+        }
+        let assert .Some(x) = r
+        assert x.marks.len() == 1 && x.torn == (n > first) && x.length_ms() == 5
+    }
+    // The machine went down, and the file system had made room that was never written.
+    let zeros = d.clone()
+    for _i in 0u32..500u32 { zeros.push(0u8) }
+    let assert .Some(x) = Recording.open(move zeros)
+    assert x.marks.len() == 2 && x.torn
+    // One byte of the second block is wrong, wherever it is.
+    for n in first + 14 + HEAD..d.len() {
+        let bad = d.clone()
+        bad[n] = bad[n] ^ 0x40
+        let assert .Some(y) = Recording.open(move bad)
+        assert y.marks.len() == 1 && y.torn
+    }
+}
+
+test "junk is no recording, and never a trap" (seed: u64) {
+    let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1u64
+    let d = small()
+    if seed % 3 == 0 { d.truncate(12) }
+    for _i in 0u64..1 + seed % 40 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        if seed % 3 == 0 { d.push((x >> 20).to_u8()) } else { d[12 + (x >> 8) % (d.len() - 12)] = (x >> 40).to_u8() }
+    }
+    if Recording.open(move d) is .Some(r) {
+        let n: u64 = 0
+        r.each({ _, _, _, _ => n += 1 })
+        for i in 0u64..r.marks.len() { let _ = r.begin(i) }
+        assert r.length_ms() >= r.marks[0].from_ms
+    }
+}
+
+test "what may not be kept" {
+    for op in [wire.SMSG_AUTH_CHALLENGE, wire.SMSG_AUTH_RESPONSE, wire.SMSG_WARDEN_DATA, wire.SMSG_REDIRECT_CLIENT, wire.SMSG_UPDATE_ACCOUNT_DATA, wire.SMSG_MULTIPLE_PACKETS] {
+        assert !keeps(op, false, [])
+    }
+    for op in [wire.CMSG_AUTH_SESSION, wire.CMSG_WARDEN_DATA, wire.CMSG_REDIRECTION_AUTH_PROOF, wire.CMSG_UPDATE_ACCOUNT_DATA, wire.CMSG_JOIN_CHANNEL, wire.CMSG_CHANNEL_PASSWORD] {
+        assert !keeps(op.to_u16(), true, [])
+    }
+    assert keeps(wire.SMSG_MESSAGECHAT, false, []) && keeps(wire.MSG_MOVE_HEARTBEAT, true, [])
+    // One number means two things, and only one of them is a secret.
+    assert keeps(wire.CMSG_JOIN_CHANNEL.to_u16(), false, [])
+}
+
+priv fn line(kind: u8, to: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    assert proto.chat.put_line(mut b, kind, 7, std.bytes.of_str(to), std.bytes.of_str(text))
+    b
+}
+
+test "commands to the server aren't talk" {
+    let op = wire.CMSG_MESSAGECHAT.to_u16()
+    for text in [".account password old new new", "!account password x", "  .account create me secret", ".go 1 2 3"] {
+        assert !keeps(op, true, line(proto.chat.SAY, "", text)) && !keeps(op, true, line(proto.chat.WHISPER, "Jaina", text)) && !keeps(op, true, line(proto.chat.CHANNEL, "General", text))
+    }
+    assert keeps(op, true, line(proto.chat.SAY, "", "hello.")) && keeps(op, true, line(proto.chat.WHISPER, ".Jaina", "hello"))
+    // An addon's line, as AzerothCore takes commands in one.
+    let addon = std.bytes.Bytes.new()
+    assert proto.chat.put_line(mut addon, proto.chat.WHISPER, proto.chat.ADDON, std.bytes.of_str("Me"), std.bytes.of_str("AzerothCore\ti0001account password old new new"))
+    assert !keeps(op, true, addon) && keeps(wire.SMSG_MESSAGECHAT, false, addon)
+    // What can't be read isn't kept.
+    let b = line(proto.chat.WHISPER, "Jaina", "x")
+    for n in 0u64..14u64 { assert !keeps(op, true, b.view_of()[0..n]) }
+}
