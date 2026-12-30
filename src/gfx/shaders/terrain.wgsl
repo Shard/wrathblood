@@ -1,4 +1,6 @@
-// From WrathPlus, crates/wrathplus-assets/src/shaders/terrain.wgsl, at 1cba98f. MIT or Apache-2.0. Unchanged below this line.
+// From WrathPlus, crates/wrathplus-assets/src/shaders/terrain.wgsl, at 1cba98f. MIT or Apache-2.0.
+// Changed: a chunk's alpha maps and its baked shadow are any channels of one map, and maps are shared by
+// chunks (`map_channels`). WrathPlus has a map of four channels for the alphas and one more for the shadow.
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
 #import bevy_pbr::mesh_view_bindings::screen_space_ambient_occlusion_texture
 #endif
@@ -28,7 +30,6 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var layer_array: texture_2d_array<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(104) var alpha_array: texture_2d_array<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(105) var splat_samp: sampler;
-@group(#{MATERIAL_BIND_GROUP}) @binding(110) var shadow_array: texture_2d_array<f32>;
 
 // Per-tile Vec4 uniforms, packed into one buffer (binding 106); the field order must match the Rust
 // `TerrainExtension`. params.x = layer tiling factor; yzw unused.
@@ -182,6 +183,13 @@ fn vertex(in: Vertex) -> TerrainVsOut {
     return out;
 }
 
+// The three alphas and the shadow of a chunk, from the channels of its map. `code` has a digit of base 5
+// for each, the first alpha's the lowest: its channel, or 4 for one that is 0 all over.
+fn map_channels(map: vec4<f32>, code: u32) -> vec4<f32> {
+    var c = array<f32, 5>(map.r, map.g, map.b, map.a, 0.0);
+    return vec4<f32>(c[code % 5u], c[code / 5u % 5u], c[code / 25u % 5u], c[code / 125u % 5u]);
+}
+
 @fragment
 fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // The far-clip wall: the reference clips the detailed world per pixel at its far plane
@@ -209,7 +217,9 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // The alpha and shadow maps (one untiled 64² grid per chunk) share the layers' repeat sampler,
     // so a linear footprint at a chunk edge would wrap to the far edge; a half-texel inset clamps.
     let auv = clamp(in.uv, vec2<f32>(0.5 / 64.0), vec2<f32>(1.0 - 0.5 / 64.0));
-    let a = textureSample(alpha_array, splat_samp, auv, ai);
+    let map = textureSample(alpha_array, splat_samp, auv, ai);
+    let maps = map_channels(map, u32(round(in.uv_b.y)));
+    let a = maps.rgb;
 
     var color = s0.rgb;
     color = mix(color, s1.rgb, a.r);
@@ -254,12 +264,10 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     // MCSH baked shadow. With `pixelShaders` and `specular` on, terrain is one pass through
     // `terrainp_s.bls`, which reads the MCSH bit from the blend texture's alpha (1 lit, 0 shadowed)
     // and uses it twice, below; with them off the reference draws a separate ambient-tint overlay.
-    // Our `shadow_array` is 255 shadowed, 0 lit; a chunk with no MCSH map (`uv_b.y < 0`) is lit.
+    // Ours is 255 shadowed, 0 lit, and 0 all over for a chunk with no MCSH map.
     var shadow_lit = 1.0;
-    let si = in.uv_b.y;
-    if (si >= 0.0) {
-        let mcsh = textureSample(shadow_array, splat_samp, auv, i32(round(si))).r;
-        shadow_lit = 1.0 - mcsh;
+    if (maps.w >= 0.0) {
+        shadow_lit = 1.0 - maps.w;
     }
 
     // The `terrainp_s.bls` combine, then an LDR clamp:

@@ -43,15 +43,31 @@ bool gx_format(uint32_t format, uint32_t *bytes, uint32_t *side) {
 
 // ---- buffers ----
 
+// gfx.blood's CHANGES. Its contents are written for each picture, straight into the memory that the card
+// reads. Whoever does so makes sure that no picture before still needs them: gx_passed says so.
+#define CHANGES 0x10000u
+
+// The place of a buffer that was made with `mappedAtCreation`. wgpu won't draw from a mapped buffer, so it
+// is unmapped again, and the place is used all the same. On Metal it is the buffer's own `contents`, which
+// stay where they are as long as it lives. That is why this is only done there: see gx_open.
+static uint8_t *keep_mapped(WGPUBuffer b, uint64_t size) {
+    uint8_t *at = wgpuBufferGetMappedRange(b, 0, size);
+    wgpuBufferUnmap(b);
+    return at;
+}
+
 uint64_t gx_buffer(Gx *g, uint64_t size, uint32_t usage, const uint8_t *label, size_t n) {
     gx_enter("buffer", label, n);
+    bool changes = usage & CHANGES;
+    usage &= ~CHANGES;
     // Writes are in whole words, so a buffer holds whole words too.
     WGPUBufferDescriptor d = { .label = gx_text(label, n), .size = (size + 3) & ~3ull, .usage = usage | WGPUBufferUsage_CopyDst };
     if (size == 0) { gx_fail("it has no size"); return 0; }
     if (size > g->limits.maxBufferSize) { gx_fail("%llu bytes are more than this card's %llu", (unsigned long long)size, (unsigned long long)g->limits.maxBufferSize); return 0; }
+    if (g->shared && changes) { d.usage |= WGPUBufferUsage_MapWrite; d.mappedAtCreation = 1; }
     WGPUBuffer b = wgpuDeviceCreateBuffer(g->device, &d);
     if (gx_failed()) { if (b) wgpuBufferRelease(b); return 0; }
-    uint64_t id = gx_put(g, GX_BUFFER, b, (GxSlot){ .size = d.size });
+    uint64_t id = gx_put(g, GX_BUFFER, b, (GxSlot){ .size = d.size, .map = d.mappedAtCreation ? keep_mapped(b, d.size) : NULL });
     if (!id) wgpuBufferRelease(b);
     return id;
 }
@@ -66,17 +82,46 @@ static bool write(Gx *g, uint64_t id, uint64_t offset, const void *data, size_t 
         gx_fail("%zu bytes at %llu go past the end of a buffer of %llu", n, (unsigned long long)offset, (unsigned long long)s->size);
         return false;
     }
+    if (s->map) { memcpy(s->map + offset, data, n); return true; }
     wgpuQueueWriteBuffer(g->queue, s->obj, offset, data, n);
     return !gx_failed();
+}
+
+// A buffer that holds these bytes from the start. Where the program and the card share memory they go
+// there directly: no copy, and nothing to wait for.
+uint64_t gx_buffer_of(Gx *g, const uint8_t *data, size_t bytes, uint32_t usage, const uint8_t *label, size_t n) {
+    gx_enter("buffer", label, n);
+    if (!g->shared || bytes == 0 || bytes % 4 || bytes > g->limits.maxBufferSize) {
+        uint64_t id = gx_buffer(g, bytes, usage, label, n);
+        if (!id || write(g, id, 0, data, bytes)) return id;
+        // The error of the write is the one to tell.
+        wgpuBufferRelease(gx_drop(g, id, NULL));
+        return 0;
+    }
+    WGPUBufferDescriptor d = { .label = gx_text(label, n), .size = bytes, .usage = usage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapWrite, .mappedAtCreation = 1 };
+    WGPUBuffer b = wgpuDeviceCreateBuffer(g->device, &d);
+    void *to = gx_failed() ? NULL : wgpuBufferGetMappedRange(b, 0, bytes);
+    if (to) { memcpy(to, data, bytes); wgpuBufferUnmap(b); } else gx_fail("there is no place to write to");
+    uint64_t id = gx_failed() ? 0 : gx_put(g, GX_BUFFER, b, (GxSlot){ .size = bytes });
+    if (!id && b) wgpuBufferRelease(b);
+    return id;
 }
 
 int32_t gx_write(Gx *g, uint64_t id, uint64_t offset, const uint8_t *data, size_t n) { return write(g, id, offset, data, n); }
 int32_t gx_write_floats(Gx *g, uint64_t id, uint64_t offset, const float *data, size_t n) { return write(g, id, offset, data, n * 4); }
 int32_t gx_write_words(Gx *g, uint64_t id, uint64_t offset, const uint32_t *data, size_t n) { return write(g, id, offset, data, n * 4); }
 
+uint64_t gx_buffer_of_floats(Gx *g, const float *data, size_t count, uint32_t usage, const uint8_t *label, size_t n) { return gx_buffer_of(g, (const uint8_t *)data, count * 4, usage, label, n); }
+uint64_t gx_buffer_of_words(Gx *g, const uint32_t *data, size_t count, uint32_t usage, const uint8_t *label, size_t n) { return gx_buffer_of(g, (const uint8_t *)data, count * 4, usage, label, n); }
+
 // ---- textures ----
 
-typedef struct { uint32_t w, h, layers, mips, samples, format, usage, array; } GxTexture;
+typedef struct { uint32_t w, h, layers, mips, samples, format, usage, array, aside, pad; } GxTexture;
+
+// The same bytes as numbers that nobody decodes, or 0.
+static WGPUTextureFormat bytes_of(uint32_t format) {
+    return format == WGPUTextureFormat_BGRA8UnormSrgb ? WGPUTextureFormat_BGRA8Unorm : format == WGPUTextureFormat_RGBA8UnormSrgb ? WGPUTextureFormat_RGBA8Unorm : 0;
+}
 
 static WGPUTextureView view_of(WGPUTexture t, uint32_t format, bool array, uint32_t layer, uint32_t layers, uint32_t mip, uint32_t mips) {
     WGPUTextureViewDescriptor d = {
@@ -93,12 +138,19 @@ uint64_t gx_texture(Gx *g, const GxTexture *t, const uint8_t *label, size_t n) {
     if (!gx_format(t->format, &bytes, &side)) { gx_fail("unknown format %u", t->format); return 0; }
     if (side == 4 && !g->bc) { gx_fail("this card can't read block-compressed textures: decode it to Rgba8"); return 0; }
     WGPUTextureDescriptor d = {
-        .label = gx_text(label, n), .usage = t->usage, .dimension = WGPUTextureDimension_2D,
+        .label = gx_text(label, n), .usage = t->usage & WGPUTextureUsage_TransientAttachment ? WGPUTextureUsage_RenderAttachment | GX_PASSING : t->usage, .dimension = WGPUTextureDimension_2D,
         .size = { t->w, t->h, t->layers }, .format = t->format, .mipLevelCount = t->mips, .sampleCount = t->samples,
     };
+    // Reading a picture back looks at its bytes with a shader: see draw.c.
+    WGPUTextureFormat bare = bytes_of(t->format);
+    bool readable = g->shared && t->usage & WGPUTextureUsage_CopySrc && t->usage & WGPUTextureUsage_RenderAttachment && t->samples == 1 && t->layers == 1 && t->mips == 1;
+    if (readable) {
+        d.usage |= WGPUTextureUsage_TextureBinding;
+        if (bare) { d.viewFormatCount = 1; d.viewFormats = &bare; }
+    }
     WGPUTexture x = wgpuDeviceCreateTexture(g->device, &d);
     WGPUTextureView v = gx_failed() ? NULL : view_of(x, t->format, t->array != 0, 0, t->layers, 0, t->mips);
-    uint64_t id = gx_failed() ? 0 : gx_put(g, GX_TEXTURE, x, (GxSlot){ .view = v, .w = t->w, .h = t->h, .layers = t->layers, .mips = t->mips, .format = t->format });
+    uint64_t id = gx_failed() ? 0 : gx_put(g, GX_TEXTURE, x, (GxSlot){ .view = v, .w = t->w, .h = t->h, .layers = t->layers, .mips = t->mips, .format = t->format, .aside = t->aside, .readable = readable });
     if (!id) { if (v) wgpuTextureViewRelease(v); if (x) wgpuTextureRelease(x); }
     return id;
 }
@@ -139,6 +191,18 @@ int32_t gx_upload(Gx *g, uint64_t texture, const GxRegion *r, const uint8_t *dat
     uint32_t across = (w + side - 1) / side, down = (h + side - 1) / side;
     uint64_t need = (uint64_t)across * bytes * down * r->layers;
     if (n < need) { gx_fail("%ux%u and %u layers need %llu bytes, not %zu", w, h, r->layers, (unsigned long long)need, n); return false; }
+    if (g->shared) {
+        // The card wants each row to begin at a multiple of 256 bytes.
+        uint32_t tight = across * bytes, row = (tight + 255) & ~255u;
+        GxCopy copy = { .to = s->obj, .mip = r->mip, .at = { r->x, r->y, r->layer }, .size = { across * side, down * side, r->layers }, .row = row, .rows = down };
+        void *chunk;
+        uint8_t *at = gx_loads_room(g, s->aside, (uint64_t)row * down * r->layers, &copy, &chunk);
+        if (!at) return false;
+        uint64_t rows = (uint64_t)down * r->layers;
+        if (row == tight) memcpy(at, data, need); else for (uint64_t y = 0; y < rows; y++) memcpy(at + y * row, data + y * tight, tight);
+        gx_loads_filled(g, chunk);
+        return !gx_failed();
+    }
     WGPUTexelCopyTextureInfo to = { .texture = s->obj, .mipLevel = r->mip, .origin = { r->x, r->y, r->layer }, .aspect = WGPUTextureAspect_All };
     WGPUTexelCopyBufferLayout rows = { .bytesPerRow = across * bytes, .rowsPerImage = down };
     WGPUExtent3D size = { across * side, down * side, r->layers };

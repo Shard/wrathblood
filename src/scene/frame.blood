@@ -25,7 +25,8 @@
 ///   its row, for `gfx.Indexed.instance`. Consecutive calls give consecutive rows, so many
 ///   instances make one draw. `rows` go straight into the shaders' axes: `placed` makes them.
 /// - `p.numbers(words)` stores up to 256 bytes for one draw and returns where. The shader's uniform
-///   reads them if its style lists it in `moving`; pass the place as `Draw.at`.
+///   reads them if its style lists it in `moving`; pass the place as `Draw.at`. With three such
+///   uniforms call it three times in a row, and pass the first place.
 /// - `p.rig(..)`, `p.moves(..)`, `p.probe(..)` and `p.lamp(..)` fill the tables behind the light
 ///   that wow_model.wgsl reads: skeletons, moving textures and tints, light in rooms, point lights.
 /// - `p.solid(d)`, `p.holes(d)` and `p.mixed(rung, far, d)` add the draw itself.
@@ -144,16 +145,16 @@ pub struct Painter {
     priv samplers: [gfx.Sampler; 4]
     priv materials: [gfx.Buffer; 6]
     priv model_layout: gfx.Layout
-    /// What the shaders read, on the card.
-    priv view: gfx.Buffer
-    priv clock: gfx.Buffer
-    priv tables: gfx.Buffer
-    priv number_room: gfx.Buffer
-    priv seen: gfx.Group
+    /// What the shaders read of a picture, on the card, for as many pictures as are on their way.
+    priv turns: Vec<Turn>
+    priv turn: u64
+    priv pictures: u64
+    priv view_layout: gfx.Layout
     priv rows_layout: gfx.Layout
-    priv row_room: gfx.Buffer
-    priv row_group: gfx.Group
-    priv row_space: u64
+    /// The numbers of draws, a ring that pictures use one after the other.
+    priv number_room: gfx.Buffer
+    priv number_uses: Vec<NumberUse>
+    priv number_base: u32
     /// The same for the picture that is being put together.
     priv rows: Vec<u32>
     priv number_words: Vec<u32>
@@ -166,11 +167,51 @@ pub struct Painter {
     priv holed: Vec<Draw>
     priv mixes: Vec<Draw>
     priv mix_keys: Vec<u64>
-    /// Squares that are made anew for each picture, and the draws in `mixes` that take them.
+    /// Points of effects, and the draws in `mixes` that take them: squares, or loose triangles.
     priv quads: Quads
     priv quad_words: Vec<u32>
-    priv quad_draws: Vec<u32>
+    priv quad_draws: Vec<(u32, bool)>
+    /// Textures whose texels are new, until the next picture is finished.
+    priv paints: Vec<Fresh>
+    priv paint_words: Vec<u32>
+    priv brush: gfx.Pipeline
+    priv texel_layout: gfx.Layout
 }
+
+/// All that is written anew for a picture and that the card reads where it is, one part behind the other:
+/// the view, the clock, the light and its tables, the instances, the points of effects, texels.
+priv struct Turn {
+    room: gfx.Buffer
+    /// How many bones, instances, points and texels fit.
+    bones: u64
+    rows: u64
+    points: u64
+    texels: u64
+    seen: gfx.Group
+    row_group: gfx.Group
+    texel_group: gfx.Group
+    /// The frame that reads it, and when it was last of use, counted in pictures.
+    sent: u64
+    used: u64
+}
+/// Where the parts of a turn begin. Offsets of groups are multiples of 256.
+priv const CLOCK_AT: u64 = 512
+priv const TABLES_AT: u64 = 768
+priv fn whole(n: u64) -> u64 { (n + 255) / 256 * 256 }
+priv fn Turn.rows_at(t: Turn) -> u64 { TABLES_AT + whole((gfx.LIGHT_BONES + t.bones * 3) * 16) }
+priv fn Turn.points_at(t: Turn) -> u64 { t.rows_at() + whole(t.rows * gfx.INSTANCE_BYTES) }
+priv fn Turn.texels_at(t: Turn) -> u64 { t.points_at() + whole(t.points * 24) }
+
+/// So many pictures can be on their way at once. One more waits for the card.
+priv const TURNS: u64 = 6
+/// A turn that so many pictures did without goes.
+priv const TURN_STAYS: u64 = 240
+
+/// Bytes of the ring of numbers that the card may still read.
+@derive(Copy)
+priv struct NumberUse { from: u64, to: u64, sent: u64 }
+
+priv struct Fresh { to: gfx.Texture, first: u32, side: u32 }
 
 @derive(Copy)
 priv struct Lamp { at: [f32; 3], range: f32, colour: [f32; 3], far: f32 }
@@ -199,26 +240,23 @@ pub struct PainterDesc {
 
 /// Targets, buffers and the shaders every picture needs. All of it stays until the device closes.
 pub fn Painter.open(dev: gfx.Device, desc: PainterDesc) -> Painter needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
-    let view = dev.buffer("view", gfx.VIEW_BYTES, gfx.UNIFORM)?
-    let clock = dev.buffer("clock", 16, gfx.UNIFORM)?
-    let tables = dev.buffer("light", (gfx.LIGHT_BONES + MAX_BONES * 3) * 16, gfx.STORAGE)?
-    let number_room = dev.buffer("numbers", MAX_NUMBERS * NUMBER_BYTES, gfx.UNIFORM)?
+    // One more than draws may have: the glow's.
+    let number_room = dev.buffer("numbers", (MAX_NUMBERS + 1) * NUMBER_BYTES, gfx.UNIFORM | gfx.CHANGES)?
     let white = dev.texture(gfx.TextureDesc { label: "white", w: 1, h: 1, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN })?
     dev.upload(white, .{}, [255, 255, 255, 255])?
     let samplers = [plain_sampler(dev, false, false)?, plain_sampler(dev, true, false)?, plain_sampler(dev, false, true)?, plain_sampler(dev, true, true)?]
     // Any shader that sees the world has the same first two groups.
     let any = dev.load("groups", ["wow_model"], MODEL_DEFINES, ["m"])?
-    let seen = dev.group("view", any.layouts[0], [(0, .Buffer(view)), (11, .Buffer(clock)), (90, .Buffer(tables))])?
-    let row_space = 4096u64
-    let row_room = dev.buffer("instances", row_space * gfx.INSTANCE_BYTES, gfx.STORAGE)?
-    let row_group = dev.group("instances", any.layouts[1], [(0, .Buffer(row_room))])?
     let targets = Targets.open(dev, desc.w, desc.h, desc.samples)?
     let eye = Eye { at: [0.0, 0.0, 0.0], yaw: 0.0, pitch: 0.0, w: desc.w, h: desc.h }
+    let brush = open_brush(dev)?
     let p = Painter {
         dev, w: desc.w, h: desc.h, picture: targets.picture, white, eye, sight: eye.sight(), seconds: 0.0, light: NOON, after: .{},
-        stats: NO_STATS, samples: desc.samples, targets, glow: open_glow(dev, targets, white, samplers)?, styles: Map.new(), looks: [],
-        models: Map.new(), samplers, materials: model_materials(dev)?, model_layout: any.layouts[2], view, clock, tables, number_room, seen, rows_layout: any.layouts[1], row_room, row_group, row_space,
+        stats: NO_STATS, samples: desc.samples, targets, glow: open_glow(dev, targets, white, number_room, samplers)?, styles: Map.new(), looks: [],
+        models: Map.new(), samplers, materials: model_materials(dev)?, model_layout: any.layouts[2],
+        turns: [], turn: 0, pictures: 0, view_layout: any.layouts[0], rows_layout: any.layouts[1], number_room, number_uses: [], number_base: 0,
         rows: [], number_words: [], lamps: [], probes: [], rigs: [], bones: [], move_rows: [], solids: [], holed: [], mixes: [], mix_keys: [], quads: no_quads(), quad_words: [], quad_draws: [],
+        paints: [], paint_words: [], brush: brush.0, texel_layout: brush.1,
     }
     learn_models(mut p, COMMON_MODELS)?
     move p
@@ -241,7 +279,7 @@ pub fn Painter.resize(mut p: Painter, w: u32, h: u32) needs { gfx.Gpu } fails { 
     if w == p.w && h == p.h { return }
     let targets = Targets.open(p.dev, std.num.max(w, 1), std.num.max(h, 1), p.samples)?
     errdefer targets.release(p.dev)
-    aim_glow(mut p.glow, p.dev, targets, p.white, p.samplers)?
+    aim_glow(mut p.glow, p.dev, targets, p.white, p.number_room, p.samplers)?
     p.targets.release(p.dev)
     p.targets = targets
     p.picture = targets.picture
@@ -398,15 +436,33 @@ pub fn Painter.mixed(mut p: Painter, rung: Rung, far: f32, d: Draw) {
 
 /// Squares of four points each, six words a point as `gfx.Mesh.Effect` has them, in yards from the
 /// eye.
-fn Painter.squares(mut p: Painter, words: [u32], rung: Rung, far: f32, look: Look, group: gfx.Group) {
-    let n = words.len() / 24
+fn Painter.squares(mut p: Painter, words: [u32], rung: Rung, far: f32, look: Look, group: gfx.Group) { p.points(words, words.len() / 24 * 6, true, rung, far, look, group) }
+/// The same for loose triangles.
+fn Painter.triangles(mut p: Painter, words: [u32], rung: Rung, far: f32, look: Look, group: gfx.Group) { p.points(words, words.len() / 18 * 3, false, rung, far, look, group) }
+
+priv fn Painter.points(mut p: Painter, words: [u32], indices: u64, square: bool, rung: Rung, far: f32, look: Look, group: gfx.Group) {
     let from = p.quad_words.len() / 6
-    if n == 0 { return }
-    if from / 4 + n > MAX_SQUARES { p.stats.left_out += 1; return }
+    if indices == 0 { return }
+    if from + words.len() / 6 > MAX_SQUARES * 4 { p.stats.left_out += 1; return }
     for w in words { p.quad_words.push(w) }
-    // Their buffer may have to grow, so its name is filled in at the end.
-    p.quad_draws.push(p.mixes.len().to_u32())
-    p.mixed(rung, far, Draw { look, things: .Some(group), vertices: p.view, indices: p.view, wide: true, what: gfx.Indexed { first: 0, count: (n * 6).to_u32(), base: from.to_i32() } })
+    // Which buffers they get is known when the picture is finished.
+    p.quad_draws.push((p.mixes.len().to_u32(), square))
+    p.mixed(rung, far, Draw { look, things: .Some(group), vertices: p.number_room, indices: p.number_room, wide: true, what: gfx.Indexed { first: 0, count: indices.to_u32(), base: from.to_i32() } })
+}
+
+/// Gives a square texture of `Rgba8` that is also a `gfx.TARGET` new texels, with the next picture that is
+/// finished. Unlike `gfx.Device.upload` it copies nothing on the card: see `gfx.CHANGES`.
+fn Painter.paint(mut p: Painter, to: gfx.Texture, side: u32, texels: [u8]) {
+    if texels.len() != side.to_u64() * side.to_u64() * 4 { return }
+    // Of two for one texture the later counts.
+    let old = p.paints.find_index({ q => q.to == to && q.side == side })
+    let first = if old is .Some(i) { p.paints[i].first.to_u64() } else { p.paint_words.len() }
+    if old is .None {
+        p.paints.push(Fresh { to, first: first.to_u32(), side })
+        p.paint_words.push(side)
+        for _ in 0u64..texels.len() / 4 { p.paint_words.push(0) }
+    }
+    for i in 0u64..texels.len() / 4 { p.paint_words[first + 1 + i] = std.bytes.load_u32_le(texels, i * 4) }
 }
 
 // ---- the passes ----
@@ -417,9 +473,20 @@ pub fn Painter.finish(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } { p
 /// The same, into a texture of the painter's size and of `gfx.Format.Bgra8Srgb`, such as a window's
 /// next picture. `Painter.picture` keeps what it had.
 pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fails { gfx.Failed } {
+    let numbers = glow_numbers(p.after, p.seconds)
+    let glow_at = p.number_words.len() * 4
+    for i in 0u64..64 { p.number_words.push(if i < numbers.len() { numbers[i].to_bits() } else { 0 }) }
     p.fill()?
     p.mix_keys.sort()
     let f = p.dev.frame("world")?
+    let turn = p.turns[p.turn]
+    for q in p.paints {
+        let pass = f.pass("paint", [gfx.Colour { to: q.to.whole(), clear: .Some([0.0; 4]) }], .None)?
+        pass.pipeline(p.brush)
+        pass.bind(0, turn.texel_group)
+        pass.draw(q.first * 3, 3)
+        pass.end()
+    }
     let fog = p.light.fog
     let clear: [f64; 4] = [fog[0].to_f64(), fog[1].to_f64(), fog[2].to_f64(), 1.0]
     let t = p.targets
@@ -429,14 +496,18 @@ pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fail
         gfx.Colour { to: t.world.whole(), clear: .Some(clear) }
     }
     let pass = f.pass("world", [many], .Some(gfx.DepthTo { to: t.depth.whole() }))?
-    pass.bind(0, p.seen)
+    pass.bind(0, turn.seen)
     let last = Bound { pipe: .None, things: .None, material: .None, at: 0, vertices: .None, from: 0, indices: .None, wide: false }
-    for d in p.solids { p.draw(pass, mut last, d) }
-    for d in p.holed { p.draw(pass, mut last, d) }
-    for k in p.mix_keys { p.draw(pass, mut last, p.mixes[k & 0xFF_FFFF]) }
+    for d in p.solids { p.draw(pass, mut last, d, turn.row_group) }
+    for d in p.holed { p.draw(pass, mut last, d, turn.row_group) }
+    for k in p.mix_keys { p.draw(pass, mut last, p.mixes[k & 0xFF_FFFF], turn.row_group) }
     pass.end()
-    draw_glow(p.glow, p.dev, f, t, to, p.after, p.seconds)?
-    f.submit()?
+    draw_glow(p.glow, f, t, to, p.after, p.number_base + glow_at.to_u32())?
+    let sent = f.send()?
+    p.turns[p.turn].sent = sent
+    if p.number_uses.len() > 0 { p.number_uses[p.number_uses.len() - 1].sent = sent }
+    p.paints.clear()
+    p.paint_words.clear()
     p.stats.draws = p.solids.len() + p.holed.len() + p.mixes.len()
     p.stats.instances = p.rows.len() / 16
     for list in [p.solids.view_of(), p.holed.view_of(), p.mixes.view_of()] {
@@ -452,12 +523,13 @@ priv struct Bound {
 }
 
 @inline
-priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw) needs { gfx.Gpu } {
+priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw, rows: gfx.Group) needs { gfx.Gpu } {
     if last.pipe != .Some(d.look.pipe) { pass.pipeline(d.look.pipe); last.pipe = .Some(d.look.pipe) }
-    let things = d.things ?? p.row_group
+    let things = d.things ?? rows
     if last.things != .Some(things) { pass.bind(1, things); last.things = .Some(things) }
     if d.material is .Some(m) && (last.material != d.material || last.at != d.at) {
-        if d.look.moves { pass.bind_at(2, m, [d.at]) } else { pass.bind(2, m) }
+        let at = p.number_base + d.at
+        match d.look.steps { 0 => pass.bind(2, m), 1 => pass.bind_at(2, m, [at]), _ => pass.bind_at(2, m, [at, at + 256, at + 512]) }
         last.material = d.material
         last.at = d.at
     }
@@ -466,11 +538,16 @@ priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw) needs
     pass.draw_indexed(d.what)
 }
 
-/// Copies the tables to the card, as much of each as this picture uses.
+/// Writes the tables where the card reads them, as much of each as this picture uses.
 priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
     let d = p.dev
-    d.write_floats(p.view, 0, p.eye.camera().view())?
-    d.write_floats(p.clock, 0, [(p.seconds % 3600.0).to_f32(), 0.0, 0.0, 0.0])?
+    p.pictures += 1
+    p.take_turn()?
+    p.take_numbers()?
+    let t = p.turns[p.turn]
+    let room = t.room
+    d.write_floats(room, 0, p.eye.camera().view())?
+    d.write_floats(room, CLOCK_AT, [(p.seconds % 3600.0).to_f32(), 0.0, 0.0, 0.0])?
     let head = Vec.with_capacity<f32>(84 + p.lamps.len() * 8)
     for v in light_rows(p.light, p.eye.far) { head.push(v) }
     p.lamps.sort_by({ (a: Lamp, b: Lamp) -> std.Ordering => (a.far.to_bits()).cmp(b.far.to_bits()) })
@@ -482,12 +559,12 @@ priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
         for v in l.colour { head.push(v) }
         head.push(0.0)
     }
-    d.write_floats(p.tables, 0, head)?
-    if !p.probes.is_empty() { d.write_floats(p.tables, gfx.LIGHT_PROBES * 16, p.probes)? }
-    if p.move_rows.len() > 4 { d.write_floats(p.tables, gfx.LIGHT_MATERIALS * 16, p.move_rows)? }
+    d.write_floats(room, TABLES_AT, head)?
+    if !p.probes.is_empty() { d.write_floats(room, TABLES_AT + gfx.LIGHT_PROBES * 16, p.probes)? }
+    if p.move_rows.len() > 4 { d.write_floats(room, TABLES_AT + gfx.LIGHT_MATERIALS * 16, p.move_rows)? }
     if p.rigs.len() > 1 {
-        d.write_words(p.tables, gfx.LIGHT_RIG_BONES * 16, [r.first for r in p.rigs])?
-        d.write_words(p.tables, gfx.LIGHT_RIG_TINTS * 16, [r.tint for r in p.rigs])?
+        d.write_words(room, TABLES_AT + gfx.LIGHT_RIG_BONES * 16, [r.first for r in p.rigs])?
+        d.write_words(room, TABLES_AT + gfx.LIGHT_RIG_TINTS * 16, [r.tint for r in p.rigs])?
         let at: Vec<f32> = []
         let water: Vec<f32> = []
         for r in p.rigs {
@@ -496,29 +573,96 @@ priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
             water.push(r.line)
             water.push(r.side)
         }
-        d.write_floats(p.tables, gfx.LIGHT_RIG_PLACES * 16, at)?
-        d.write_floats(p.tables, gfx.LIGHT_WATER * 16, water)?
-        d.write_floats(p.tables, gfx.LIGHT_BONES * 16, p.bones)?
+        d.write_floats(room, TABLES_AT + gfx.LIGHT_RIG_PLACES * 16, at)?
+        d.write_floats(room, TABLES_AT + gfx.LIGHT_WATER * 16, water)?
+        d.write_floats(room, TABLES_AT + gfx.LIGHT_BONES * 16, p.bones)?
     }
-    if !p.number_words.is_empty() { d.write_words(p.number_room, 0, p.number_words)? }
+    d.write_words(p.number_room, p.number_base.to_u64(), p.number_words)?
     if !p.quad_draws.is_empty() {
-        fill_quads(mut p.quads, d, p.quad_words)?
-        if p.quads.vertices is .Some(v) && p.quads.indices is .Some(i) { for n in p.quad_draws { p.mixes[n.to_u64()].vertices = v; p.mixes[n.to_u64()].indices = i } }
+        let points = p.quad_words.len() / 6
+        fit_quads(mut p.quads, d, points)?
+        d.write_words(room, t.points_at(), p.quad_words)?
+        if p.quads.indices is .Some(i) {
+            for (n, square) in p.quad_draws {
+                p.mixes[n.to_u64()].vertices = room
+                p.mixes[n.to_u64()].from = t.points_at()
+                p.mixes[n.to_u64()].indices = i
+                if !square { p.mixes[n.to_u64()].what.first = (p.quads.squares * 6).to_u32() }
+            }
+        }
     }
-    let rows = p.rows.len() / 16
-    if rows > p.row_space {
-        let space = p.row_space
-        while space < rows { space *= 2 }
-        let room = d.buffer("instances", space * gfx.INSTANCE_BYTES, gfx.STORAGE)?
-        errdefer d.release_buffer(room)
-        let group = d.group("instances", p.rows_layout, [(0, .Buffer(room))])?
-        d.release_group(p.row_group)
-        d.release_buffer(p.row_room)
-        p.row_room = room
-        p.row_group = group
-        p.row_space = space
+    if !p.paint_words.is_empty() { d.write_words(room, t.texels_at(), p.paint_words)? }
+    if !p.rows.is_empty() { d.write_words(room, t.rows_at(), p.rows)? }
+}
+
+/// Finds a turn that no picture on its way reads, and makes sure that this one fits.
+priv fn Painter.take_turn(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let d = p.dev
+    // The first that is free, so that the last ones fall out of use when a few are enough.
+    let free: Option<u64> = .None
+    for i in 0u64..p.turns.len() { if d.passed(p.turns[i].sent, false) { free = .Some(i); break } }
+    if free is .None && p.turns.len() == TURNS {
+        let first = 0u64
+        for i in 1u64..TURNS { if p.turns[i].sent < p.turns[first].sent { first = i } }
+        let _ = d.passed(p.turns[first].sent, true)
+        free = .Some(first)
     }
-    if rows > 0 { d.write_words(p.row_room, 0, p.rows)? }
+    let (bones, rows, points, texels) = (p.bones.len() / 12, p.rows.len() / 16, p.quad_words.len() / 6, p.paint_words.len())
+    let i = free ?? p.turns.len()
+    if i == p.turns.len() { p.turns.push(p.make_turn(std.num.max(bones, 1024), std.num.max(rows, 2048), std.num.max(points, 1024), texels)?) } else {
+        let t = p.turns[i]
+        if bones > t.bones || rows > t.rows || points > t.points || texels > t.texels {
+            let new = p.make_turn(std.num.min(roomier(t.bones, bones), MAX_BONES), roomier(t.rows, rows), roomier(t.points, points), std.num.max(t.texels, texels))?
+            let old = std.mem.replace(mut p.turns[i], move new)
+            old.release(d)
+        }
+    }
+    p.turn = i
+    p.turns[i].used = p.pictures
+    let last = p.turns.len() - 1
+    if last > i && p.turns[last].used + TURN_STAYS < p.pictures && d.passed(p.turns[last].sent, false) { p.turns[last].release(d); p.turns.truncate(last) }
+}
+
+/// Half as much again as is wanted, if that no longer fits.
+priv fn roomier(have: u64, want: u64) -> u64 { if want > have { want + want / 2 } else { have } }
+
+priv fn Painter.make_turn(p: Painter, bones: u64, rows: u64, points: u64, texels: u64) -> Turn needs { gfx.Gpu } fails { gfx.Failed } {
+    let d = p.dev
+    let t = Turn { room: p.number_room, bones, rows, points, texels, seen: p.glow.groups[0], row_group: p.glow.groups[0], texel_group: p.glow.groups[0], sent: 0, used: 0 }
+    // A group must bind something, so there is room for one texel more.
+    let room = d.buffer("picture", t.texels_at() + texels * 4 + 16, gfx.UNIFORM | gfx.STORAGE | gfx.VERTICES | gfx.CHANGES)?
+    t.room = room
+    t.seen = d.group("view", p.view_layout, [
+        (0, .Part { buffer: room, offset: 0, size: gfx.VIEW_BYTES }), (11, .Part { buffer: room, offset: CLOCK_AT, size: 16 }), (90, .Part { buffer: room, offset: TABLES_AT, size: t.rows_at() - TABLES_AT }),
+    ])?
+    t.row_group = d.group("instances", p.rows_layout, [(0, .Part { buffer: room, offset: t.rows_at(), size: rows * gfx.INSTANCE_BYTES })])?
+    t.texel_group = d.group("texels", p.texel_layout, [(0, .Part { buffer: room, offset: t.texels_at(), size: texels * 4 + 16 })])?
+    t
+}
+priv fn Turn.release(t: Turn, d: gfx.Device) needs { gfx.Gpu } {
+    d.release_group(t.seen)
+    d.release_group(t.row_group)
+    d.release_group(t.texel_group)
+    d.release_buffer(t.room)
+}
+
+/// Finds a place in the ring for the numbers of this picture, and waits for the card if there is none.
+priv fn Painter.take_numbers(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    let bytes = p.number_words.len() * 4
+    let from = if p.number_uses.len() > 0 { p.number_uses[p.number_uses.len() - 1].to } else { 0 }
+    if from + bytes > (MAX_NUMBERS + 1) * NUMBER_BYTES { from = 0 }
+    let d = p.dev
+    for u in p.number_uses { if u.from < from + bytes && u.to > from { let _ = d.passed(u.sent, true) } }
+    p.number_uses.retain({ u => !(u.from < from + bytes && u.to > from) })
+    p.number_uses.push(NumberUse { from, to: from + bytes, sent: 0 })
+    p.number_base = from.to_u32()
+}
+
+/// The pipeline behind `Painter.paint`, and the layout of its texels.
+priv fn open_brush(dev: gfx.Device) -> (gfx.Pipeline, gfx.Layout) needs { gfx.Gpu } fails { gfx.Failed } {
+    let g = dev.load("paint", ["paint"], [], [])?
+    let pipe = dev.pipeline(g, gfx.PipelineDesc { label: "paint", targets: [gfx.Target { format: .Rgba8 }] })?
+    (pipe, g.layouts[0])
 }
 
 /// The picture's bytes, blue first, rows packed. It waits for the card.
@@ -543,7 +687,8 @@ priv fn Targets.open(dev: gfx.Device, w: u32, h: u32, samples: u32) -> Targets n
     let (sw, sh) = (std.num.max(w / 4, 1), std.num.max(h / 4, 1))
     Targets {
         world: dev.texture(gfx.TextureDesc { label: "world", w, h, format: .Rgba16Float, usage: both })?
-        many: if samples > 1 { .Some(dev.texture(gfx.TextureDesc { label: "samples", w, h, format: .Rgba16Float, usage: gfx.TARGET, samples })?) } else { .None }
+        many: if samples > 1 { .Some(dev.texture(gfx.TextureDesc { label: "samples", w, h, format: .Rgba16Float, usage: gfx.TARGET | gfx.PASSING, samples })?) } else { .None }
+        // Not `PASSING`: then surfaces that lie on each other come out differently in some places.
         depth: dev.texture(gfx.TextureDesc { label: "depth", w, h, format: .Depth32, usage: gfx.TARGET, samples })?
         small: dev.texture(gfx.TextureDesc { label: "glow", w: sw, h: sh, format: .Rgba16Float, usage: both })?
         small_too: dev.texture(gfx.TextureDesc { label: "glow", w: sw, h: sh, format: .Rgba16Float, usage: both })?

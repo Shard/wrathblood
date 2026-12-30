@@ -87,6 +87,7 @@ For comparison, the same load with WrathPlus's own protocol code, in a small tes
 - `tools/gfx-fetch` brings the graphics library that the viewer and the cameras need. Run it once in a fresh copy; `tools/check` does so by itself. The client doesn't need it.
 - `tools/check` runs everything there is to check, in less than a minute. If you have a second fake realm to test against, name it in `FAKEREALM`: the script says what it must do.
 - `tools/measure 10` makes the table above again, in about three minutes.
+- `tools/play-realm` lets new characters play by themselves on a real realm on this machine, with WrathPlus's own Lua library, up to level 3 and back from the dead, and then five at once for ten minutes. `tools/play-realm --help` says what it needs. Without `WB_REALM` it does nothing. With `--client` it plays the same with WrathPlus.
 
 ## What is missing
 

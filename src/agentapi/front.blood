@@ -1,0 +1,417 @@
+/// Functions that the game's own windows call and an agent hardly ever does: ranges of settings, time, video,
+/// who owns the land, lines at the top of the screen, tutorials, and a few deeds from menus.
+///
+/// Only processes whose sessions have an interface have them: `Names.add_front` puts them into the list.
+/// Chat windows are in front_chat.blood, the map in front_map.blood, the guild in front_guild.blood, and what
+/// always gets the same answer in front_plain.blood.
+///
+/// From wrathplus-ui/src/script/{cvars,wrath_options,video_pairs,wrath_session,clock,zone_text,worldstate,
+/// wrath_engine_constants,wrath_kb,tutorial,summon,worn_display,wrath_unit_popup,client}.rs and
+/// `wrath_zone_pvp` of wrathplus-app-core/src/area.rs.
+///
+/// Left out: setting the resolution, and which tutorials an account has seen. The server says so in a packet
+/// that nobody reads here, so tutorials are off.
+namespace agentapi
+
+/// What a session with an interface remembers for it.
+struct FrontMind {
+    /// The event that Lua hears just now says that a window is shut.
+    closing: bool = false,
+    chat: ChatLooks,
+    map: MapMind = MapMind {},
+    guild: GuildMind = GuildMind {},
+    /// The chosen channel in the list, and a bit for each header that is folded.
+    channel: Option<ChannelRow> = .None,
+    folded: u32 = 0,
+    /// Somebody typed /reload: see `Mind.take_reload`.
+    reload: bool = false,
+    /// Pictures in a second, as the window counts them.
+    rate: f64 = 0.0,
+}
+
+fn Mind.need_front(mut m: Mind) { if m.agents.front.is_empty() { m.agents.front.push(FrontMind { chat: ChatLooks.new() }) } }
+
+/// Whether the interface is to be read anew. The host makes another `Vm` and `Ui`.
+pub fn Mind.take_reload(mut m: Mind) -> bool {
+    if m.agents.front.is_empty() || !m.agents.front[0].reload { return false }
+    m.agents.front[0].reload = false
+    true
+}
+
+/// What the game tells right behind PLAYER_LOGIN, because it knew it before there was an interface: the same
+/// list as WrathPlus's for a character of level 1. Whatever else is new comes by itself.
+pub fn Mind.tell_login(mut m: Mind, c: game.Call) {
+    for name in ["MINIMAP_UPDATE_ZOOM", "MUTELIST_UPDATE", "GUILD_ROSTER_UPDATE", "PLAYER_PVP_KILLS_CHANGED", "UPDATE_MACROS", "QUEST_POI_UPDATE"] { m.events.add(name, c.now) }
+    for i in 0u8..144 {
+        if c.game.play.actions.get(i) is .None { continue }
+        m.events.add("ACTIONBAR_SLOT_CHANGED", c.now)
+        m.events.int(i.to_i64() + 1)
+    }
+    for name in ["SPELLS_CHANGED", "CURRENT_SPELL_CAST_CHANGED", "PLAYER_TALENT_UPDATE", "MINIMAP_UPDATE_TRACKING"] { m.events.add(name, c.now) }
+    m.events.add("CHARACTER_POINTS_CHANGED", c.now)
+    m.events.int(0)
+    m.events.int(0)
+    m.events.add("UNIT_PET", c.now)
+    m.events.str("player")
+    for name in [
+        "PET_BAR_UPDATE", "PET_BAR_UPDATE_USABLE", "PET_TALENT_UPDATE", "UPDATE_FACTION", "PLAYER_DIFFICULTY_CHANGED", "UPDATE_FLOATING_CHAT_WINDOWS", "CRITERIA_UPDATE",
+        "RECEIVED_ACHIEVEMENT_LIST", "UPDATE_LFG_LIST", "UPDATE_TICKET", "UPDATE_WORLD_STATES",
+    ] { m.events.add(name, c.now) }
+    // The realm's greeting comes before our character does, and was told to a state that is gone.
+    let greeting: Vec<std.bytes.Bytes> = []
+    c.game.play.chat.each({ k =>
+        if k.what is .Motd(rows) {
+            let left = rows
+            while left.next() is .Some(l) { let b = std.bytes.Bytes.new(); b.push_bytes(l.text); greeting.push(b) }
+        }
+        true
+    })
+    for b in greeting { m.chat_words("SYSTEM", b.view_of(), c.now) }
+}
+
+// What the interface asks its host for, and the game does. See `ui.Want`.
+
+/// A click on a row of the window of loot, counted from 1.
+pub fn Names.click_loot(n: Names, mut c: game.Call, mut m: Mind, row: u32) { if row < 1000 { let _ = take_loot(mut c, mut m, n.goods, row.to_i32(), false) } }
+
+/// Follows our character on the world map. Call it now and then: it is cheap while nothing changes.
+pub fn Names.look_at_map(n: Names, c: game.Call, mut m: Mind) { m.look_at_map(c, n.goods.atlas) }
+
+/// The cursor lets go of what it has over the world: a thing asks whether to be destroyed.
+pub fn Mind.let_go(mut m: Mind, mut c: game.Call) {
+    match m.things.held {
+        .Nothing => (),
+        .Item { entry, .. } => {
+            let .Some(t) = template_of(c, entry) else { return }
+            m.events.add("DELETE_ITEM_CONFIRM", c.now)
+            m.events.bytes(t.name)
+            m.events.int(t.quality.to_i64())
+            m.events.int(t.binds.to_i64())
+        },
+        .Money(_) => { let _ = drop_cursor_money(mut c, mut m) },
+        _ => drop_held(mut m, c.now),
+    }
+}
+
+pub fn Mind.walk_or_run(mut m: Mind, mut c: game.Call) { let _ = toggle_run(mut c, mut m) }
+pub fn draw_or_sheathe(mut c: game.Call) { let _ = toggle_sheath(mut c) }
+
+/// An event without arguments, from the host.
+pub fn Mind.say(mut m: Mind, event: str, now: u64) { m.events.add(event, now) }
+
+/// How many pictures the window draws in a second, for `GetFramerate`.
+pub fn Mind.set_rate(mut m: Mind, rate: f64) { if !m.agents.front.is_empty() { m.agents.front[0].rate = rate } }
+
+/// A setting as a number, or `otherwise` for a session without settings.
+priv fn Mind.setting(m: Mind, name: str, otherwise: f64) -> f64 {
+    if m.settings().is_empty() || m.settings()[0].get(name) is .None { otherwise } else { m.settings()[0].number(name) }
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum FrontFn {
+    GetText, GetCVarDefault, GetCVarInfo, GetCVarMin, GetCVarMax, GetCVarAbsoluteMin, GetCVarAbsoluteMax, ConsoleExec,
+    GetGameTime, CalendarGetDate, GetQuestResetTime, RequestTimePlayed, GetFramerate, ReloadUI, RegisterStaticConstants, GetExistingLocales, GetExpansionLevel, GetAccountExpansionLevel,
+    GetScreenResolutions, GetCurrentResolution, GetRefreshRates, GetVideoCaps, GetMultisampleFormats, GetCurrentMultisampleFormat,
+    GetGamma, GetBaseMip, SetBaseMip, GetTerrainMip, SetTerrainMip, GetFarclip, SetFarclip, GetWorldDetail, SetWorldDetail,
+    GetZonePVPInfo, GetNumWorldStateUI, GetWorldStateUIInfo,
+    TutorialsEnabled, FlagTutorial, ClearTutorials, ResetTutorials, TriggerTutorial, IsTutorialFlagged,
+    ShowCloak, ShowHelm, ShowingCloak, ShowingHelm, GetHonorCurrency, GetArenaCurrency, GetMaxArenaCurrency,
+    ConfirmSummon, CancelSummon, GetSummonConfirmTimeLeft, GetSummonConfirmSummoner, GetSummonConfirmAreaName,
+    ResetInstances, GetInstanceDifficulty, SetPVP, GetPVPDesired, IsFalling, GetDamageBonusStat,
+    KBSetup_BeginLoading, KBQuery_BeginLoading, KBArticle_BeginLoading, IsThreatWarningEnabled, GetPVPRankInfo, InteractUnit,
+}
+
+fn FrontFn.doc(f: FrontFn) -> str {
+    match f {
+        .GetText => "GetText(\"token\" [, gender]) -> the word of that name, in its form for a woman if there is one",
+        .GetCVarDefault => "GetCVarDefault(\"cvar\") -> value",
+        .GetCVarInfo => "GetCVarInfo(\"cvar\") -> value, default, account, character",
+        .GetCVarMin => "GetCVarMin(\"cvar\") -> number or nil",
+        .GetCVarMax => "GetCVarMax(\"cvar\") -> number or nil",
+        .GetCVarAbsoluteMin => "GetCVarAbsoluteMin(\"cvar\") -> number or nil",
+        .GetCVarAbsoluteMax => "GetCVarAbsoluteMax(\"cvar\") -> number or nil",
+        .ConsoleExec => "ConsoleExec(\"command\"): `name value` sets a setting, anything else is ignored",
+        .GetGameTime => "GetGameTime() -> hour, minute",
+        .CalendarGetDate => "CalendarGetDate() -> weekday from 1 for Sunday, month, day, year",
+        .GetQuestResetTime => "GetQuestResetTime() -> seconds until 6 in the morning",
+        .GetFramerate => "GetFramerate() -> pictures in a second",
+        .ReloadUI => "ReloadUI(): reads the interface anew",
+        .RequestTimePlayed => "RequestTimePlayed(): TIME_PLAYED_MSG answers",
+        .RegisterStaticConstants => "RegisterStaticConstants(table)",
+        .GetExistingLocales => "GetExistingLocales() -> locale, ...",
+        .GetExpansionLevel => "GetExpansionLevel() -> 2",
+        .GetAccountExpansionLevel => "GetAccountExpansionLevel() -> 2",
+        .GetScreenResolutions => "GetScreenResolutions() -> \"1024x768\", ...",
+        .GetCurrentResolution => "GetCurrentResolution() -> its place in the list",
+        .GetRefreshRates => "GetRefreshRates(resolution) -> rate, ...",
+        .GetVideoCaps => "GetVideoCaps() -> seven numbers",
+        .GetMultisampleFormats => "GetMultisampleFormats() -> color, depth, samples, ...",
+        .GetCurrentMultisampleFormat => "GetCurrentMultisampleFormat() -> its place in the list",
+        .GetGamma => "GetGamma() -> number",
+        .GetBaseMip => "GetBaseMip() -> number",
+        .SetBaseMip => "SetBaseMip(value)",
+        .GetTerrainMip => "GetTerrainMip() -> number",
+        .SetTerrainMip => "SetTerrainMip(value)",
+        .GetFarclip => "GetFarclip() -> yards",
+        .SetFarclip => "SetFarclip(value)",
+        .GetWorldDetail => "GetWorldDetail() -> number",
+        .SetWorldDetail => "SetWorldDetail(value)",
+        .GetZonePVPInfo => "GetZonePVPInfo() -> pvpType, isSubZone, factionName",
+        .GetNumWorldStateUI => "GetNumWorldStateUI() -> number",
+        .GetWorldStateUIInfo => "GetWorldStateUIInfo(index) -> uiType, state, text, icon, dynamicIcon, tooltip, dynamicTooltip, extendedUI, three states",
+        .TutorialsEnabled => "TutorialsEnabled() -> nil: nobody reads yet what the server says of them",
+        .FlagTutorial => "FlagTutorial(\"tutorial\")",
+        .ClearTutorials => "ClearTutorials()",
+        .ResetTutorials => "ResetTutorials()",
+        .TriggerTutorial => "TriggerTutorial(\"tutorial\")",
+        .IsTutorialFlagged => "IsTutorialFlagged(\"tutorial\") -> 1",
+        .ShowCloak => "ShowCloak(show)",
+        .ShowHelm => "ShowHelm(show)",
+        .ShowingCloak => "ShowingCloak() -> 1 or nil",
+        .ShowingHelm => "ShowingHelm() -> 1 or nil",
+        .GetHonorCurrency => "GetHonorCurrency() -> points, most",
+        .GetArenaCurrency => "GetArenaCurrency() -> points, most",
+        .GetMaxArenaCurrency => "GetMaxArenaCurrency() -> number",
+        .ConfirmSummon => "ConfirmSummon()",
+        .CancelSummon => "CancelSummon()",
+        .GetSummonConfirmTimeLeft => "GetSummonConfirmTimeLeft() -> seconds",
+        .GetSummonConfirmSummoner => "GetSummonConfirmSummoner() -> name",
+        .GetSummonConfirmAreaName => "GetSummonConfirmAreaName() -> area",
+        .ResetInstances => "ResetInstances()",
+        .GetInstanceDifficulty => "GetInstanceDifficulty() -> number",
+        .SetPVP => "SetPVP(on)",
+        .GetPVPDesired => "GetPVPDesired() -> 1 or 0",
+        .IsFalling => "IsFalling() -> 1 or nil",
+        .GetDamageBonusStat => "GetDamageBonusStat() -> 1 for strength, 2 for agility",
+        .KBSetup_BeginLoading => "KBSetup_BeginLoading(perPage, page): there are no help pages",
+        .KBQuery_BeginLoading => "KBQuery_BeginLoading(..): there are no help pages",
+        .KBArticle_BeginLoading => "KBArticle_BeginLoading(id, kind): there are no help pages",
+        .IsThreatWarningEnabled => "IsThreatWarningEnabled() -> 1 or nil",
+        .GetPVPRankInfo => "GetPVPRankInfo(rank [, \"unit\"]) -> nil, 0: there are no ranks in this version",
+        .InteractUnit => "InteractUnit(\"unit\")",
+    }
+}
+
+const RESOLUTIONS: [str; 4] = ["800x600", "1024x768", "1280x1024", "1600x1200"]
+
+const AREA_IS_ARENA: u32 = 0x80
+const AREA_IS_SANCTUARY: u32 = 0x800
+const AREA_IS_CONTESTED: u32 = 0x4_0000
+const AREA_IS_COMBAT: u32 = 0x100_0000
+
+/// 1 or 0 for the things that a server takes as a byte.
+priv fn send_switch(mut c: game.Call, op: u32, on: bool) {
+    let at = play.begin(mut c.kit.tx, op)
+    c.kit.tx.push_byte(if on { 1u8 } else { 0u8 })
+    play.end(mut c.kit.tx, at)
+}
+
+priv fn bound_of(name: str, high: bool) -> Option<f64> {
+    match name { "farclip" => .Some(if high { 1277.0 } else { 177.0 }), "extshadowquality" => .Some(0.0), _ => .None }
+}
+
+/// Whose land we stand on, for the colour of its name: the kind, and whether the place in the zone says so.
+/// `0x51ba50`.
+fn land_kind(c: game.Call) -> (str, bool) {
+    let d = c.see.tables.data
+    let place = d.area(c.game.area)
+    let zone = d.zone_of(if c.game.area != 0 { c.game.area } else { c.game.zone })
+    let flags = if place is .Some(a) { a.flags() } else if zone is .Some(z) { z.flags() } else { 0u32 }
+    let own = place is .Some(_)
+    if flags & AREA_IS_SANCTUARY != 0 { return ("sanctuary", own) }
+    if flags & AREA_IS_ARENA != 0 { return ("arena", own) }
+    if flags & AREA_IS_COMBAT != 0 { return ("combat", own) }
+    let .Some(z) = zone else { return ("", false) }
+    if !is_there(c) { return ("", false) }
+    if flags & AREA_IS_CONTESTED != 0 { return ("contested", false) }
+    let .Some(t) = d.faction_template(c.see.field(c.see.me(), fields.UNIT_FACTION_TEMPLATE)) else { return ("friendly", false) }
+    if t.friend_mask() & z.owner_mask() != 0 { ("friendly", false) } else if t.enemy_mask() & z.owner_mask() != 0 { ("hostile", false) } else { ("contested", false) }
+}
+
+/// The two sides as FactionGroup.dbc names them.
+priv fn side_name(mask: u32) -> str { if mask & 2 != 0 { "Alliance" } else if mask & 4 != 0 { "Horde" } else { "" } }
+
+fn FrontFn.call(f: FrontFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match f {
+        .GetText => {
+            let .Some(key) = vm.text(1) else { return vm.fail("Usage: GetText(\"token\" [,gender] [,ordinal])") }
+            if (vm.num(2) ?? 0.0) == 3.0 {
+                vm.push_global(std.bytes.of_str("${key}_FEMALE"))
+                if vm.kind(-1) == .Text { return 1 }
+                vm.pop()
+            }
+            push_word(vm, key)
+            1
+        },
+        .GetCVarDefault => {
+            let name = vm.text(1) ?? ""
+            if m.settings().is_empty() || name.is_empty() { return vm.fail("Usage: GetCVarDefault(\"cvar\")") }
+            if m.settings()[0].preset(name) is .Some(x) { vm.push_text(x); 1 } else { vm.fail("Couldn't find CVar named '$name'") }
+        },
+        .GetCVarInfo => {
+            let .Some(name) = vm.text(1) else { return vm.fail("Usage: GetCVarInfo(\"cvar\")") }
+            if m.settings().is_empty() { return 0 }
+            let s = m.settings()[0]
+            let (.Some(now), .Some(first)) = (s.get(name), s.preset(name)) else { return 0 }
+            vm.push_text(now)
+            vm.push_text(first)
+            vm.push_nil()
+            vm.push_nil()
+            4
+        },
+        .GetCVarMin | .GetCVarMax | .GetCVarAbsoluteMin | .GetCVarAbsoluteMax => {
+            let .Some(name) = vm.text(1) else { return vm.fail("Usage: $f(\"cvar\")".replace("agentapi.", "").replace("FrontFn.", "")) }
+            if m.settings().is_empty() || m.settings()[0].get(name) is .None { return vm.fail("Couldn't find CVar named '$name'") }
+            if bound_of(std.text.ascii_lower_str(name), f is .GetCVarMax | .GetCVarAbsoluteMax) is .Some(x) { vm.push(x) } else { vm.push_nil() }
+            1
+        },
+        .ConsoleExec => {
+            let p = std.text.split_whitespace(vm.text(1) ?? "")
+            if p.len() > 0 && std.text.eq_ignore_ascii_case(p[0], "reloadui") { m.need_front(); m.agents.front[0].reload = true; return 0 }
+            if p.len() == 2 && m.set(p[0], p[1]) { vm.push_bool(true); return 1 }
+            0
+        },
+        .GetGameTime => {
+            let t = c.kit.shared.time(c.now)
+            vm.push(if t is .Some(x) { x.hour.to_f64() } else { 0.0 })
+            vm.push(if t is .Some(x) { x.minute.to_f64() } else { 0.0 })
+            2
+        },
+        .CalendarGetDate => {
+            let t = c.kit.shared.time(c.now)
+            let .Some(x) = t else { for n in [1.0f64, 1.0, 1.0, 2000.0] { vm.push(n) }; return 4 }
+            vm.push(x.weekday().to_f64() + 1.0)
+            vm.push(x.month.to_f64())
+            vm.push(x.day.to_f64())
+            vm.push(x.year.to_f64())
+            4
+        },
+        .GetQuestResetTime => {
+            let now = if c.kit.shared.time(c.now) is .Some(x) { x.hour.to_u64() * 60 + x.minute.to_u64() } else { 0 }
+            vm.push(((1440 + 360 - now) % 1440 * 60).to_f64())
+            1
+        },
+        .GetFramerate => { vm.push(if m.agents.front.is_empty() { 0.0 } else { m.agents.front[0].rate }); 1 },
+        .ReloadUI => { m.need_front(); m.agents.front[0].reload = true; 0 },
+        .RequestTimePlayed => { play.ask_played(mut c.kit.tx); 0 },
+        .RegisterStaticConstants => 0,
+        .GetExistingLocales => { vm.push_text("enUS"); 1 },
+        .GetExpansionLevel | .GetAccountExpansionLevel => { vm.push(2.0); 1 },
+        .GetScreenResolutions => { for r in RESOLUTIONS { vm.push_text(r) }; 4 },
+        .GetCurrentResolution => {
+            let now = if m.settings().is_empty() { "" } else { m.settings()[0].get("gxResolution") ?? "" }
+            vm.push(if RESOLUTIONS[..].find_index({ r => r == now }) is .Some(i) { (i + 1).to_f64() } else { 2.0 })
+            1
+        },
+        .GetRefreshRates => { vm.push(0.0); 1 },
+        .GetVideoCaps => { for x in [1.0f64, 1.0, 1.0, 1.0, 0.0, 16.0, 1.0] { vm.push(x) }; 7 },
+        .GetMultisampleFormats => { for n in [1.0f64, 2.0, 4.0, 8.0] { vm.push(32.0); vm.push(32.0); vm.push(n) }; 12 },
+        .GetCurrentMultisampleFormat => { vm.push(1.0); 1 },
+        .GetGamma => { vm.push(0.0); 1 },
+        .GetBaseMip => { vm.push(1.0 - m.setting("baseMip", 0.0)); 1 },
+        .GetTerrainMip => { vm.push(1.0 - m.setting("shadowLevel", 1.0)); 1 },
+        .GetFarclip => { vm.push(m.setting("farclip", 350.0)); 1 },
+        .GetWorldDetail => { vm.push(1.0); 1 },
+        .SetBaseMip | .SetTerrainMip | .SetFarclip | .SetWorldDetail => {
+            let .Some(x) = vm.num(1) else { return vm.fail("Usage: ${f.doc()}") }
+            if !(x > -1.0e6 && x < 1.0e6) { return 0 }
+            match f {
+                .SetBaseMip => { let _ = m.set("baseMip", "${(1.0 - x).to_i64()}") },
+                .SetTerrainMip => { let _ = m.set("shadowLevel", "${1 - x.to_i64()}") },
+                .SetFarclip => { let _ = m.set("farclip", "$x") },
+                _ => (),
+            }
+            0
+        },
+        .GetZonePVPInfo => {
+            let (kind, own) = land_kind(c)
+            if kind.is_empty() { return 0 }
+            vm.push_text(kind)
+            if kind is "sanctuary" | "arena" | "combat" { push_flag(vm, own); return 2 }
+            vm.push_nil()
+            let owner = if c.see.tables.data.zone_of(if c.game.area != 0 { c.game.area } else { c.game.zone }) is .Some(z) { side_name(z.owner_mask()) } else { "" }
+            vm.push_text(owner)
+            3
+        },
+        .GetNumWorldStateUI => {
+            let n: u64 = 0
+            c.game.play.scores.each(c.see, { _ => n += 1 })
+            vm.push(n.to_f64())
+            1
+        },
+        .GetWorldStateUIInfo => {
+            let .Some(n) = vm.num(1) else { return vm.fail("Usage: GetWorldStateUIInfo(index)") }
+            let at: f64 = 0.0
+            let found = false
+            let (first, second): ([f64; 2], [f64; 3]) = ([0.0; 2], [0.0; 3])
+            let texts: Vec<str> = []
+            c.game.play.scores.each(c.see, { r =>
+                at += 1.0
+                if at == n.round() {
+                    found = true
+                    first = [r.kind.to_f64(), r.state.to_f64()]
+                    second = [r.extra[0].to_f64(), r.extra[1].to_f64(), r.extra[2].to_f64()]
+                    for k in [5u64, 4, 41, 22, 42, 59] {
+                        let b = std.bytes.Bytes.new()
+                        let raw = if k == 4 || k == 41 || k == 59 { r.row.text(k) } else { r.row.local(k) }
+                        if k == 5 || k == 22 { c.game.play.scores.write(raw, mut b) } else { b.push_bytes(raw) }
+                        texts.push(std.text.from_utf8_lossy(b.view_of()))
+                    }
+                }
+            })
+            if !found { vm.push(0.0); return 1 }
+            for x in first { vm.push(x) }
+            for x in texts { vm.push_text(x) }
+            for x in second { vm.push(x) }
+            11
+        },
+        .TutorialsEnabled => 0,
+        .IsTutorialFlagged => { vm.push(1.0); 1 },
+        .TriggerTutorial => 0,
+        .FlagTutorial => {
+            let .Some(n) = long_at(vm, 1) else { return vm.fail("Usage: FlagTutorial(\"tutorial\")") }
+            if n < 1 || n > 50 { return 0 }
+            let at = play.begin(mut c.kit.tx, wire.CMSG_TUTORIAL_FLAG)
+            c.kit.tx.push_u32_le(n.to_u32() - 1)
+            play.end(mut c.kit.tx, at)
+            0
+        },
+        .ClearTutorials => { play.send_empty(mut c.kit.tx, wire.CMSG_TUTORIAL_CLEAR); 0 },
+        .ResetTutorials => { play.send_empty(mut c.kit.tx, wire.CMSG_TUTORIAL_RESET); 0 },
+        .ShowCloak => { send_switch(mut c, wire.CMSG_SHOWING_CLOAK, switch_at(vm, 1, false)); 0 },
+        .ShowHelm => { send_switch(mut c, wire.CMSG_SHOWING_HELM, switch_at(vm, 1, false)); 0 },
+        .ShowingCloak => { push_flag(vm, c.see.field(c.see.me(), fields.PLAYER_FLAGS) & 0x800 == 0); 1 },
+        .ShowingHelm => { push_flag(vm, c.see.field(c.see.me(), fields.PLAYER_FLAGS) & 0x400 == 0); 1 },
+        .GetHonorCurrency => { vm.push(c.see.field(c.see.me(), fields.PLAYER_HONOR_CURRENCY).to_f64()); vm.push(75000.0); 2 },
+        .GetArenaCurrency => { vm.push(c.see.field(c.see.me(), fields.PLAYER_ARENA_CURRENCY).to_f64()); vm.push(10000.0); 2 },
+        .GetMaxArenaCurrency => { vm.push(10000.0); 1 },
+        .ConfirmSummon | .CancelSummon => { let _ = c.game.play.answer_summon(f is .ConfirmSummon, c.now, mut c.kit.tx); 0 },
+        .GetSummonConfirmTimeLeft => { vm.push(if c.game.play.death.summon is .Some(s) { (s.until.saturating_sub(c.now) / 1000).to_f64() } else { 0.0 }); 1 },
+        .GetSummonConfirmSummoner => {
+            if c.game.play.death.summon is .Some(s) && c.ask(.Player, s.by, s.by) { if c.kit.shared.player(s.by) is .Some(p) { vm.push_bytes(p.name); return 1 } }
+            vm.push_text("")
+            1
+        },
+        .GetSummonConfirmAreaName => {
+            if c.game.play.death.summon is .Some(s) && c.see.tables.data.area(s.zone) is .Some(a) { vm.push_bytes(a.name()) } else { vm.push_text("") }
+            1
+        },
+        .ResetInstances => { let _ = c.game.play.reset_instances(c.now, c.see, mut c.kit.tx); 0 },
+        .GetInstanceDifficulty => { vm.push(c.game.play.instances.here().0.to_f64() + 1.0); 1 },
+        .SetPVP => { send_switch(mut c, wire.CMSG_TOGGLE_PVP, switch_at(vm, 1, false)); 0 },
+        .GetPVPDesired => { vm.push(if c.see.field(c.see.me(), fields.PLAYER_FLAGS) & 0x200 != 0 { 1.0 } else { 0.0 }); 1 },
+        .IsFalling => { push_flag(vm, c.game.play.stand.flags & 0x3000 != 0); 1 },
+        .GetDamageBonusStat => { vm.push(if c.see.tables.data.class(c.see.class(c.see.me())) is .Some(k) { k.damage_stat().to_f64() + 1.0 } else { 1.0 }); 1 },
+        .KBSetup_BeginLoading => { m.events.add("KNOWLEDGE_BASE_SETUP_LOAD_FAILURE", c.now); 0 },
+        .KBQuery_BeginLoading => { m.events.add("KNOWLEDGE_BASE_QUERY_LOAD_FAILURE", c.now); 0 },
+        .KBArticle_BeginLoading => { m.events.add("KNOWLEDGE_BASE_ARTICLE_LOAD_FAILURE", c.now); 0 },
+        .IsThreatWarningEnabled => {
+            let kind = if is_there(c) && c.see.tables.data.map(c.game.map) is .Some(x) { x.instance_type() } else { 0u32 }
+            let how = m.setting("threatWarning", 3.0)
+            push_flag(vm, if how == 0.0 { false } else if how == 1.0 { kind is 1 | 2 } else if how == 2.0 { !c.game.play.party.members.is_empty() } else { true })
+            1
+        },
+        .GetPVPRankInfo => { vm.push_nil(); vm.push(0.0); 2 },
+        .InteractUnit => { let who = unit_at(c, m, vm, 1); if who != 0 { let _ = c.interact(who) }; 0 },
+    }
+}

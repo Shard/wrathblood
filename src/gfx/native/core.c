@@ -38,6 +38,8 @@ void gx_add(const char *format, const char *more) {
 }
 
 bool gx_failed(void) { return now.failed; }
+// What went wrong, for a call that passes it on.
+void gx_why(char *out, size_t cap) { snprintf(out, cap, "%s", now.failed ? now.text : ""); }
 
 uint64_t gx_error(uint8_t *out, size_t cap) {
     size_t n = now.failed ? strlen(now.text) : 0;
@@ -126,6 +128,7 @@ uint64_t gx_put(Gx *g, uint32_t kind, void *obj, GxSlot like) {
     s->view = like.view;
     s->size = like.size;
     s->w = like.w; s->h = like.h; s->layers = like.layers; s->mips = like.mips; s->format = like.format;
+    s->map = like.map; s->aside = like.aside; s->readable = like.readable;
     uint64_t n = atomic_fetch_add(&serial, 1) & 0xfffffffffull;
     uint64_t id = (uint64_t)kind << 56 | n << 20 | i;
     atomic_store_explicit(&s->id, id, memory_order_release);
@@ -145,6 +148,7 @@ void *gx_drop(Gx *g, uint64_t id, GxSlot *was) {
         atomic_store_explicit(&s->id, 0, memory_order_release);
         s->obj = NULL;
         s->view = NULL;
+        s->map = NULL;
         s->next = g->free;
         g->free = place(id) + 1;
         atomic_fetch_sub(&g->live[kind], 1);
@@ -189,6 +193,36 @@ uint32_t gx_live(Gx *g) {
     return n;
 }
 
+// ---- how far the card is ----
+
+static void unhold(GxDone *d) { if (atomic_fetch_sub(&d->holders, 1) == 1) free(d); }
+
+static void on_done(WGPUQueueWorkDoneStatus s, WGPUStringView m, void *to, void *number) {
+    (void)s; (void)m;
+    GxDone *d = to;
+    uint64_t n = (uint64_t)(uintptr_t)number, was = atomic_load(&d->done);
+    while (was < n && !atomic_compare_exchange_weak(&d->done, &was, n)) {}
+    unhold(d);
+}
+
+// The number is taken after the submit and before asking for word of its end. So of two threads at
+// once, the higher number never ends before the work of the lower one.
+uint64_t gx_sent(Gx *g) {
+    uint64_t n = atomic_fetch_add(&g->sent, 1) + 1;
+    atomic_fetch_add(&g->done->holders, 1);
+    WGPUQueueWorkDoneCallbackInfo info = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_done, .userdata1 = g->done, .userdata2 = (void *)(uintptr_t)n };
+    wgpuQueueOnSubmittedWorkDone(g->queue, info);
+    return n;
+}
+
+int32_t gx_passed(Gx *g, uint64_t n, int32_t wait) {
+    while (atomic_load(&g->done->done) < n) {
+        wgpuDevicePoll(g->device, wait != 0, NULL);
+        if (!wait || atomic_load(&g->lost)) break;
+    }
+    return atomic_load(&g->done->done) >= n;
+}
+
 // ---- the device ----
 
 static void on_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *to, void *u) {
@@ -210,19 +244,23 @@ void gx_close(Gx *g) {
         uint64_t id = atomic_load(&at(g, i)->id);
         if (id) gx_release(g, id);
     }
+    if (g->loads) gx_loads_close(g);
+    if (g->out) gx_out_close(g);
     if (g->queue) wgpuQueueRelease(g->queue);
     if (g->device) { wgpuDeviceDestroy(g->device); wgpuDeviceRelease(g->device); }
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->instance) wgpuInstanceRelease(g->instance);
     for (uint32_t i = 0; i < GX_BLOCKS; i++) free(atomic_load(&g->blocks[i]));
     if (g->lock) { pthread_mutex_destroy(g->lock); free(g->lock); }
+    if (g->done) unhold(g->done);
     free(g);
 }
 
 // The version tools/gfx-fetch brings: 29.0.1.1. Its structs are what this file was compiled for.
 #define WANTED 0x1d000101u
 
-Gx *gx_open(int32_t software, int32_t low_power) {
+// `apart`: as on a card with memory of its own, for tests.
+Gx *gx_open(int32_t software, int32_t low_power, int32_t apart) {
     gx_enter("open", NULL, 0);
     if (wgpuGetVersion() != WANTED) {
         gx_fail("wgpu-native is version %08x, not %08x: run tools/gfx-fetch", wgpuGetVersion(), WANTED);
@@ -230,7 +268,10 @@ Gx *gx_open(int32_t software, int32_t low_power) {
     }
     Gx *g = calloc(1, sizeof *g);
     pthread_mutex_t *lock = calloc(1, sizeof *lock);
-    if (!g || !lock) { free(g); free(lock); gx_fail("out of memory"); return NULL; }
+    GxDone *done = calloc(1, sizeof *done);
+    if (!g || !lock || !done) { free(g); free(lock); free(done); gx_fail("out of memory"); return NULL; }
+    atomic_store(&done->holders, 1);
+    g->done = done;
     pthread_mutex_init(lock, NULL);
     g->lock = lock;
     WGPUInstanceExtras extras = { .chain = { .sType = (WGPUSType)WGPUSType_InstanceExtras }, .backends = WGPUInstanceBackend_Primary };
@@ -249,10 +290,22 @@ Gx *gx_open(int32_t software, int32_t low_power) {
     wgpuAdapterGetLimits(g->adapter, &g->limits);
     WGPULimits limits = g->limits;
     limits.nextInChain = NULL;
-    WGPUFeatureName features[1] = { WGPUFeatureName_TextureCompressionBC };
-    g->bc = wgpuAdapterHasFeature(g->adapter, features[0]);
+    WGPUFeatureName features[2];
+    size_t wanted = 0;
+    g->bc = wgpuAdapterHasFeature(g->adapter, WGPUFeatureName_TextureCompressionBC);
+    if (g->bc) features[wanted++] = WGPUFeatureName_TextureCompressionBC;
+    // On a Mac whose processor and card have the same memory, buffers are filled where they are. A
+    // buffer's place never changes there, so it is mapped once and written to from then on.
+    WGPUAdapterInfo info = { 0 };
+    wgpuAdapterGetInfo(g->adapter, &info);
+    snprintf(g->name, sizeof g->name, "%.*s", (int)info.device.length, info.device.data ? info.device.data : "");
+    g->backend = info.backendType;
+    WGPUFeatureName mappable = (WGPUFeatureName)WGPUNativeFeature_MappablePrimaryBuffers;
+    g->shared = info.backendType == WGPUBackendType_Metal && info.adapterType == WGPUAdapterType_IntegratedGPU && wgpuAdapterHasFeature(g->adapter, mappable) && !apart;
+    if (g->shared) features[wanted++] = mappable;
+    wgpuAdapterInfoFreeMembers(info);
     WGPUDeviceDescriptor d = {
-        .requiredFeatureCount = g->bc ? 1 : 0,
+        .requiredFeatureCount = wanted,
         .requiredFeatures = features,
         .requiredLimits = &limits,
         .deviceLostCallbackInfo = { .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_lost, .userdata1 = g },
@@ -262,22 +315,18 @@ Gx *gx_open(int32_t software, int32_t low_power) {
     wgpuAdapterRequestDevice(g->adapter, &d, made);
     if (!g->device) { gx_fail("no device"); gx_close(g); return NULL; }
     g->queue = wgpuDeviceGetQueue(g->device);
-    WGPUAdapterInfo info = { 0 };
-    wgpuAdapterGetInfo(g->adapter, &info);
-    snprintf(g->name, sizeof g->name, "%.*s", (int)info.device.length, info.device.data ? info.device.data : "");
-    g->backend = info.backendType;
-    wgpuAdapterInfoFreeMembers(info);
+    if (g->shared && !gx_loads_open(g)) { gx_close(g); return NULL; }
     return g;
 }
 
 typedef struct {
-    uint32_t backend, bc, max_side, max_layers;
+    uint32_t backend, bc, shared, pad, max_side, max_layers;
     uint64_t max_buffer, max_storage;
 } GxInfo;
 
 uint64_t gx_info(Gx *g, GxInfo *out, uint8_t *name, size_t cap) {
     *out = (GxInfo){
-        .backend = g->backend, .bc = g->bc,
+        .backend = g->backend, .bc = g->bc, .shared = g->shared,
         .max_side = g->limits.maxTextureDimension2D, .max_layers = g->limits.maxTextureArrayLayers,
         .max_buffer = g->limits.maxBufferSize, .max_storage = g->limits.maxStorageBufferBindingSize,
     };

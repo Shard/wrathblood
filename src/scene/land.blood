@@ -35,16 +35,18 @@ pub struct GroundMesh {
     priv plots: Vec<Plot>
     /// The files of its textures. A point's texture number is one more than its row here.
     pub textures: Vec<str>
-    /// 64 by 64 texels for each: how much of the second, third and fourth texture shows.
-    pub alphas: Vec<u8>
-    /// 64 by 64 texels for each: 255 where something throws a shadow.
-    pub shadows: Vec<u8>
+    /// Maps of 64 by 64 texels with four channels each. A chunk needs up to four channels of one: how much
+    /// of its second, third and fourth texture shows, and 255 where something throws a shadow. Those
+    /// that are 0 all over take no room, and chunks share maps.
+    pub maps: Vec<u8>
+    /// How many channels of each map are taken.
+    priv taken: Vec<u8>
     /// The same for all 256 chunks, a bit for each texel: for things that stand on the ground.
     pub shade: Vec<u64>
 }
 
 pub fn GroundMesh.of(a: ground.Adt, big_alpha: bool) -> GroundMesh {
-    let m = GroundMesh { points: Vec.with_capacity<u32>(256 * ground.HEIGHTS * GROUND_WORDS), indices: [], plots: [], textures: [], alphas: [], shadows: [], shade: [] }
+    let m = GroundMesh { points: Vec.with_capacity<u32>(256 * ground.HEIGHTS * GROUND_WORDS), indices: [], plots: [], textures: [], maps: [], taken: [], shade: [] }
     let gap = Plot { lo: 0.0, hi: 0.0, first: 0, count: 0 }
     m.plots = Vec.filled<Plot>(256, gap)
     // A chunk belongs to the place it names, whatever its turn in the file.
@@ -70,8 +72,7 @@ pub fn GroundMesh.of(a: ground.Adt, big_alpha: bool) -> GroundMesh {
         }
     }
     // An array needs a layer.
-    if m.alphas.is_empty() { m.alphas = Vec.filled(ground.ALPHA_BYTES, 0u8) }
-    if m.shadows.is_empty() { m.shadows = Vec.filled(4096, 0u8) }
+    if m.maps.is_empty() { m.maps = Vec.filled(ground.ALPHA_BYTES, 0u8) }
     move m
 }
 
@@ -88,29 +89,22 @@ priv fn add_chunk(mut m: GroundMesh, a: ground.Adt, c: ground.Chunk, at: u64, bi
     }
     // An empty slot repeats the first, so that nothing shows whatever the alpha says.
     for k in count..4 { layers[k] = layers[0] }
-    // Map 0 is all zero, for chunks that need none.
-    if m.alphas.is_empty() { m.alphas = Vec.filled(ground.ALPHA_BYTES, 0u8) }
-    let alpha = 0u64
-    if count > 1 {
-        let from = m.alphas.len()
-        for _ in 0u64..ground.ALPHA_BYTES { m.alphas.push(0) }
-        if c.alpha_map(big_alpha, mut m.alphas[from..]) { alpha = from / ground.ALPHA_BYTES }
+    let own: Vec<u8> = []
+    if count > 1 || c.has_shadow() {
+        own = Vec.filled(ground.ALPHA_BYTES, 0u8)
+        if count > 1 { let _ = c.alpha_map(big_alpha, mut own) }
+        for i in 0u64..4096 { own[i * 4 + 3] = 0 }
     }
-    let shadow: f32 = -1.0
     if c.has_shadow() {
         if m.shade.is_empty() { m.shade = Vec.filled(256 * 64, 0u64) }
-        shadow = (m.shadows.len() / 4096).to_f32()
         for y in 0u64..64 {
             let bits = 0u64
-            for x in 0u64..64 {
-                let dark: bool = c.is_shadowed(x, y)
-                m.shadows.push(if dark { 255 } else { 0 })
-                if dark { bits |= 1u64 << x }
-            }
+            for x in 0u64..64 { if c.is_shadowed(x, y) { own[(y * 64 + x) * 4 + 3] = 255; bits |= 1u64 << x } }
             m.shade[at * 64 + y] = bits
         }
     }
-    let maps = half(alpha.to_f32()) | half(shadow) << 16
+    let (map, code) = keep_maps(mut m, own)
+    let maps = half(map.to_f32()) | half(code.to_f32()) << 16
     let low_pair = half(layers[0].to_f32()) | half(layers[1].to_f32()) << 16
     let high_pair = half(layers[2].to_f32()) | half(layers[3].to_f32()) << 16
     let plot = Plot { lo: std.f32.MAX, hi: std.f32.MIN, first: 0, count: 0 }
@@ -139,6 +133,36 @@ priv fn add_chunk(mut m: GroundMesh, a: ground.Adt, c: ground.Chunk, at: u64, bi
         plot.count = CHUNK_INDICES
     }
     m.plots[at] = plot
+}
+
+/// Puts the channels of a chunk that aren't 0 all over into the fullest map that has room for them. Returns the
+/// map, and for each of the four its channel there or 4, as digits of base 5, the first the lowest.
+fn keep_maps(mut m: GroundMesh, own: [u8]) -> (u64, u32) {
+    let used = [false; 4]
+    let need = 0u8
+    if !own.is_empty() {
+        let all = 0u32
+        for i in 0u64..own.len() / 4 { all |= std.bytes.load_u32_le(own, i * 4) }
+        for k in 0u32..4 { if all >> (k * 8) & 255 != 0 { used[k.to_u64()] = true; need += 1 } }
+    }
+    if need == 0 { return (0, 624) }
+    let map = m.taken.len()
+    for i in 0u64..m.taken.len() { if m.taken[i] + need <= 4 && (map == m.taken.len() || m.taken[i] > m.taken[map]) { map = i } }
+    if map == m.taken.len() {
+        m.taken.push(0)
+        for _ in 0u64..ground.ALPHA_BYTES { m.maps.push(0) }
+    }
+    let (code, digit) = (0u32, 1u32)
+    for k in 0u64..4 {
+        if used[k] {
+            let to = m.taken[map].to_u64()
+            for i in 0u64..4096 { m.maps[map * ground.ALPHA_BYTES + i * 4 + to] = own[i * 4 + k] }
+            m.taken[map] += 1
+            code += digit * to.to_u32()
+        } else { code += digit * 4 }
+        digit *= 5
+    }
+    (map, code)
 }
 
 /// Four triangles round the middle of a cell, counter-clockwise from above.
@@ -413,7 +437,7 @@ pub struct GroundArt {
     priv points: gfx.Buffer
     priv own: Option<gfx.Buffer>
     priv group: gfx.Group
-    priv textures: [gfx.Texture; 3]
+    priv textures: [gfx.Texture; 2]
     priv plots: Vec<Plot>
     priv x: u32
     priv y: u32
@@ -451,11 +475,11 @@ priv fn halves(v: [u16]) -> Vec<u8> {
     out
 }
 
-/// Copies a tile to the card, from any thread. `skins` are those of `m.textures`, in order.
+/// Copies a tile to the card, from any thread. Call `gfx.Device.flush` before anybody draws it. `skins` are those of `m.textures`, in order.
 pub fn LandKit.ground(k: LandKit, x: u32, y: u32, m: GroundMesh, skins: [GroundSkin]) -> GroundArt needs { gfx.Gpu } fails { gfx.Failed } {
     let d = k.dev
     let form = ground_form(skins, d.info().bc)
-    let layers = d.texture(gfx.TextureDesc { label: "ground", w: LAYER, h: LAYER, format: form, usage: gfx.SAMPLED | gfx.COPY_IN, layers: skins.len().to_u32() + 1, mips: LAYER_LEVELS, array: true })?
+    let layers = d.texture(gfx.TextureDesc { label: "ground", w: LAYER, h: LAYER, format: form, usage: gfx.SAMPLED | gfx.COPY_IN, layers: skins.len().to_u32() + 1, mips: LAYER_LEVELS, array: true, aside: true })?
     errdefer d.release_texture(layers)
     let bytes = 0u64
     for i in 0u64..skins.len() + 1 {
@@ -470,29 +494,27 @@ pub fn LandKit.ground(k: LandKit, x: u32, y: u32, m: GroundMesh, skins: [GroundS
             from += n
         }
     }
-    let alphas = maps_of(d, "alpha", .Rgba8, m.alphas, ground.ALPHA_BYTES)?
-    errdefer d.release_texture(alphas)
-    let shadows = maps_of(d, "shadows", .R8, m.shadows, 4096)?
-    errdefer d.release_texture(shadows)
+    let maps = maps_of(d, m.maps)?
+    errdefer d.release_texture(maps)
     let points = d.buffer_of_words("ground", m.points, gfx.VERTICES)?
     errdefer d.release_buffer(points)
     let own: Option<gfx.Buffer> = .None
     if !m.indices.is_empty() { own = .Some(d.buffer_of("ground", halves(m.indices), gfx.INDICES)?) }
     errdefer if own is .Some(b) { d.release_buffer(b) }
     let group = d.group("ground", k.material, [
-        (100, .Texture(layers)), (104, .Texture(alphas)), (105, .Sampler(k.repeats)), (106, .Buffer(k.numbers)), (110, .Texture(shadows)),
+        (100, .Texture(layers)), (104, .Texture(maps)), (105, .Sampler(k.repeats)), (106, .Buffer(k.numbers)),
     ])?
     let (lo, hi): (f32, f32) = (std.f32.MAX, std.f32.MIN)
     for p in m.plots { if p.count > 0 { lo = lo.min(p.lo); hi = hi.max(p.hi) } }
     GroundArt {
-        points, own, group, textures: [layers, alphas, shadows], plots: m.plots.clone(), x, y, lo, hi,
-        bytes: bytes + m.alphas.len() + m.shadows.len() + m.points.len() * 4 + m.indices.len() * 2,
+        points, own, group, textures: [layers, maps], plots: m.plots.clone(), x, y, lo, hi,
+        bytes: bytes + m.maps.len() + m.points.len() * 4 + m.indices.len() * 2,
     }
 }
 
-priv fn maps_of(d: gfx.Device, label: str, form: gfx.Format, bytes: [u8], each: u64) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
-    let n = (bytes.len() / each).to_u32()
-    let t = d.texture(gfx.TextureDesc { label: label.clone(), w: 64, h: 64, format: form, usage: gfx.SAMPLED | gfx.COPY_IN, layers: n, array: true })?
+priv fn maps_of(d: gfx.Device, bytes: [u8]) -> gfx.Texture needs { gfx.Gpu } fails { gfx.Failed } {
+    let n = (bytes.len() / ground.ALPHA_BYTES).to_u32()
+    let t = d.texture(gfx.TextureDesc { label: "ground maps", w: 64, h: 64, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN, layers: n, array: true, aside: true })?
     errdefer d.release_texture(t)
     d.upload(t, gfx.Region { layers: n }, bytes)?
     t

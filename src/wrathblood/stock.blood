@@ -1,0 +1,167 @@
+/// The game's own interface, read once for the process: Blizzard's files and those of the player's
+/// addons, the fonts, and how large each picture is.
+///
+/// From wrathplus-app-ui/src/ui_script/{manifest,lifecycle,addons}.rs, `install_addon_asset_resolvers`
+/// most of all. There a picture is looked up in the archives whenever a script asks for one. Here all of
+/// them are measured when the process starts, by several threads, so an answer costs one look into a table
+/// and the interface stays a pure function of what it's given.
+namespace wrathblood
+
+const FONTS: [str; 4] = ["Fonts\\FRIZQT__.TTF", "Fonts\\ARIALN.TTF", "Fonts\\MORPHEUS.TTF", "Fonts\\SKURRI.TTF"]
+
+/// Which of the game's two interfaces: that of the login and character screens, or that of the world.
+@derive(Copy, Eq, Show)
+pub enum Which { Screens, World }
+
+/// Where the player's own addons are, or empty: folders with a TOC file. Where WrathPlus has them.
+fn addons_under(home: str) -> str { "$home/AddOns" }
+
+/// What is read once for all who have the interface.
+pub struct Loaded { stock: ui.Stock, keys: str, rooms: ground.RoomAreas }
+
+/// Reads one of the interfaces, and the game's own key bindings. `addons` is a folder, or empty for none.
+/// `tables` are the game's, for the sheets of the world map, which the functions in `names` get.
+pub fn load_stock(data: str, locale: str, addons: str, which: Which, tables: play.Tables, mut names: agentapi.Names) -> Loaded needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    let opened: Option<archive.Chain> = try open_chain(data, locale)
+    let .Some(c) = move opened else { fail Refused { why: "can't read the game's archives in $data" } }
+    defer archive.Chain.close(move c)
+    let u = archive.Unpacker.new()
+    let l = ui.Library.new()
+    match which {
+        .World => {
+            l.add_game()
+            for folder in folders_in(addons) { l.add_addon(folder) }
+        },
+        .Screens => l.add_screens(),
+    }
+    while l.wants() is .Some(path) {
+        if file_of(c, mut u, addons, path) is .Some(b) { l.give(path, b) } else { l.none(path) }
+    }
+    let stock = ui.Stock.new(move l)
+    for f in FONTS { if file_of(c, mut u, "", f) is .Some(b) { let _ = stock.faces.add(f, b.clone()) } }
+    measure(c, mut u, data, locale, mut stock)
+    for (path, w, h) in loose_pictures(addons) { stock.sizes.add(path, w, h) }
+    stock.sizes.whole = true
+    let keys = if file_of(c, mut u, "", "WTF\\DefaultBindings.wtf") is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let atlas = agentapi.Atlas {}
+    if which == .World {
+        let files: Vec<Vec<u8>> = []
+        for f in agentapi.ATLAS_FILES { files.push(file_of(c, mut u, "", f) ?? []) }
+        atlas = agentapi.Atlas.build(tables, files)
+        let grids = atlas.grids()
+        for i in 0u64..grids.len() { if file_of(c, mut u, "", grids[i]) is .Some(b) { atlas.take_grid(i, b, tables) } }
+    }
+    names.add_front(move atlas)
+    let rooms: Option<ground.RoomAreas> = try ground.RoomAreas.read(file_of(c, mut u, "", "DBFilesClient\\WMOAreaTable.dbc") ?? [])
+    let .Some(rooms) = move rooms else { fail Refused { why: "can't read WMOAreaTable.dbc" } }
+    Loaded { stock: move stock, keys, rooms: move rooms }
+}
+
+priv fn open_chain(data: str, locale: str) -> archive.Chain needs { std.sys.Fs } fails { std.sys.IoError, archive.PlanError, archive.OpenError } {
+    archive.Chain.open(archive.Plan.read(data, archive.Mount.stock(locale))?)?
+}
+
+/// A file of the interface. The archives hold the game's, and the folder those of the player's addons,
+/// which are never looked for anywhere else.
+pub fn file_of(c: archive.Chain, mut u: archive.Unpacker, addons: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<u8> = []
+    if (try c.read(path.replace("/", "\\"), mut u, mut out)) is .Ok(_) { return .Some(move out) }
+    let .Some(rest) = under_addons(path) else { return .None }
+    if addons.is_empty() { return .None }
+    (try std.sys.Fs.read("$addons/$rest")).ok()
+}
+
+/// What of a path comes after `Interface\AddOns\`, if nothing in it leads out of that folder.
+fn under_addons(path: str) -> Option<str> {
+    let p = path.replace("\\", "/")
+    if p.len() <= 17 || !std.text.eq_ignore_ascii_case(p[0..17], "interface/addons/") { return .None }
+    let rest = p[17..p.len()].clone()
+    if rest.split("/").any({ x => x == ".." || x == "." || x.is_empty() }) { return .None }
+    .Some(rest)
+}
+
+/// The addons of a folder, sorted as NTFS sorts them, which is the order the game loads them in.
+priv fn folders_in(addons: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if addons.is_empty() { return out }
+    let .Ok(all) = try std.sys.Fs.list(addons) else { return out }
+    for e in all { if !e.name.starts_with(".") && is_folder("$addons/${e.name}") { out.push(e.name.clone()) } }
+    out.sort_by({ (a: str, b: str) -> std.Ordering => std.text.ascii_upper_str(a).cmp(std.text.ascii_upper_str(b)) })
+    out
+}
+
+// ---- how large pictures are ----
+
+/// How many threads measure. A file is read as a whole for the eight bytes that say it.
+const RULERS: u64 = 8
+
+priv fn is_picture(name: str) -> bool { let n = std.text.ascii_lower_str(name); n.starts_with("interface\\") && (n.ends_with(".blp") || n.ends_with(".tga")) }
+
+/// Width and height of a BLP or a TGA by its first bytes.
+fn size_of_picture(name: str, b: [u8]) -> Option<(u16, u16)> {
+    if b.len() < 20 { return .None }
+    if std.text.ascii_lower_str(name).ends_with(".tga") { return .Some((b[12].to_u16() | (b[13].to_u16() << 8), b[14].to_u16() | (b[15].to_u16() << 8))) }
+    if b[0] != 0x42 || b[1] != 0x4c || b[2] != 0x50 { return .None }
+    let (w, h) = (std.bytes.load_u32_le(b, 12), std.bytes.load_u32_le(b, 16))
+    if w > 0xffff || h > 0xffff { .None } else { .Some((w.to_u16(), h.to_u16())) }
+}
+
+/// Measures every picture of the interface in the archives.
+priv fn measure(c: archive.Chain, mut u: archive.Unpacker, data: str, locale: str, mut stock: ui.Stock) needs { std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = []
+    for n in c.names(mut u) { if is_picture(n) { names.push(n.clone()) } }
+    let parts: Vec<Vec<(u32, u16, u16)>> = []
+    scope {
+        let t0 = fork { ruler(data, locale, names, 0) }
+        let t1 = fork { ruler(data, locale, names, 1) }
+        let t2 = fork { ruler(data, locale, names, 2) }
+        let t3 = fork { ruler(data, locale, names, 3) }
+        let t4 = fork { ruler(data, locale, names, 4) }
+        let t5 = fork { ruler(data, locale, names, 5) }
+        let t6 = fork { ruler(data, locale, names, 6) }
+        let t7 = fork { ruler(data, locale, names, 7) }
+        if move std.tasks.Task.join(move t0) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t1) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t2) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t3) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t4) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t5) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t6) is .Ok(p) { parts.push(move p) }
+        if move std.tasks.Task.join(move t7) is .Ok(p) { parts.push(move p) }
+    }
+    for p in parts { for (i, w, h) in p { stock.sizes.add(names[i.to_u64()], w, h) } }
+}
+
+/// Every eighth of them. A chain can't be lent to a fork, so each thread opens one of its own, which
+/// costs it a few milliseconds.
+priv fn ruler(data: str, locale: str, names: [str], first: u64) -> Vec<(u32, u16, u16)> needs { std.sys.Fs } {
+    let out: Vec<(u32, u16, u16)> = []
+    let opened: Option<archive.Chain> = try open_chain(data, locale)
+    let .Some(c) = move opened else { return out }
+    defer archive.Chain.close(move c)
+    let u = archive.Unpacker.new()
+    let b: Vec<u8> = []
+    let i = first
+    while i < names.len() {
+        b.clear()
+        if (try c.read(names[i], mut u, mut b)) is .Ok(_) && size_of_picture(names[i], b) is .Some((w, h)) { out.push((i.to_u32(), w, h)) }
+        i += RULERS
+    }
+    out
+}
+
+/// The pictures of the player's addons.
+priv fn loose_pictures(addons: str) -> Vec<(str, u16, u16)> needs { std.sys.Fs } {
+    let out: Vec<(str, u16, u16)> = []
+    for folder in folders_in(addons) { look_for_pictures("$addons/$folder", "Interface\\AddOns\\$folder", 0, mut out) }
+    out
+}
+
+priv fn look_for_pictures(folder: str, path: str, deep: u32, mut out: Vec<(str, u16, u16)>) needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(folder) else { return }
+    for e in all {
+        let (file, name) = ("$folder/${e.name}", "$path\\${e.name}")
+        if is_folder(file) { if deep < 12 { look_for_pictures(file, name, deep + 1, mut out) } }
+        else if is_picture(name) && (try std.sys.Fs.read(file)) is .Ok(b) && size_of_picture(name, b) is .Some((w, h)) { out.push((name, w, h)) }
+    }
+}

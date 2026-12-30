@@ -27,10 +27,17 @@ typedef struct {
     uint64_t size;                   // a buffer's bytes
     uint32_t w, h, layers, mips, format;
     uint32_t next;                   // the next free place
+    uint8_t *map;                    // where the program writes a buffer that it shares with the card
+    uint32_t aside;                  // a texture that a loader fills
+    bool readable;                   // a texture whose bytes a shader may read: see draw.c
 } GxSlot;
 
 #define GX_BLOCK 1024u               // places in a block; blocks never move, so finding one takes no lock
 #define GX_BLOCKS 1024u
+
+// How far the card has come. It outlives the device, since callbacks may come late.
+typedef struct { _Atomic uint64_t done; atomic_int holders; } GxDone;
+typedef struct GxLoads GxLoads;
 
 typedef struct Gx {
     WGPUInstance instance;
@@ -47,6 +54,11 @@ typedef struct Gx {
     _Atomic(GxSlot *) blocks[GX_BLOCKS];
     uint32_t used, free;             // places ever used; the first free one, plus 1
     atomic_uint live[GX_KINDS];
+    bool shared;                     // the program and the card see the same memory: see load.c
+    _Atomic uint64_t sent;           // how often something was submitted
+    GxDone *done;
+    GxLoads *loads;
+    void *out;                       // draw.c's pipelines for reading back
 } Gx;
 
 // Errors belong to the thread that made the call. `enter` starts a call and forgets the last error.
@@ -54,6 +66,7 @@ void gx_enter(const char *call, const uint8_t *label, size_t label_len);
 void gx_fail(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void gx_add(const char *format, const char *more);   // to the error that is there
 bool gx_failed(void);
+void gx_why(char *out, size_t cap);
 
 uint64_t gx_put(Gx *g, uint32_t kind, void *obj, GxSlot like);
 GxSlot *gx_slot(Gx *g, uint64_t id, uint32_t kind);   // NULL and an error when it isn't one
@@ -63,9 +76,31 @@ void *gx_drop(Gx *g, uint64_t id, GxSlot *was);       // forget the handle; `was
 void gx_frame_forget(Gx *g, void *frame);             // free a frame or a readback nobody submitted
 void gx_readback_forget(void *readback);
 
+// Call it right after each submit. Returns the submit's number, which gx_passed asks for.
+uint64_t gx_sent(Gx *g);
+int32_t gx_passed(Gx *g, uint64_t number, int32_t wait);
+
+// load.c: memory that the program fills and the card copies from.
+bool gx_loads_open(Gx *g);
+void gx_loads_close(Gx *g);
+// Room for `size` bytes, which will become this copy. NULL and an error if there is none. Call gx_loads_filled when they are there.
+typedef struct { WGPUTexture to; WGPUOrigin3D at; WGPUExtent3D size; uint32_t mip, row, rows; } GxCopy;
+uint8_t *gx_loads_room(Gx *g, uint32_t aside, uint64_t size, const GxCopy *copy, void **chunk);
+void gx_loads_filled(Gx *g, void *chunk);
+// What was put aside for the drawing thread, as commands to submit first, or NULL. Then say how it went.
+WGPUCommandBuffer gx_loads_take(Gx *g, void **chunk);
+void gx_loads_took(Gx *g, void *chunk, uint64_t sent);
+void gx_loads_rest(Gx *g);           // lets go of memory that has not been used for some time
+
+void gx_out_close(Gx *g);
+
 static inline WGPUStringView gx_text(const void *s, size_t n) {
     return (WGPUStringView){ .data = (const char *)s, .length = s ? n : 0 };
 }
+
+// A target that no pass keeps and that takes no memory. The header has 0x20 for it, which this version of
+// wgpu-native refuses. This is wgpu's own number, and gx_open checks the version.
+#define GX_PASSING (WGPUTextureUsage)0x20000
 
 // The bytes of one texel block and its width and height in texels, or false for a format gfx has no name for.
 bool gx_format(uint32_t format, uint32_t *bytes, uint32_t *side);

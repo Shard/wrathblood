@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Plays on a real 3.3.5a realm, with WrathPlus's own Lua library for agents and nobody's hand on it.
+
+  tools/play-realm            both parts below; skipped, and says so, when WB_REALM isn't set
+  tools/play-realm alone      a new warrior, then a new mage, each in `wrathblood play`
+  tools/play-realm crowd      five characters in one process of `wrathblood host`, two of them in a group
+
+A character of `alone` must take quests, kill for them, loot, hand in, sell, train, reach level 3, die and
+come back. One of `crowd` must be playing at the end, and have got further in every third of the time.
+
+  WB_REALM                    HOST:PORT of a realm's logon server, on this machine
+  WB_REALM_ACCOUNTS           accounts, separated by commas: one for `alone`, five for `crowd`
+  WB_REALM_PASSWORD_FILE      a file with their password. All of them have the same
+  WOW_DATA, WOW_NAV_MMAPS     as for the client
+
+The realm must let these accounts say `.die`. Characters with the names used here are deleted
+first, if there are any.
+
+  --client PROGRAM            another program in place of a fresh build of ours. One that takes WrathPlus's
+                              flags, such as WrathPlus itself, does for `alone`
+  --class CLASS               `alone` with this class only
+  --mcp DIR                   `alone` also calls every tool of WrathPlus's MCP server, whose agents/mcp this is,
+                              with its packages installed. Needs bun
+  --minutes N                 how long at most (`alone`, 15), or how long (`crowd`, 10)
+  --keep DIR                  keeps the logs and one course for each character there
+"""
+import argparse, hashlib, json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# What the character does at each login: WrathPlus's library plays by itself once `Goals.on` is set. Beyond
+# that it learns one goal, as an agent would teach it: to sell its junk before its bags are full, which on
+# the way to level 3 they never are. The first lines keep errors in handlers, which nobody would see.
+START = """
+PLAY = { errors = {}, times = 0 }
+seterrorhandler(function(why) PLAY.times = PLAY.times + 1 if #PLAY.errors < 20 then PLAY.errors[#PLAY.errors + 1] = tostring(why) end end)
+local skip = CreateFrame("Frame")
+skip:SetScript("OnUpdate", function() if AgentCinematic() then StopCinematic() end end)
+
+local function junk()
+  local n = 0
+  for bag = 0, 4 do
+    for slot = 1, GetContainerNumSlots(bag) or 0 do
+      local link = GetContainerItemLink(bag, slot)
+      if link and select(3, GetItemInfo(link)) == 0 then n = n + 1 end
+    end
+  end
+  return n
+end
+local visit
+Goals.fact("junk_sold", function() return junk() < 4 end)
+Goals.action{ name = "sell_junk", why = "Sell the junk at the nearest merchant.", pre = { vendor_known = true }, effects = { junk_sold = true }, cost = 3, timeout = 300,
+  run = function()
+    local me, best = AgentPosition()
+    for _, p in ipairs(Goals.places.vendor or {}) do
+      local d = (p.x - me.x) ^ 2 + (p.y - me.y) ^ 2
+      if not best or d < best.d then best = { d = d, place = p } end
+    end
+    visit = { place = best.place }
+    Goals.ask_gossip("vendor")
+  end,
+  done = function()
+    if junk() > 0 then return Goals.visit(visit) end
+    Goals.ask_gossip(nil)
+    CloseMerchant()
+    return true, true
+  end }
+Goals.push{ name = "junk_sold", why = "Junk is money.", priority = 10, standing = true }
+"""
+GOALS = "Goals.on = true\n"
+
+# How it is doing. The same question goes to every client.
+STATE = """
+local at, quests, bags = AgentPosition() or {}, {}, 0
+for _, q in ipairs(Quests.list()) do
+  local o = {}
+  for i, x in ipairs(q.objectives) do o[i] = x.text end
+  quests[#quests + 1] = q.title .. (q.complete and " (done)" or "") .. (#o > 0 and (" [" .. table.concat(o, "; ") .. "]") or "")
+end
+for bag = 0, 4 do bags = bags + (GetContainerNumFreeSlots(bag) or 0) end
+return { time = GetTime(), level = UnitLevel("player"), xp = UnitXP("player"), need = UnitXPMax("player"), health = UnitHealth("player"),
+  money = GetMoney(), x = at.x, y = at.y, z = at.z, free = bags, dead = UnitIsDeadOrGhost("player") and true or false, state = Goals.state, revive = Revive.state,
+  done = Upkeep.log, goals = Goals.log, quests = quests, errors = PLAY and PLAY.errors, times = PLAY and PLAY.times, party = GetNumPartyMembers() }
+"""
+
+EVENTS = ("AGENT_QUESTS_DONE,AGENT_COMBAT_DONE,AGENT_INTENT_DONE,AGENT_ACTION_FAILED,AGENT_GOAL_BLOCKED,AGENT_GOAL_DONE,AGENT_NOOP,AGENT_PULL_REFUSED,AGENT_FLED,"
+          "AGENT_GHOST_STUCK,AGENT_RESTED,AGENT_WALK_DONE,AGENT_EVENTS_DROPPED,PLAYER_LEVEL_UP,PLAYER_DEAD,PLAYER_ALIVE,PLAYER_UNGHOST,MERCHANT_SHOW,TRAINER_SHOW,"
+          "CHAT_MSG_SYSTEM,CHAT_MSG_LOOT,CHAT_MSG_MONEY,CHAT_MSG_COMBAT_XP_GAIN,CHAT_MSG_PARTY,CHAT_MSG_PARTY_LEADER,UI_ERROR_MESSAGE,UI_INFO_MESSAGE,PARTY_MEMBERS_CHANGED,PLAYER_ENTERING_WORLD")
+
+# What must have happened, and the sign of it in the course.
+STEPS = [
+    ("took a quest", r"^CHAT_MSG_SYSTEM Quest accepted: "),
+    ("killed for a quest", r"^UI_INFO_MESSAGE .+: [1-9]\d*/\d+"),
+    ("looted", r"^CHAT_MSG_(LOOT You receive loot: |MONEY )"),
+    ("handed one in", r"^AGENT_QUESTS_DONE \w+ \d+ [1-9]"),
+    ("reached level 2", r"^level 2$"),
+    ("sold", r"^did sold "),
+    ("trained", r"^did trained "),
+    ("reached level 3", r"^level 3$"),
+    ("died", r"^PLAYER_DEAD"),
+    ("came back", r"^PLAYER_UNGHOST"),
+]
+
+
+# What a character of the crowd must do in its ten minutes, and what the one who follows another must.
+PLAYS = STEPS[:4]
+FOLLOWS = [("fought beside", r"^AGENT_COMBAT_DONE \S+ killed"), ("got experience", r"^CHAT_MSG_COMBAT_XP_GAIN")]
+
+
+def named(name, account):
+    """A realm has each name once, and several of these may run on it: each account has names of its own."""
+    n = int.from_bytes(hashlib.sha256(account.encode()).digest()[:4], "big")
+    return name + "".join(chr(97 + n // 26**k % 26) for k in range(3))
+
+
+def fail(text):
+    print(text, file=sys.stderr)
+    sys.exit(2)
+
+
+class Port:
+    """A client's control port, or one session's part of a host's."""
+
+    def __init__(self, base, token):
+        self.base, self.token = base, token
+
+    def ask(self, method, path, body=None, wait=70):
+        request = urllib.request.Request(self.base + path, method=method, data=None if body is None else body.encode(), headers={"Authorization": "Bearer " + self.token})
+        with urllib.request.urlopen(request, timeout=wait) as answer:
+            return answer.read()
+
+    def get(self, path, wait=70):
+        return json.loads(self.ask("GET", path, wait=wait))
+
+    def lua(self, code):
+        answer = json.loads(self.ask("POST", "/lua", code))
+        if not answer["ok"]:
+            raise RuntimeError(answer["error"])
+        return answer["values"]
+
+    def till(self, what, seconds, whose):
+        """Waits until `what` says yes, and gives its answer back."""
+        end = time.time() + seconds
+        last = None
+        while time.time() < end:
+            try:
+                last = what()
+                if last:
+                    return last
+            except (OSError, RuntimeError, ValueError) as why:
+                last = why
+            time.sleep(0.3)
+        raise RuntimeError(f"{whose} after {seconds} s: {last}")
+
+
+def plain(value):
+    """An event's argument as a person reads it: links and colours become their names."""
+    text = "-" if value is None else str(value)
+    return re.sub(r"\|c[0-9a-f]{8}|\|H[^|]*\|h|\|h|\|r", "", text)
+
+
+class Course:
+    """What happens to one character, with the times since it came into the world."""
+
+    def __init__(self, port, name, keep):
+        self.port, self.name, self.rows, self.states, self.trouble = port, name, [], [], []
+        self.file = open(os.path.join(keep, name + ".course"), "w")
+        self.zero = None
+        self.since = port.get("/events")["next"]
+        self.level, self.done, self.errors, self.stop = 1, [], 0, False
+        self.threads = [threading.Thread(target=t, daemon=True) for t in (self.listen, self.look)]
+
+    def begin(self):
+        for t in self.threads:
+            t.start()
+
+    def end(self):
+        self.stop = True
+        for t in self.threads:
+            t.join(30)
+        self.file.close()
+
+    def note(self, at, text):
+        if self.zero is None:
+            self.zero = at
+        self.rows.append((at - self.zero, text))
+        self.file.write(f"{at - self.zero:8.1f}  {text}\n")
+        self.file.flush()
+
+    def listen(self):
+        while not self.stop:
+            try:
+                got = self.port.get(f"/events?since={self.since}&wait_ms=2000&limit=500&names={EVENTS}")
+            except (OSError, ValueError) as why:
+                self.trouble.append(f"events: {why}")
+                time.sleep(1)
+                continue
+            if got["missed"]:
+                self.trouble.append(f"{got['missed']} events missed")
+            self.since = got["next"]
+            for e in got["events"]:
+                # A line of chat has a dozen arguments. Its text is enough.
+                args = e["args"][:1] if e["event"].startswith("CHAT_MSG_") else e["args"]
+                self.note(e["time"], " ".join([e["event"]] + [plain(a) for a in args]))
+
+    def look(self):
+        offset = None
+        while not self.stop:
+            time.sleep(1)
+            try:
+                s = self.port.lua(STATE)[0]
+                now = self.port.get("/status")["time"]
+            except (OSError, RuntimeError, ValueError, KeyError) as why:
+                self.trouble.append(f"state: {why}")
+                continue
+            if s["level"] is None:
+                continue
+            offset = now
+            s["at"] = offset - (self.zero or offset)
+            for level in range(self.level + 1, s["level"] + 1):
+                self.note(offset, f"level {level}")
+            self.level = max(self.level, s["level"])
+            # The list holds the last five: what is new comes after what we had.
+            new = s["done"] or []
+            same = next((k for k in range(min(len(new), len(self.done)), 0, -1) if self.done[-k:] == new[:k]), 0)
+            for text in new[same:]:
+                self.note(offset, "did " + text)
+            self.done = new
+            for why in (s["errors"] or [])[self.errors:]:
+                self.note(offset, "LUA ERROR " + why)
+                self.trouble.append("Lua: " + why)
+            self.errors = len(s["errors"] or [])
+            self.states.append(s)
+
+    def when(self, sign):
+        return next((at for at, text in self.rows if re.search(sign, text)), None)
+
+    def count(self, sign):
+        return sum(1 for _, text in self.rows if re.search(sign, text))
+
+
+def launch(program, flags, keep, name, realm, env):
+    """Starts a client or a host, and gives back its process and the port it listens on."""
+    log = open(os.path.join(keep, name + ".log"), "wb")
+    process = subprocess.Popen([program, *flags, "--server", realm], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+    end = time.time() + 60
+    while time.time() < end and process.poll() is None:
+        found = re.search(rb"listening on http://127\.0\.0\.1:(\d+)", open(log.name, "rb").read())
+        if found:
+            return process, int(found.group(1))
+        time.sleep(0.1)
+    process.kill()
+    raise RuntimeError(f"{name} doesn't start: " + open(log.name).read()[-2000:])
+
+
+def finish(process):
+    process.send_signal(signal.SIGTERM)
+    try:
+        process.wait(40)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def usage(pid):
+    """Seconds of processor time and MiB of resident memory of a process."""
+    out = subprocess.run(["ps", "-o", "cputime=,rss=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(out) != 2:
+        return 0.0, 0.0
+    seconds = 0.0
+    for part in out[0].replace("-", ":").split(":"):
+        seconds = seconds * 60 + float(part)
+    return seconds, int(out[1]) / 1024
+
+
+def fresh(port, name, race, kind, start=START + GOALS):
+    """Makes a new character with that name, in place of an older one, and says what it does at each login."""
+    port.till(lambda: (lambda s: s["state"] == "CharSelect" and s["ui_ready"])(port.get("/status")), 60, "no character screen")
+    listed = lambda: [c["name"] for c in port.lua("return Character.list()")[0]]
+    if name in listed():
+        port.lua(f"for _, c in ipairs(Character.list()) do if c.name == '{name}' then DeleteCharacter(c.index) end end")
+        port.till(lambda: name not in listed(), 20, f"{name} isn't deleted")
+    port.lua(f"return Character.create{{ name = '{name}', race = '{race}', class = '{kind}' }}")
+    port.till(lambda: name in listed(), 20, f"{name} isn't made")
+    port.ask("PUT", "/files/autoexec", start)
+
+
+def enter(port, name):
+    port.lua(f"return Character.enter('{name}')")
+    port.till(lambda: port.get("/status")["in_world"], 90, f"{name} isn't in the world")
+
+
+def report(course, steps):
+    """Prints a course's steps with their times. False when one is missing."""
+    good = True
+    for what, sign in steps:
+        at = course.when(sign)
+        good = good and at is not None
+        print(f"    {what:20} {'never' if at is None else f'{at:6.0f} s'}")
+    kills = course.count(r"^AGENT_COMBAT_DONE \S+ killed")
+    print(f"    {kills} kills, {course.count('^AGENT_QUESTS_DONE .* [1-9][0-9]*$')} hand-ins, {course.count('^PLAYER_DEAD')} deaths, "
+          f"{course.count('^AGENT_ACTION_FAILED')} actions that failed, {course.count('^UI_ERROR_MESSAGE')} red lines, level {course.level}")
+    for why in sorted(set(course.trouble)):
+        print(f"    TROUBLE ({course.trouble.count(why)} times): {why[:300]}")
+    return good and not course.trouble
+
+
+class Tools:
+    """WrathPlus's MCP server for one character, asked as an agent's host asks it: a line of JSON each way."""
+
+    def __init__(self, folder, base, token, keep):
+        path = os.path.join(keep, "mcp.token")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(token)
+        env = {**os.environ, "WRATHPLUS_AGENT_URL": base, "WRATHPLUS_AGENT_TOKEN_FILE": path, "WRATHPLUS_SCORECARD_SECONDS": "10",
+               "WRATHPLUS_SESSION_DIR": os.path.join(keep, "session"), "WRATHPLUS_SESSION_FRESH": "1"}
+        self.process = subprocess.Popen(["bun", os.path.join(folder, "src", "index.ts")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=open(os.path.join(keep, "mcp.log"), "wb"), env=env, text=True)
+        self.number, self.bad = 0, []
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "play-realm", "version": "1"}})
+        self.process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+
+    def ask(self, method, params):
+        self.number += 1
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.number, "method": method, "params": params}) + "\n")
+        self.process.stdin.flush()
+        for line in self.process.stdout:
+            answer = json.loads(line)
+            if answer.get("id") == self.number:
+                if "error" in answer:
+                    raise RuntimeError(answer["error"]["message"])
+                return answer["result"]
+        raise RuntimeError("the MCP server ended")
+
+    def call(self, tool, /, **args):
+        """The text of a tool's answer, and whether the tool called it an error."""
+        answer = self.ask("tools/call", {"name": tool, "arguments": args})
+        return "\n".join(c.get("text", c["type"]) for c in answer["content"]), answer.get("isError", False)
+
+    def expect(self, what, right, tool, /, **args):
+        """Calls a tool and notes it when `right` doesn't like the answer."""
+        text, wrong = self.call(tool, **args)
+        try:
+            good = right(text) and not wrong if right.__code__.co_argcount == 1 else right(text, wrong)
+        except (ValueError, KeyError, IndexError, TypeError) as why:
+            good, text = False, f"{why!r}: {text}"
+        if not good:
+            self.bad.append(f"{what}: {text[:400]}")
+        return text
+
+    def every(self, who):
+        """Each tool once, while the character plays on."""
+        names = {t["name"] for t in self.ask("tools/list", {})["tools"]}
+        ours = "a.lua"
+        self.expect("a snippet", lambda t: t.startswith("ok (") and f'=> "{who}", 1' in t, "run_snippet", code="return UnitName('player'), (UnitLevel('player') > 0) and 1")
+        self.expect("a snippet that prints and fails", lambda t, wrong: wrong and "boom" in t and "[log] hello" in t, "run_snippet", code="print('hello') error('boom')")
+        self.expect("a snippet without an end", lambda t, wrong: wrong, "run_snippet", code="while true do end", budget=100000)
+        summary = lambda t: (lambda s: s["sessionLive"] and s["self"]["name"] == who and s["xp"]["nextLevel"] > 0 and s["lastSeq"] > 0 and s["money"] >= 0)(json.loads(t))
+        self.expect("the summary", summary, "state_summary")
+        self.expect("the status", lambda t: json.loads(t)["in_world"], "client_status")
+        self.expect("a pad", lambda t: t == "written (9 chars)", "write_scratchpad", content="# plan\n- ")
+        self.expect("a pad's edit", lambda t: "1 replacement" in t, "edit_scratchpad", old="plan", new="plans")
+        self.expect("a pad again", lambda t: t.startswith("# plans"), "read_scratchpad")
+        self.expect("a file", lambda t: "created" in t, "write_file", path="tried/" + ours, content="local M = {}\nfunction M.two() return 2 end\nreturn M\n")
+        self.expect("files", lambda t: "tried/a.lua" in t, "list_files")
+        self.expect("a file's line", lambda t: "return 2" in t and "local M" not in t, "read_file", path="tried/a.lua", offset=2, limit=1)
+        self.expect("a module", lambda t: "=> 2" in t, "run_snippet", code="return require('tried.a').two()")
+        self.expect("a module's edit", lambda t: "is reloaded" in t, "edit_file", path="tried/a.lua", old="return 2", new="return 3")
+        self.expect("a module again", lambda t: "=> 3" in t, "run_snippet", code="return require('tried.a').two()")
+        self.expect("a file less", lambda t: "deleted" in t, "delete_file", path="tried/a.lua")
+        since = json.loads(self.call("read_events", limit=1)[0])["next"]
+        self.call("run_snippet", code="Agent.signal('TRIED', 7)")
+        self.expect("an event", lambda t: json.loads(t)["events"][0]["args"] == [7], "read_events", since=since, names=["AGENT_TRIED"], wait_ms=5000)
+        self.expect("a search", lambda t: "Quests.pick_up" in t, "search_lua", query="pick_up", kinds=["builtin"], limit=5)
+        self.expect("a function's text", lambda t: "source" in json.loads(t), "read_lua_doc", name="Quests.pick_up")
+        # Without a camera there is no picture, and the tool says why.
+        self.expect("a picture", lambda t, wrong: "image" in t if not wrong else "501" in t, "take_screenshot")
+        self.expect("a point", lambda t, wrong: not wrong or "501" in t or "404" in t, "world_point", u=1, v=1)
+        trial = json.loads(self.expect("a proposal", lambda t: json.loads(t)["trial"] >= 1, "propose_file", path="tried/b.lua", content="return {}", claim="nothing gets worse"))["trial"]
+        self.expect("the ledger", lambda t: "nothing gets worse" in t, "judge_ledger")
+        self.expect("a trial's end", lambda t: "ended early" in t, "end_trial", trial=trial, keep="as_is", reason="tried")
+        self.expect("a card", lambda t: json.loads(t)["current"]["level"] >= 1, "character_scorecard", sample=True)
+        return names
+
+    def end(self, course):
+        """What the server's own scorecard counted must be what we saw."""
+        card = json.loads(self.expect("the last card", lambda t: json.loads(t)["current"]["level"] == course.level, "character_scorecard", sample=True))
+        self.process.stdin.close()
+        self.process.wait(20)
+        return card
+
+
+def alone(program, a, account, name, race, kind, keep):
+    name = named(name, account)
+    token = secrets.token_hex(24)
+    home = os.path.join(keep, name + ".home")
+    os.makedirs(home, exist_ok=True)
+    env = {**os.environ, "WOW_AGENT_TOKEN": token, "WRATHPLUS_HOME": home, "PLAY_REALM_PASSWORD": a.password, "WOW_HEADLESS": "1", "WOW_UNATTENDED": "1",
+           "WOW_ALLOW_ACCOUNT": "1", "WOW_CLIENT_PROFILE": "wrath"}
+    process, at = launch(program, ["--account", account, "--password-env", "PLAY_REALM_PASSWORD", "--agent-port", str(a.port)], keep, name, a.realm, env)
+    try:
+        port = Port(f"http://127.0.0.1:{at}", token)
+        port.till(lambda: port.get("/status"), 60, "no answer")
+        fresh(port, name, race, kind)
+        course = Course(port, name, keep)
+        enter(port, name)
+        course.begin()
+        tools = None
+        if a.mcp:
+            tools = Tools(a.mcp, port.base, token, keep)
+            print(f"  WrathPlus's MCP server: {len(tools.every(name))} tools")
+        end = time.time() + 60 * (a.minutes or 15)
+        said = False
+        cpu, _ = usage(process.pid)
+        start = time.time()
+        while time.time() < end and process.poll() is None and any(course.when(sign) is None for _, sign in STEPS):
+            time.sleep(1)
+            # A level more is what it can do. Then it dies, away from the healer, and must come back.
+            rest = [what for what, sign in STEPS if course.when(sign) is None]
+            if rest == ["died", "came back"] and not said:
+                port.lua("SendChatMessage('.die')")
+                said = True
+        used, memory = usage(process.pid)
+        course.end()
+        card = tools.end(course) if tools else None
+        print(f"{name}, {race} {kind}, {time.time() - start:.0f} s in the world, {(used - cpu) / (time.time() - start):.4f} of a core, {memory:.0f} MiB")
+        good = report(course, STEPS)
+        if tools:
+            now = card.get("current") or {}
+            print(f"    its scorecard: level {now.get('level')}, {now.get('quests_done')} quests done, {now.get('deaths')} deaths")
+            for why in tools.bad:
+                print("    TOOL " + why)
+            good = good and not tools.bad
+        if process.poll() is not None:
+            print(f"    the client ended with {process.returncode}")
+            good = False
+        return good
+    finally:
+        finish(process)
+
+
+CROWD = [("Anna", "Human", "Warrior"), ("Bert", "Human", "Mage"), ("Cara", "Human", "Priest"), ("Dirk", "Human", "Paladin"), ("Emma", "Human", "Warlock")]
+
+
+def crowd(program, a, accounts, keep):
+    five = [(named(name, account), race, kind) for (name, race, kind), account in zip(CROWD, accounts)]
+    token = secrets.token_hex(24)
+    roster = os.path.join(keep, "roster.json")
+    with open(roster, "w") as f:
+        json.dump({"sessions": [{"name": who.lower(), "account": account, "password_env": "PLAY_REALM_PASSWORD"} for (who, _, _), account in zip(five, accounts)]}, f)
+    env = {**os.environ, "WOW_AGENT_TOKEN": token, "PLAY_REALM_PASSWORD": a.password}
+    process, at = launch(program, ["host", "--port", str(a.port), "--roster", roster, "--home", os.path.join(keep, "home")], keep, "crowd", a.realm, env)
+    try:
+        base = f"http://127.0.0.1:{at}"
+        ports = [Port(f"{base}/s/{who.lower()}", token) for who, _, _ in five]
+        ports[0].till(lambda: ports[0].get("/status"), 60, "no answer")
+        for port, (who, race, kind) in zip(ports, five):
+            fresh(port, who, race, kind, START if port is ports[1] else START + GOALS)
+        courses = [Course(port, who, keep) for port, (who, _, _) in zip(ports, five)]
+        for port, (who, _, _) in zip(ports, five):
+            enter(port, who)
+        for c in courses:
+            c.begin()
+        time.sleep(3)
+        first, second = five[0][0], five[1][0]
+        # The second has no goals of its own: it follows the first and fights beside it.
+        ports[0].lua(f"InviteUnit('{second}')")
+        time.sleep(1)
+        ports[1].lua("AcceptGroup()")
+        ports[1].till(lambda: ports[1].lua("return GetNumPartyMembers()")[0] == 1, 20, "no group")
+        ports[1].lua(f"return Move.follow('{first}')")
+        worker = int(subprocess.run(["pgrep", "-P", str(process.pid)], capture_output=True, text=True).stdout.split()[0])
+        cpu, before = usage(worker)
+        start = time.time()
+        seconds = 60 * (a.minutes or 10)
+        while time.time() < start + seconds and process.poll() is None:
+            time.sleep(1)
+        used, memory = usage(worker)
+        good = True
+        spent = time.time() - start
+        together = ports[1].lua(f"""for _, u in ipairs(AgentNearby(100)) do if u.name == '{first}' then return GetNumPartyMembers(), u.distance end end
+            return GetNumPartyMembers()""")
+        for c in courses:
+            c.end()
+        print(f"five in one process for {spent:.0f} s: {(used - cpu) / spent:.4f} of a core, {before:.0f} MiB at the start and {memory:.0f} at the end")
+        for c, (who, race, kind) in zip(courses, five):
+            print(f"  {who}, {race} {kind}")
+            good = report(c, FOLLOWS if c is courses[1] else PLAYS) and good
+            gained = [sum(1 for at, text in c.rows if k * spent / 3 <= at < (k + 1) * spent / 3 and text.startswith("CHAT_MSG_COMBAT_XP_GAIN")) for k in range(3)]
+            print(f"    experience gained {gained} times in each third")
+            good = good and all(gained)
+        print(f"  {second} is in a group of {together[0] + 1}, " + (f"{together[1]} yards from {first}" if len(together) > 1 else f"and {first} isn't in sight"))
+        good = good and together[0] == 1
+        if process.poll() is not None:
+            print(f"the host ended with {process.returncode}")
+            good = False
+        if usage(worker)[1] == 0:
+            print("the process that played them is gone")
+            good = False
+        return good
+    finally:
+        finish(process)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("part", nargs="*")
+    p.add_argument("--client")
+    p.add_argument("--class", dest="kind")
+    p.add_argument("--mcp")
+    p.add_argument("--minutes", type=float)
+    p.add_argument("--keep")
+    p.add_argument("--port", type=int, default=0)
+    a = p.parse_args()
+    if set(a.part) - {"alone", "crowd"}:
+        p.error("the parts are: alone crowd")
+    a.realm = os.environ.get("WB_REALM", "")
+    if not a.realm:
+        print("skipped, because WB_REALM names no realm")
+        return 0
+    if not a.realm.startswith("127."):
+        fail("this makes characters and lets them fight, so it only goes to a realm on this machine (127.0.0.1:PORT)")
+    for name in ("WB_REALM_ACCOUNTS", "WB_REALM_PASSWORD_FILE", "WOW_DATA", "WOW_NAV_MMAPS"):
+        if not os.environ.get(name):
+            fail(f"set {name}: see --help")
+    accounts = [x.strip() for x in os.environ["WB_REALM_ACCOUNTS"].split(",") if x.strip()]
+    a.password = open(os.environ["WB_REALM_PASSWORD_FILE"]).read().strip()
+    keep = a.keep or tempfile.mkdtemp()
+    os.makedirs(keep, exist_ok=True)
+    program = a.client
+    try:
+        if not program:
+            program = os.path.join(keep, "wrathblood")
+            path = os.path.expanduser("~/.blood/bin") + ":" + os.environ["PATH"]
+            subprocess.run(["blood", "build", "wrathblood.main", "--slot", "play-realm", "-o", program], cwd=HERE, env={**os.environ, "PATH": path}, check=True, stdout=subprocess.DEVNULL)
+        good = True
+        parts = a.part or ["alone", "crowd"]
+        if "alone" in parts:
+            for name, race, kind in [("Alwar", "Human", "Warrior"), ("Almag", "Human", "Mage")]:
+                if a.kind in (None, kind):
+                    good = alone(program, a, accounts[0], name, race, kind, keep) and good
+        if "crowd" in parts:
+            if len(accounts) < 5:
+                fail("crowd needs five accounts in WB_REALM_ACCOUNTS")
+            good = crowd(program, a, accounts, keep) and good
+        print("ok" if good else "FAILED")
+        return 0 if good else 1
+    finally:
+        if not a.keep:
+            shutil.rmtree(keep, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    # So that the client ends too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    sys.exit(main())

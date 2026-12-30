@@ -30,17 +30,24 @@ struct Seat {
     character: str,
     /// Its Lua. A list of one, so that it can be taken out while the character is on loan.
     agent: Vec<agentapi.Agent>,
+    /// The game's own interface, for a session that has one: see front.blood.
+    front: Vec<Front>,
     /// News that its Lua hasn't heard yet, and how many were too many.
     news: Vec<game.News>,
     dropped: u32,
     /// Milliseconds between two ticks.
     pace: u64,
+    /// The last error in a handler of its Lua, and how many were written into the log since the login.
+    fault: str = "",
+    faults: u32 = 0,
     /// Someone asked for its end.
     leaving: bool,
 }
 
 const PACE: u64 = 100
 const SLOWEST: u64 = 10_000
+/// Errors in handlers that the log takes from one state.
+const MOST_FAULTS: u32 = 50
 /// News that a slow session may have waiting.
 const MOST_NEWS: u64 = 4_096
 
@@ -57,9 +64,11 @@ struct Seats {
     batch: port.Batch,
     /// For `math.random`.
     seed: u64,
+    /// Errors in handlers, for the log.
+    wrong: Vec<str>,
 }
 
-fn Seats.new(seed: u64) -> Seats { Seats { list: [], by_room: Map.new(), ticks: std.sys.TimerHeap.new(), touched: [], turns: Turns.new(), batch: port.Batch.new(), seed } }
+fn Seats.new(seed: u64) -> Seats { Seats { list: [], by_room: Map.new(), ticks: std.sys.TimerHeap.new(), touched: [], turns: Turns.new(), batch: port.Batch.new(), seed, wrong: [] } }
 
 fn Seats.has(t: Seats, i: u64) -> bool { i < t.list.len() && !t.list[i].is_empty() }
 
@@ -83,16 +92,24 @@ fn Seats.rise(mut t: Seats, i: u64) needs { luavm.Lua } {
 }
 
 /// Lends out a session's character together with its Lua.
-fn Seats.lend(mut t: Seats, i: u64, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter, on: |mut game.Call, mut agentapi.Agent| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Seats.lend(mut t: Seats, i: u64, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter, on: |mut game.Call, mut agentapi.Agent, mut Vec<Front>| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
     let mine = std.mem.take(mut t.list[i][0].agent)
+    let front = std.mem.take(mut t.list[i][0].front)
     s.act(i, { mut one, now, mut out =>
         let _ = crew.lend(i, mut one, now, mut out, { mut c =>
-            on(mut c, mut mine[0])
+            on(mut c, mut mine[0], mut front)
+            if !front.is_empty() { front[0].listen(mine[0].vm) }
             true
         })
     })
     s.sent(i, limit, mut crew)
     t.list[i][0].agent = move mine
+    t.list[i][0].front = move front
+}
+
+/// Writes what `complain` kept.
+fn Seats.own_up(mut t: Seats) needs { std.sys.Stdio, std.sys.Clock } {
+    for why in std.mem.take(mut t.wrong) { log(true, why) }
 }
 
 /// The time of day in seconds, for `time()`.
@@ -122,24 +139,42 @@ fn Seats.hear_soon(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut cre
 /// Lets a session hear its news. What they cause for the log is in `batch`.
 fn Seats.hear(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
     let news = std.mem.take(mut t.list[i][0].news)
+    let from: u64 = 0
+    // The first of the news is a login then, and all of it waits for the interface.
+    let known: u64 = 0
+    if t.list[i][0].front.any({ f => f.awaited }) {
+        if t.raise(i, gear, mut s, mut crew, limit) { t.start_own(i, gear, mut s, mut crew, limit) }
+        else if !news.any({ n => n is .Left }) {
+            t.list[i][0].news = move news
+            t.ticks.set(i, .Some(now_ms() + LOOK_MS))
+            return
+        }
+        known = 1
+    }
     if t.list[i][0].dropped > 0 {
         t.batch.event("AGENT_EVENTS_DROPPED", std.sys.Clock.now() / 1_000_000)
         t.batch.int(t.list[i][0].dropped.to_i64())
         t.list[i][0].dropped = 0
     }
-    let from: u64 = 0
-    for k in 0u64..news.len() {
+    for k in known..news.len() {
         // A login. Whatever was there before it belongs to the screens.
         if news[k] is .Entered { login: true, .. } {
             t.tell(i, news[from..k], gear, mut s, mut crew, limit)
             from = k
-            t.renew(i)
-            if (read_module(t.list[i][0].folder, "autoexec")) is .Ok(_) { t.autoexec(i, gear, mut s, mut crew, limit) }
+            t.renew(i, gear)
+            if !t.list[i][0].front.is_empty() {
+                t.list[i][0].front[0].awaited = true
+                t.list[i][0].news = rest_of(move news, k)
+                t.hear(i, gear, mut s, mut crew, limit)
+                return
+            }
+            t.start_own(i, gear, mut s, mut crew, limit)
         }
         if news[k] is .Left {
             t.tell(i, news[from..k + 1], gear, mut s, mut crew, limit)
             from = k + 1
-            t.renew(i)
+            t.lower(i, gear, mut s, mut crew, limit)
+            t.renew(i, gear)
         }
     }
     t.tell(i, news[from..], gear, mut s, mut crew, limit)
@@ -150,26 +185,42 @@ fn Seats.hear(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: ga
     }
 }
 
+priv fn rest_of(move all: Vec<game.News>, from: u64) -> Vec<game.News> {
+    let out: Vec<game.News> = []
+    let i: u64 = 0
+    for n in move all { if i >= from { out.push(n) }; i += 1 }
+    out
+}
+
+/// The agent's own start in a new state, if he has one.
+priv fn Seats.start_own(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    if (read_module(t.list[i][0].folder, "autoexec")) is .Ok(_) { t.autoexec(i, gear, mut s, mut crew, limit) }
+}
+
 priv fn Seats.tell(mut t: Seats, i: u64, news: [game.News], gear: Gear, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
     if news.is_empty() { return }
     let folder = t.list[i][0].folder.clone()
     let batch = std.mem.replace(mut t.batch, port.Batch.new())
     let unix = unix()
     let spent = false
-    t.lend(i, mut s, mut crew, limit, { mut c, mut a =>
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
         for n in news { a.hear(mut c, n) }
-        spent = a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => give_module(folder, v, id) })
+        spent = a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => front_answer(mut f, gear, folder, v, id) })
     })
     t.batch = move batch
     if spent { t.slow(i) }
 }
 
 /// Throws a session's Lua away. A new state comes with its first use.
-priv fn Seats.renew(mut t: Seats, i: u64) needs { std.sys.Clock, luavm.Lua } {
+priv fn Seats.renew(mut t: Seats, i: u64, gear: Gear) needs { std.sys.Clock, luavm.Lua } {
     let old = std.mem.take(mut t.list[i][0].agent)
-    for a in old { a.close() }
     t.list[i][0].agent = [t.list[i][0].fresh()]
+    // The settings belong to the process and not to a state.
+    for a in mut old { if a.mind.take_settings() is .Some(s) { t.list[i][0].agent[0].mind.give_settings(s) }; a.close() }
+    if !t.list[i][0].front.is_empty() { let f = t.list[i][0].front[0].again(gear.stock[0]); t.list[i][0].front = [f] }
     t.list[i][0].pace = PACE
+    t.list[i][0].fault = ""
+    t.list[i][0].faults = 0
     t.ticks.set(i, .None)
 }
 
@@ -190,13 +241,14 @@ fn Seats.wake(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: ga
     let routes = !gear.mmaps.is_empty()
     let folder = t.list[i][0].folder.clone()
     let up = false
-    t.lend(i, mut s, mut crew, limit, { mut c, mut a =>
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
         a.mind.setting.routes = routes
         up = a.wake(gear.image, gear.limits.lua_bytes, seed, now)
-        if up { up = a.run_with(gear.names, mut c, .Modules, b"", gear.limits.chunk, 0, { v, id => give_module(folder, v, id) }) is .Ok }
+        if up && !f.is_empty() { let _ = f[0].u.open(a.vm) }
+        if up { up = a.run_with(gear.names, mut c, .Modules, b"", gear.limits.chunk, 0, { v, id => front_answer(mut f, gear, folder, v, id) }) is .Ok }
         // Loading the library leaves garbage that would stay for a while, and Lua's own habit is to let a
         // state double before it collects. Most agents do little, so theirs are kept small instead.
-        if up { let _ = a.run_with(gear.names, mut c, .Eval, b"collectgarbage() collectgarbage('setpause', 125)", gear.limits.chunk, 0, { v, id => give_module(folder, v, id) }) }
+        if up { let _ = a.run_with(gear.names, mut c, .Eval, b"collectgarbage() collectgarbage('setpause', 125)", gear.limits.chunk, 0, { v, id => front_answer(mut f, gear, folder, v, id) }) }
     })
     if up { t.ticks.set(i, .Some(now + PACE)) }
     up
@@ -223,10 +275,10 @@ fn Seats.eval(mut t: Seats, i: u64, code: str, budget: u64, gear: Gear, mut s: s
     let body = std.bytes.Bytes.new()
     let spent = false
     let ran = false
-    t.lend(i, mut s, mut crew, limit, { mut c, mut a =>
-        ran = !(a.run_with(gear.names, mut c, .Eval, code, std.num.min(budget, gear.limits.chunk), unix, { v, id => give_module(folder, v, id) }) is .Busy | .Lost)
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
+        ran = !(a.run_with(gear.names, mut c, .Eval, code, std.num.min(budget, gear.limits.chunk), unix, { v, id => front_answer(mut f, gear, folder, v, id) }) is .Busy | .Lost)
         body = a.vm.reply()
-        spent = a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => give_module(folder, v, id) })
+        spent = a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => front_answer(mut f, gear, folder, v, id) })
     })
     t.batch = move batch
     if spent { t.slow(i) }
@@ -247,13 +299,28 @@ fn Seats.tick(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: ga
     let batch = std.mem.replace(mut t.batch, port.Batch.new())
     let unix = unix()
     let spent = false
-    t.lend(i, mut s, mut crew, limit, { mut c, mut a =>
-        spent = a.tick_with(gear.names, mut c, gear.limits.handler, unix, { v, id => give_module(folder, v, id) }) is .Budget
-        if a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => give_module(folder, v, id) }) { spent = true }
+    let wrong: Vec<str> = []
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
+        if !f.is_empty() { f[0].step(gear, mut c, mut a) }
+        spent = a.tick_with(gear.names, mut c, gear.limits.handler, unix, { v, id => front_answer(mut f, gear, folder, v, id) }) is .Budget
+        if a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => front_answer(mut f, gear, folder, v, id) }) { spent = true }
+        if f.is_empty() { wrong = a.wrongs() }
     })
     t.batch = move batch
+    t.complain(i, wrong)
     if spent { t.slow(i) } else if t.list[i][0].pace == pace { t.list[i][0].pace = std.num.max(pace / 2, PACE) }
     t.ticks.set(i, .Some(std.sys.Clock.now() / 1_000_000 + t.list[i][0].pace))
+}
+
+/// Keeps errors in handlers for the log, as WrathPlus does: nobody else would hear of them. Those of events
+/// and requests wait in the Lua state for the next tick. One that comes again and again is written once.
+priv fn Seats.complain(mut t: Seats, i: u64, wrong: [str]) {
+    for why in wrong {
+        if t.list[i][0].fault == why || t.list[i][0].faults >= MOST_FAULTS { continue }
+        t.list[i][0].fault = why.clone()
+        t.list[i][0].faults += 1
+        t.wrong.push("Lua of ${t.list[i][0].name}: $why${if t.list[i][0].faults == MOST_FAULTS { ". No more of its errors are written" } else { "" }}")
+    }
 }
 
 /// Its handlers used up their budget: from now on it gets half as many turns.

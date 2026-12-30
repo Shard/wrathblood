@@ -21,6 +21,9 @@ static const uint8_t ffx_plus[] = {
 static const uint8_t liquid[] = {
 #embed "../shaders/liquid.wgsl"
 };
+static const uint8_t paint[] = {
+#embed "../shaders/paint.wgsl"
+};
 static const uint8_t sky[] = {
 #embed "../shaders/sky.wgsl"
 };
@@ -72,6 +75,7 @@ static const struct { const char *name; size_t name_len; const uint8_t *text; si
     TEXT(ffx_glow),
     TEXT(ffx_plus),
     TEXT(liquid),
+    TEXT(paint),
     TEXT(sky),
     TEXT(sky_vertex),
     TEXT(star),

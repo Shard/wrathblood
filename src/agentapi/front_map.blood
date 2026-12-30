@@ -1,0 +1,390 @@
+/// The world map's window: which sheet is shown, and what is on it.
+///
+/// From wrathplus-ui/src/script/{worldmap,wrath_worldmap}.rs and wrathplus-app-ui/src/ui_world_map.rs. These
+/// functions are for sessions with the game's own interface, whose map can show any land. An agent without
+/// one has those of agents_land.blood, whose map is always that of its zone.
+///
+/// Left out: the lights over the continents on the sheet of the world, and floors of dungeons that
+/// DungeonMapChunk.dbc would tell. Where WrathPlus answers 0 for a piece's point, the row's numbers are here.
+namespace agentapi
+
+struct MapMind {
+    shown: Shown = Shown {},
+    /// The zone that it was turned to last, so that a new zone turns it again.
+    home: Shown = Shown {},
+    /// What we have explored, as a number, and what is on the map.
+    seen: u32 = 0,
+    marks: u64 = 0,
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum MapFn {
+    GetMapContinents, GetMapZones, GetCurrentMapContinent, GetCurrentMapZone, GetCurrentMapAreaID, SetMapToCurrentZone, SetMapZoom, SetMapByID,
+    ZoomOut, IsZoomOutAvailable, GetCurrentMapDungeonLevel, SetDungeonMapLevel, GetNumDungeonMapLevels, DungeonUsesTerrainMap, GetMapInfo,
+    GetNumMapLandmarks, GetMapLandmarkInfo, ClickLandmark, GetNumMapOverlays, GetMapOverlayInfo, UpdateMapHighlight, ProcessMapClick,
+    GetPlayerMapPosition, GetCorpseMapPosition, GetDeathReleasePosition, GetWorldLocMapPosition, InitWorldMapPing,
+}
+
+fn MapFn.doc(f: MapFn) -> str {
+    match f {
+        .GetMapContinents => "GetMapContinents() -> name, ...",
+        .GetMapZones => "GetMapZones(continent) -> name, ...",
+        .GetCurrentMapContinent => "GetCurrentMapContinent() -> the shown continent, 0 for the world, -1 for a map apart",
+        .GetCurrentMapZone => "GetCurrentMapZone() -> the shown zone, 0 for the whole continent",
+        .GetCurrentMapAreaID => "GetCurrentMapAreaID() -> the shown sheet",
+        .SetMapToCurrentZone => "SetMapToCurrentZone()",
+        .SetMapZoom => "SetMapZoom(continentIndex [,zoneIndex])",
+        .SetMapByID => "SetMapByID(mapID)",
+        .ZoomOut => "ZoomOut()",
+        .IsZoomOutAvailable => "IsZoomOutAvailable() -> available",
+        .GetCurrentMapDungeonLevel => "GetCurrentMapDungeonLevel() -> level",
+        .SetDungeonMapLevel => "SetDungeonMapLevel(level)",
+        .GetNumDungeonMapLevels => "GetNumDungeonMapLevels() -> number",
+        .DungeonUsesTerrainMap => "DungeonUsesTerrainMap() -> 1 or nil",
+        .GetMapInfo => "GetMapInfo() -> file, height, roundedHeight",
+        .GetNumMapLandmarks => "GetNumMapLandmarks() -> number",
+        .GetMapLandmarkInfo => "GetMapLandmarkInfo(index) -> name, description, textureIndex, x, y, mapLinkID, showInBattleMap",
+        .ClickLandmark => "ClickLandmark(mapLinkID)",
+        .GetNumMapOverlays => "GetNumMapOverlays() -> number",
+        .GetMapOverlayInfo => "GetMapOverlayInfo(index) -> texture, width, height, offsetX, offsetY, mapPointX, mapPointY",
+        .UpdateMapHighlight => "UpdateMapHighlight(x, y) -> name, file, texPctX, texPctY, width, height, scrollX, scrollY",
+        .ProcessMapClick => "ProcessMapClick(x, y)",
+        .GetPlayerMapPosition => "GetPlayerMapPosition(unit) -> x, y from 0 to 1 on the shown map; 0, 0 for whoever isn't on it",
+        .GetCorpseMapPosition => "GetCorpseMapPosition() -> x, y",
+        .GetDeathReleasePosition => "GetDeathReleasePosition() -> x, y",
+        .GetWorldLocMapPosition => "GetWorldLocMapPosition(map, x, y) -> x, y on the shown map",
+        .InitWorldMapPing => "InitWorldMapPing(parent)",
+    }
+}
+
+/// The land we are in: our zone and not the place in it.
+priv fn home_sheet(c: game.Call, a: Atlas) -> Shown {
+    if !is_there(c) { return Shown {} }
+    let zone = if c.see.tables.data.zone_of(if c.game.area != 0 { c.game.area } else { c.game.zone }) is .Some(z) { z.id() } else { c.game.zone }
+    a.home(c.game.map, zone, c.game.play.stand.x, c.game.play.stand.y)
+}
+
+/// Turns the map to a new zone, as `0x494780` does, and tells of a map with something new on it.
+fn Mind.look_at_map(mut m: Mind, c: game.Call, a: Atlas) {
+    if m.agents.front.is_empty() || a.sheets.is_empty() { return }
+    let home = home_sheet(c, a)
+    let new = false
+    if home != m.agents.front[0].map.home {
+        m.agents.front[0].map.home = home
+        m.agents.front[0].map.shown = home
+        new = true
+    }
+    let seen: u32 = 2_166_136_261
+    for i in 0u16..128 { seen = mix(seen, c.see.field(c.see.me(), fields.PLAYER_EXPLORED_ZONES1 + i)) }
+    if seen != m.agents.front[0].map.seen { m.agents.front[0].map.seen = seen; new = true }
+    if new { m.events.add("WORLD_MAP_UPDATE", c.now) }
+}
+
+priv fn Mind.show(mut m: Mind, c: game.Call, s: Shown) {
+    m.agents.front[0].map.shown = s
+    m.events.add("WORLD_MAP_UPDATE", c.now)
+}
+
+/// `0x546310`: a continent and a zone in it, each from 0, or -1 for none. A zone that opens on a floor becomes
+/// a sheet of its own.
+priv fn Mind.show_zone(mut m: Mind, c: game.Call, a: Atlas, continent: i64, zone: i64) {
+    if continent == -2 { m.show(c, Shown { cosmic: true }); return }
+    if continent < 0 || continent >= a.continents.len().to_i64() { m.show(c, Shown {}); return }
+    let k = a.continents.view_of()[continent.to_u64()]
+    if zone < 0 || zone >= k.zones.len().to_i64() { m.show(c, Shown { continent: continent.to_u32() + 1 }); return }
+    let sheet = a.sheets.view_of()[k.zones[zone.to_u64()].to_u64()]
+    if sheet.floor >= 1 { m.show(c, Shown { alone: sheet.id, floor: sheet.floor.to_u32() }); return }
+    m.show(c, Shown { continent: continent.to_u32() + 1, zone: zone.to_u32() + 1 })
+}
+
+/// The first floor of a map, or 0.
+priv fn Atlas.first_floor(a: Atlas, map: u32) -> u32 { for f in a.floors { if f.map == map && f.index == 1 { return f.id } }; 0 }
+
+/// Where a sheet is on the continents, from 0.
+priv fn Atlas.listed(a: Atlas, i: u64) -> Option<(i64, i64)> {
+    let map = a.sheets[i].map
+    for c in 0u64..a.continents.len() {
+        if a.continents[c].map != map { continue }
+        if a.continents[c].zones.find_index({ z => z.to_u64() == i }) is .Some(z) { return .Some((c.to_i64(), z.to_i64())) }
+    }
+    .None
+}
+
+/// Whether we have been in a place, or it shows to everybody.
+priv fn has_explored(c: game.Call, area: u32) -> Option<bool> {
+    let x = c.see.tables.data.area(area)?
+    let bit = x.explore_bit()
+    .Some(x.level() < 0 || (bit < 4096 && c.see.field(c.see.me(), fields.PLAYER_EXPLORED_ZONES1 + (bit / 32).to_u16()) & (1u32 << (bit % 32)) != 0))
+}
+
+/// The pieces of the shown zone that we have explored.
+priv fn pieces_seen(c: game.Call, a: Atlas, s: Shown) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.apart() || s.zone == 0 { return out }
+    let .Some(at) = a.shown(s) else { return out }
+    for i in a.sheets[at].from..a.sheets[at].to {
+        let open = false
+        for x in a.pieces.view_of()[i.to_u64()].areas { if x != 0 && (has_explored(c, x) ?? false) { open = true } }
+        if open { out.push(i) }
+    }
+    out
+}
+
+priv struct Mark { name: str, text: str, icon: u32, at: (f32, f32), link: u32, battle: bool }
+
+priv fn on_sheet(p: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let q = p?
+    if q.0.abs() < 0.0000002384 && q.1.abs() < 0.0000002384 { .None } else { .Some(q) }
+}
+
+/// The signs on the shown sheet, and the one that a guard pointed to.
+priv fn marks_on(c: game.Call, a: Atlas, s: Shown) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let (world, continent) = (!s.apart() && s.continent == 0, !s.apart() && s.continent != 0 && s.zone == 0)
+    let zone = !s.apart() && s.zone != 0
+    let sheet = a.shown(s)
+    for i in 0u64..a.marks.len() {
+        let k = a.marks.view_of()[i]
+        if !(world || continent || k.flags & 0x04 != 0) || (world && k.flags & 0x10 == 0) || !(zone || s.alone != 0 || k.flags & 0x08 != 0) { continue }
+        if k.flags & 0x400 != 0 { if sheet is .Some(at) { if a.sheets[at].area != k.area || a.sheets[at].map != k.map { continue } } else { continue } }
+        if k.area.to_i32() > 0 && !(has_explored(c, k.area) ?? false) { continue }
+        let state = if k.state != 0 { c.game.play.scores.value(k.state) ?? 0 } else { 0 }
+        if k.state != 0 && state == 0 { continue }
+        let .Some(at) = on_sheet(a.place(s, k.map, k.at[0], k.at[1])) else { continue }
+        let icon = if k.flags & 0x80 == 0 && !world && !continent { 0u32 } else { k.icons[if state >= 1 && state <= 9 { (state - 1).to_u64() } else { 0 }] }
+        out.push(Mark { name: k.name.clone(), text: k.text.clone(), icon, at, link: k.link, battle: k.flags & 0x200 != 0 })
+    }
+    if c.game.play.places.pointed is .Some(p) {
+        if on_sheet(a.place(s, c.game.map, p.x, p.y)) is .Some(at) { out.push(Mark { name: text_of(p.name), text: "", icon: p.icon, at, link: 0, battle: false }) }
+    }
+    out
+}
+
+priv fn push_spot(vm: luavm.Vm, p: Option<(f32, f32)>) -> i32 needs { luavm.Lua } {
+    let q = p ?? (0.0f32, 0.0f32)
+    vm.push(q.0.to_f64())
+    vm.push(q.1.to_f64())
+    2
+}
+
+/// A whole number that Lua gave, cut off.
+fn long_at(vm: luavm.Vm, at: i32) -> Option<i64> needs { luavm.Lua } {
+    let n = vm.num(at)?
+    if n > -9.0e15 && n < 9.0e15 { .Some(n.to_i64()) } else { .None }
+}
+
+/// The least power of two that is no less.
+priv fn power_up(n: i64) -> i64 { let p = 1i64; while p < n && p < 1_000_000_000 { p = p * 2 }; p }
+
+fn MapFn.call(f: MapFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    let a = goods.atlas
+    let s = m.agents.front[0].map.shown
+    match f {
+        .GetMapContinents => { for k in a.continents { vm.push_text(a.sheets.view_of()[k.sheet.to_u64()].name) }; a.continents.len().to_i32() },
+        .GetMapZones => {
+            let n = long_at(vm, 1) ?? 0
+            if n < 1 || n > a.continents.len().to_i64() { return 0 }
+            let k = a.continents.view_of()[n.to_u64() - 1]
+            for z in k.zones { vm.push_text(a.sheets.view_of()[z.to_u64()].name) }
+            k.zones.len().to_i32()
+        },
+        .GetCurrentMapContinent => {
+            if s.alone != 0 && a.floor(s.floor) is .Some(i) { if a.continents.find_index({ k => k.map == a.floors[i].map }) is .Some(n) { vm.push((n + 1).to_f64()); return 1 } }
+            vm.push(if s.apart() { -1.0 } else { s.continent.to_f64() })
+            1
+        },
+        .GetCurrentMapZone => {
+            let n = s.zone
+            if s.alone != 0 && a.sheet(s.alone) is .Some(i) && a.listed(i) is .Some(at) { n = at.1.to_u32() + 1 }
+            vm.push(n.to_f64())
+            1
+        },
+        .GetCurrentMapAreaID => { vm.push(if a.shown(s) is .Some(i) { a.sheets[i].id.to_f64() + 1.0 } else { 0.0 }); 1 },
+        .SetMapToCurrentZone => { let h = home_sheet(c, a); m.show(c, h); 0 },
+        .SetMapZoom => {
+            let .Some(n) = long_at(vm, 1) else { return vm.fail("Usage: SetMapZoom(continentIndex [,zoneIndex])") }
+            let k = n - 1
+            if k < -2 || k >= std.num.max(a.continents.len(), 1).to_i64() { return vm.fail("Usage: SetMapZoom(continentIndex [,zoneIndex]) .. requested continent out of bounds") }
+            m.show_zone(c, a, k, (long_at(vm, 2) ?? 0) - 1)
+            0
+        },
+        .SetMapByID => {
+            let .Some(id) = long_at(vm, 1) else { return vm.fail("Usage: SetMapByID(mapID)") }
+            if id < 1 || id > 0xffff { return 0 }
+            let .Some(i) = a.sheet(id.to_u32()) else { return 0 }
+            let sheet = a.sheets.view_of()[i]
+            vm.push_bool(true)
+            for k in 0u64..a.continents.len() {
+                if a.continents[k].map != sheet.drawn() { continue }
+                if sheet.floor > 0 { m.show(c, Shown { alone: sheet.id, floor: sheet.floor.to_u32() }); return 1 }
+                if sheet.area == 0 { m.show_zone(c, a, k.to_i64(), -1); return 1 }
+                if a.continents[k].zones.find_index({ z => z.to_u64() == i }) is .Some(z) { m.show_zone(c, a, k.to_i64(), z.to_i64()); return 1 }
+            }
+            m.show(c, Shown { alone: sheet.id, floor: if sheet.floor == -1 { 0 } else { a.first_floor(sheet.map) } })
+            1
+        },
+        .ZoomOut => { if a.above(s) is .Some(i) && a.listed(i) is .Some(at) { m.show_zone(c, a, at.0, at.1) }; 0 },
+        .IsZoomOutAvailable => {
+            let can = if (s.alone != 0 && a.floor(s.floor) is .Some(_)) || !s.apart() { true } else if a.shown(s) is .Some(i) { a.sheets[i].floor == -1 || a.sheet(a.sheets[i].parent) is .Some(_) } else { false }
+            vm.push_bool(can)
+            1
+        },
+        .GetCurrentMapDungeonLevel => {
+            let level: u32 = if s.alone != 0 && a.floor(s.floor) is .Some(i) { a.floors[i].index } else { 0 }
+            vm.push(level.to_f64() + (if a.has_land(s) { 1.0 } else { 0.0 }))
+            1
+        },
+        .SetDungeonMapLevel => {
+            let .Some(n) = long_at(vm, 1) else { return vm.fail("Usage: SetDungeonMapLevel(level)") }
+            if s.alone == 0 { return 0 }
+            let level = if a.has_land(s) { n - 1 } else { n }
+            if level == 0 && a.has_land(s) { m.show(c, Shown { alone: s.alone }); return 0 }
+            let .Some(i) = a.shown(s) else { return 0 }
+            for x in a.floors { if x.map == a.sheets[i].map && x.index.to_i64() == level { m.show(c, Shown { alone: s.alone, floor: x.id }); return 0 } }
+            0
+        },
+        .GetNumDungeonMapLevels => {
+            let n: u64 = 0
+            if s.alone != 0 && a.shown(s) is .Some(i) { for x in a.floors { if x.map == a.sheets[i].map { n += 1 } }; if a.has_land(s) { n += 1 } }
+            vm.push(n.to_f64())
+            1
+        },
+        .DungeonUsesTerrainMap => { push_one(vm, a.has_land(s)); 1 },
+        .GetMapInfo => {
+            let .Some(i) = a.shown(s) else { vm.push_nil(); vm.push(0.0); vm.push(0.0); return 3 }
+            let r = a.sheets[i].rect
+            let h: u32 = if s.floor != 0 && a.floor(s.floor) is .Some(x) { sheet_height(a.floors[x].rect.left - a.floors[x].rect.right, a.floors[x].rect.top - a.floors[x].rect.bottom) }
+                else if s.apart() { 0 } else if s.zone == 0 { a.continents[s.continent.to_u64() - 1].height } else { sheet_height(r.left - r.right, r.top - r.bottom) }
+            vm.push_text(a.sheets.view_of()[i].file)
+            vm.push(h.to_f64())
+            let low = h & 0xff
+            vm.push((h - low).to_f64() + (if low & low.saturating_sub(1) != 0 { power_up(low.to_i64()).to_f64() } else { low.to_f64() }))
+            3
+        },
+        .GetNumMapLandmarks => { vm.push(marks_on(c, a, s).len().to_f64()); 1 },
+        .GetMapLandmarkInfo => {
+            let .Some(n) = long_at(vm, 1) else { return vm.fail("Usage: GetMapLandmarkInfo(index)") }
+            let all = marks_on(c, a, s)
+            if n < 1 || n > all.len().to_i64() {
+                vm.push_nil(); vm.push_nil(); vm.push(0.0); vm.push(0.0); vm.push(0.0)
+                return 5
+            }
+            let k = all.view_of()[n.to_u64() - 1]
+            vm.push_text(k.name)
+            if k.text.is_empty() { vm.push_nil() } else { vm.push_text(k.text) }
+            vm.push(k.icon.to_f64())
+            vm.push(k.at.0.to_f64())
+            vm.push(k.at.1.to_f64())
+            if k.link == 0 { vm.push_nil() } else { vm.push(k.link.to_f64()) }
+            vm.push_bool(k.battle)
+            7
+        },
+        .ClickLandmark => {
+            let .Some(link) = long_at(vm, 1) else { return vm.fail("Usage: ClickLandmark(mapLinkID)") }
+            if link < 1 || link > 0xffff_ffff { return 0 }
+            let .Some(x) = a.floor(link.to_u32()) else { return 0 }
+            for i in 0u64..a.sheets.len() { if a.sheets[i].map == a.floors[x].map && a.is_alone(i) { m.show(c, Shown { alone: a.sheets[i].id, floor: link.to_u32() }); return 0 } }
+            0
+        },
+        .GetNumMapOverlays => { vm.push(pieces_seen(c, a, s).len().to_f64()); 1 },
+        .GetMapOverlayInfo => {
+            let n = long_at(vm, 1) ?? 0
+            let all = pieces_seen(c, a, s)
+            if n < 1 || n > all.len().to_i64() {
+                vm.push_nil()
+                for _ in 0..6 { vm.push(0.0) }
+                return 7
+            }
+            let p = a.pieces.view_of()[all[n.to_u64() - 1].to_u64()]
+            vm.push_text(p.texture)
+            for x in [p.size[0], p.size[1], p.at[0], p.at[1], p.point[0], p.point[1]] { vm.push(x.to_f64()) }
+            7
+        },
+        .UpdateMapHighlight => {
+            let (.Some(u), .Some(v)) = (vm.num(1), vm.num(2)) else { return vm.fail("Usage: UpdateMapHighlight(x, y)") }
+            highlight(c, a, s, u.to_f32(), v.to_f32(), vm)
+        },
+        .ProcessMapClick => {
+            let (.Some(u), .Some(v)) = (vm.num(1), vm.num(2)) else { return vm.fail("Usage: ProcessMapClick(x, y)") }
+            if s.apart() { return 0 }
+            let (x, y) = (u.to_f32(), v.to_f32())
+            if s.continent == 0 {
+                for k in 0u64..a.continents.len() {
+                    let r = a.continents[k].world
+                    if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom { m.show_zone(c, a, k.to_i64(), -1); return 0 }
+                }
+                return 0
+            }
+            let z = a.zone_under(s, x, y)
+            if z != 0 { m.show_zone(c, a, s.continent.to_i64() - 1, z.to_i64() - 1) }
+            0
+        },
+        .GetPlayerMapPosition => {
+            if vm.text(1) is .None { return vm.fail("Usage: GetPlayerMapPosition(\"player\")") }
+            let who = unit_at(c, m, vm, 1)
+            if who == 0 || !is_there(c) { return push_spot(vm, .None) }
+            if who == c.see.me() { return push_spot(vm, a.place(s, c.game.map, c.game.play.stand.x, c.game.play.stand.y)) }
+            if c.game.play.party.has(who) && c.see.objects.position(who) is .Some(p) { return push_spot(vm, a.place(s, c.game.map, p.x, p.y)) }
+            push_spot(vm, .None)
+        },
+        .GetCorpseMapPosition => push_spot(vm, if c.game.play.death.corpse is .Some(k) { a.place(s, if k.map >= 0 { k.map.to_u32() } else { c.game.map }, k.x, k.y) } else { .None }),
+        .GetDeathReleasePosition => push_spot(vm, if c.game.play.death.graveyard is .Some(k) { a.place(s, if k.map >= 0 { k.map.to_u32() } else { c.game.map }, k.x, k.y) } else { .None }),
+        .GetWorldLocMapPosition => {
+            let (.Some(map), .Some(x), .Some(y)) = (long_at(vm, 1), vm.num(2), vm.num(3)) else { return vm.fail("Usage: GetWorldLocMapPosition(map, x, y)") }
+            push_spot(vm, if map >= 0 && map < 0xffff { a.place(s, map.to_u32(), x.to_f32(), y.to_f32()) } else { .None })
+        },
+        .InitWorldMapPing => if vm.kind(1) == .Table { 0 } else { vm.fail("Usage: InitWorldMapPing(parent)") },
+    }
+}
+
+/// Whether the land itself is the first floor of the shown sheet.
+priv fn Atlas.has_land(a: Atlas, s: Shown) -> bool { if s.alone == 0 { false } else if a.shown(s) is .Some(i) { a.sheets[i].floor == -1 } else { false } }
+
+/// The sheet that `ZoomOut` leads to.
+priv fn Atlas.above(a: Atlas, s: Shown) -> Option<u64> {
+    if s.alone == 0 { return .None }
+    if a.floor(s.floor) is .Some(f) { return a.sheet(a.floors[f].parent) }
+    let i = a.shown(s)?
+    if a.sheets[i].parent != 0 { return a.sheet(a.sheets[i].parent) }
+    a.sheet(a.floors[a.floor(a.first_floor(a.sheets[i].map))?].parent)
+}
+
+/// What the mouse is over: on a continent a zone with the picture that lights it up, and on a zone's sheet the
+/// name of a place, or of the zone beside it.
+priv fn highlight(c: game.Call, a: Atlas, s: Shown, u: f32, v: f32, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (name, file) = ("", "")
+    let n: [f64; 6] = [0.0; 6]
+    if !s.apart() && s.continent != 0 {
+        if s.zone != 0 {
+            for i in pieces_seen(c, a, s) {
+                let p = a.pieces.view_of()[i.to_u64()]
+                let (x, y) = (u * 1002.0, v * 668.0)
+                if !name.is_empty() || p.hit[1] == p.hit[3] || p.hit[0] == p.hit[2] { continue }
+                if x >= p.hit[1].to_f32() && x <= p.hit[3].to_f32() && y >= p.hit[0].to_f32() && y <= p.hit[2].to_f32() && c.see.tables.data.area(p.areas[0]) is .Some(k) { name = text_of(k.name()) }
+            }
+        }
+        if name.is_empty() {
+            let z = a.zone_under(s, u, v)
+            if z != 0 && z != s.zone {
+                let k = a.continents.view_of()[s.continent.to_u64() - 1]
+                let zone = a.sheets.view_of()[k.zones[z.to_u64() - 1].to_u64()]
+                let all = a.sheets.view_of()[k.sheet.to_u64()].rect
+                name = zone.name.clone()
+                let (w, h) = (zone.rect.left - zone.rect.right, zone.rect.top - zone.rect.bottom)
+                let (cw, ch) = (all.left - all.right, all.top - all.bottom)
+                if s.zone == 0 {
+                    if w == 0.0 || h == 0.0 || cw == 0.0 || ch == 0.0 { name = "" } else {
+                        file = zone.file.clone()
+                        let high = (h * 128.0 / w).to_i64()
+                        n = [1.0, high.to_f64() / power_up(high).to_f64(), (w / cw).to_f64(), h.to_f64() / ch.to_f64(), ((all.left - zone.rect.left) / cw).to_f64(), ((all.top - zone.rect.top) / ch).to_f64()]
+                    }
+                }
+            }
+        }
+    }
+    if name.is_empty() { vm.push_nil() } else { vm.push_text(name) }
+    if file.is_empty() { vm.push_nil() } else { vm.push_text(file) }
+    for x in n { vm.push(x) }
+    8
+}

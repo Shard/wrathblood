@@ -1,0 +1,295 @@
+/// The game's own interface of one session, joined to its Lua and its character: what comes up when the
+/// character comes into the world, and what is written away when it leaves.
+///
+/// From wrathplus-app-ui/src/ui_script/{lifecycle,manifest}.rs, ui_saved.rs and ui_chat/settings.rs. There
+/// the interface is loaded while the server is still sending the character, and what isn't known by then is
+/// filled in by hand. Here it waits until our own object is there, which takes one more packet, so the
+/// windows see a whole character from their first line on.
+///
+/// A session without an interface has none of this: `Seat.front` is an empty list.
+namespace wrathblood
+
+struct Front {
+    u: ui.Ui,
+    /// Blizzard's files have run in the present Lua state, and the session hears its news.
+    up: bool,
+    /// The character comes into the world, and its news waits until the interface is there.
+    awaited: bool,
+    /// Where the player's settings are: see "files of the player" below.
+    home: str,
+    account: str,
+    /// The character's folder under it, once it is known.
+    own: str,
+    /// How long loading took, in milliseconds.
+    took: f64,
+    /// Lua errors, for the log of the process.
+    complaints: Vec<str>,
+    /// What a window has to do for the interface: sounds, the clipboard, dressed models. Nobody takes it
+    /// where there is none, so only the last ones stay.
+    asked: Vec<ui.Want>,
+    /// The person's mouse turns the character by this since the last frame, while it's held for that.
+    look: Option<[f32; 2]>,
+    /// The picture as `fit` was told it: its size, and how many of its pixels the system calls a point.
+    size: [f32; 3],
+    /// Somebody looks and holds the keys: he moves with every frame.
+    played: bool,
+    paced: bool,
+    look_at: u64,
+}
+
+/// What an interface's Lua may use. A person waits for the files, and has only one session, so these are
+/// there to stop what never ends. Blizzard's own windows take 10 MB.
+const FRONT_LIMITS: Limits = Limits { lua_bytes: 1_000_000_000, chunk: 4_000_000_000, handler: 200_000_000 }
+
+/// How often it is looked whether our own object has come, in milliseconds.
+const LOOK_MS: u64 = 10
+
+fn Front.new(stock: ui.Stock, home: str, account: str, seed: u64) -> Front {
+    Front { u: ui.Ui.new(stock, 1024.0, 768.0, seed), up: false, awaited: false, home: home.clone(), account: as_folder(std.text.ascii_upper_str(account)), own: "", took: 0.0, complaints: [], asked: [], look: .None, size: [1024.0, 768.0, 1.0], played: false, paced: false, look_at: 0 }
+}
+
+/// One for a new Lua state, with the same screen.
+fn Front.again(f: Front, stock: ui.Stock) -> Front {
+    let n = Front { u: ui.Ui.new(stock, f.u.screen[0], f.u.screen[1], f.u.store.count().to_u64()), up: false, awaited: false, home: f.home.clone(), account: f.account.clone(), own: "", took: 0.0, complaints: [], asked: [], look: .None, size: f.size, played: f.played, paced: false, look_at: 0 }
+    let _ = n.u.resize(f.u.screen[0], f.u.screen[1], f.u.pixels, f.u.dense)
+    n
+}
+
+/// Before what is odd in the files themselves, such as a word that no list has. Blizzard's own have ten.
+const FILES: str = "files"
+
+/// Picks up what went wrong in Lua, for whoever writes the log. More than this isn't read by anybody.
+fn Front.listen(mut f: Front, vm: luavm.Vm) needs { luavm.Lua } {
+    if vm.raw() == 0 { return }
+    let (all, more) = vm.errors()
+    if more == 0 && f.u.loading.troubles.is_empty() { return }
+    for e in std.mem.take(mut f.u.loading.troubles) { f.complain("$FILES: $e") }
+    for e in all { f.complain(e) }
+    if more.to_u64() > all.len() { f.complain("and ${more.to_u64() - all.len()} more") }
+}
+
+priv fn Front.complain(mut f: Front, why: str) { if f.complaints.len() < 2_000 { f.complaints.push(why.clone()) } }
+
+/// The screen as a person has it: pixels of the picture, how many of them the system counts as a point, and
+/// the player's own scale. `seam_scale` of wrathplus-app-ui/src/ui_script/mod.rs: 768 units are as high as
+/// the window at scale 1. True when that changed it.
+fn Front.fit(mut f: Front, scale: f32) -> bool {
+    let px = f.size[1] / 768.0 * (if scale > 0.0 { scale } else { 1.0f32 })
+    if !(px > 0.0) { return false }
+    f.u.resize(f.size[0] / px, f.size[1] / px, px, f.size[2])
+}
+
+/// `uiScale`, when `useUiScale` says so.
+fn front_scale(m: agentapi.Mind) -> f32 {
+    if m.settings().is_empty() || !m.settings()[0].is_on("useUiScale") { return 1.0 }
+    std.num.min(std.num.max(m.settings()[0].number("uiScale"), 0.64), 1.15).to_f32()
+}
+
+/// What a session's Lua asks beyond the functions of the game: of the interface first, and else of the
+/// agent's modules.
+fn front_answer(mut fronts: Vec<Front>, gear: Gear, folder: str, vm: luavm.Vm, id: u32) -> i32 needs { luavm.Lua, std.sys.Fs } {
+    if !fronts.is_empty() && gear.stock[0].owns(id) { return fronts[0].u.answer(gear.stock[0], vm, id) }
+    give_module(folder, vm, id)
+}
+
+/// Functions of the game that others of its functions make up. From wrathplus-ui/src/script/
+/// {wrath_bag_portrait,object,wrath_compat}: `0x5d7180` leaves a portrait alone when there is no bag.
+const PRELUDE: str = """
+    function SetInventoryPortraitTexture(texture, unit, slot)
+        local icon = GetInventoryItemTexture(unit, slot)
+        if icon then SetPortraitToTexture(texture, icon) return 1 end
+    end
+    function SetBagPortraitTexture(texture, slot)
+        if type(slot) ~= "number" then error("Usage: SetBagPortraitTexture(texture, slot)") end
+        if slot > 11 then error("Invalid slot in SetBagPortraitTexture") end
+        if slot > 0 then SetInventoryPortraitTexture(texture, "player", ContainerIDToInventoryID(slot)) end
+    end
+    function SetupFullscreenScale(frame)
+        if type(frame) ~= "table" then error("Usage: SetupFullscreenScale(frame)") end
+        frame:SetScale(min(0.75 * GetScreenWidth() / GetScreenHeight(), 1))
+    end
+    """
+
+/// Our character's name, as in the list that the server sent.
+priv fn own_name(c: game.Call) -> str {
+    for x in c.session.roster() { if x.guid == c.see.me() { return std.text.from_utf8_lossy(x.name) } }
+    ""
+}
+
+/// Loads the interface into a new state, once our own object is there, and says `PLAYER_LOGIN`. False while
+/// it isn't, and then the news has to wait.
+fn Seats.raise(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let here = false
+    t.lend(i, mut s, mut crew, limit, { mut c, mut _a, mut _f => here = c.game.is_here() && c.see.me() != 0 && c.see.level(c.see.me()) > 0 })
+    if !here { return false }
+    let from = std.sys.Clock.now()
+    let unix = unix()
+    if !t.wake(i, gear, mut s, mut crew, limit) { return true }
+    let folder = t.list[i][0].folder.clone()
+    let realm = s.session(i).realm_name()
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
+        let stock = gear.stock.view_of()[0]
+        f[0].own = "${as_folder(realm)}/${as_folder(own_name(c))}"
+        if a.mind.settings().is_empty() { a.mind.give_settings(agentapi.Settings.new(read_sets(read_or(f[0].config())))) }
+        f[0].u.read_bindings(stock, 0, gear.keys)
+        let all = read_or("${f[0].shared()}/bindings-cache.wtf")
+        if !all.is_empty() { f[0].u.read_bindings(stock, 1, all) }
+        let own = read_or("${f[0].folder()}/bindings-cache.wtf")
+        if !own.is_empty() { f[0].u.read_bindings(stock, 2, own) }
+        f[0].u.use_bindings(if own.is_empty() { 1 } else { 2 })
+        let _ = f[0].fit(front_scale(a.mind))
+        let _ = a.mind.take_changes()
+        // The stock windows do themselves what agentapi's windows.blood does without them.
+        a.mind.setting.windows = true
+        a.vm.set_gc(150, 200)
+        f[0].u.start(stock, f[0].known(stock, a.mind))
+        let _ = a.run_with(gear.names, mut c, .Eval, PRELUDE, FRONT_LIMITS.chunk, unix, { v, id => front_answer(mut f, gear, folder, v, id) })
+        let _ = a.run_with(gear.names, mut c, .Event, "", FRONT_LIMITS.chunk, unix, { v, id => front_answer(mut f, gear, folder, v, id) })
+        f[0].u.read_windows(a.vm, read_or("${f[0].folder()}/layout-local.txt"))
+        // What a script played or asked for meanwhile isn't meant to be heard.
+        let _ = f[0].u.take_wants()
+        a.mind.read_chat(c, read_or("${f[0].folder()}/chat-cache.txt"))
+        let late = port.Batch.new()
+        let _ = a.deliver_with(gear.names, mut c, FRONT_LIMITS.chunk, unix, mut late, { v, id => front_answer(mut f, gear, folder, v, id) })
+        let _ = a.run_with(gear.names, mut c, .Event, "PLAYER_LOGIN", FRONT_LIMITS.chunk, unix, { v, id => front_answer(mut f, gear, folder, v, id) })
+        a.mind.tell_login(c)
+        f[0].up = true
+        f[0].awaited = false
+        f[0].took = (std.sys.Clock.now() - from).to_f64() / 1_000_000.0
+    })
+    true
+}
+
+/// What a session's interface complained of since the last time.
+fn Seats.complaints(mut t: Seats, i: u64) -> Vec<str> { if t.has(i) && !t.list[i][0].front.is_empty() { std.mem.take(mut t.list[i][0].front[0].complaints) } else { [] } }
+
+/// Says goodbye to the interface when the character leaves, and writes down what the player set and what the
+/// addons want to keep. From wrathplus-app-ui/src/ui_script/wrath_addons.rs (`shutdown`).
+fn Seats.lower(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: game.Crew, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    if !t.list[i][0].front.any({ f => f.up }) { return }
+    let folder = t.list[i][0].folder.clone()
+    let unix = unix()
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
+        let _ = a.run_with(gear.names, mut c, .Event, "PLAYER_LOGOUT", gear.limits.handler, unix, { v, id => front_answer(mut f, gear, folder, v, id) })
+        f[0].keep(gear.stock.view_of()[0], a)
+        f[0].up = false
+    })
+}
+
+/// What the interface wants of the game since the last frame, and what the game has for it. Before each
+/// frame, on the thread that has the session.
+fn Front.step(mut f: Front, gear: Gear, mut c: game.Call, mut a: agentapi.Agent) needs { std.sys.Fs } {
+    if !f.up { return }
+    gear.names.look_at_map(c, mut a.mind)
+    if c.see.me() != 0 { f.u.set_combat(c.see.field(c.see.me(), fields.UNIT_FLAGS) & IN_COMBAT != 0) }
+    if !f.paced { c.pace(if f.played { PLAYED_MS } else { game.COARSE_MS }); f.paced = true }
+    let _ = c.steer(f.u.input.steer, f.look)
+    f.look = .None
+    if c.now >= f.look_at {
+        f.look_at = c.now + AROUND_MS
+        let _ = c.look_around(gear.rooms[0])
+    }
+    for (name, _) in a.mind.take_changes() {
+        if std.text.eq_ignore_ascii_case(name, "uiScale") || std.text.eq_ignore_ascii_case(name, "useUiScale") { if f.fit(front_scale(a.mind)) { a.mind.say("UI_SCALE_CHANGED", c.now); a.mind.say("DISPLAY_SIZE_CHANGED", c.now) } }
+    }
+    let wants = f.u.take_wants()
+    for w in move wants {
+        match move w {
+            .Loot(row) => gear.names.click_loot(mut c, mut a.mind, row),
+            .WorldDrop => a.mind.let_go(mut c),
+            .Setting { name, value } => { let _ = a.mind.set(name, value) },
+            .SaveBindings(set) => { let _ = keep_file("${if set == 2 { f.folder() } else { f.shared() }}/bindings-cache.wtf", f.u.write_bindings(gear.stock.view_of()[0], set)) },
+            .CloseTabard => c.game.play.guild.close_designer(mut c.kit.notes),
+            .SaveTabard(e) => {
+                let to: [u32; 5] = [0; 5]
+                for k in 0u64..5 { to[k] = if e[k] < 0 { 0xffff } else { e[k].to_u32() } }
+                let _ = c.game.play.guild.save_emblem(to, c.see, c.kit.shared, mut c.kit.notes, mut c.kit.tx)
+            },
+            .Do(.Jump) => { let _ = c.jump() },
+            .Do(.ToggleRun) => a.mind.walk_or_run(mut c),
+            .Do(.SitOrStand) => c.sit_or_stand(),
+            .Do(.ToggleSheath) => agentapi.draw_or_sheathe(mut c),
+            x => { if f.asked.len() >= MOST_ASKED { f.asked.clear() }; f.asked.push(x) },
+        }
+    }
+}
+
+const MOST_ASKED: u64 = 1_000
+/// How often a step is due for one who is played by hand, and how often we look which place we are in.
+const PLAYED_MS: u64 = 8
+const AROUND_MS: u64 = 200
+
+/// Writes the player's files.
+fn Front.keep(mut f: Front, stock: ui.Stock, a: agentapi.Agent) needs { std.sys.Fs, luavm.Lua } {
+    for x in f.u.saved(stock, a.vm) {
+        let at = if x.character { f.folder() } else { f.shared() }
+        let _ = keep_file(if x.folder.is_empty() { "$at/SavedVariables.lua" } else { "$at/SavedVariables/${x.folder}.lua" }, x.bytes)
+    }
+    if f.u.addon_file() is .Some(text) { let _ = keep_file("${f.folder()}/AddOns.txt", text) }
+    let _ = keep_file("${f.folder()}/layout-local.txt", f.u.write_windows())
+    let _ = keep_file("${f.folder()}/chat-cache.txt", a.mind.write_chat())
+    if !a.mind.settings().is_empty() { let _ = keep_file(f.config(), write_sets(a.mind.settings()[0].changed())) }
+}
+
+// ---- files of the player ----
+
+/// As in the game: `WTF/Config.wtf` with the settings, and under `WTF/Account/NAME` what the account's
+/// characters share and a folder for each realm and character.
+fn Front.config(f: Front) -> str { "${f.home}/WTF/Config.wtf" }
+fn Front.shared(f: Front) -> str { "${f.home}/WTF/Account/${f.account}" }
+fn Front.folder(f: Front) -> str { "${f.shared()}/${f.own}" }
+
+/// What the interface has to know before it loads: which addons the player wants, and what they saved.
+fn Front.known(f: Front, stock: ui.Stock, m: agentapi.Mind) -> ui.Known needs { std.sys.Fs } {
+    let k = ui.Known { hidden: .Some([]), rows: ui.addon_rows(read_or("${f.folder()}/AddOns.txt")), check: m.settings()[0].is_on("checkAddonVersion") }
+    for (character, at) in [(false, f.shared()), (true, f.folder())] {
+        if read_file("$at/SavedVariables.lua") is .Some(b) { k.saved.push(ui.Saved { folder: "", character, bytes: own_bytes(b) }) }
+        for x in stock.library.addons { if read_file("$at/SavedVariables/${x.folder}.lua") is .Some(b) { k.saved.push(ui.Saved { folder: x.folder.clone(), character, bytes: own_bytes(b) }) } }
+    }
+    k
+}
+
+priv fn own_bytes(b: [u8]) -> std.bytes.Bytes { let out = std.bytes.Bytes.with_capacity(b.len()); out.push_bytes(b); out }
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { (try std.sys.Fs.read(path)).ok() }
+
+/// A name as a folder's: what the server calls a realm or a character may have anything in it.
+fn as_folder(name: str) -> str {
+    let out = std.bytes.of_str(name)
+    for i in 0u64..out.len() { if out[i] < 0x20u8 || out[i] == 0x2fu8 || out[i] == 0x5cu8 || out[i] == 0x3au8 { out[i] = 0x5fu8 } }
+    let s = std.text.from_utf8_lossy(out)
+    if s.is_empty() || s == "." || s == ".." { "_" } else { s }
+}
+
+/// `SET name "value"` in each line, as in Config.wtf.
+fn read_sets(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with("SET ") { continue }
+        let rest = l[4..l.len()]
+        let at = std.text.find_byte_in(rest, 0, rest.len(), ' ')
+        if at == 0 || at >= rest.len() { continue }
+        let value = rest[at + 1..rest.len()].trim().clone()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        out.push((rest[0..at].clone(), move value))
+    }
+    out
+}
+
+fn write_sets(all: [(str, str)]) -> str {
+    let out = ""
+    for (name, value) in all { if !value.contains("\"") && !value.contains("\n") { out = "${out}SET $name \"$value\"\n" } }
+    out
+}
+
+fn read_or(path: str, otherwise: str = "") -> str needs { std.sys.Fs } {
+    if read_file(path) is .Some(b) { std.text.from_utf8_lossy(b) } else { otherwise.clone() }
+}
+
+/// Writes a file whole or not at all. What can't be written is said once in the log by whoever calls.
+fn keep_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let slash = (try path.rfind("/")).ok() ?? 0
+    if (try std.sys.Fs.make_dir_all(path[..slash].clone())) is .Err(_) { return false }
+    (try std.sys.Fs.write_atomic(path, bytes)) is .Ok(_)
+}
