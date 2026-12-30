@@ -60,13 +60,24 @@ ALICE_PASSWORD=.. out/wrathblood host --server 127.0.0.1:3724 --port 17980 --ros
 
 ## Play by hand
 
-`wrathblood-desktop` plays one character in a window, with the game's own interface from your `Data` folder and your addons.
+`wrathblood-desktop` plays the game in a window, with its own interface from your `Data` folder and your addons. It begins at the game's login screen, and everything from there on is done in the window: the account, the realm, new characters, the list of addons, and going back after a logout.
 
 ```sh
 tools/gfx-fetch                                               # once: the graphics library
 blood build desktop.main -o out/wrathblood-desktop
+export WOW_DATA=~/wow/Data                                    # the first time; and WOW_NAV_MMAPS, if you have the server's mmaps
+out/wrathblood-desktop
+```
+
+The logon server is the one in the field under the password. It begins with that of your `realmlist.wtf`, and what you type is kept. Type an address such as `127.0.0.1:3724`: names of hosts aren't looked up yet. The account's name is kept when you tick the box, and a password never.
+
+What a flag says isn't asked. With an account and a password the window begins at the characters, and with `--character` too in the world:
+
+```sh
 MY_PASSWORD=.. out/wrathblood-desktop --server 127.0.0.1:3724 --account me --password-env MY_PASSWORD --character Alice
 ```
+
+Sound comes from the device that your system uses, or the one that you choose in the game's own sound options. `--mute` turns it off, and `--sound-file mix.wav` writes it into a file instead.
 
 ## Watch them
 
@@ -139,9 +150,9 @@ What is missing:
 - **Warden.** A session ends when the server asks for it, because we have no answer.
 - **Server names.** Addresses must be numbers, because looking a name up would hold up every session of a thread.
 - **A crash ends its whole process,** and with it the up to 250 sessions there. They log in again after a second or two.
-- **113 functions that Lua can call in WrathPlus:** the dungeon finder, guild charters, the barber, tickets to game masters, placing glyphs and the list of currencies, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
+- **92 functions that Lua can call in WrathPlus:** tickets to game masters and the pages of help, aiming and seats in vehicles, the list of currencies, dragging companions and sets of equipment to the bars, and being raised by a spirit guide in a battleground, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
 - **Some answers differ from WrathPlus's.** `GetQuestResetTime()` counts to 6 o'clock by the realm's clock and not by what the server says. Of 712 functions called with 60 different sets of arguments each, 89% of the answers were the same, and 23 functions still raise an error now and then where WrathPlus answers.
-- **Sound,** of any kind.
+- **Some of the sounds:** there are none on Linux, the introduction films and their narrator are missing, and every river sounds as if it stood still.
 - **Speech bubbles,** and `$` words in what creatures say about others.
 - **Walking about on a moving ship** by hand. A character rides along where it stands.
 

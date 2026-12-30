@@ -20,6 +20,8 @@ pub enum CharterNote {
     Registrar { npc: u64 }, RegistrarClosed,
     /// PETITION_VENDOR_SHOW and PETITION_VENDOR_CLOSED: whoever sells charters of arena teams.
     Vendor { npc: u64 }, VendorClosed,
+    /// PETITION_VENDOR_UPDATE alone: the name of what he sells came, or we carry another charter or none.
+    VendorChanged,
     /// PETITION_SHOW: a charter is open, or changed, and its name and those of all who signed are known.
     Shown, Closed,
     /// We signed, or somebody signed ours: `proto.petition.RESULT_*`.
@@ -37,13 +39,18 @@ pub struct CharterBook {
     /// Who sells the charters of arena teams, and which.
     pub vendor: u64,
     pub wares: Vec<proto.petition.Ware>,
+    /// How many of them have a name, and whether we carry the charter of any team, as told last.
+    named: u8,
+    filled: bool,
     /// The charter that is open, or 0; whose it is, its number and who signed.
     pub item: u64,
     pub owner: u64,
     pub id: u32,
     pub signers: Vec<u64>,
-    /// It was told as `Shown`.
+    /// It was told as `Shown`, as it is now.
     told: bool,
+    /// It was told as `Shown` at all, so that a window has it.
+    up: bool,
     /// We signed it and the server hasn't answered.
     signing: bool,
     records: Vec<CharterRecord>,
@@ -69,12 +76,20 @@ priv fn Charters.start(mut c: Charters) {
     if !c.book.is_empty() { return }
     c.book = Vec.with_capacity(1)
     c.book.push(CharterBook {
-        registrar: 0, price: 0, vendor: 0, wares: [], item: 0, owner: 0, id: 0, signers: [], told: false, signing: false, records: [],
+        registrar: 0, price: 0, vendor: 0, wares: [], named: 0, filled: false, item: 0, owner: 0, id: 0, signers: [], told: false, up: false, signing: false, records: [],
     })
 }
 
 pub fn Charters.packet(mut c: Charters, op: u16, body: [u8], now_ms: u64, mut notes: Notes, see: See, mut shared: Shared, friends: Friends) -> bool {
     match op {
+        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT | wire.SMSG_DESTROY_OBJECT => {
+            // Others read these too.
+            if c.vendor() != 0 && carries_team_charter(see) != c.book[0].filled {
+                c.book[0].filled = !c.book[0].filled
+                notes.add(.Charters(.VendorChanged))
+            }
+            return false
+        },
         wire.SMSG_PETITION_SHOWLIST => {
             let .Some(s) = proto.petition.stock(body) else { return notes.spoiled() }
             c.offered(s, now_ms, mut notes, see, mut shared)
@@ -84,7 +99,8 @@ pub fn Charters.packet(mut c: Charters, op: u16, body: [u8], now_ms: u64, mut no
             // Nothing from somebody we ignore.
             if s.item == 0 || friends.ignored.has(s.owner) { return true }
             c.start()
-            c.shut(mut notes)
+            // The same again, as when somebody asks us twice: its window stays.
+            if c.book[0].item == s.item { c.book[0].told = false } else { c.shut(mut notes) }
             // Some refusals aren't answered as such. What we signed before has nothing to do with this one.
             c.book[0].signing = false
             c.book[0].item = s.item
@@ -158,8 +174,28 @@ priv fn Charters.offered(mut c: Charters, s: proto.petition.Stock, now_ms: u64, 
         let _ = shared.ask(.Item, w.item.to_u64(), 0, see.who, now_ms, mut notes.tx)
         c.book[0].wares.push(w)
     }
+    c.book[0].named = c.count_named(shared)
+    c.book[0].filled = carries_team_charter(see)
     notes.add(.Charters(.Vendor { npc: s.npc }))
 }
+
+/// An item was answered.
+fn Charters.wares_named(mut c: Charters, shared: Shared, mut notes: Notes) {
+    if c.vendor() == 0 || c.book[0].named.to_u64() >= c.book[0].wares.len() { return }
+    let now = c.count_named(shared)
+    if now == c.book[0].named { return }
+    c.book[0].named = now
+    notes.add(.Charters(.VendorChanged))
+}
+
+priv fn Charters.count_named(c: Charters, shared: Shared) -> u8 {
+    let n = 0u8
+    for w in c.book[0].wares { if shared.item(w.item) is .Some(_) { n = n.saturating_add(1u8) } }
+    n
+}
+
+/// Whether we carry the charter of an arena team, of any size.
+pub fn carries_team_charter(see: See) -> bool { carried_charter(2, see) is .Some(_) || carried_charter(3, see) is .Some(_) || carried_charter(5, see) is .Some(_) }
 
 /// Asks once what a charter is for.
 priv fn Charters.ask_record(mut c: Charters, id: u32, item: u64, mut tx: std.bytes.Bytes) {
@@ -192,6 +228,7 @@ fn Charters.named(mut c: Charters, shared: Shared, mut notes: Notes) {
     if c.book.is_empty() || c.book[0].item == 0 || c.book[0].told || c.record() is .None { return }
     for who in c.book[0].signers { if !shared.settled(.Player, who) { return } }
     c.book[0].told = true
+    c.book[0].up = true
     notes.add(.Charters(.Shown))
 }
 
@@ -223,7 +260,8 @@ priv fn Charters.signed(mut c: Charters, s: proto.petition.Signed, now_ms: u64, 
 /// Closes the charter, and says nothing to anybody.
 priv fn Charters.shut(mut c: Charters, mut notes: Notes) {
     if c.book.is_empty() || c.book[0].item == 0 { return }
-    if c.book[0].told { notes.add(.Charters(.Closed)) }
+    if c.book[0].up { notes.add(.Charters(.Closed)) }
+    c.book[0].up = false
     c.book[0].item = 0
     c.book[0].told = false
     c.book[0].signers = []
@@ -242,6 +280,9 @@ pub fn Charters.close_vendor(mut c: Charters, mut notes: Notes) {
     c.book[0].wares = []
     notes.add(.Charters(.VendorClosed))
 }
+
+/// What the registrar wants for a charter, in copper. 0 when no window of his is open.
+pub fn Charters.price(c: Charters) -> u32 { if c.registrar() == 0 { 0 } else { c.book[0].price } }
 
 /// Who founds guilds and has a window open, or 0.
 pub fn Charters.registrar(c: Charters) -> u64 { if c.book.is_empty() { 0 } else { c.book[0].registrar } }
@@ -267,8 +308,8 @@ priv fn send_buy(npc: u64, name: [u8], index: u32, mut tx: std.bytes.Bytes) {
 
 /// Buys the charter of a new guild. It lands in our bags.
 pub fn Charters.buy_guild(c: Charters, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
-    if c.registrar() == 0 { return .Some(.NotOpen) }
     if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
+    if c.registrar() == 0 { return .Some(.NotOpen) }
     send_buy(c.registrar(), name, 1, mut tx)
     .None
 }
@@ -280,6 +321,14 @@ pub fn Charters.buy_team(c: Charters, size: u32, name: [u8], mut tx: std.bytes.B
     let .Some(i) = c.book[0].wares.find_index({ w => w.item == entry }) else { return .Some(.NoSuch) }
     if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
     send_buy(c.vendor(), name, c.book[0].wares[i].index, mut tx)
+    .None
+}
+
+/// The same by the row of what he sells, as the game's window counts them. The server judges the number.
+pub fn Charters.buy_row(c: Charters, index: u32, name: [u8], mut tx: std.bytes.Bytes) -> Option<GuildRefusal> {
+    if guild_name_trouble(name) is .Some(line) { return .Some(.Says(line)) }
+    if c.vendor() == 0 { return .Some(.NotOpen) }
+    send_buy(c.vendor(), name, index, mut tx)
     .None
 }
 

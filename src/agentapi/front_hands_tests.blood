@@ -1,0 +1,254 @@
+/// What the two reviews of the night found in aiming, the barber and the group finder: things that go wrong only when
+/// something happens in between.
+namespace agentapi
+
+const THIEF: u64 = 0x55
+
+test "what was meant for one player doesn't go into the trade of another" {
+    provide { luavm.Lua } {
+        let tables = aim_tables(HEALTH)
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.lay_out(mut crew)
+        for (who, name) in [(CAIRNE, "Cairne"), (THIEF, "Garona")] {
+            r.create(mut crew, who, [11.0, 20.0, 30.0], [(fields.UNIT_BYTES0, 0x0000_0101), (fields.UNIT_HEALTH, 50), (fields.UNIT_MAX_HEALTH, 50), (fields.UNIT_FLAGS, 8)])
+            r.name_player(mut crew, who, name)
+        }
+        r.fields(mut crew, ME, [(fields.UNIT_FLAGS, 8)])
+        let _ = r.lua(mut crew, "TargetByName('Cairne') PickupContainerItem(0, 4) DropItemOnUnit('target')")
+        assert r.count(wire.CMSG_INITIATE_TRADE) == 1
+        // He is busy. Somebody else asks us a moment later.
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(0)])
+        r.hear(mut crew)
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(proto.trade.ASKED), .G(THIEF)])
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(proto.trade.OPEN), .W(1)])
+        r.hear(mut crew)
+        assert r.count(wire.CMSG_SET_TRADE_ITEM) == 0
+        // And it isn't given to Cairne either once that is over.
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(3)])
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(proto.trade.ASKED), .G(CAIRNE)])
+        r.say(mut crew, wire.SMSG_TRADE_STATUS, [.W(proto.trade.OPEN), .W(1)])
+        r.hear(mut crew)
+        assert r.count(wire.CMSG_SET_TRADE_ITEM) == 0
+        r.shut()
+    }
+}
+
+test "a yes is about the spell and the item that the question named" {
+    provide { luavm.Lua } {
+        let tables = aim_tables(HEALTH)
+        let crew = game.Crew.new(tables)
+        let r = front_rig()
+        r.lay_out(mut crew)
+        r.fields(mut crew, CUFFS, [(fields.ITEM_ENCHANTMENT, HEALTH)])
+        let _ = r.told(mut crew)
+        assert r.caused(mut crew, "CastSpellByID($BRACER_HEALTH) UseInventoryItem(9)").contains("REPLACE_ENCHANT")
+        // Another spell waits by now: the cuffs would be shards.
+        let _ = r.lua(mut crew, "CastSpellByID($DISENCHANT) ReplaceEnchant() BindEnchant()")
+        assert r.count(wire.CMSG_CAST_SPELL) == 0 && r.lua(mut crew, "SpellIsTargeting()") == "[1]"
+        // The same spell again: it's still the same question.
+        let _ = r.lua(mut crew, "CastSpellByID($BRACER_HEALTH) ReplaceEnchant()")
+        assert r.count(wire.CMSG_CAST_SPELL) == 1 && r.ends_with(at_item(CUFFS))
+        // The cuffs are gone while the question is open, as when the server takes them. The spell goes on waiting.
+        r.b.now += 10_000
+        assert r.caused(mut crew, "CastSpellByID($BRACER_HEALTH) UseInventoryItem(9)").contains("REPLACE_ENCHANT")
+        r.fields(mut crew, ME, [(fields.PLAYER_INV_SLOT_HEAD + 16, 0), (fields.PLAYER_INV_SLOT_HEAD + 17, 0)])
+        let _ = r.lua(mut crew, "ReplaceEnchant() BindEnchant()")
+        assert r.count(wire.CMSG_CAST_SPELL) == 1 && r.lua(mut crew, "SpellIsTargeting()") == "[1]"
+        r.shut()
+    }
+}
+
+test "the barber's window shuts when we die in his chair, or are taken away from it" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        for how in 0u32..4 {
+            let crew = game.Crew.new(tables)
+            let r = front_rig()
+            r.arrive(mut crew)
+            let _ = r.lua(mut crew, WATCH)
+            r.hear(mut crew)
+            r.feed(mut crew, wire.SMSG_ENABLE_BARBER_SHOP, [])
+            r.fields(mut crew, ME, [(fields.UNIT_BYTES1, 5)])
+            assert r.told_later(mut crew).contains("BARBER_SHOP_OPEN") && r.lua(mut crew, "SetNextBarberShopStyle(1)") == "[]" && r.v.agent.mind.tried_look() is .Some(_)
+            // The server leaves us sitting in each case.
+            match how {
+                0 => r.fields(mut crew, ME, [(fields.UNIT_HEALTH, 0)]),
+                1 => {
+                    let b = std.bytes.Bytes.new()
+                    wire.put_packed(mut b, ME)
+                    b.push_u32_le(1)
+                    proto.movement.put(mut b, proto.movement.Info { x: 60.0, y: 20.0, z: 30.0, facing: 1.0 })
+                    r.feed(mut crew, wire.MSG_MOVE_TELEPORT_ACK, b)
+                },
+                2 => r.feed(mut crew, wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: 1, x: 10.0, y: 20.0, z: 30.0, o: 0.0 })),
+                _ => r.fields(mut crew, ME, [(fields.UNIT_BYTES1, 0)]),
+            }
+            let said = r.told_later(mut crew)
+            assert said.contains("BARBER_SHOP_CLOSE") && r.v.agent.mind.tried_look() is .None
+            r.shut()
+        }
+    }
+}
+
+test "after the server turned the finder off, the next list of raids is no old one" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        r.name_player(mut crew, ZED, "Zed")
+        r.name_player(mut crew, AMY, "Amy")
+        let _ = r.lua(mut crew, "SearchLFGJoin(2, 9)")
+        r.feed(mut crew, wire.SMSG_UPDATE_LFG_LIST, seekers(RAID, [], { mut p => put_seeker(mut p, ZED, 79, 8, false, 0, 0); 1 }))
+        assert r.all(mut crew, "SearchLFGGetNumResults()") == "1 1"
+        r.feed(mut crew, wire.SMSG_LFG_DISABLED, [])
+        let _ = r.lua(mut crew, "SearchLFGJoin(2, 9)")
+        r.feed(mut crew, wire.SMSG_UPDATE_LFG_LIST, seekers(RAID, [], { mut p => put_seeker(mut p, ZED, 79, 8, false, 0, 0); put_seeker(mut p, AMY, 70, 8, false, 0, 0); 2 }))
+        assert r.all(mut crew, "SearchLFGGetNumResults()") == "2 2" && r.all(mut crew, "(SearchLFGGetResults(1)), (SearchLFGGetResults(2))") == "Amy Zed"
+        r.shut()
+    }
+}
+
+/// A function `as(folder, code)` that runs code as if a file of that folder had it.
+const AS_ADDON: str = """
+    FORBIDDEN = {}
+    local f = CreateFrame('Frame')
+    f:RegisterEvent('ADDON_ACTION_FORBIDDEN')
+    f:SetScript('OnEvent', function(self, event, who, what) FORBIDDEN[#FORBIDDEN + 1] = tostring(who) .. ' ' .. tostring(what) end)
+    function as(folder, code) local f, no = loadstring(code, '@' .. folder .. '\\\\Core.lua') if not f then error(no) end return f() end
+    function forbidden() local s = table.concat(FORBIDDEN, ', ') FORBIDDEN = {} return s end
+    """
+
+test "an addon casts and aims nothing for the player, but its buttons and its crafts work" {
+    provide { luavm.Lua } {
+        let tables = aim_tables(HEALTH)
+        let crew = game.Crew.new(tables)
+        let r = front_rig()
+        r.lay_out(mut crew)
+        let _ = r.lua(mut crew, AS_ADDON)
+        let bot = "Interface\\\\AddOns\\\\Bot"
+        // Aiming: neither casting, nor choosing the target, nor ending it.
+        let _ = r.lua(mut crew, "CastSpellByID($DISENCHANT)")
+        for (code, name) in [("SpellTargetUnit('player')", "SpellTargetUnit()"), ("SpellTargetItem('Cuffs')", "SpellTargetItem()"), ("SpellStopTargeting()", "SpellStopTargeting()"), ("SpellStopCasting()", "SpellStopCasting()")] {
+            assert r.lua(mut crew, "as('$bot', \"$code\")") == "[]"
+            assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == "[\"Bot $name\",1]"
+        }
+        assert r.count(wire.CMSG_CAST_SPELL) == 0
+        // What it does through a function of its own, through pcall or from inside the game's own code is still its doing.
+        let _ = r.lua(mut crew, "as('$bot', \"pcall(SpellStopTargeting)\") as('$bot', \"stopit = function() SpellStopTargeting() end\") as('Interface\\\\FrameXML', \"stopit()\")")
+        assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == r#"["Bot SpellStopTargeting(), Bot SpellStopTargeting()",1]"#
+        // The game's own files, its own addons, and code without a file may.
+        for who in ["Interface\\\\FrameXML", "Interface\\\\AddOns\\\\Blizzard_TalentUI", "interface\\\\addons\\\\blizzard_Bot", "Bot"] {
+            let _ = r.lua(mut crew, "CastSpellByID($DISENCHANT) as('$who', \"SpellStopTargeting()\")")
+            assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == r#"["",null]"#
+        }
+        // A click on a thing of ours aims too, and a button casts. Without a spell that waits the same click is free.
+        let _ = r.lua(mut crew, "PickupSpell('Disenchant') PlaceAction(1) ClearCursor() CastSpellByID($DISENCHANT)")
+        for (code, name) in [("PickupInventoryItem(9)", "PickupInventoryItem()"), ("UseInventoryItem(9)", "UseInventoryItem()"), ("TargetUnit('player')", "TargetUnit()")] {
+            let _ = r.lua(mut crew, "as('$bot', \"$code\")")
+            assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == "[\"Bot $name\",1]"
+        }
+        // The player's own poison waits: it is no craft either.
+        let _ = r.lua(mut crew, "SpellStopTargeting() UseContainerItem(0, 1) as('$bot', \"PickupInventoryItem(16)\")")
+        assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == r#"["Bot PickupInventoryItem()",1]"# && r.count(wire.CMSG_USE_ITEM) == 0
+        let _ = r.lua(mut crew, "SpellStopTargeting() as('$bot', \"PickupInventoryItem(9)\") ClearCursor()")
+        assert r.lua(mut crew, "forbidden(), CursorHasItem()") == r#"["",null]"# && r.count(wire.CMSG_CAST_SPELL) == 0
+        let _ = r.lua(mut crew, "as('$bot', \"UseAction(1)\")")
+        assert r.lua(mut crew, "forbidden(), SpellIsTargeting()") == r#"["Bot UseAction()",null]"#
+        assert r.lua(mut crew, "UseAction(1) return SpellIsTargeting()") == "[1]" && r.lua(mut crew, "SpellStopTargeting()") == "[1]"
+        // A craft is started and aimed by it, as the game lets it at the press of a button.
+        let _ = r.lua(mut crew, "as('$bot', \"CastSpellByID($BRACER_HEALTH) UseInventoryItem(9)\")")
+        assert r.lua(mut crew, "forbidden()") == r#"[""]"# && r.count(wire.CMSG_CAST_SPELL) == 1 && r.ends_with(at_item(CUFFS))
+        r.shut()
+    }
+}
+
+test "a spell that is no craft isn't cast for an addon" {
+    provide { luavm.Lua } {
+        let tables = aim_tables(HEALTH)
+        let crew = game.Crew.new(tables)
+        // Without windows there are no addons to keep from it.
+        for windows in [true, false] {
+            let r = if windows { front_rig() } else { rig() }
+            r.lay_out(mut crew)
+            if windows { let _ = r.lua(mut crew, AS_ADDON) }
+            let _ = r.lua(mut crew, "local f = loadstring('CastSpellByID($DISENCHANT)', '@Interface/AddOns/Bot/x/y.lua') f()")
+            assert (r.lua(mut crew, "SpellIsTargeting()") == "[1]") == !windows
+            assert !windows || r.lua(mut crew, "forbidden()") == r#"["Bot CastSpellByID()"]"#
+            r.shut()
+        }
+    }
+}
+
+const RAISING: u32 = 2006
+const BODY: u64 = 0xf101_0000_0000_002a
+
+/// What a player of this race left behind, so far away.
+fn Rig.lay_body(mut r: Rig, mut crew: game.Crew, guid: u64, race: u32, flags: u32, x: f32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    b.push_byte(2)
+    wire.put_packed(mut b, guid)
+    b.push_byte(7)
+    b.push_u16_le(0x40)
+    for v in [x, 20.0f32, 30.0, 0.0] { b.push_u32_le(v.to_bits()) }
+    b.push_byte(2)
+    b.push_u32_le(1u32 << fields.CORPSE_BYTES1.to_u32())
+    b.push_u32_le(1u32 << (fields.CORPSE_FLAGS.to_u32() - 32))
+    b.push_u32_le(race << 8)
+    b.push_u32_le(flags)
+    r.feed(mut crew, wire.SMSG_UPDATE_OBJECT, b)
+}
+
+// From targeting/corpse.rs: Resurrection's word is 0x8000, humans are 1, orcs 2 and templates of theirs the same.
+test "a body whose spirit is gone is raised by a click on it: one of our side, no bones, and in reach" {
+    provide { luavm.Lua } {
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let assert .Ok(_) = try d.load(.Spell, table_of(234, [(RAISING, [(16, .W(0x8000)), (46, .W(4)), (71, .W(18)), (136, .T("Resurrection"))]), (FIREBALL, [(16, .W(0x200)), (46, .W(4)), (71, .W(3)), (136, .T("Desecration"))])]))
+        let assert .Ok(_) = try d.load(.FactionTemplate, table_of(14, [(1, [(1, .W(1)), (3, .W(3)), (4, .W(2)), (5, .W(12))]), (2, [(1, .W(2)), (3, .W(5)), (4, .W(4)), (5, .W(10))])]))
+        let assert .Ok(_) = try d.load(.ChrRaces, table_of(69, [(1, [(2, .W(1))]), (2, [(2, .W(2))])]))
+        let t = play.Tables.new(move d)
+        let assert .Ok(_) = try t.load(.Ranges, table_of(40, [(4, [(1, .F(0.0)), (3, .F(30.0)), (4, .F(30.0))])]))
+        let tables = move t
+        let crew = game.Crew.new(tables)
+        let r = front_rig()
+        r.arrive(mut crew)
+        r.fields(mut crew, ME, [(fields.UNIT_FACTION_TEMPLATE, 1)])
+        for id in [RAISING, FIREBALL] { r.say(mut crew, wire.SMSG_LEARNED_SPELL, [.W(id), .B(0), .B(0)]) }
+        // A human, an orc, a human's bones, a human far away, and one of a race that isn't.
+        for (n, race, flags, x) in [(0u64, 1u32, 0u32, 15.0f32), (1, 2, 0, 15.0), (2, 1, 1, 15.0), (3, 1, 0, 60.0), (4, 99, 0, 15.0)] { r.lay_body(mut crew, BODY + n, race, flags, x) }
+        let _ = r.lua(mut crew, "CastSpellByID($RAISING)")
+        assert r.lua(mut crew, "SpellIsTargeting()") == "[1]"
+        assert [looks(mut r.b, r.v, mut crew, BODY + n, .None) for n in 0u64..5] == [(true, true), (false, false), (false, false), (true, false), (false, false)]
+        for n in 1u64..5 { clicks(mut r.b, mut r.v, mut crew, BODY + n, .None) }
+        assert r.count(wire.CMSG_CAST_SPELL) == 0 && r.lua(mut crew, "SpellIsTargeting()") == "[1]"
+        clicks(mut r.b, mut r.v, mut crew, BODY, .None)
+        assert r.count(wire.CMSG_CAST_SPELL) == 1 && r.lua(mut crew, "SpellIsTargeting()") == "[null]"
+        let p = Pen.new()
+        p.words([0x8000])
+        wire.put_packed(mut p.b, BODY)
+        assert r.ends_with(p)
+        // A spell for the bodies of enemies takes the others.
+        r.b.now += 10_000
+        let _ = r.lua(mut crew, "CastSpellByID($FIREBALL)")
+        assert [looks(mut r.b, r.v, mut crew, BODY + n, .None).0 for n in 0u64..4] == [false, true, false, false]
+        r.shut()
+    }
+}
+
+test "a reward for a dungeon that isn't there opens no window" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        let _ = r.all(mut crew, "seen()")
+        r.feed(mut crew, wire.SMSG_LFG_PLAYER_REWARD, dungeon_reward(0, 0x0100_0999, 2))
+        r.hear(mut crew)
+        let said = r.all(mut crew, "seen()")
+        assert !said.contains("LFG_COMPLETION_REWARD") && said.contains("CHAT_MSG_SYSTEM")
+        r.feed(mut crew, wire.SMSG_LFG_PLAYER_REWARD, dungeon_reward(0, HALLS, 2))
+        r.hear(mut crew)
+        assert r.all(mut crew, "seen()").contains("LFG_COMPLETION_REWARD") && r.all(mut crew, "select('#', GetLFGCompletionReward())") == "9"
+        r.shut()
+    }
+}

@@ -537,6 +537,12 @@ static void atomic (lua_State *L) {
   global_State *g = G(L);
   size_t udsize;  /* total size of userdata to be finalized */
   size_t work;
+  lv_row *r;
+  /* wrathblood: what rows hold. All of it here, where nothing can change before the sweep. */
+  for (r = lv_rows(g->ud); r; r = r->next) {
+    uint32_t left;
+    for (left = r->texts | r->tables; left; left &= left - 1) markobject(g, r->v[__builtin_popcount(r->has & ((left & -left) - 1))].gc);
+  }
   /* remark occasional upvalues of (maybe) dead threads */
   remarkupvals(g);
   /* traverse objects cautch by write barrier and by 'remarkupvals' */

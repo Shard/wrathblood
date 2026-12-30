@@ -245,6 +245,7 @@ static int do_stock (lua_State *L) {
       "not enough memory", "nil", "true", "false", "number", "string", "table", "function", "boolean",
       "userdata", "thread", "", "=agent", NULL};
     for (i = 0; HOT[i]; i++) keep(b, L, HOT[i], strlen(HOT[i])); }
+  for (i = 0; i < LV_COLUMNS; i++) keep(b, L, lv_column_name(i), strlen(lv_column_name(i)));
   return 0;
 }
 
@@ -416,7 +417,10 @@ static lv_image *freeze (builder *b, size_t bytes) {
   memset(g, 0, sizeof *g);
   g->bytes = bytes;
   g->str_format = b->str_format;
+  for (i = 0; i < LV_COLUMNS; i++) g->columns[i] = luaS_new(L, lv_column_name((int)i));
   if (!freeze_strings(b, g) || !freeze_entries(b, g)) return NULL;
+  for (i = 0; i < LV_COLUMNS; i++) g->columns[i] = moved(g->columns[i]);
+  if (!lv_find_columns(g)) return NULL;
   if ((g->pack = freeze_code(b, pack)) == NULL) return NULL;
   g->nchunks = b->nchunks;
   g->chunks = b->nchunks ? copy_of(b, b->chunks, b->nchunks * sizeof(lv_chunk)) : NULL;

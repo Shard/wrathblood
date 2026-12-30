@@ -1,0 +1,549 @@
+/// The dungeon finder's window, first part: which dungeons there are, how they are sorted, folded and ticked, who
+/// can't enter which and why, and what a random dungeon brings.
+///
+/// From wrathplus-ui/src/script/wrath_lfg/{mod,choices,order,preferences,derived,l1,locks,requests}.rs and the
+/// lock info of wrathplus-app-ui/src/ui_lfg/l1.rs. The queue is in front_finder_queue.blood, the raid browser in
+/// front_finder_list.blood; `play.Finder` has the state and sends the packets.
+///
+/// `GetLFDChoiceInfo` and its kin fill a table that Lua gives them, and a header's key in it is below 0. A native can't
+/// write such a key, so these answer a list of keys and values, and `FINDER_TABLES`, which each interface runs before
+/// its files, puts them into the table.
+///
+/// Different here: a dungeon's group is told as its header's id, below 0: the game's LFGFrame.lua finds the header of
+/// a dungeon by it. WrathPlus tells the number above 0, so a header there is always locked and ticks nothing. When the
+/// names of rewards arrive, one LFG_UPDATE_RANDOM_INFO tells it and not one for each question.
+/// Left out: accounts without the last expansion. The levels are always those of Wrath of the Lich King.
+namespace agentapi
+
+@derive(Copy, Show, bind.Pack)
+pub enum FinderFn {
+    GetLFGTypes, GetLFGDungeonInfo, GetLFDChoiceInfo, GetLFDChoiceOrder, GetLFRChoiceOrder, GetLFDChoiceCollapseState, GetLFDChoiceEnabledState,
+    GetLFDChoiceLockedState, SetLFGHeaderCollapsed, SetLFGDungeonEnabled,
+    IsLFGDungeonJoinable, GetLFDLockInfo, GetLFDLockPlayerCount, RequestLFDPlayerLockInfo, RequestLFDPartyLockInfo,
+    GetNumRandomDungeons, GetLFGRandomDungeonInfo, GetRandomDungeonBestChoice, GetLFGDungeonRewards, GetLFGDungeonRewardInfo, GetLFGDungeonRewardLink,
+}
+
+/// See above. `Finder.blood` answers these with keys and values in turn.
+pub const FINDER_TABLES: str = """
+for _, name in ipairs({"GetLFDChoiceInfo", "GetLFDChoiceOrder", "GetLFRChoiceOrder", "GetLFDChoiceCollapseState", "GetLFDChoiceEnabledState",
+    "GetLFDChoiceLockedState", "GetLFGQueuedList"}) do
+  local rows = _G[name]
+  _G[name] = function(t)
+    if t == nil then
+      t = {}
+    elseif type(t) == "table" then
+      wipe(t)
+    else
+      error("Usage: " .. name .. "([table])", 2)
+    end
+    local list = rows()
+    for i = 1, #list, 2 do t[list[i]] = list[i + 1] end
+    return t
+  end
+end
+"""
+
+/// What a session remembers for the finder's windows.
+struct FinderMind {
+    /// The dungeons to join next, as entries, in the order in which they were ticked, and what we say about ourselves.
+    chosen: Vec<u32> = [],
+    comment: str = "",
+    /// They have changed since we asked to join, so that asking again isn't the same again.
+    pending: bool = false,
+    /// The window waits for the name of a reward.
+    awaits: bool = false,
+    /// When the server should have answered to our asking to join, or 0.
+    answer_by: u64 = 0,
+    /// The raid browser: see front_finder_list.blood.
+    sorts: SeekerSorts = SeekerSorts {},
+    /// Its rows in this order, and the stamps of the list and the sorts that they are for.
+    rows: Vec<u32> = [],
+    rows_list: u32 = 0,
+    rows_sorts: u32 = 0,
+}
+
+fn FinderFn.doc(f: FinderFn) -> str {
+    match f {
+        .GetLFGTypes => "GetLFGTypes() -> the names of the seven kinds, from 0",
+        .GetLFGDungeonInfo => "GetLFGDungeonInfo(dungeonID) -> name, typeID, minLevel, maxLevel, recLevel, minRecLevel, maxRecLevel, expansion, groupID, texture, difficulty, maxPlayers, text, isHoliday",
+        .GetLFDChoiceInfo => "GetLFDChoiceInfo([table]) -> what GetLFGDungeonInfo says of each dungeon by its id, and of each header by its id below 0",
+        .GetLFDChoiceOrder => "GetLFDChoiceOrder([table]) -> ids of dungeons and headers as the window lists them",
+        .GetLFRChoiceOrder => "GetLFRChoiceOrder([table]) -> the same for raids",
+        .GetLFDChoiceCollapseState => "GetLFDChoiceCollapseState([table]) -> whether each lies under a folded header",
+        .GetLFDChoiceEnabledState => "GetLFDChoiceEnabledState([table]) -> true for each dungeon that is ticked",
+        .GetLFDChoiceLockedState => "GetLFDChoiceLockedState([table]) -> why each dungeon is closed to us or to one of our group",
+        .SetLFGHeaderCollapsed => "SetLFGHeaderCollapsed(headerID, isCollapsed)",
+        .SetLFGDungeonEnabled => "SetLFGDungeonEnabled(dungeonID, isEnabled): a tick in the window, which is kept",
+        .IsLFGDungeonJoinable => "IsLFGDungeonJoinable(dungeonID) -> boolean",
+        .GetLFDLockInfo => "GetLFDLockInfo(dungeonID, playerIndex) -> name, reason: 1 is us, 0 no reason",
+        .GetLFDLockPlayerCount => "GetLFDLockPlayerCount() -> how many of us the server has told about",
+        .RequestLFDPlayerLockInfo => "RequestLFDPlayerLockInfo() -> whether it was asked. LFG_LOCK_INFO_RECEIVED brings what we can enter and win",
+        .RequestLFDPartyLockInfo => "RequestLFDPartyLockInfo() -> the same for the others of our group",
+        .GetNumRandomDungeons => "GetNumRandomDungeons() -> number, 0 before the server has told",
+        .GetLFGRandomDungeonInfo => "GetLFGRandomDungeonInfo(index) -> id, and what GetLFGDungeonInfo says",
+        .GetRandomDungeonBestChoice => "GetRandomDungeonBestChoice() -> id | nothing",
+        .GetLFGDungeonRewards => "GetLFGDungeonRewards(dungeonID) -> doneToday, moneyBase, moneyVar, experienceBase, experienceVar, numRewards",
+        .GetLFGDungeonRewardInfo => "GetLFGDungeonRewardInfo(dungeonID, rewardIndex) -> name, texture, quantity",
+        .GetLFGDungeonRewardLink => "GetLFGDungeonRewardLink(dungeonID, rewardIndex) -> link",
+    }
+}
+
+/// Makes it once somebody needs it.
+fn Mind.need_finder(mut m: Mind) {
+    m.need_front()
+    if m.agents.front[0].finder.is_empty() { m.agents.front[0].finder.push(FinderMind {}) }
+}
+
+/// An item was named: the rewards show it.
+fn Mind.tell_rewards(mut m: Mind, at: u64) {
+    if m.agents.front.is_empty() || m.agents.front[0].finder.is_empty() || !m.agents.front[0].finder[0].awaits { return }
+    m.agents.front[0].finder[0].awaits = false
+    m.events.add("LFG_UPDATE_RANDOM_INFO", at)
+}
+
+// --- The table of dungeons -----------------------------------------------------------------------
+
+/// Bits of LFGDungeons.25: one can choose it, and it is only there on a holiday.
+const DUNGEON_LISTED: u32 = 2
+const DUNGEON_HOLIDAY: u32 = 4
+
+const EXPANSION: u32 = 2
+
+fn dungeon_row(c: game.Call, id: u32) -> Option<gamedata.Row> { c.see.tables.table(.FinderDungeons).find(id) }
+fn dungeon_kind(r: gamedata.Row) -> u32 { r.u32(26) }
+fn dungeon_entry(r: gamedata.Row) -> u32 { dungeon_kind(r) << 24u32 | proto.finder.id_of(r.id()) }
+fn is_holiday(r: gamedata.Row) -> bool { r.u32(25) & DUNGEON_HOLIDAY != 0 }
+/// A random dungeon, or one of a holiday: those that have rewards.
+fn has_rewards(r: gamedata.Row) -> bool { dungeon_kind(r) == play.FINDER_RANDOM || is_holiday(r) }
+
+/// From which level on and up to which, and the same for whom it is meant. Only the first rows of a dungeon that follow
+/// one another count.
+priv fn level_bounds(c: game.Call, r: gamedata.Row) -> [i32; 4] {
+    let levels = c.see.tables.table(.FinderLevels)
+    let begun = false
+    for i in 0u64..levels.len() {
+        let .Some(x) = levels.at(i) else { break }
+        if x.u32(1) != r.id() { if begun { break } else { continue } }
+        begun = true
+        if x.u32(2) == EXPANSION { return [x.i32(4), x.i32(5), x.i32(6), x.i32(7)] }
+    }
+    [r.i32(18), r.i32(19), r.i32(21), r.i32(22)]
+}
+
+/// The fourteen answers of `GetLFGDungeonInfo`.
+priv fn push_dungeon(c: game.Call, r: gamedata.Row, vm: luavm.Vm) needs { luavm.Lua } {
+    let at = level_bounds(c, r)
+    vm.push_bytes(r.local(1))
+    for n in [r.i32(26), at[0], at[1], r.i32(20), at[2], at[3], r.i32(29), 0i32.wrapping_sub(r.i32(31))] { vm.push(n.to_f64()) }
+    vm.push_bytes(r.text(28))
+    vm.push(r.i32(24).to_f64())
+    if c.see.tables.map_difficulty(r.u32(23), r.u32(24)) is .Some(d) { vm.push(d.i32(21).to_f64()) } else { vm.push_nil() }
+    vm.push_bytes(r.local(32))
+    vm.push_bool(is_holiday(r))
+}
+
+/// A row of the window: a dungeon by its id, or a header by its own below 0.
+@derive(Copy)
+struct Choice { id: i32, group: u32, priority: i32, order: i32, middle: i32, at: u64 }
+
+priv fn group_priority(c: game.Call, group: u32) -> i32 { if group == 0 { -1 } else if c.see.tables.table(.FinderGroups).find(group) is .Some(g) { g.i32(18) } else { 0 } }
+
+/// The letters of a name as the game compares them: small ones of Latin and Cyrillic are large, and no others.
+fn fold_letters(name: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let clean = text_of(name)
+    let b = std.bytes.of_str(clean)
+    let i = 0u64
+    while i < b.len() && b[i] != 0u8 {
+        // `text_of` leaves only whole letters: the first byte says how many follow, with six bits each.
+        let first = b[i].to_u32()
+        let more = if first < 0xc0 { 0u64 } else if first < 0xe0 { 1u64 } else if first < 0xf0 { 2u64 } else { 3u64 }
+        let n = if more == 0 { first } else { first & 0x3f >> more.to_u32() }
+        i += 1
+        for _ in 0u64..more { if i < b.len() { n = n << 6 | b[i].to_u32() & 0x3f; i += 1 } }
+        let small = (n >= 0x61 && n <= 0x7a) || (n >= 0xe0 && n <= 0xfe) || (n >= 0x436 && n <= 0x44f)
+        out.push(if small { n - 0x20 } else if n == 0x153 { 0x152 } else if n == 0x401 || n == 0x451 { 0x415 } else if n >= 0x410 && n <= 0x415 { n - 1 } else if n >= 0x430 && n <= 0x435 {
+            n - 0x21
+        } else if n >= 0x10000 { 0xfffd } else { n })
+    }
+    out
+}
+
+/// What the window of dungeons or that of raids lists, in its order: groups by their weight, each header before its
+/// dungeons, and these by the table's order, the middle of their levels and their name.
+fn choices(c: game.Call, raids: bool) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let table = c.see.tables.table(.FinderDungeons)
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        let kind = dungeon_kind(r)
+        if if raids { kind != play.FINDER_RAID } else { r.u32(25) & (DUNGEON_LISTED | DUNGEON_HOLIDAY) != DUNGEON_LISTED || kind == play.FINDER_RANDOM } { continue }
+        let at = level_bounds(c, r)
+        out.push(Choice { id: r.id().to_i32(), group: r.u32(31), priority: group_priority(c, r.u32(31)), order: r.i32(30), middle: at[0].wrapping_add(at[1]) / 2, at: i })
+    }
+    let groups = c.see.tables.table(.FinderGroups)
+    for i in 0u64..groups.len() {
+        let .Some(g) = groups.at(i) else { break }
+        if !raids && g.u32(20) == 0 { continue }
+        out.push(Choice { id: 0i32.wrapping_sub(g.id().to_i32()), group: g.id(), priority: g.i32(18), order: 0, middle: 0, at: i })
+    }
+    out.sort_by({ a, b => compare_choices(c, a, b) })
+    out
+}
+
+priv fn compare_choices(c: game.Call, a: Choice, b: Choice) -> std.Ordering {
+    if a.priority != b.priority { return a.priority.cmp(b.priority) }
+    if (a.id < 0) != (b.id < 0) { return if a.id < 0 { .Less } else { .Greater } }
+    if a.id < 0 { return if a.group == b.group { a.at.cmp(b.at) } else { a.group.cmp(b.group) } }
+    if a.order != b.order { return a.order.cmp(b.order) }
+    if a.middle != b.middle { return a.middle.cmp(b.middle) }
+    let table = c.see.tables.table(.FinderDungeons)
+    let (.Some(x), .Some(y)) = (table.at(a.at), table.at(b.at)) else { return .Equal }
+    let (p, q) = (fold_letters(x.local(1)), fold_letters(y.local(1)))
+    for i in 0u64..std.num.min(p.len(), q.len()) { if p[i] != q[i] { return p[i].cmp(q[i]) } }
+    if p.len() == q.len() { a.at.cmp(b.at) } else { p.len().cmp(q.len()) }
+}
+
+/// A list of keys and values, for `FINDER_TABLES`.
+struct Pairs { n: u32 = 0 }
+
+/// Takes the value on top into the list below it.
+fn Pairs.take(mut p: Pairs, vm: luavm.Vm) needs { luavm.Lua } { p.n += 1; let _ = vm.put_at(-2, p.n) }
+
+priv fn push_choices(c: game.Call, vm: luavm.Vm) needs { luavm.Lua } {
+    let p = Pairs {}
+    let seen: Set<i32> = Set.new()
+    vm.push_table()
+    for raids in [false, true] {
+        for x in choices(c, raids) {
+            if !seen.insert(x.id) { continue }
+            vm.push(x.id.to_f64())
+            p.take(vm)
+            vm.push_table()
+            if x.id < 0 {
+                if c.see.tables.table(.FinderGroups).at(x.at) is .Some(g) {
+                    vm.push_bytes(g.local(1))
+                    let _ = vm.put_at(-2, 1)
+                    vm.push(g.i32(20).to_f64())
+                    let _ = vm.put_at(-2, 2)
+                }
+            } else if c.see.tables.table(.FinderDungeons).at(x.at) is .Some(r) {
+                push_dungeon(c, r, vm)
+                for i in 0u32..14 { let _ = vm.put_at(i.to_i32() - 15, 14 - i) }
+            }
+            p.take(vm)
+        }
+    }
+}
+
+// --- What is folded and ticked -------------------------------------------------------------------
+
+/// The settings that hold a bit for each header and each dungeon: a byte 2, and then six bits in each byte, whose bit 0x40
+/// is always set. Bytes at the end without a bit are left out. An older game had seven in each behind a byte 1.
+const FOLDED: str = "lfdCollapsedHeaders"
+const TICKED: str = "lfdSelectedDungeons"
+
+fn modern_bits(old: [u8]) -> Vec<u8> {
+    let end = 0u64
+    while end < old.len() && old[end] != 0u8 { end += 1 }
+    if end == 0 || old[0] != 1u8 { return old[0..end].to_vec() }
+    let out: Vec<u8> = [2u8]
+    for i in 0u64..std.num.min((end - 1) * 7, 254 * 6) {
+        if i % 6 == 0 { out.push(0x40u8) }
+        if old[i / 7 + 1] >> (i % 7).to_u8() & 1u8 != 0u8 { let last = out.len() - 1; out[last] = out[last] | 1u8 << (i % 6).to_u8() }
+    }
+    out
+}
+
+/// The bits of a setting. One in the old way is written anew.
+priv fn read_bits(mut m: Mind, name: str) -> Vec<u8> {
+    if m.settings().is_empty() { return [] }
+    let raw = m.settings()[0].get(name) ?? ""
+    let bits = modern_bits(std.bytes.of_str(raw))
+    if raw.len() > 0 && std.bytes.of_str(raw)[0] == 1u8 { let _ = m.set(name, text_of(bits)) }
+    bits
+}
+
+fn has_bit(bits: [u8], i: u32) -> bool { let at = (i / 6).to_u64() + 1; at < bits.len() && bits[at] >> (i % 6).to_u8() & 1u8 != 0u8 }
+
+priv fn write_bit(mut m: Mind, name: str, i: u32, on: bool) {
+    let bits = read_bits(mut m, name)
+    let at = (i / 6).to_u64() + 1
+    if bits.len() > 254 || at > 254 || (!on && bits.len() <= at) { return }
+    while bits.len() <= at { bits.push(0x40u8) }
+    bits[0] = 2u8
+    let bit = 1u8 << (i % 6).to_u8()
+    bits[at] = if on { bits[at] | bit } else { bits[at] & ~bit }
+    if !on { while bits.len() > 1 && bits[bits.len() - 1] == 0x40u8 { let _ = bits.try_pop() } }
+    let _ = m.set(name, text_of(bits))
+}
+
+// --- Who can't enter, and rewards ----------------------------------------------------------------
+
+/// The reason of the last lock on an entry. One without a reason is a lock too.
+priv fn locked_by(locks: proto.npc.Rows<proto.finder.Lock>, entry: u32) -> Option<u32> {
+    let why: Option<u32> = .None
+    let all = locks
+    while all.next() is .Some(l) { if l.entry == entry { why = .Some(l.reason) } }
+    why
+}
+
+/// The same by an id: of the first entry with it.
+priv fn reason_of(locks: proto.npc.Rows<proto.finder.Lock>, id: u32) -> u32 {
+    let all = locks
+    while all.next() is .Some(l) { if proto.finder.id_of(l.entry) == id { return locked_by(locks, l.entry) ?? 0 } }
+    0
+}
+
+/// Whether neither we nor, but for raids, one of our group is locked out.
+fn is_open(c: game.Call, entry: u32) -> bool {
+    let open = true
+    c.game.play.finder.with_choices({ x => if locked_by(x.locks, entry) is .Some(_) { open = false } })
+    if entry >> 24u32 != play.FINDER_RAID { c.game.play.finder.each_locked({ x => if locked_by(x.locks, entry) is .Some(_) { open = false } }) }
+    open
+}
+
+/// The random dungeons and those of holidays that the server lets us into, by their places in the table. None before it
+/// has told anything.
+priv fn randoms(c: game.Call) -> Vec<gamedata.Row> {
+    let out: Vec<gamedata.Row> = []
+    let told = c.game.play.finder.locked_count() is .Some(_)
+    c.game.play.finder.with_choices({ _ => told = true })
+    if !told { return out }
+    let table = c.see.tables.table(.FinderDungeons)
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if dungeon_kind(r) == play.FINDER_RANDOM { out.push(r); continue }
+        if !is_holiday(r) { continue }
+        let there = false
+        c.game.play.finder.with_choices({ x =>
+            let all = x.randoms
+            while all.next() is .Some(y) { if y.entry == dungeon_entry(r) { there = true } }
+            if locked_by(x.locks, dungeon_entry(r)) is .Some(_) { there = false }
+        })
+        if there { out.push(r) }
+    }
+    out
+}
+
+/// The random dungeon that suits us best: of the last expansion, for the highest levels.
+priv fn best_random(c: game.Call) -> Option<u32> {
+    let best: Option<(u32, i32, i32, i32)> = .None
+    for r in randoms(c) {
+        if dungeon_kind(r) != play.FINDER_RANDOM || !is_open(c, dungeon_entry(r)) { continue }
+        let at = level_bounds(c, r)
+        let (expansion, middle) = (r.i32(29), at[2].wrapping_add(at[3]) / 2)
+        let wins = if best is .Some(b) { if b.1 != expansion { b.1 < expansion } else if b.2 != middle { b.2 < middle } else { b.3 < at[0] } } else { true }
+        if wins { best = .Some((r.id(), expansion, middle, at[0])) }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+/// What the server promises for an entry. The items of all its rows count, and of the rest the last.
+priv fn promised(c: game.Call, entry: u32) -> (Option<proto.finder.Random>, Vec<proto.finder.Prize>) {
+    let row: Option<proto.finder.Random> = .None
+    let prizes: Vec<proto.finder.Prize> = []
+    c.game.play.finder.with_choices({ x =>
+        let all = x.randoms
+        while all.next() is .Some(y) {
+            if y.entry != entry { continue }
+            row = .Some(proto.finder.Random { entry, done: y.done, money: y.money, experience: y.experience, more_money: y.more_money, more_experience: y.more_experience, prizes: proto.npc.none<proto.finder.Prize>(b"") })
+            let items = y.prizes
+            while items.next() is .Some(p) { prizes.push(p) }
+        }
+    })
+    (row, prizes)
+}
+
+/// The item of a random dungeon's reward, from 1. For tooltips too.
+fn promised_item(c: game.Call, id: u32, index: i32) -> Option<proto.finder.Prize> {
+    let r = dungeon_row(c, id)?
+    if !has_rewards(r) || index < 1 { return .None }
+    let (_, prizes) = promised(c, dungeon_entry(r))
+    if index.to_u64() <= prizes.len() { .Some(prizes[index.to_u64() - 1]) } else { .None }
+}
+
+const NO_ICON: str = "Interface\\Icons\\INV_Misc_QuestionMark"
+
+fn push_prize_icon(goods: Goods, vm: luavm.Vm, display: u32) needs { luavm.Lua } { if icon_path(goods, display) is .Some(b) { vm.push_bytes(b) } else { vm.push_text(NO_ICON) } }
+
+/// A text of the client by its key, or the key.
+fn push_key(goods: Goods, vm: luavm.Vm, key: str) needs { luavm.Lua } {
+    let words = goods.text(key)
+    if words.is_empty() { vm.push_text(key) } else { vm.push_bytes(words) }
+}
+
+/// The name of somebody, or the game's word for a stranger.
+fn push_somebody(mut c: game.Call, goods: Goods, vm: luavm.Vm, who: u64) needs { luavm.Lua } {
+    let name = known_name(mut c, who)
+    if name.is_empty() { push_key(goods, vm, "UNKNOWN") } else { vm.push_text(name) }
+}
+
+fn FinderFn.call(f: FinderFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    // Those that begin with a number round it.
+    let id = 0i32
+    match f {
+        .GetLFGDungeonInfo | .GetLFGDungeonRewards | .GetLFGDungeonRewardInfo | .GetLFGDungeonRewardLink | .IsLFGDungeonJoinable | .GetLFDLockInfo
+            | .GetLFGRandomDungeonInfo | .SetLFGHeaderCollapsed | .SetLFGDungeonEnabled => {
+                let (.Some(n), true) = (vm.num(1), !(f is .GetLFGDungeonRewardInfo | .GetLFGDungeonRewardLink | .GetLFDLockInfo) || vm.num(2) is .Some(_)) else {
+                    return vm.fail("Usage: ${f.usage()}")
+                }
+                id = if f is .SetLFGHeaderCollapsed | .SetLFGDungeonEnabled { cut_number(n) } else { near_number(n) }
+            },
+        _ => (),
+    }
+    let second = if vm.num(2) is .Some(n) { near_number(n) } else { 0 }
+    match f {
+        .GetLFGTypes => {
+            for key in ["LFG_TYPE_NONE", "LFG_TYPE_DUNGEON", "LFG_TYPE_RAID", "LFG_TYPE_QUEST", "LFG_TYPE_ZONE", "LFG_TYPE_HEROIC_DUNGEON", "LFG_TYPE_RANDOM_DUNGEON"] {
+                push_key(goods, vm, key)
+            }
+            7
+        },
+        .GetLFGDungeonInfo => {
+            let .Some(r) = dungeon_row(c, id.to_u32()) else { return 0 }
+            push_dungeon(c, r, vm)
+            14
+        },
+        .GetLFDChoiceInfo => { push_choices(c, vm); 1 },
+        .GetLFDChoiceOrder | .GetLFRChoiceOrder => {
+            let p = Pairs {}
+            vm.push_table()
+            let n = 0u32
+            for x in choices(c, f is .GetLFRChoiceOrder) {
+                n += 1
+                vm.push(n.to_f64())
+                p.take(vm)
+                vm.push(x.id.to_f64())
+                p.take(vm)
+            }
+            1
+        },
+        .GetLFDChoiceCollapseState | .GetLFDChoiceEnabledState => {
+            let folds = f is .GetLFDChoiceCollapseState
+            let bits = read_bits(mut m, if folds { FOLDED } else { TICKED })
+            let p = Pairs {}
+            vm.push_table()
+            for raids in [false, true] {
+                for x in choices(c, raids) {
+                    if !folds && (x.id <= 0 || !has_bit(bits, x.id.to_u32())) { continue }
+                    vm.push(x.id.to_f64())
+                    p.take(vm)
+                    vm.push_bool(!folds || has_bit(bits, x.group))
+                    p.take(vm)
+                }
+            }
+            1
+        },
+        .GetLFDChoiceLockedState => {
+            let p = Pairs {}
+            vm.push_table()
+            // Our own come last and count.
+            c.game.play.finder.each_locked({ x => push_locks(x.locks, false, vm, mut p) })
+            c.game.play.finder.with_choices({ x => push_locks(x.locks, true, vm, mut p) })
+            1
+        },
+        .SetLFGHeaderCollapsed => {
+            let group = 0i32.wrapping_sub(id).to_u32()
+            if id < 0 && c.see.tables.table(.FinderGroups).find(group) is .Some(_) { write_bit(mut m, FOLDED, group, switch_at(vm, 2, false)) }
+            0
+        },
+        .SetLFGDungeonEnabled => { if id > 0 { write_bit(mut m, TICKED, id.to_u32(), vm.kind(2) is .None || switch_at(vm, 2, false)) }; 0 },
+        .IsLFGDungeonJoinable => {
+            let .Some(r) = dungeon_row(c, id.to_u32()) else { return 0 }
+            vm.push_bool(is_open(c, dungeon_entry(r)))
+            1
+        },
+        .GetLFDLockInfo => {
+            if id < 0 { return 0 }
+            let found: Option<(u64, u32)> = .None
+            let me = c.see.me()
+            if second == 1 { c.game.play.finder.with_choices({ x => found = .Some((me, reason_of(x.locks, id.to_u32()))) }) } else {
+                let at = 1i32
+                c.game.play.finder.each_locked({ x => at += 1; if at == second { found = .Some((x.player, reason_of(x.locks, id.to_u32()))) } })
+            }
+            let .Some((who, why)) = found else { return 0 }
+            push_somebody(mut c, goods, vm, who)
+            vm.push(why.to_i32().to_f64())
+            2
+        },
+        .GetLFDLockPlayerCount => {
+            let n = 0u64
+            let others = c.game.play.finder.locked_count() ?? 0
+            c.game.play.finder.with_choices({ _ => n = 1 + others })
+            vm.push(n.to_f64())
+            1
+        },
+        .RequestLFDPlayerLockInfo => { vm.push_bool(c.game.play.finder.ask_choices(c.now, mut c.kit.tx) is .None); 1 },
+        .RequestLFDPartyLockInfo => { vm.push_bool(c.game.play.finder.ask_locks(c.now, mut c.kit.tx) is .None); 1 },
+        .GetNumRandomDungeons => { vm.push(randoms(c).len().to_f64()); 1 },
+        .GetLFGRandomDungeonInfo => {
+            let all = randoms(c)
+            if id < 1 || id.to_u64() > all.len() { return 0 }
+            let r = all[id.to_u64() - 1]
+            vm.push(r.id().to_f64())
+            push_dungeon(c, r, vm)
+            15
+        },
+        .GetRandomDungeonBestChoice => if best_random(c) is .Some(x) { vm.push(x.to_f64()); 1 } else { 0 },
+        .GetLFGDungeonRewards => {
+            let .Some(r) = dungeon_row(c, id.to_u32()) else { return 0 }
+            let (row, prizes) = promised(c, dungeon_entry(r))
+            vm.push_bool(row is .Some(x) && x.done)
+            let n = if row is .Some(x) { [x.money, x.more_money, x.experience, x.more_experience] } else { [0u32; 4] }
+            for x in n { vm.push(x.to_i32().to_f64()) }
+            vm.push(prizes.len().to_f64())
+            6
+        },
+        .GetLFGDungeonRewardInfo => {
+            let .Some(p) = promised_item(c, id.to_u32(), second) else { return 0 }
+            if has_template(mut c, p.item) && template_of(c, p.item) is .Some(t) { vm.push_bytes(t.name) } else {
+                vm.push_text("")
+                m.need_finder()
+                m.agents.front[0].finder[0].awaits = true
+            }
+            push_prize_icon(goods, vm, p.display)
+            vm.push(p.count.to_f64())
+            3
+        },
+        .GetLFGDungeonRewardLink => {
+            // The game looks under the kind of random dungeons, whatever the dungeon is.
+            let (_, prizes) = promised(c, play.FINDER_RANDOM << 24u32 | proto.finder.id_of(id.to_u32()))
+            if second < 1 || second.to_u64() > prizes.len() { return 0 }
+            let level = c.see.level(c.see.me())
+            let .Some(link) = plain_link(mut c, prizes[second.to_u64() - 1].item, LinkWords {}, level) else { return 0 }
+            vm.push_bytes(link)
+            1
+        },
+    }
+}
+
+/// A case of an enum as it is shown, without the enum's name.
+fn bare_name(shown: str) -> str {
+    let from = 0u64
+    for i in 0u64..shown.len() { if std.bytes.of_str(shown)[i] == 0x2eu8 { from = i + 1 } }
+    shown[from..].clone()
+}
+
+/// The words of the game's own complaint: the function with its arguments.
+priv fn FinderFn.usage(f: FinderFn) -> str {
+    match f {
+        .GetLFGDungeonRewardInfo | .GetLFGDungeonRewardLink => "${bare_name("$f")}(dungeonID, lootIndex)",
+        .GetLFDLockInfo => "GetLFDLockInfo(dungeonID, playerIndex)",
+        .GetLFGRandomDungeonInfo => "GetLFGRandomDungeonInfo(index)",
+        .SetLFGHeaderCollapsed => "SetLFGHeaderCollapsed(headerID, isCollapsed)",
+        .SetLFGDungeonEnabled => "SetLFGDungeonEnabled(dungeonID, isEnabled)",
+        _ => "${bare_name("$f")}(dungeonID)",
+    }
+}
+
+priv fn push_locks(locks: proto.npc.Rows<proto.finder.Lock>, raids: bool, vm: luavm.Vm, mut p: Pairs) needs { luavm.Lua } {
+    let all = locks
+    while all.next() is .Some(l) {
+        if !raids && l.entry >> 24u32 == play.FINDER_RAID { continue }
+        vm.push(proto.finder.id_of(l.entry).to_f64())
+        p.take(vm)
+        vm.push(l.reason.to_i32().to_f64())
+        p.take(vm)
+    }
+}

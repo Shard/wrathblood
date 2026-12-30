@@ -32,6 +32,8 @@
 #define LV_GC_PAUSE 115           /* measured with WrathPlus's library: 45% less memory than Lua's */
 #define LV_GC_SPEED 1600          /* 200 and 200, for 8% more time */
 #define LV_RAISE (-1)
+#define LV_COLUMNS 28             /* of a row: rows.c */
+#define LV_ROW_FIELDS 24          /* a table that gets its own has room for so many */
 
 /* What a run came to. Everything from LV_BUDGET up also escapes every pcall. */
 enum { LV_OK = 0, LV_ERROR = 1, LV_BUSY = 2, LV_BUDGET = 3, LV_LOST = 4, LV_CLOSING = 5 };
@@ -86,6 +88,8 @@ typedef struct lv_image {
   uint32_t nnatives;
   Proto *pack;                                    /* the wrapper every chunk of an agent runs in */
   lua_CFunction str_format;
+  TString *columns[LV_COLUMNS];                   /* the names of a row's columns, */
+  uint32_t column_by; uint8_t column_at[256];     /* and which one a name is: rows.c */
 } lv_image;
 
 int lv_find_global (const lv_image *g, const TString *name);      /* its index, or -1 */
@@ -111,6 +115,7 @@ typedef struct lv_vm {
   size_t gc_at;                 /* near the cap: start a cycle at this size */
   uint8_t gc_push;              /* 1: one is asked for, 2: it runs */
   uint8_t starved;              /* the cap has refused something: collect before more is asked */
+  uint8_t swollen;              /* tables over rows took more than the cap allows: the next instruction sees to it */
   uint8_t lost;                 /* a native of this session has trapped: no more runs */
   unsigned long long spent, limit;
   unsigned long long look;      /* look at the clock when this much is spent */
@@ -132,6 +137,9 @@ typedef struct lv_vm {
   uint32_t nframes, cap_frames;
   uint32_t raised;              /* events natives have raised and nobody has heard yet */
   uint32_t errors, errors_lost;
+  lv_row *rows;                 /* what tables of this state share: rows.c */
+  TValue draft[LV_COLUMNS];
+  TValue told;                  /* a field read from a row */
   uint32_t given[1];            /* one bit per global of the image: it was in _G once */
 } lv_vm;
 
@@ -178,6 +186,11 @@ int lv_ui_global (lua_State *L, int i);
 void lv_ui_ungive (lua_State *L, int i);
 void lv_ui_give_all (lua_State *L);
 void lv_ui_close (lv_vm *v);
+
+/* Rows (rows.c). */
+const char *lv_column_name (int i);
+int lv_find_columns (lv_image *g);
+void lv_rows_close (lv_vm *v);
 
 void lv_buf_add (lv_buf *b, const char *s, size_t n);
 void lv_buf_free (lv_buf *b);

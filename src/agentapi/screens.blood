@@ -1,0 +1,649 @@
+/// What the game's own login, realm and character screens call: `Interface\GlueXML`, which is an interface of its
+/// own with a Lua state of its own, for a program whose person logs in with a mouse.
+///
+/// Here is the login with its messages, the list of realms, and what the host has to do for the screens. Who the
+/// characters look like and how one is made is in screens_looks.blood, the list of addons in
+/// screens_addons.blood; choosing, creating and deleting are those of agents_screen.blood, which agents have too.
+///
+/// From wrathplus-ui/src/script/glue/{api,mod}.rs and wrathplus-app-ui/src/{ui_script/glue/host,login/{text,queue},
+/// realm_select/{mod,category,load,glue}}.rs. Left out: licences, surveys, billing, PINs, tokens and matrix cards,
+/// free migrations and messages about the account, which no private realm has: they answer that there is nothing.
+///
+/// One thing is other than in the game: it keeps its line to the logon server until a character enters the world,
+/// so the list of realms opens at once. Ours is gone by then, and `RequestRealmList` at the character screen logs
+/// in once more. Whoever cancels is brought back to the realm he was on.
+///
+/// ```blood
+/// names.add_screens(move goods)                 // once, for a `Names` of its own
+/// m.begin_screens(agentapi.Opening { .. })      // for each state, before its files run
+/// names.look_at_screens(mut c, mut m, .None)    // before each frame
+/// for x in m.take_screen_asks() { .. }          // the host's part
+/// let b = names.backdrop(c, m)                  // what stands behind the windows
+/// ```
+namespace agentapi
+
+/// What a state of the screens begins with.
+pub struct Opening {
+    /// The address of the logon server, for the screen and for its messages.
+    pub server: str = "",
+    /// `login`, or `charselect` for whoever has just logged his character out.
+    pub screen: str = "login",
+    /// The account that goes before the one that was kept, or empty.
+    pub account: str = "",
+    /// The addons that are there.
+    pub addons: Vec<AddonFacts> = [],
+}
+
+/// What the screens want of their host.
+@derive(Eq)
+pub enum ScreenAsk {
+    /// Log in. The password goes into the login and nowhere else.
+    Login { account: str, password: str },
+    /// Somebody typed another address for the logon server.
+    Server(str),
+    Quit,
+    /// A page of the web. Nothing is opened: they are Blizzard's, and most are gone.
+    Url(str),
+    /// The switches of the addons changed and are to be kept: `Mind.addon_rows`.
+    KeepAddons,
+    /// Music, ambience and sounds, by their names in SoundEntries.dbc. An empty one is silence, after so many
+    /// seconds.
+    Music(str),
+    Ambience { name: str, fade: f64 },
+    Quiet { fade: f64 },
+}
+
+/// Why the last dial came to nothing, as far as only the host knows.
+@derive(Copy, Eq, Show)
+pub enum Dial { Fine, NoSuchHost, Down }
+
+/// What the screens remember.
+pub struct ScreensMind {
+    server: str,
+    account: str,
+    /// What the session was at when it was looked at last, and its `screen_changes`.
+    stage: Option<session.Stage> = .None,
+    changes: u8 = 0,
+    /// The dialog about the way to the realm is up.
+    flying: bool = false,
+    /// Somebody called it off, or went back himself: then its end is no news.
+    called_off: bool = false,
+    line: Line = Line {},
+    /// Each with whether it is turned round.
+    sort: [(SortKey, bool); 4],
+    asks: Vec<ScreenAsk> = [],
+    /// The scene behind the windows of the character screen, and that of the one where they are made.
+    scenes: [Scene; 2],
+    turned: f64 = 0.0,
+    /// Rolls names and looks.
+    seed: u64 = 1,
+    addons: AddonSwitches = AddonSwitches {},
+}
+
+/// Which column of the list of realms counts first.
+@derive(Copy, Eq, Show)
+enum SortKey { Characters, Load, Name, Mode }
+const SORTED: [(SortKey, bool); 4] = [(.Characters, false), (.Load, false), (.Name, false), (.Mode, false)]
+
+/// Begins a state of the screens. Before it runs any file.
+pub fn Mind.begin_screens(mut m: Mind, move o: Opening, seed: u64) {
+    m.need_front()
+    m.agents.front[0].screens = [ScreensMind { server: o.server.clone(), account: o.account.clone(), sort: SORTED, scenes: [Scene {}, Scene {}], seed: seed | 1, addons: AddonSwitches.of(move o.addons) }]
+    m.agents.glue.screen = ""
+    m.events.add("FRAMES_LOADED", 0)
+    m.events.add("SET_GLUE_SCREEN", 0)
+    m.events.str(o.screen)
+}
+
+/// Whether this state is one of the screens.
+pub fn Mind.has_screens(m: Mind) -> bool { !m.agents.front.is_empty() && !m.agents.front[0].screens.is_empty() }
+
+fn Mind.ask_host(mut m: Mind, move a: ScreenAsk) {
+    if m.has_screens() && m.agents.front[0].screens[0].asks.len() < 1000 { m.agents.front[0].screens[0].asks.push(move a) }
+}
+
+/// What the host is to do, in order.
+pub fn Mind.take_screen_asks(mut m: Mind) -> Vec<ScreenAsk> { if m.has_screens() { std.mem.take(mut m.agents.front[0].screens[0].asks) } else { [] } }
+
+/// The screen that is up: `login`, `charselect`, `charcreate`, `realmwizard`, `credits` or `movie`.
+pub fn Mind.screen(m: Mind) -> str { m.agents.glue.screen.clone() }
+
+/// The address of the logon server is another now.
+pub fn Mind.set_server(mut m: Mind, address: str, now: u64) {
+    if !m.has_screens() { return }
+    m.agents.front[0].screens[0].server = address.clone()
+    m.events.add("WRATHBLOOD_SERVER_CHANGED", now)
+}
+
+/// A login begins, from this state of the screens. Even if it's over in the same moment, that is news.
+pub fn Mind.logs_in(mut m: Mind) {
+    if !m.has_screens() { return }
+    m.agents.front[0].screens[0].stage = .Some(.Waiting)
+    m.agents.front[0].screens[0].called_off = false
+}
+
+/// Shows words of the host's own, such as that an address is none.
+pub fn Mind.show_words(mut m: Mind, words: str, now: u64) {
+    m.events.add("OPEN_STATUS_DIALOG", now)
+    m.events.str(if is_html(words) { "OKAY_HTML" } else { "OKAY" })
+    m.events.str(words)
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum LoginFn {
+    DefaultServerLogin, CancelLogin, StatusDialogClick, QuitGame, QuitGameAndRunLauncher, DisconnectFromServer,
+    GetSavedAccountName, SetSavedAccountName, GetServerAddress, SetServerAddress, LaunchURL, LaunchAddOnURL,
+    GetServerName, IsConnectedToServer, RequestRealmList, RealmListDialogCancelled, ChangeRealm, SortRealms, GetRealmCategories, GetNumRealms, GetRealmInfo,
+    GetSelectedCategory, RealmListUpdateRate, GetCreditsText, WrathbloodPage,
+    PlayGlueMusic, PlayCreditsMusic, StopGlueMusic, PlayGlueAmbience, StopGlueAmbience, StopAllSFX,
+}
+
+fn LoginFn.doc(f: LoginFn) -> str {
+    match f {
+        .DefaultServerLogin => "DefaultServerLogin(\"account\", \"password\"): how it goes comes as events of the status dialog",
+        .CancelLogin => "CancelLogin()", .StatusDialogClick => "StatusDialogClick(): the button of the status dialog. While the login is under way it calls it off",
+        .QuitGame => "QuitGame()", .QuitGameAndRunLauncher => "QuitGameAndRunLauncher()", .DisconnectFromServer => "DisconnectFromServer()",
+        .GetSavedAccountName => "GetSavedAccountName() -> the account's name that was kept, or \"\"", .SetSavedAccountName => "SetSavedAccountName(\"account\")",
+        .GetServerAddress => "GetServerAddress() -> the logon server, as host or host:port", .SetServerAddress => "SetServerAddress(\"host:port\")",
+        .LaunchURL => "LaunchURL(\"url\"): does nothing here", .LaunchAddOnURL => "LaunchAddOnURL(index): does nothing here",
+        .GetServerName => "GetServerName() -> name, pvp, rp, down, or nil", .IsConnectedToServer => "IsConnectedToServer() -> 1 or nil",
+        .RequestRealmList => "RequestRealmList([show]): OPEN_REALM_LIST tells when it is there",
+        .RealmListDialogCancelled => "RealmListDialogCancelled()", .ChangeRealm => "ChangeRealm(category, index)", .SortRealms => "SortRealms(\"name\", \"mode\", \"characters\" or \"load\")",
+        .GetRealmCategories => "GetRealmCategories() -> names of the tabs", .GetNumRealms => "GetNumRealms(category) -> count",
+        .GetRealmInfo => "GetRealmInfo(category, index) -> name, characters, invalid, down, current, pvp, rp, load, locked, major, minor, revision, build, type",
+        .GetSelectedCategory => "GetSelectedCategory() -> the tab of the present realm", .RealmListUpdateRate => "RealmListUpdateRate() -> seconds",
+        .GetCreditsText => "GetCreditsText(1 to 3) -> the text of those who made the game, its first addon or its second",
+        .WrathbloodPage => "WrathbloodPage(\"tos.html\") -> the text of a page beside the archives, or \"\"",
+        .PlayGlueMusic => "PlayGlueMusic(\"sound\")", .PlayCreditsMusic => "PlayCreditsMusic(\"sound\")", .StopGlueMusic => "StopGlueMusic()",
+        .PlayGlueAmbience => "PlayGlueAmbience(\"sound\", fade)", .StopGlueAmbience => "StopGlueAmbience()", .StopAllSFX => "StopAllSFX(fade)",
+    }
+}
+
+/// Every how many seconds the list of realms is asked for again while it is up.
+const REALMS_ANEW: f64 = 5.0
+
+fn LoginFn.call(f: LoginFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match f {
+        .DefaultServerLogin => {
+            let (account, password) = (one_bar(words_at(vm, 1)), one_bar(words_at(vm, 2)))
+            if account.is_empty() || password.is_empty() {
+                m.events.add("OPEN_STATUS_DIALOG", c.now)
+                m.events.str("OKAY")
+                m.events.say(if account.is_empty() { "LOGIN_ENTER_NAME" } else { "LOGIN_ENTER_PASSWORD" })
+                return 0
+            }
+            m.events.add("OPEN_STATUS_DIALOG", c.now)
+            m.events.str("CANCEL")
+            m.events.say("LOGIN_STATE_CONNECTING")
+            if m.has_screens() { m.agents.front[0].screens[0].flying = true }
+            m.ask_host(.Login { account, password })
+            0
+        },
+        // Called off on the way to the character screen, or in line. At any other time there is nothing to call off.
+        .CancelLogin | .StatusDialogClick => { if is_flying(c.session.stage()) { call_off(mut c, mut m) }; 0 },
+        .DisconnectFromServer => { call_off(mut c, mut m); 0 },
+        .RealmListDialogCancelled => {
+            if !(c.session.stage() is .Picking) { return 0 }
+            // Where we come from, or nowhere yet.
+            let here = c.session.realm_id()
+            let back = m.agents.glue.screen != "login" && c.session.realms().any({ r => r.id == here && r.flags & wire.REALM_OFFLINE == 0u8 })
+            if back { c.wants.push(.Realm { id: here }) } else { call_off(mut c, mut m) }
+            0
+        },
+        .QuitGame | .QuitGameAndRunLauncher => { m.ask_host(.Quit); 0 },
+        .GetSavedAccountName => { vm.push_text(if m.has_screens() && !m.agents.front[0].screens[0].account.is_empty() { m.agents.front[0].screens[0].account.clone() } else if m.settings().is_empty() { "" } else { m.settings()[0].get(ACCOUNT_KNOB) ?? "" }); 1 },
+        .SetSavedAccountName => {
+            if !m.settings().is_empty() { let _ = m.set(ACCOUNT_KNOB, words_at(vm, 1)) }
+            0
+        },
+        .GetServerAddress => { vm.push_text(if m.has_screens() { m.agents.front[0].screens[0].server.clone() } else { "" }); 1 },
+        .SetServerAddress => { m.ask_host(.Server(words_at(vm, 1))); 0 },
+        .LaunchURL => { m.ask_host(.Url(words_at(vm, 1))); 0 },
+        .LaunchAddOnURL => 0,
+        .GetServerName => {
+            let name = c.session.realm_name()
+            if name.is_empty() { vm.push_nil(); return 1 }
+            vm.push_text(name)
+            let (pvp, rp) = realm_mode(c.session.realm_kind())
+            push_flag(vm, pvp)
+            push_flag(vm, rp)
+            push_flag(vm, false)
+            4
+        },
+        .IsConnectedToServer => { push_flag(vm, c.session.stage() is .Characters | .Choosing | .Entering | .InWorld | .Transfer | .LoggingOut); 1 },
+        .RequestRealmList => {
+            if c.session.stage() is .Picking { c.wants.push(.Refresh) } else if c.session.stage() is .Choosing { c.wants.push(.Realms) }
+            0
+        },
+        .ChangeRealm => {
+            let list = c.session.realms()
+            let rows = realm_rows(goods, m, list, long_at(vm, 1) ?? 1)
+            let i = long_at(vm, 2) ?? 0
+            if i < 1 || i > rows.len().to_i64() { return 0 }
+            let r: view wire.Realm = list[rows[i.to_u64() - 1]]
+            if r.flags & wire.REALM_OFFLINE == 0u8 { c.wants.push(.Realm { id: r.id }) }
+            0
+        },
+        .SortRealms => {
+            let key: SortKey = match words_at(vm, 1) { "name" => .Name, "mode" => .Mode, "characters" => .Characters, "load" => .Load, _ => return 0 }
+            if m.has_screens() { m.agents.front[0].screens[0].sort_by(key) }
+            m.events.add("OPEN_REALM_LIST", c.now)
+            0
+        },
+        .GetRealmCategories => {
+            let tabs = realm_tabs(goods, c.session.realms())
+            let n: i32 = 0
+            for (name, _) in tabs { if n < 30 { vm.push_text(name); n += 1 } }
+            n
+        },
+        .GetNumRealms => { vm.push(realm_rows(goods, m, c.session.realms(), long_at(vm, 1) ?? 1).len().to_f64()); 1 },
+        .GetRealmInfo => {
+            let list = c.session.realms()
+            let rows = realm_rows(goods, m, list, long_at(vm, 1) ?? 1)
+            let i = long_at(vm, 2) ?? 0
+            if i < 1 || i > rows.len().to_i64() { return 0 }
+            let r: view wire.Realm = list[rows[i.to_u64() - 1]]
+            let (mean, spread) = load_of(list)
+            vm.push_bytes(r.name)
+            vm.push(r.characters.to_f64())
+            push_flag(vm, r.flags & 0x01 != 0u8)
+            push_flag(vm, r.flags & wire.REALM_OFFLINE != 0u8)
+            push_flag(vm, same_words(r.name, c.session.realm_name()))
+            let (pvp, rp) = realm_mode(r.icon)
+            push_flag(vm, pvp)
+            push_flag(vm, rp)
+            vm.push(load_band(r.flags, r.population, mean, spread))
+            push_flag(vm, r.locked)
+            // The version stands behind the name of a realm that names one, which none of 3.3.5a does.
+            for _ in 0u32..4 { vm.push_nil() }
+            vm.push(r.icon.to_f64())
+            14
+        },
+        .GetSelectedCategory => {
+            let list = c.session.realms()
+            let here = c.session.realm_name()
+            let tabs = realm_tabs(goods, list)
+            for k in 0u64..tabs.len() { if tabs[k].1.any({ i => same_words(list[i].name, here) }) { vm.push(k.to_f64() + 1.0); return 1 } }
+            vm.push(1.0)
+            1
+        },
+        .RealmListUpdateRate => { vm.push(REALMS_ANEW); 1 },
+        .GetCreditsText => { let n = vm.num(1) ?? 0.0; vm.push_bytes(goods.screens.page(if n >= 1.0 && n < 4.0 { n.to_u64() - 1 } else { SCREEN_PAGES.len() })); 1 },
+        .WrathbloodPage => {
+            let name = words_at(vm, 1)
+            let i: u64 = 0
+            while i < SCREEN_PAGES.len() && !std.text.eq_ignore_ascii_case(SCREEN_PAGES[i], name) { i += 1 }
+            vm.push_bytes(goods.screens.page(i))
+            1
+        },
+        .PlayGlueMusic | .PlayCreditsMusic => { m.ask_host(.Music(words_at(vm, 1))); 0 },
+        .StopGlueMusic => { m.ask_host(.Music("")); 0 },
+        .PlayGlueAmbience => { m.ask_host(.Ambience { name: words_at(vm, 1), fade: seconds_at(vm, 2) }); 0 },
+        .StopGlueAmbience => { m.ask_host(.Ambience { name: "", fade: 0.0 }); 0 },
+        .StopAllSFX => { m.ask_host(.Quiet { fade: seconds_at(vm, 1) }); 0 },
+    }
+}
+
+/// What somebody meant who typed this into a field: a `|` is written twice there, since one alone begins a colour.
+/// Without this nobody with a `|` in his password gets in, as in WrathPlus.
+fn one_bar(typed: str) -> str { typed.replace("||", "|") }
+
+/// The setting that has the account's name, as in the game's Config.wtf.
+const ACCOUNT_KNOB: str = "accountName"
+
+/// An argument as text, "" for what is none.
+fn words_at(vm: luavm.Vm, at: i32) -> str needs { luavm.Lua } { if vm.bytes(at) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+priv fn seconds_at(vm: luavm.Vm, at: i32) -> f64 needs { luavm.Lua } { let x = vm.num(at) ?? 0.0; if x > 0.0 && x < 60.0 { x } else { 0.0 } }
+
+priv fn same_words(a: [u8], b: str) -> bool { std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b) }
+
+/// Whether the login is on its way, so that a click on `Cancel` ends it.
+priv fn is_flying(s: session.Stage) -> bool {
+    s is .Waiting | .LogonDial | .Challenge | .Proof | .Realms | .WorldDial | .Seed | .Admission | .Queued | .Characters
+}
+
+priv fn call_off(mut c: game.Call, mut m: Mind) {
+    if m.has_screens() { m.agents.front[0].screens[0].called_off = true; m.agents.front[0].screens[0].flying = false }
+    c.wants.push(.Logout)
+}
+
+// ---- how the login goes ----
+
+/// Tells the screens what became of the session since the last time.
+pub fn Names.look_at_screens(n: Names, mut c: game.Call, mut m: Mind, dial: Dial) {
+    if !m.has_screens() { return }
+    let (stage, changes, now) = (c.session.stage(), c.session.screen_changes(), c.now)
+    let was = m.agents.front[0].screens[0].stage
+    let flying = m.agents.front[0].screens[0].flying
+    // The next list is a new one, also when the session counts as far as the one before had.
+    if !(stage is .Choosing) { m.agents.glue.seen = .None }
+    if stage is .Queued { return m.tell_place(n.goods, c, was != .Some(stage) || changes != m.agents.front[0].screens[0].changes, flying) }
+    if was == .Some(stage) && changes == m.agents.front[0].screens[0].changes { return }
+    let first = was is .None
+    m.agents.front[0].screens[0].stage = .Some(stage)
+    m.agents.front[0].screens[0].changes = changes
+    if stage is .Closed {
+        m.agents.front[0].screens[0].flying = false
+        let off = std.mem.replace(mut m.agents.front[0].screens[0].called_off, false)
+        let .Some(why) = c.session.why() else { return }
+        if why is .LoggedOut || off { if !first && m.agents.glue.screen != "login" { m.events.add("SET_GLUE_SCREEN", now); m.events.str("login") }; return }
+        // Beyond the login screen, and with the list of realms before it, it is a line that was lost.
+        if first || m.agents.glue.screen != "login" || was is .Some(.Picking) { m.events.add("DISCONNECTED_FROM_SERVER", now); m.events.int(0) }
+        if n.why_words(why, dial, m.agents.front[0].screens[0].server) is .Some(words) { m.show_words(words, now) }
+        else if !first && m.agents.glue.screen == "login" && !(was is .Some(.Picking)) { m.show_words(std.text.from_utf8_lossy(n.goods.text("DISCONNECTED")), now) }
+        return
+    }
+    let key = match stage {
+        .Waiting | .LogonDial => "LOGIN_STATE_CONNECTING",
+        .Challenge | .Proof => "LOGIN_STATE_AUTHENTICATING",
+        .Realms => "REALM_LIST_IN_PROGRESS",
+        .WorldDial | .Seed | .Admission => "LOGIN_STATE_HANDSHAKING",
+        .Characters => "CHAR_LIST_RETRIEVING",
+        .Picking => {
+            if flying { m.events.add("CLOSE_STATUS_DIALOG", now) }
+            m.agents.front[0].screens[0].flying = false
+            m.events.add("OPEN_REALM_LIST", now)
+            return
+        },
+        .Choosing => {
+            m.agents.front[0].screens[0].flying = false
+            m.look_at_glue(mut c)
+            // One whom the realm didn't let in is back here.
+            if c.session.verdict() is .Some(v) && v.deed == .Enter && !(was is .Some(.Choosing)) { m.show_words(std.text.from_utf8_lossy(n.goods.text(screen_key(v.code, v.deed))), now) }
+            return
+        },
+        _ => { m.agents.front[0].screens[0].flying = false; return },
+    }
+    // After a login that this state has seen, only a new one opens the dialog again.
+    m.tell_status(now, flying)
+    m.events.say(key)
+    if !flying { m.events.nil() }
+}
+
+/// Opens the status dialog, or writes other words into it. They come right after this.
+priv fn Mind.tell_status(mut m: Mind, now: u64, flying: bool) {
+    m.events.add(if flying { "UPDATE_STATUS_DIALOG" } else { "OPEN_STATUS_DIALOG" }, now)
+    if !flying { m.events.str("CANCEL") }
+    m.agents.front[0].screens[0].flying = true
+}
+
+/// The place in line for a full realm. Its words change with the time too, but not oftener than once a second.
+priv fn Mind.tell_place(mut m: Mind, goods: Goods, c: game.Call, news: bool, flying: bool) {
+    let now = c.now
+    m.agents.front[0].screens[0].stage = .Some(.Queued)
+    m.agents.front[0].screens[0].changes = c.session.screen_changes()
+    if news { m.agents.front[0].screens[0].line.sample(c.session.place(), now) }
+    if !news && now < m.agents.front[0].screens[0].line.told + 1000 { return }
+    m.agents.front[0].screens[0].line.told = now
+    let words = m.agents.front[0].screens[0].line.words(goods, c.session.realm_name(), now)
+    m.tell_status(now, flying)
+    m.events.str(words)
+}
+
+/// Why a login or a session ended, in the game's own words. `.None`: the line was lost, and the dialog of that says
+/// so itself.
+///
+/// From login/text.rs. Two are new there too: which address didn't answer, since a person can write another one, and
+/// the words end before the address of a page that is gone.
+fn Names.why_words(n: Names, why: session.Why, dial: Dial, server: str) -> Option<str> {
+    let key = match why {
+        .LoggedOut => return .None,
+        .Lost { stage: .LogonDial } | .Silent { stage: .LogonDial | .Waiting } | .Lost { stage: .Waiting } => {
+            return .Some("${std.text.from_utf8_lossy(n.goods.text(if dial == .NoSuchHost { "AUTH_LOGIN_SERVER_NOT_FOUND" } else { "LOGIN_SERVER_DOWN" }))}\n$server")
+        },
+        .Lost { stage: .WorldDial } | .Silent { stage: .WorldDial } => "CHAR_LOGIN_NO_WORLD",
+        .Lost { stage: .Challenge | .Proof | .Realms | .Seed | .Admission } | .Silent { stage: .Challenge | .Proof | .Realms | .Seed | .Admission } | .Broken { .. } => "LOGIN_FAILED",
+        .Lost { .. } | .Silent { .. } => return .None,
+        .BadLogin => "LOGIN_UNKNOWN_ACCOUNT",
+        .LogonRefused { code } => logon_key(code),
+        .Security { .. } => "LOGIN_UNKNOWN_ACCOUNT_PIN",
+        .OtherGroup | .Impostor => "LOGIN_BAD_SERVER_PROOF",
+        .NoRealm => "REALM_LIST_INVALID",
+        .RealmOffline => "REALM_LIST_REALM_NOT_FOUND",
+        .WorldRefused { code } => world_key(code),
+        .NoCharacter { .. } => "CHAR_LOGIN_NO_CHARACTER",
+        .LoginRefused { code } => screen_key(code, .Enter),
+        .Warden => return .Some("The realm uses Warden, and this program can't answer it."),
+    }
+    .Some(without_dead_page(std.text.from_utf8_lossy(n.goods.text(key))))
+}
+
+/// The logon server's refusals. The game never says whether it was the name or the password.
+fn logon_key(code: u8) -> str {
+    match code {
+        3 => "LOGIN_BANNED", 4 | 5 => "LOGIN_UNKNOWN_ACCOUNT", 6 => "LOGIN_ALREADYONLINE", 7 => "LOGIN_NOTIME", 8 => "LOGIN_DBBUSY", 9 => "LOGIN_BADVERSION",
+        0x0c => "LOGIN_SUSPENDED", 0x0f => "LOGIN_PARENTALCONTROL", 1 | 2 | 0x0b | 0x0d => "LOGIN_FAILED", _ => "DISCONNECTED",
+    }
+}
+
+/// The world server's.
+fn world_key(code: u8) -> str {
+    match code {
+        0x0e => "AUTH_REJECT", 0x0f => "AUTH_BAD_SERVER_PROOF", 0x10 => "AUTH_UNAVAILABLE", 0x11 => "AUTH_SYSTEM_ERROR", 0x12 => "AUTH_BILLING_ERROR",
+        0x13 => "AUTH_BILLING_EXPIRED", 0x14 => "AUTH_VERSION_MISMATCH", 0x15 => "AUTH_UNKNOWN_ACCOUNT", 0x16 => "AUTH_INCORRECT_PASSWORD", 0x17 => "AUTH_SESSION_EXPIRED",
+        0x18 => "AUTH_SERVER_SHUTTING_DOWN", 0x19 => "AUTH_ALREADY_LOGGING_IN", 0x1a => "AUTH_LOGIN_SERVER_NOT_FOUND", 0x1c => "AUTH_BANNED", 0x1d => "AUTH_ALREADY_ONLINE",
+        0x1e => "AUTH_NO_TIME", 0x1f => "AUTH_DB_BUSY", 0x20 => "AUTH_SUSPENDED", 0x21 => "AUTH_PARENTAL_CONTROL", 0x22 => "AUTH_LOCKED_ENFORCED", _ => "AUTH_FAILED",
+    }
+}
+
+/// Whether the dialog needs its other form, for pages.
+fn is_html(words: str) -> bool { let w = std.bytes.of_str(words.trim()); w.len() >= 6 && std.bytes.eq_ignore_ascii_case(w, 0, 6, "<html>") }
+
+/// Ends the words at the comma or the full stop before the first address of a page. Those pages are gone, or they
+/// aren't for whoever plays on a private realm. A page of its own stays whole, since it would miss its end.
+fn without_dead_page(words: str) -> str {
+    if is_html(words) { return words.clone() }
+    let b = std.bytes.of_str(words)
+    let end = b.len()
+    for mark in ["www.", "http://", "https://"] {
+        let want = std.bytes.of_str(mark)
+        let i: u64 = 0
+        while i + want.len() <= end { if b[i..i + want.len()] == want.view_of() { end = i; break }; i += 1 }
+    }
+    if end == b.len() { return words.clone() }
+    let cut = end
+    while cut > 0 && b[cut - 1] != 0x2cu8 && b[cut - 1] != 0x2eu8 { cut -= 1 }
+    if cut <= 1 { return words.clone() }
+    let kept = std.text.from_utf8_lossy(b[0..cut - 1]).trim()
+    if kept.is_empty() { words.clone() } else { "$kept." }
+}
+
+// ---- the line for a full realm ----
+
+const SAMPLES: u64 = 8
+const MINUTE_MS: i64 = 60_000
+
+/// The last places in the line and when they were told, the newest first. A time of 0 is none.
+@derive(Copy)
+struct Line { ticks: [u64; 8] = [0; 8], places: [u32; 8] = [0; 8], told: u64 = 0 }
+
+/// Once it is full, the same place again only counts as told now.
+fn Line.sample(mut l: Line, place: u32, now: u64) {
+    if !(place == l.places[0] && l.ticks[SAMPLES - 1] != 0) {
+        for i in 1u64..SAMPLES { let k = SAMPLES - i; l.ticks[k] = l.ticks[k - 1]; l.places[k] = l.places[k - 1] }
+    }
+    l.places[0] = place
+    l.ticks[0] = std.num.max(now, 1)
+}
+
+/// Milliseconds that are left: what a place took, times our place. `.None` until the line is known and moves.
+fn Line.left(l: Line, now: u64) -> Option<i64> {
+    if l.ticks[SAMPLES - 1] == 0 { return .None }
+    let moved = l.places[SAMPLES - 1].to_i64() - l.places[0].to_i64()
+    if moved <= 0 { return .None }
+    // The place comes from the server, so the product has to have an end.
+    .Some(std.num.min(now.saturating_sub(l.ticks[SAMPLES - 1]) / moved.to_u64(), 1_000_000_000).to_i64() * l.places[0].to_i64())
+}
+
+fn Line.words(l: Line, goods: Goods, realm: str, now: u64) -> str {
+    let left: Option<i64> = .None
+    if l.left(now) is .Some(ms) && ms > 0 { left = .Some(l.ticks[0].to_i64() + ms - now.to_i64()) }
+    let end = match left { .None => "TIME_LEFT_UNKNOWN", .Some(ms) if ms < MINUTE_MS => "TIME_LEFT_SECONDS", .Some(_) => "TIME_LEFT" }
+    let out = std.text.from_utf8_lossy(goods.text(if realm.is_empty() { "QUEUE_$end" } else { "QUEUE_NAME_$end" }))
+    // The realm's name last, for one with a % in it.
+    if (try out.find("%d")) is .Ok(k) { out = "${out[0..k]}${l.places[0]}${out[k + 2..out.len()]}" }
+    if left is .Some(ms) && (try out.find("%d")) is .Ok(k) { out = "${out[0..k]}${ms / MINUTE_MS}${out[k + 2..out.len()]}" }
+    if (try out.find("%s")) is .Ok(k) { out = "${out[0..k]}$realm${out[k + 2..out.len()]}" }
+    out
+}
+
+// ---- the list of realms ----
+
+/// Whether players fight each other there, and whether they play a role. From Cfg_Configs.dbc.
+fn realm_mode(kind: u8) -> (bool, bool) { (kind is 1 | 3 | 5 | 8, kind is 6 | 7 | 8) }
+
+/// The middle of how full all realms are, and how far from it one counts as empty or full. A realm that is alone is
+/// held against 1.
+fn load_of(list: [wire.Realm]) -> (f64, f64) {
+    if list.len() <= 1 { return (1.0, 0.0) }
+    let sum: f32 = 0.0
+    for r in list { sum = (sum.to_f64() + r.population.to_f64()).to_f32() }
+    let mean = (sum.to_f64() / list.len().to_f64()).to_f32()
+    let far: f32 = 0.0
+    for r in list { let d = r.population.to_f64() - mean.to_f64(); far = (d * d + far.to_f64()).to_f32() }
+    (mean.to_f64(), ((far.to_f64() / (list.len() - 1).to_f64()).sqrt() * 0.6f32.to_f64()).to_f32().to_f64())
+}
+
+/// -3 recommended, -2 new, 2 full, and else -1, 0 or 1.
+fn load_band(flags: u8, population: f32, mean: f64, spread: f64) -> f64 {
+    if flags & 0x20 != 0u8 { return -3.0 }
+    if flags & 0x40 != 0u8 { return -2.0 }
+    if flags & 0x80 != 0u8 { return 2.0 }
+    let p = population.to_f64()
+    if mean - spread > p { -1.0 } else if mean + spread < p { 1.0 } else { 0.0 }
+}
+
+/// The tabs that have a realm, by their names, each with its realms as places in `list`. Without the client's
+/// table, or when no realm is in one of its rows, there is one tab with all of them.
+fn realm_tabs(goods: Goods, list: [wire.Realm]) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    let all = goods.screens.tabs.view_of()
+    for (id, name) in all {
+        let rows: Vec<u64> = []
+        for i in 0u64..list.len() { if (if list[i].timezone == 0u8 { all[0].0 } else { list[i].timezone.to_u32() }) == id { rows.push(i) } }
+        if !rows.is_empty() { out.push((name.clone(), move rows)) }
+    }
+    if out.is_empty() { out.push(("", [i for i in 0u64..list.len()])) }
+    out
+}
+
+/// The realms on tab `n`, counted from 1, in the order in which they are shown.
+fn realm_rows(goods: Goods, m: Mind, list: [wire.Realm], n: i64) -> Vec<u64> {
+    let tabs = realm_tabs(goods, list)
+    if n < 1 || n > tabs.len().to_i64() { return [] }
+    let rows = tabs[n.to_u64() - 1].1.clone()
+    let order = if m.has_screens() { m.agents.front[0].screens[0].sort } else { SORTED }
+    let (mean, spread) = load_of(list)
+    let keys: Vec<(u64, f64, str, u32)> = []
+    for i in rows {
+        let r: view wire.Realm = list[i]
+        let (pvp, rp) = realm_mode(r.icon)
+        keys.push((i, load_band(r.flags, r.population, mean, spread), std.text.from_utf8_lossy(r.name).lower(), (if pvp { 2u32 } else { 0 }) + (if rp { 1u32 } else { 0 })))
+    }
+    keys.sort_by({ (a: (u64, f64, str, u32), b: (u64, f64, str, u32)) -> std.Ordering =>
+        for (key, down) in order {
+            let o = match key {
+                .Characters => list[b.0].characters.cmp(list[a.0].characters),
+                .Load => (a.1 * 2.0).to_i64().cmp((b.1 * 2.0).to_i64()),
+                .Name => a.2.cmp(b.2),
+                .Mode => a.3.cmp(b.3),
+            }
+            if !(o is .Equal) { return if down { o.reverse() } else { o } }
+        }
+        a.0.cmp(b.0)
+    })
+    [k.0 for k in keys]
+}
+
+/// A click on the head of a column: the first one turns round, and another one goes to the front as it was.
+fn ScreensMind.sort_by(mut s: ScreensMind, key: SortKey) {
+    if s.sort[0].0 == key { s.sort[0] = (key, !s.sort[0].1); return }
+    for i in 1u64..4 {
+        if s.sort[i].0 != key { continue }
+        let mine = s.sort[i]
+        let k = i
+        while k > 0 { s.sort[k] = s.sort[k - 1]; k -= 1 }
+        s.sort[0] = mine
+        return
+    }
+}
+
+// ---- what always gets the same answer ----
+
+/// See `Names.add_lists` for the form. Nothing here is asked of a private realm: agreements count as accepted, the
+/// client is whole and paid for, and nobody writes to the account.
+const SCREENS_SAME: str = """
+    GetBuildInfo|'Version|'Release~x86|'3.3.5|'12340|'Jun~24~2010 GetClientExpansionLevel|3 IsSystemSupported|1 IsScanDLLFinished|1
+    TOSAccepted|1 EULAAccepted|1 TerminationWithoutNoticeAccepted|1 ScanningAccepted|1 ContestAccepted|1
+    AcceptTOS AcceptEULA AcceptTerminationWithoutNotice AcceptScanning AcceptContest AcceptChangedOptionWarnings
+    ShowTOSNotice|nil ShowEULANotice|nil ShowTerminationWithoutNoticeNotice|nil ShowScanningNotice|nil ShowContestNotice|nil ShowChangedOptionWarnings|nil
+    GetChangedOptionWarnings IsTrialAccount|nil IsStreamingTrial|nil GetUsesToken|nil SetUsesToken GetNumGameAccounts|0 GetGameAccountInfo SetGameAccount
+    GetSavedAccountList|' SetSavedAccountList TokenEntered PINEntered MatrixEntered MatrixRevert MatrixCommit GetMatrixCoordinates|0|0
+    SurveyNotificationDone ScanDLLStart ScanDLLContinueAnyway SetClearConfigData
+    GetBillingPlan|0 GetBillingTimeRemaining|0 ReadyForAccountDataTimes RequestRealmSplitInfo SetRealmSplitState SetPreferredInfo
+    AccountMsg_GetNumUnreadMsgs|0 AccountMsg_LoadHeaders AccountMsg_LoadBody AccountMsg_GetIndexNextUnreadMsg|nil AccountMsg_GetHeaderSubject|nil
+    AccountMsg_GetBody|nil AccountMsg_SetMsgRead CancelRealmListQuery IsInvalidLocale|nil IsTournamentRealmCategory|nil IsInvalidTournamentRealmCategory|nil
+    PatchDownloadProgress|0 PatchDownloadApply PatchDownloadCancel SetCharSelectModelFrame SetCharCustomizeFrame UpdateSelectionCustomizationScene
+    UpdateCustomizationScene ShowCursor HideCursor SetScreenResolution SetGamma SetMultisampleFormat SetTerrainMip
+    """
+
+/// What the screens need of the client's tables, for a process that has them.
+pub struct ScreenGoods {
+    /// Once: how people can look.
+    pub looks: Vec<gamedata.Looks> = [],
+    /// Race, sex and a name, for the button that rolls one.
+    names: Vec<(u8, u8, str)> = [],
+    /// The tabs of the list of realms.
+    tabs: Vec<(u32, str)> = [],
+    /// The pages of SCREEN_PAGES, as they are.
+    pub pages: Vec<Vec<u8>> = [],
+}
+
+/// Pages that lie beside the archives of the language. The first three are for `GetCreditsText`.
+pub const SCREEN_PAGES: [str; 6] = ["Credits.html", "Credits_BC.html", "Credits_LK.html", "eula.html", "tos.html", "connection-help.html"]
+
+/// A page without the three bytes with which these files begin, "" for one that isn't there.
+fn ScreenGoods.page(s: ScreenGoods, i: u64) -> [u8] {
+    if i >= s.pages.len() { return [] }
+    let b = s.pages[i][..]
+    if b.len() >= 3 && b[0] == 0xefu8 && b[1] == 0xbbu8 && b[2] == 0xbfu8 { b[3..b.len()] } else { b }
+}
+
+/// The files for `ScreenGoods.load`. The first has the screens' texts.
+pub const SCREEN_FILES: [str; 3] = ["Interface\\GlueXML\\GlueStrings.lua", "DBFilesClient\\NameGen.dbc", "DBFilesClient\\Cfg_Categories.dbc"]
+
+/// Takes the file with this number in SCREEN_FILES. False for one that isn't as it should be: then names can't be
+/// rolled, or the realms have no tabs.
+pub fn Goods.load_screens(mut g: Goods, file: u64, bytes: [u8], lang: u64) -> bool {
+    if file == 0 { return g.load(.Texts, bytes) }
+    let .Ok(index) = try { gamedata.Index.of(bytes, if file == 1 { 4u32 } else { 21 })? } else { return false }
+    let t = gamedata.Table.of(bytes, index, lang)
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { break }
+        if file == 1 {
+            let name = row.text(1)
+            if !name.is_empty() && row.u32(2) < 256 && row.u32(3) < 2 { g.screens.names.push((row.u32(2).to_u8(), row.u32(3).to_u8(), std.text.from_utf8_lossy(name))) }
+        } else if row.u32(1) == 0 || row.u32(1) & (1u32 << lang.to_u32()) != 0 { g.screens.tabs.push((row.id(), std.text.from_utf8_lossy(row.local(4)))) }
+    }
+    true
+}
+
+/// All that the screens call, for a `Names` that only they use. A name that is there already gets its function here.
+pub fn Names.add_screens(mut n: Names) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0u64..n.names.len() { let _ = at.insert(n.names[i].clone(), i) }
+    n.put_all<FrontFn>(mut at, { f => Fn.Front(f) })
+    n.put_all<LoginFn>(mut at, { f => Fn.Login(f) })
+    n.put_all<FigureFn>(mut at, { f => Fn.Figures(f) })
+    n.put_all<SwitchFn>(mut at, { f => Fn.Switches(f) })
+    n.put_all<SoundFn>(mut at, { f => Fn.Sound(f) })
+    n.add_lists([(SCREENS_SAME, true)])
+    n.add_plain()
+    n.add_absent()
+    n.mark_strict()
+    // `ui` has some of these too, for the addons of an interface that runs. Here none does.
+    n.over = []
+    let i: u64 = 0
+    while case_at<SwitchFn>(i) is .Some(f) { i += 1; n.over.push("$f".split(".")[1].clone()) }
+}

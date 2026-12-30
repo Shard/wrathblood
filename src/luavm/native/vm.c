@@ -110,9 +110,18 @@ void lv_add (lua_State *L, unsigned long units) {
   if (v->armed && v->spent > v->limit) L->hookcount = 1;
 }
 
+/* More than the cap allows was taken where nobody could be told: collect everything, and raise if that isn't enough. */
+static void fit (lua_State *L, lv_vm *v) {
+  lv_add(L, (unsigned long)(v->used >> 2));
+  luaC_fullgc(L);
+  if (v->used > v->max) { v->starved = 1; luaD_throw(L, LUA_ERRMEM); }
+}
+
 static void on_count (lua_State *L, lua_Debug *ar) {
+  lv_vm *v = lv_of(L);
   (void)ar;
   lv_charge(L, LV_STEP);
+  if (v->swollen) { v->swollen = 0; if (v->used > v->max) fit(L, v); }
 }
 
 void lv_settle (lv_vm *v) {
@@ -182,11 +191,7 @@ int lv_ask (lua_State *L, uint32_t id) {
   /* An @export that trapped answers 0 and leaves its code. The session is gone, this state isn't. */
   if (n == 0 && v->trapped && v->trapped() != 0) { v->stop = LV_LOST; return lv_halt(L); }
   if (v->overflow) { v->overflow = 0; return luaL_error(L, "stack overflow (too many results)"); }
-  if (v->used > v->max) {
-    lv_add(L, (unsigned long)(v->used >> 2));
-    luaC_fullgc(L);
-    if (v->used > v->max) { v->starved = 1; luaD_throw(L, LUA_ERRMEM); }
-  }
+  if (v->used > v->max) fit(L, v);
   luaC_checkGC(L);
   if (n < 0) {
     if (lua_isstring(L, -1)) {  /* where the reference's luaL_error would put it */
@@ -253,6 +258,7 @@ void lv_close (uint64_t h) {
   lua_sethook(v->L, on_count, LUA_MASKCOUNT, 1);
   lv_loud(v);
   lua_close(v->L);
+  lv_rows_close(v);
   lv_buf_free(&v->print); lv_buf_free(&v->reply);
   free(v);
 }
@@ -823,6 +829,7 @@ uint64_t lv_each (uint64_t h, int32_t i, uint64_t cursor) {
   const Table *t;
   TValue k, x;
   if (o == NULL || !ttistable(o)) return 0;
+  if (hvalue(o)->leans) lv_row_open(hvalue(o));
   t = hvalue(o);
   for (; cursor < (uint64_t)t->sizearray; cursor++) {
     if (ttisnil(&t->array[cursor])) continue;

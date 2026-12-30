@@ -12,7 +12,7 @@ namespace session
 
 /// What someone asked the server for at the character screen.
 @derive(Copy, Eq, Show)
-pub enum Deed { Create, Delete, Enter }
+pub enum Deed { Create, Delete, Enter, Rename }
 
 /// The server's answer to it.
 @derive(Copy, Eq, Show)
@@ -21,9 +21,10 @@ pub struct Verdict { pub deed: Deed, pub code: u8 }
 /// The codes for yes.
 pub const CREATED: u8 = 0x2f
 pub const DELETED: u8 = 0x47
+pub const RENAMED: u8 = 0x00
 
 pub fn Verdict.good(v: Verdict) -> bool {
-    match v.deed { .Create => v.code == CREATED, .Delete => v.code == DELETED, .Enter => false }
+    match v.deed { .Create => v.code == CREATED, .Delete => v.code == DELETED, .Rename => v.code == RENAMED, .Enter => false }
 }
 
 /// What a session asks of itself for its player.
@@ -32,8 +33,14 @@ pub enum Wish {
     Enter { guid: u64 },
     Create { who: wire.Create },
     Delete { guid: u64 },
-    /// Ask for the list again.
+    /// Give another name to one whom the server wants renamed.
+    Rename { guid: u64, name: str },
+    /// Ask for the list again: that of the characters, or at `.Picking` that of the realms.
     Refresh,
+    /// Go to this realm of the list, by its number there.
+    Realm { id: u8 },
+    /// Leave this realm for the list of all of them. Only with `Login.lists`.
+    Realms,
     /// Log the character out and come back to the character screen.
     Characters,
     /// End the session, as `Session.logout` does.
@@ -100,9 +107,38 @@ pub fn Session.obey(mut s: Session, w: Wish, now_ms: u64, mut out: Out) -> bool 
             s.send(wire.CMSG_CHAR_DELETE, wire.whole_guid(guid), mut out)
             true
         },
+        .Rename { guid, name } => {
+            if !(s.stage is .Choosing) || !s.roster().any({ c => c.guid == guid }) { return false }
+            let body = std.bytes.Bytes.new()
+            if !wire.put_rename(mut body, guid, name) { return false }
+            s.lobby.verdict = .None
+            s.send(wire.CMSG_CHAR_RENAME, body, mut out)
+            true
+        },
         .Refresh => {
+            if s.stage is .Picking { wire.put_realms_ask(mut out.tx); return true }
             if !(s.stage is .Choosing) { return false }
             s.send(wire.CMSG_CHAR_ENUM, [], mut out)
+            true
+        },
+        .Realm { id } => {
+            if !(s.stage is .Picking) { return false }
+            let list = s.realms()
+            let .Some(i) = list.find_index({ r => r.id == id }) else { return false }
+            s.go_to(list[i], now_ms, mut out)
+            true
+        },
+        .Realms => {
+            if !(s.stage is .Choosing) || !s.login.lists { return false }
+            // The logon server has hung up long ago, and the realm doesn't know the others: so it begins anew, and
+            // the realm's connection goes when that dial begins.
+            s.frames = wire.Frames.new()
+            s.pings = Pings.new()
+            s.held = []
+            s.whole_by = NEVER
+            s.lobby = Lobby { changes: s.lobby.changes }
+            s.listing = true
+            s.dial(now_ms, mut out)
             true
         },
     }
@@ -170,6 +206,16 @@ fn Session.on_characters(mut s: Session, op: u16, body: [u8], now_ms: u64, mut o
             }
             .Ok
         },
+        wire.SMSG_CHAR_RENAME => {
+            let .Some(code) = wire.read_renamed(body) else { return .Bad }
+            let v = Verdict { deed: .Rename, code }
+            s.lobby.verdict = .Some(v)
+            if v.good() {
+                s.lobby.early = true
+                s.send(wire.CMSG_CHAR_ENUM, [], mut out)
+            } else { s.lobby.changes = s.lobby.changes.wrapping_add(1) }
+            .Ok
+        },
         _ => s.upkeep(op, body, now_ms, mut out),
     }
 }
@@ -186,4 +232,59 @@ fn Session.come_back(mut s: Session, verdict: Option<Verdict>, now_ms: u64, mut 
     s.lobby.early = false
     s.send(wire.CMSG_CHAR_ENUM, [], mut out)
     s.enter(.Characters, later(now_ms, ANSWER))
+}
+
+// ---- the list of realms ----
+
+/// Whether somebody has to choose a realm. One that is alone, or the one that was named, needs no question while
+/// it is up.
+fn Session.asks_for_realm(s: Session, list: [wire.Realm]) -> bool {
+    if !s.login.lists { return false }
+    if s.listing || s.login.realm.is_empty() && list.len() != 1 { return true }
+    (try pick_realm(list, s.login.realm)) is .Err(_)
+}
+
+/// The realms, while the session is at `.Picking`. They are read anew each time.
+pub fn Session.realms(s: Session) -> Vec<wire.Realm> {
+    if !(s.stage is .Picking) { return [] }
+    let r = std.bytes.Reader.new(s.held)
+    match wire.read_realms(mut r) { .Ok(.Some(list)) => list, _ => [] }
+}
+
+/// The number of the realm in that list where we are, or were last.
+pub fn Session.realm_id(s: Session) -> u8 { s.realm }
+
+/// What kind of realm it is, as the list says it: 0 normal, 1 players fight, 6 they play a role, 8 both.
+pub fn Session.realm_kind(s: Session) -> u8 { s.kind }
+
+/// Our place in the line for a full realm, while the session is at `.Queued`.
+pub fn Session.place(s: Session) -> u32 { if s.stage is .Queued { s.map } else { 0 } }
+
+/// More came while somebody looks at the list: a newer one, for whoever asked again.
+fn Session.next_list(mut s: Session, move all: Vec<u8>, now_ms: u64, mut out: Out) {
+    let (from, last) = (0u64, 0u64)
+    while true {
+        let r = std.bytes.Reader.new(all[last..])
+        match wire.read_realms(mut r) {
+            .Ok(.None) => break,
+            .Ok(.Some(_)) => {
+                if last > 0 { s.lobby.changes = s.lobby.changes.wrapping_add(1) }
+                from = last
+                last += r.pos()
+            },
+            .Err(_) => return s.end(.Broken { stage: s.stage }, now_ms, mut out),
+        }
+    }
+    s.held = if from == 0 { move all } else { all[from..].to_vec() }
+}
+
+/// Leaves the logon server for a realm. It is the one that this session comes back to from now on.
+fn Session.go_to(mut s: Session, to: wire.Realm, now_ms: u64, mut out: Out) {
+    s.realm = to.id
+    s.kind = to.icon
+    s.login.realm = std.text.from_utf8_lossy(to.name)
+    s.held = []
+    let (host, port) = wire.host_port(to.address, wire.WORLD_PORT)
+    out.want = .Dial { host, port }
+    s.enter(.WorldDial, later(now_ms, DIAL))
 }

@@ -1,0 +1,219 @@
+/// The threads: one that mixes and is never late, and one that reads files.
+///
+/// The one that mixes has 16 ms ready for the device. When the device comes for more than there is, everybody
+/// hears it, so from then on more is ready, up to a tenth of a second. Without a device, or with a hidden
+/// window, it goes by the clock: sounds begin and end as if somebody heard them.
+namespace sound
+
+/// The least that is kept ready, in frames, and the most.
+const DEPTH: u32 = 768
+const MOST_DEPTH: u32 = 4800
+/// How often it is tried to open a device again.
+const AGAIN_NS: u64 = 1_000_000_000
+
+/// Where the mix goes.
+@derive(Copy, Eq)
+pub enum Into {
+    /// Nowhere, or only to whoever listens at `Wires.tap`.
+    Nothing
+    Speaker
+    /// As to the speaker, but the device never starts and nothing is heard: for tests.
+    Rehearsal
+}
+
+/// The ways between the threads. Orders come in heaps, one for each picture.
+@derive(Copy)
+pub struct Wires {
+    pub orders: view std.sync.Channel<Vec<Order>>
+    pub errands: view std.sync.Channel<Errand>
+    pub news: view std.sync.Channel<News>
+    /// Everything that is mixed, just as a device would get it.
+    pub tap: Option<view std.sync.Channel<Vec<f32>>>
+}
+
+/// A click doesn't wait for music: that one asks for more a second before it's due.
+priv fn put_by(mut short: std.VecDeque<Errand>, mut long: std.VecDeque<Errand>, move e: Errand) { if e is .Fetch { .. } { short.push_back(move e) } else { long.push_back(move e) } }
+
+/// Reads files until the errands end.
+pub fn run_reader(errands: std.sync.Channel<Errand>, orders: std.sync.Channel<Vec<Order>>, read: |str, mut Vec<u8>| -> bool) needs { System } {
+    let r = Reader.new()
+    let (short, long): (std.VecDeque<Errand>, std.VecDeque<Errand>) = (std.VecDeque.new(), std.VecDeque.new())
+    let open = true
+    while open {
+        if short.is_empty() && long.is_empty() { match try errands.recv() { .Ok(e) => put_by(mut short, mut long, move e), .Err(_) => break } }
+        while true { match errands.try_recv() { .Ok(e) => put_by(mut short, mut long, move e), .Err(e) => { open = !(e is .Closed); break } } }
+        let next = if short.is_empty() { long.pop_front() } else { short.pop_front() }
+        if move next is .Some(e) { r.run(move e, read, { move o => let _ = orders.try_send([move o]) }) }
+    }
+    r.close()
+}
+
+priv struct Deck {
+    m: Mixer
+    b: Vec<f32>
+    /// Without a device: when it began and how many frames it has made since.
+    since: u64
+    made: u64
+    wanted: u32
+    depth: u32
+    late: u64
+    tried: u64
+    busy: u64
+    turns: u64
+    told: u64
+    /// How often the device had come when it was looked at last.
+    cycles: u64
+}
+
+/// Mixes until the orders end. The thread is in a hurry while it runs and an ordinary one afterwards.
+pub fn run_mixer(w: Wires, into: Into) needs { System, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let d = Deck { m: Mixer.new(), b: Vec.filled(BLOCK * 2, 0.0f32), since: now, made: 0, wanted: 0, depth: DEPTH, late: 0, tried: 0, busy: 0, turns: 0, told: now, cycles: std.u64.MAX }
+    let _ = System.hurry(BLOCK * 1_000_000_000 / RATE.to_u64())
+    let s: Option<Speaker> = .None
+    while true {
+        // First what is asked for, so that a sound comes into this block and not the next.
+        let over = false
+        while true {
+            match w.orders.try_recv() {
+                .Ok(all) => if d.take(w, move all) { if s is .Some(x) { x.close() }; s = .None; d.tried = 0 },
+                .Err(e) => { over = e is .Closed; break },
+            }
+        }
+        let now = std.sys.Clock.now()
+        if into != .Nothing && s is .None && (d.tried == 0 || now >= d.tried + AGAIN_NS) {
+            let first = d.tried == 0
+            d.tried = now
+            s = d.open(w, into, first)
+        }
+        if over { break }
+        let wait = if s is .Some(x) { d.feed(w, x) } else { d.pretend(w) }
+        // Another device is the system's now, or this one is gone.
+        if s is .Some(x) && x.look().lost != 0 { x.close(); s = .None; d.tried = 0; d.since = std.sys.Clock.now(); d.made = 0; continue }
+        d.turns += 1
+        let end = std.sys.Clock.now()
+        d.busy += end - now
+        if end >= d.told + 1_000_000_000 {
+            d.told = end
+            // A device that says it's there and doesn't come any more, as some do after the machine slept.
+            let cycles = if s is .Some(x) { x.look().cycles } else { 0 }
+            let stuck = s is .Some(_) && cycles == d.cycles
+            d.cycles = cycles
+            if stuck && s is .Some(x) { x.close(); s = .None; d.tried = 0; continue }
+            let _ = w.news.try_send(.How(Report { health: d.m.take_health(), speaker: if s is .Some(x) { x.look() } else { no_speaker() }, depth: d.depth, busy: std.mem.replace(mut d.busy, 0), turns: std.mem.replace(mut d.turns, 0) }))
+        }
+        match w.orders.recv_timeout(wait) {
+            .Ok(all) => if d.take(w, move all) { if s is .Some(x) { x.close() }; s = .None; d.tried = 0 },
+            .Err(_) => (),
+        }
+    }
+    if s is .Some(x) { d.leave(x) }
+    let _ = System.hurry(0)
+}
+
+/// Obeys. True when another device is wanted.
+priv fn Deck.take(mut d: Deck, w: Wires, move all: Vec<Order>) -> bool {
+    let other = false
+    for o in move all {
+        match move o {
+            .Speaker(n) => { d.wanted = n; other = true },
+            .List => { let _ = w.errands.try_send(.List) },
+            .Names(all) => { let _ = w.news.try_send(.Speakers(move all)) },
+            o => d.m.obey(move o),
+        }
+    }
+    other
+}
+
+priv fn Deck.open(mut d: Deck, w: Wires, into: Into, first: bool) -> Option<Speaker> needs { System, std.sys.Clock } {
+    match try Speaker.open(d.wanted, into is .Rehearsal) {
+        .Ok(x) => {
+            let l = x.look()
+            d.late = 0
+            d.cycles = std.u64.MAX
+            d.depth = std.num.min(std.num.max(DEPTH, l.block * 2 + BLOCK.to_u32()), MOST_DEPTH)
+            let _ = w.news.try_send(.Say { bad: false, text: "sound: the speaker takes ${l.block} frames at once, ${(l.latency + d.depth) / 48} ms from the mix to the air" })
+            .Some(x)
+        },
+        .Err(e) => {
+            if first { let _ = w.news.try_send(.Say { bad: false, text: "sound: ${e.why}, so nothing is heard until there is one" }) }
+            d.since = std.sys.Clock.now()
+            d.made = 0
+            .None
+        },
+    }
+}
+
+/// One block, and what the mixer has to say. `at` is when its first frame leaves the speaker.
+priv fn Deck.block(mut d: Deck, w: Wires, at: u64) {
+    d.m.mix(mut d.b)
+    if w.tap is .Some(t) { let _ = t.try_send(d.b.clone()) }
+    d.speak(w, at)
+}
+
+priv fn Deck.speak(mut d: Deck, w: Wires, at: u64) {
+    for n in move d.m.take_news() { let _ = w.news.try_send(if n is .Began { voice, frame, .. } { .Began { voice, frame, at } } else { move n }) }
+    for e in move d.m.take_errands() { let _ = w.errands.try_send(move e) }
+}
+
+priv fn nanos(frames: u64) -> u64 { frames * 1_000_000 / 48 }
+
+/// Fills the device's ring up to what should be ready. Returns how long nothing is to do.
+priv fn Deck.feed(mut d: Deck, w: Wires, s: Speaker) -> u64 needs { System, std.sys.Clock } {
+    let l = s.look()
+    if l.late > d.late {
+        d.late = l.late
+        if d.depth < MOST_DEPTH { d.depth = std.num.min(d.depth + BLOCK.to_u32(), MOST_DEPTH) }
+    }
+    let have = l.filled
+    while have + BLOCK.to_u32() <= d.depth {
+        d.block(w, std.sys.Clock.now() + nanos((have + l.latency).to_u64()))
+        let _ = s.push(d.b)
+        have += BLOCK.to_u32()
+    }
+    // What the last orders wanted from a file goes out although no block was due.
+    d.speak(w, 0)
+    nanos(BLOCK) / 2
+}
+
+/// Without a device the clock says how many frames are due.
+priv fn Deck.pretend(mut d: Deck, w: Wires) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let due = now.saturating_sub(d.since) * 48 / 1_000_000
+    // After a long sleep of the machine nobody wants to hear what he missed.
+    if due > d.made + RATE.to_u64() * 2 { d.since = now; d.made = 0; due = 0 }
+    while d.made <= due { d.block(w, d.since + nanos(d.made)); d.made += BLOCK }
+    d.speak(w, 0)
+    std.num.clamp((d.since + nanos(d.made)).saturating_sub(now), 100_000, nanos(BLOCK))
+}
+
+/// Lets what sounds go out quietly, waits until the device has played it, and closes it.
+priv fn Deck.leave(mut d: Deck, s: Speaker) needs { System, std.sys.Clock } {
+    d.m.obey(.StopAll { seconds: 0.0 })
+    for _ in 0..6 { d.m.mix(mut d.b); let _ = s.push(d.b) }
+    let end = std.sys.Clock.now() + 150_000_000
+    while std.sys.Clock.now() < end && s.look().filled > 0 && s.look().lost == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+    s.close()
+}
+
+/// The head of a WAV file with so many frames of what the tap gives: 48,000 a second, stereo, 16 bits.
+pub fn tap_head(frames: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let bytes = std.num.min(frames * 4, 0xffff_ff00).to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(bytes + 36)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(RATE)
+    b.push_u32_le(RATE * 4)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(bytes)
+    b
+}
+
+/// The samples behind that head.
+pub fn tap_samples(b: [f32], mut out: Vec<u8>) { for x in b { out.push_u16_le((x.clamp(-1.0, 1.0) * 32767.0).round().to_i32().to_i16().to_u16()) } }

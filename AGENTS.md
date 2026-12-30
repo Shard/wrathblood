@@ -13,6 +13,7 @@ A World of Warcraft 3.3.5a (build 12340) client in Blood, ported from [WrathPlus
 - **Never commit game files,** or anything made from them. Tests that need them are skipped, and say so, when `WOW_DATA` isn't set.
 - **Git is local, and the lead commits.** Agents may read it (`git log`, `git diff`, `git show`), and change nothing: no add, commit, stash, checkout, reset or clean, since others have unfinished work in the same folder. Nothing is pushed until the owner says so.
 - **Don't copy code from leyline or AzerothCore.** They are GPL; wrathblood is MIT or Apache-2.0. Running them as separate servers to test against is fine.
+- **Never use `pkill`, `killall` or a list from `pgrep` to end programs.** End what you started, by its process ID. On a Mac `pkill -f NAME -n` takes `-n` for a second pattern and ends every program of the owner that has "-n" in its command line: it happened here on 30 December 2026.
 - **`bench` only talks to this machine.** It opens thousands of connections, so it refuses any address that isn't loopback.
 
 ## Who works where today

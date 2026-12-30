@@ -28,6 +28,7 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `models`, `gfx`, `scene`, `viewer` | Drawing. No headless program depends on these | C |
 | `ui` | The game's own interface of one session: widgets, layout, text, XML, addons, mouse and keys, with the Lua that Blizzard wrote for it | yes |
 | `paint` | Draws that interface: pictures, letters, portraits, the minimap and the pointer | C |
+| `sound` | What the window program plays: the game's kits of sounds, who hears how much of them, the mixer, WAV and MP3, and the speaker. No headless program depends on it | C |
 | `view` | What one session sees, as messages for a camera, and the smooth movement in between | yes |
 | `record` | Packet recordings and playing them, and the socket at which a host lets cameras in | no |
 | `feed` | Pictures on their way out: JPEG, PNG, MJPEG streams and plain frames | no |
@@ -93,6 +94,15 @@ The same parts serve all of these, and each pays only for what it uses.
 
 We offer simple outputs and leave the rest to the programs that use them. No video encoder, no overlays, no accounts for streaming sites.
 
+## Many agents in one place
+
+WrathPlus's library asks for everybody in view several times in each tenth of a second. Where a hundred characters stand together, that was two thirds of all processor time.
+
+- **A unit is described once.** Its fields stand in a row outside of Lua's tables, and each table that `AgentNearby` gives leans on it (`luavm/rows.blood`, `agentapi/agents_kept.blood`). A table gets fields of its own when somebody writes to it or walks through it, so Lua's code can't tell the difference. Those fields count for the state's memory like all others. A row is made anew only when something in it has changed. They go when nobody has asked for three seconds.
+- **No round of ticks holds the others up.** After 10 ms of ticks a worker looks at its sockets and answers questions, and then goes on with whoever has waited longest (`TICKS_MS` in `wrathblood/engine.blood`). Where the questions take longer than that, ticks get twice their time: whoever asks without end can't keep the characters from defending themselves.
+
+With 1,000 characters that play by themselves in the eight starting areas, some 140 units in view of each, four workers use 60 % of a core each and answer in 15 ms, 42 at the 95th percentile (31 December 2026).
+
 ## The interface
 
 Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the pictures and the fonts are read from his install, and his addons from `AddOns` in his folder. What we have written is what lies under them: widgets, events and some 2,500 functions and methods. `wrathblood-desktop` draws it, and `wrathblood play --interface` runs the same without a picture, for agents that want an addon and for tests.
@@ -104,8 +114,30 @@ Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the picture
 - **The game's functions are those of the agents** (`agentapi`), so a fix helps both. The files called `front_*` have what only windows need. Windows hear of most things because somebody compares them with the last look, ten times a second: that way nothing has to know who listens.
 - **It is drawn into a layer that stays.** A picture in which nothing of it changes costs one call. Else only what changed is made anew (`paint`).
 - **A bad addon harms only itself.** Each handler has a budget. An error ends that call alone, as in the game. A handler that never ends is switched off the third time, and an addon that fills Lua's memory is switched off and the interface loads again without it. Both tell the player its name.
+- **An addon can't cast or aim for the player.** The game keeps that for its own windows, for macros, and for the buttons that addons make from its templates, and so do we (`GUARDED` in `src/agentapi/names.blood`). It counts whether a function of an addon is running, not what an addon has touched, and what the game forbids only in a fight or without a key pressed is allowed. An agent's own Lua may do all of it.
 - **What isn't there says so.** A function that we haven't written raises an error with the reason (`agentapi/absent.blood`), and a test compares the events that Blizzard's files wait for with those we send and has a list of the rest with reasons (`agentapi/notes_names_tests.blood`).
 - **What the player sets is kept** as the game does it, under `WTF` in his folder: settings, key bindings, macros, the chat windows and what addons save.
+
+**The login and character screens** are a second interface, Blizzard's `GlueXML`, and only the window program has it (`agentapi/screens*.blood`, `wrathblood/screens.blood`, `desktop/screens*.blood`).
+
+- **Two interfaces, one session.** Each has its stock, its names and its image, read once: the screens' first, in a quarter of a second, and the world's on another thread while somebody types. A session's Lua belongs to one of them, and what runs it must get that one. On the way from one to the other the old state is closed and its memory given back.
+- **The session stays in its place.** `Shard.begin` puts a new login where the last one ended, with the same port. `Login.idle` waits at the login screen, and `Login.lists` stops at the list of realms when nobody has chosen yet.
+- **The screens tell nothing by themselves.** They look at the session once for each picture and make events of what changed since: the words while it connects, each reason for a refusal, the place in line. What they want of the program they write down (`ScreenAsk`), and the password is only there.
+- **The world's news waits** until the character is there and his own interface has come up, so that no event is lost and none comes too early. Until then the picture is the loading screen, a frame of Lua in both interfaces.
+
+## Sound
+
+Only the window program has sound (`src/sound`, `src/desktop/ears.blood`). For all others `PlaySound` is written down and forgotten.
+
+- **Who decides and who mixes are two threads.** The one that draws decides which file of a kit plays, how loud it is and who gives way when too many want to (`Sounds`). It only writes orders down. A second thread mixes them, 256 frames at a time, and a third reads and unpacks files. None waits for another.
+- **The mixer is a pure function** of its orders: no clock, no file, no device. So tests hear exactly what a speaker would get, and `--sound-file` writes it into a WAV file.
+- **The speaker's own thread only copies** from a ring that nobody locks. 16 ms lie ready in it. If the speaker ever has to wait, more is kept ready from then on. When it goes away or the system chooses another one, that one is opened; without any the clock goes on, and sounds end as if somebody had heard them.
+- **Short sounds stay in memory**, up to 24 MB, and the ones not heard for longest go first. Whatever is longer than 20 seconds is read half a second at a time.
+- **What the world sounds like is gathered where it is drawn.** `scene.Cast` knows which marks its animations pass (a foot comes down, a sword goes through the air) and which sounds its spells name, and `scene.World` what hums and what one treads on. Both gather it only when asked (`listens`), so cameras and tests pay nothing. `src/desktop/ears_world.blood` says when, and `src/sound` (`lore`, `mood`, `people`, `blows`, `near`) which of the game's 12,941 kits. It costs a picture 25 microseconds in Northshire and 42 in Stormwind.
+- **A sound that goes round needs somebody who ends it.** A kit's own loop counts only for a caller who promises that (`Play.kept`): a cast, a channel, an aura, what hums in the world. For all others it sounds once. 282 spells that nobody channels have a loop for their cast, and a dragon's breath would never stop.
+- **Where a file jumps, the mixer bends it back** over 5 ms, because a jump is a click. 5,791 of the game's 20,554 files begin or end away from silence, and 106 of the 755 that go round don't fit themselves.
+- **No device is opened for a hidden window**, with `--mute` or with `--sound-file`.
+- **WAV is read in Blood, MP3 by the system** (`src/sound/native`). On Linux both the speaker and MP3 are still missing, and the program runs without them.
 
 ## Cameras
 

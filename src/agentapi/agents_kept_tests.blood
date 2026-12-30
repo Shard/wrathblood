@@ -1,0 +1,263 @@
+/// `AgentNearby` over rows that are kept, against the same list made field by field, while the world around
+/// changes at random.
+namespace agentapi
+
+/// Compares two lists in Lua: the fields of each entry, their order under `pairs`, and the lists in them. SEEN is
+/// an event whose argument is the list as `push_seen` makes it.
+priv const COMPARE: str = r#"
+local function text(t)
+  if type(t) ~= 'table' then return type(t) .. ' ' .. tostring(t) end
+  local out = {}
+  for k, v in pairs(t) do out[#out + 1] = tostring(k) .. '=' .. text(v) end
+  return '{' .. table.concat(out, ', ') .. '}'
+end
+local f = CreateFrame('Frame')
+f:RegisterEvent('SEEN')
+f:SetScript('OnEvent', function(_, _, want, yards)
+  RUNS = (RUNS or 0) + 1
+  local got = AgentNearby(yards)
+  if #got ~= #want then WRONG = WRONG or #got .. ' for ' .. #want end
+  MOST = math.max(MOST or 0, #want)
+  for i = 1, #want do
+    -- Every other one is read field by field first, which must not change what it is.
+    local g, w = got[i], want[i]
+    if i % 2 == 0 then
+      for _, k in ipairs({ 'guid', 'name', 'distance', 'health', 'target', 'npc', 'quests', 'nothing' }) do
+        if type(w[k]) ~= 'table' and g[k] ~= w[k] then WRONG = WRONG or k .. ': ' .. tostring(g[k]) .. ' for ' .. tostring(w[k]) end
+      end
+    end
+    if text(g) ~= text(w) then WRONG = WRONG or text(g) .. '\n' .. text(w) end
+    g.name, g.mine = 'spoilt', true
+    if g.npc then g.npc[1] = 'spoilt' end
+  end
+end)"#
+
+/// Has Lua compare what it gets with what `seen` and `push_seen` say, within so many yards.
+priv fn Rig.compare(mut r: Rig, mut crew: game.Crew, yards: f32) needs { luavm.Lua } { ask_both(mut r.b, mut r.v, mut crew, yards) }
+
+priv fn ask_both(mut b: Board, mut v: Voice, mut crew: game.Crew, yards: f32) needs { luavm.Lua } {
+    let _ = crew.lend_beside(0, mut b.w, b.s, b.now, mut b.sent, { mut c =>
+        let vm = v.agent.vm
+        // The list that both go by: the one that is kept, or a new one when that is too old.
+        let k = v.agent.mind.near_now(c, vm)
+        let list = k.view().near.clone()
+        v.agent.mind.near_back(move k)
+        vm.push_table(0, 0)
+        let n: u32 = 0
+        for x in list {
+            if !(tenth(x.far) <= yards.to_f64()) { break }
+            // As it was before rows: whoever has gone meanwhile is left out.
+            if c.see.objects.kind(x.guid) is .None { continue }
+            push_seen(vm, seen(mut c, x))
+            n += 1
+            let _ = vm.put_at(-2, n)
+        }
+        vm.push(yards.to_f64())
+        let _ = v.agent.run(v.names, mut c, .Event, b"SEEN", 50_000_000, 1_700_000_000)
+        true
+    })
+}
+
+priv struct Dice { s: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, below: u32) -> u32 {
+    d.s = d.s * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    ((d.s >> 33) % below.to_u64()).to_u32()
+}
+
+priv fn creature_answer(entry: u32, name: str, title: str, kind: u32, rank: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(entry)
+    b.push_str(name)
+    b.push_bytes([0u8; 4])
+    b.push_str(title)
+    b.push_bytes([0u8; 2])
+    b.push_u32_le(0)
+    b.push_u32_le(kind)
+    b.push_u32_le(0)
+    b.push_u32_le(rank)
+    for _i in 0u32..8u32 { b.push_u32_le(0) }
+    b.push_byte(0)
+    for _i in 0u32..7u32 { b.push_u32_le(0) }
+    b
+}
+
+/// A game object, such as a chest, at a place.
+priv fn chest(guid: u64, at: [f32; 3], entry: u32, bytes: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1)
+    b.push_byte(3)
+    wire.put_packed(mut b, guid)
+    b.push_byte(5)
+    b.push_u16_le(0x40)
+    for v in [at[0], at[1], at[2], 0.0f32] { b.push_u32_le(v.to_bits()) }
+    put_words(mut b, [(fields.OBJECT_ENTRY, entry), (fields.GAMEOBJECT_BYTES1, bytes)])
+    b
+}
+
+/// Another player says where he is.
+priv fn heartbeat(guid: u64, x: f32, y: f32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, guid)
+    proto.movement.put(mut b, proto.movement.Info { x, y, z: 30.0 })
+    b
+}
+
+priv fn pet_answer(number: u32, name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(number)
+    b.push_str(name)
+    b.push_byte(0)
+    b.push_u32_le(1)
+    b.push_byte(0)
+    b
+}
+
+/// What a kind of chest is called, and the lock on it, or that there is no such kind.
+priv fn object_answer(entry: u32, known: bool, kind: u32, lock: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if !known { b.push_u32_le(entry | 0x8000_0000); return b }
+    b.push_u32_le(entry)
+    b.push_u32_le(kind)
+    b.push_u32_le(1)
+    // Its name says nothing of the lock.
+    b.push_str("Chest")
+    b.push_byte(0)
+    for _i in 0u32..6u32 { b.push_byte(0) }
+    for i in 0u32..24u32 { b.push_u32_le(if i == 0 { lock } else { 0 }) }
+    b.push_u32_le(1.0f32.to_bits())
+    for _i in 0u32..6u32 { b.push_u32_le(0) }
+    b
+}
+
+/// An answer that we got, or somebody else of this process.
+priv fn answered(mut crew: game.Crew, mut other: world.World, ours: bool, mut r: Rig, op: u16, body: std.bytes.Bytes) {
+    if ours { return r.feed(mut crew, op, body) }
+    let sent = std.bytes.Bytes.new()
+    assert session.Ear.hear(mut crew, 1, op, body, mut other, r.b.now, mut sent)
+}
+
+/// A third are players, and the rest creatures.
+priv fn passer_by(i: u32) -> u64 { if i % 3 == 0 { 100 + i.to_u64() } else { 0xf130_0001_2b00_1000 + i.to_u64() } }
+
+test "whoever is near is told the same whether his row was kept or not" {
+    provide { luavm.Lua } {
+        let tables = some_tables()
+        let assert .Ok(_) = try tables.load(.Locks, table_of(33, [(5, [(1, .W(2)), (9, .W(2))]), (6, [(1, .W(2)), (9, .W(3))])]))
+        let crew = game.Crew.new(tables)
+        for seed in 1u64..7u64 {
+            let r = rig()
+            r.arrive(mut crew)
+            assert r.lua(mut crew, COMPARE) == "[]"
+            let d = Dice { s: seed }
+            // 1 is ours, 14 hates us, 31 doesn't care, and nobody knows 0.
+            let sides = [1u32, 14, 31, 0]
+            // Somebody else of this process, whose answers are ours too.
+            let other = world.World.new()
+            let asked: u32 = 0
+            for step in 0u32..800u32 {
+                let i = d.roll(40)
+                let g = passer_by(i)
+                let player = i % 3 == 0
+                match d.roll(24) {
+                    0 | 1 | 2 => {
+                        let words: Vec<(u16, u32)> = [(fields.OBJECT_ENTRY, if player { 0 } else { 200 + i % 5 })]
+                        words.push((fields.UNIT_HEALTH, d.roll(3) * 50))
+                        words.push((fields.UNIT_MAX_HEALTH, 100))
+                        words.push((fields.UNIT_LEVEL, 1 + d.roll(80)))
+                        words.push((fields.UNIT_FACTION_TEMPLATE, sides[d.roll(4).to_u64()]))
+                        words.push((fields.UNIT_FLAGS, if player { 8 } else { d.roll(2) * 8 }))
+                        words.push((fields.UNIT_NPC_FLAGS, if player { 0 } else { [0u32, 0x1, 0x3, 0x2000, 0x1082][d.roll(5).to_u64()] }))
+                        r.create(mut crew, g, [d.roll(60).to_f32() * 0.5, d.roll(60).to_f32() * 0.5, 30.0], words)
+                    },
+                    3 => r.fields(mut crew, g, [(fields.UNIT_HEALTH, d.roll(3))]),
+                    4 => r.fields(mut crew, g, [(fields.UNIT_TARGET, d.roll(3) * 7), (fields.UNIT_FLAGS, d.roll(2) * 0x8_0000 | (if player { 8 } else { 0 }))]),
+                    5 => r.fields(mut crew, g, [(fields.UNIT_DYNAMIC_FLAGS, d.roll(64))]),
+                    6 => if player { r.fields(mut crew, g, [(fields.PLAYER_QUEST_LOG + 5 * d.roll(25).to_u16(), d.roll(3)), (fields.PLAYER_QUEST_LOG + 5 * 24 + 1, d.roll(2))]) },
+                    7 => {
+                        let gone = std.bytes.Bytes.new()
+                        gone.push_u64_le(g)
+                        gone.push_byte(0)
+                        r.feed(mut crew, wire.SMSG_DESTROY_OBJECT, gone)
+                    },
+                    8 => if player { r.name_player(mut crew, g, "Anna${d.roll(3)}") } else {
+                        r.feed(mut crew, wire.SMSG_CREATURE_QUERY_RESPONSE, creature_answer(200 + i % 5, "Wolf ${d.roll(2)}", if d.roll(2) == 0 { "" } else { "The Bad" }, d.roll(12), d.roll(5)))
+                    },
+                    9 => if d.roll(2) == 0 { r.fields(mut crew, g, [(fields.UNIT_PETNUMBER, d.roll(2) * 9)]) } else { r.fields(mut crew, g, [(fields.UNIT_MAX_HEALTH, 50 + d.roll(3))]) },
+                    // Now and then a player has us under his spell.
+                    10 => r.fields(mut crew, ME, [(fields.UNIT_CHARMEDBY, if d.roll(4) == 0 { 100 + 3 * d.roll(4) } else { 0 }), (fields.UNIT_FACTION_TEMPLATE, sides[d.roll(2).to_u64()]), (fields.UNIT_FLAGS, 8), (fields.UNIT_BYTES2, d.roll(2) * 0x400), (fields.PLAYER_FLAGS, d.roll(2) * 0x100)]),
+                    11 => r.fields(mut crew, g, [(fields.UNIT_FACTION_TEMPLATE, sides[d.roll(4).to_u64()])]),
+                    12 => r.fields(mut crew, g, [(fields.UNIT_BYTES2, d.roll(2) * 0x400)]),
+                    // Charmed by us, or no longer.
+                    13 => r.fields(mut crew, g, [(fields.UNIT_CHARMEDBY, d.roll(2) * 7)]),
+                    14 => if !player { r.fields(mut crew, g, [(fields.UNIT_NPC_FLAGS, [0u32, 0x1, 0x3, 0x2000, 0x1082][d.roll(5).to_u64()])]) },
+                    15 => if player { r.feed(mut crew, wire.MSG_MOVE_HEARTBEAT, heartbeat(g, d.roll(60).to_f32() * 0.5, d.roll(60).to_f32() * 0.5)) } else {
+                        // What stands over its head, or whether we know this flight master.
+                        if d.roll(3) == 0 { r.say(mut crew, wire.SMSG_TAXINODE_STATUS, [.G(g), .B(d.roll(2).to_u8())]) } else { r.say(mut crew, wire.SMSG_QUESTGIVER_STATUS, [.G(g), .B(d.roll(11).to_u8())]) }
+                    },
+                    16 => r.feed(mut crew, wire.SMSG_UPDATE_OBJECT, chest(0xf110_0000_0000_2000 + (i % 4).to_u64(), [12.0, d.roll(20).to_f32(), 30.0], 500 + i % 2, d.roll(9) << 8)),
+                    17 => r.fields(mut crew, g, [(fields.OBJECT_ENTRY, if player { 0 } else { 200 + d.roll(5) })]),
+                    18 => answered(mut crew, mut other, d.roll(2) == 0, mut r, wire.SMSG_PET_NAME_QUERY_RESPONSE, pet_answer(9, ["Rex", "Fang", ""][d.roll(3).to_u64()])),
+                    19 => answered(mut crew, mut other, d.roll(2) == 0, mut r, wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, object_answer(500 + d.roll(2), d.roll(5) > 0, 3, 4 + d.roll(3))),
+                    // A player has another name now, and nobody knows it yet.
+                    20 => if player { r.say(mut crew, wire.SMSG_INVALIDATE_PLAYER, [.G(g)]) },
+                    // The number of something else, which goes for it.
+                    21 => if !player {
+                        if d.roll(2) == 0 { r.feed(mut crew, wire.SMSG_UPDATE_OBJECT, chest(g, [13.0, d.roll(20).to_f32(), 30.0], 500 + i % 2, d.roll(9) << 8)) }
+                        else { r.create(mut crew, 0xf110_0000_0000_2000 + (i % 4).to_u64(), [11.0, d.roll(20).to_f32(), 30.0], [(fields.OBJECT_ENTRY, 201), (fields.UNIT_HEALTH, 5), (fields.UNIT_MAX_HEALTH, 9)]) }
+                    },
+                    22 => if d.roll(8) == 0 {
+                        // To another map or the same one, where everybody is new, and some have the numbers of before.
+                        let map = d.roll(2)
+                        r.feed(mut crew, wire.SMSG_TRANSFER_PENDING, [map.to_u8(), 0u8, 0u8, 0u8])
+                        r.compare(mut crew, 1000.0)
+                        r.b.w.leave_map()
+                        r.feed(mut crew, wire.SMSG_NEW_WORLD, wire.verify_world(wire.Place { map, x: 10.0, y: 20.0, z: 30.0, o: 0.0 }))
+                        r.compare(mut crew, 1000.0)
+                        r.create(mut crew, ME, [10.0, 20.0, 30.0], [(fields.UNIT_BYTES0, 0x0000_0101), (fields.UNIT_HEALTH, 90), (fields.UNIT_MAX_HEALTH, 100), (fields.UNIT_LEVEL, 5), (fields.UNIT_FACTION_TEMPLATE, 1), (fields.UNIT_FLAGS, 8)])
+                        asked += 2
+                    },
+                    // Now and then so long that the rows are given back.
+                    _ => { r.wait(mut crew, if d.roll(6) == 0 { 4_000 } else { 100 }) },
+                }
+                if step % 2 == 0 {
+                    // Often the list is still the last one, and only what stands in its rows has changed.
+                    if d.roll(3) == 0 { r.wait(mut crew, 260) }
+                    r.compare(mut crew, [1000.0f32, 8.0, 12.5][d.roll(3).to_u64()])
+                    r.compare(mut crew, 1000.0)
+                    asked += 2
+                }
+                if d.roll(9) == 0 { let _ = r.lua(mut crew, "collectgarbage()") }
+            }
+            let said = r.lua(mut crew, "WRONG, RUNS, MOST > 15")
+            if said != "[null,$asked,true]" { std.test.fail_msg("seed $seed: $said") }
+            assert r.b.refused == 0
+            crew.mates = game.Crew.new(tables).mates
+            r.shut()
+        }
+    }
+}
+
+test "rows go when nobody asks for them" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        for i in 1u64..60u64 { r.create(mut crew, WOLF + i, [18.0, 20.0, 30.0], [(fields.OBJECT_ENTRY, WOLF_ENTRY), (fields.UNIT_HEALTH, 42)]) }
+        let _ = r.lua(mut crew, "collectgarbage() collectgarbage()")
+        let before = r.v.agent.vm.used()
+        assert r.lua(mut crew, "#AgentNearby()") == "[60]"
+        let held = r.v.agent.vm.used()
+        assert held > before + 10_000
+        r.wait(mut crew, 1_000)
+        assert r.lua(mut crew, "collectgarbage() collectgarbage()") == "[]" && r.v.agent.vm.used() > before + 10_000
+        r.wait(mut crew, 5_000)
+        assert r.lua(mut crew, "collectgarbage() collectgarbage()") == "[]"
+        assert r.v.agent.vm.used() < before + 2_000
+        // And they come again.
+        assert r.lua(mut crew, "#AgentNearby(), AgentNearby()[60].kind") == r#"[60,"unit"]"#
+        r.shut()
+    }
+}

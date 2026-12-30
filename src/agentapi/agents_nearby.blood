@@ -12,7 +12,7 @@ namespace agentapi
 
 /// One object of the list, and how far away it was.
 @derive(Copy)
-struct Near { guid: u64, x: f32, y: f32, z: f32, far: f32 }
+struct Near { guid: u64, x: f32, y: f32, z: f32, far: f32, kept: u32 = 0 }
 
 /// How long the list may be used.
 const NEAR_MS: u64 = 250
@@ -47,29 +47,38 @@ priv fn near_list(c: game.Call) -> Vec<Near> {
     list
 }
 
-/// The list, made anew if it is old.
-fn Mind.near(mut m: Mind, c: game.Call) {
+/// The list, made anew if it is old, and what is kept of those on it. Give it back with `near_back`.
+fn Mind.near_now(mut m: Mind, c: game.Call, vm: luavm.Vm) -> Box<KeptMind> needs { luavm.Lua } {
+    let b = std.mem.take(mut m.agents.kept) ?? Box.new(KeptMind {})
+    let k = b.view_of_mut()
     // Out of the world nobody is near, and that isn't kept.
-    if !is_there(c) {
-        m.agents.near = []
-        m.agents.near_ms = 0
-        return
+    if !is_there(c) { k[0].forget_list() } else if k[0].near_ms == 0 || c.now.saturating_sub(k[0].near_ms) >= NEAR_MS || k[0].near_map != c.game.map {
+        k[0].follow(near_list(c), vm)
+        k[0].near_ms = c.now
+        k[0].near_map = c.game.map
     }
-    if m.agents.near_ms != 0 && c.now.saturating_sub(m.agents.near_ms) < NEAR_MS && m.agents.near_map == c.game.map { return }
-    m.agents.near = near_list(c)
-    m.agents.near_ms = c.now
-    m.agents.near_map = c.game.map
+    k[0].used_ms = c.now
+    move b
 }
 
-/// Forgets a list that is too old to be used.
-fn Mind.near_old(mut m: Mind, now_ms: u64) {
-    if m.agents.near_ms == 0 || now_ms.saturating_sub(m.agents.near_ms) < NEAR_MS { return }
-    m.agents.near = []
-    m.agents.near_ms = 0
+fn Mind.near_back(mut m: Mind, move b: Box<KeptMind>) { m.agents.kept = .Some(move b) }
+
+/// Everybody has gone, and we to another map.
+fn Mind.near_gone(mut m: Mind) {
+    let .Some(b) = std.mem.take(mut m.agents.kept) else { return }
+    let k = b.view_of_mut()
+    k[0].forget_list()
+    m.near_back(move b)
+}
+
+/// Gives back what was kept if nobody has asked for a while.
+fn Mind.near_rest(mut m: Mind, vm: luavm.Vm, now_ms: u64) needs { luavm.Lua } {
+    if !(m.agents.kept is .Some(b) && now_ms.saturating_sub(b.view().used_ms) >= KEPT_MS) { return }
+    if std.mem.take(mut m.agents.kept) is .Some(b) { b.view().drop_all(vm) }
 }
 
 /// `AgentNearby`'s words for one object. What isn't known of it yet is asked for.
-priv fn seen(mut c: game.Call, n: Near) -> port.Seen {
+fn seen(mut c: game.Call, n: Near) -> port.Seen {
     let g = n.guid
     let kind = c.see.objects.kind(g) ?? .Item
     let s = port.Seen { guid: g, kind: near_kind(kind), x: n.x, y: n.y, z: n.z, distance: n.far }
@@ -202,7 +211,7 @@ fn Mind.learn_names(mut m: Mind, mut c: game.Call) {
 // --- For Lua ------------------------------------------------------------------------------------
 
 /// Pushes one object as a table.
-priv fn push_seen(vm: luavm.Vm, s: port.Seen) needs { luavm.Lua } {
+fn push_seen(vm: luavm.Vm, s: port.Seen) needs { luavm.Lua } {
     vm.push_table(0, 24)
     agents_guid(vm, "guid", s.guid)
     field_text(vm, "kind", s.kind)
@@ -225,11 +234,7 @@ priv fn push_seen(vm: luavm.Vm, s: port.Seen) needs { luavm.Lua } {
     field_bool(vm, "tapped_by_me", s.tapped_by_me)
     if s.target is .Some(x) { agents_guid(vm, "target", x) }
     if !s.npc.is_empty() {
-        vm.push_table(s.npc.len().to_u32(), 0)
-        for i in 0u64..s.npc.len() {
-            vm.push_text(s.npc[i])
-            let _ = vm.put_at(-2, i.to_u32() + 1)
-        }
+        push_offers(vm, s.npc)
         let _ = vm.put(-2, "npc")
     }
     agents_text(vm, "quest", s.quest)
@@ -239,33 +244,39 @@ priv fn push_seen(vm: luavm.Vm, s: port.Seen) needs { luavm.Lua } {
     agents_text(vm, "lock", s.lock)
     if s.taxi is .Some(known) { field_text(vm, "taxi", if known { "known" } else { "unknown" }) }
     if !s.quests.is_empty() {
-        vm.push_table(s.quests.len().to_u32(), 0)
-        for i in 0u64..s.quests.len() {
-            vm.push_table(0, 2)
-            field_num(vm, "id", s.quests[i].0.to_f64())
-            field_bool(vm, "complete", s.quests[i].1)
-            let _ = vm.put_at(-2, i.to_u32() + 1)
-        }
+        push_quests(vm, s.quests)
         let _ = vm.put(-2, "quests")
     }
 }
 
-/// `AgentNearby([yards]) -> list`
+/// What an NPC offers, as a list.
+fn push_offers(vm: luavm.Vm, all: [str]) needs { luavm.Lua } {
+    vm.push_table(all.len().to_u32(), 0)
+    for i in 0u64..all.len() {
+        vm.push_text(all[i])
+        let _ = vm.put_at(-2, i.to_u32() + 1)
+    }
+}
+
+/// The quests of a player, as a list.
+fn push_quests(vm: luavm.Vm, all: [(u32, bool)]) needs { luavm.Lua } {
+    vm.push_table(all.len().to_u32(), 0)
+    for i in 0u64..all.len() {
+        vm.push_table(0, 2)
+        field_num(vm, "id", all[i].0.to_f64())
+        field_bool(vm, "complete", all[i].1)
+        let _ = vm.put_at(-2, i.to_u32() + 1)
+    }
+}
+
+/// `AgentNearby([yards]) -> list`. Its tables are those of agents_kept.blood.
 fn agent_nearby(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     if wrong_num(vm, 1) is .Some(why) { return vm.fail(why) }
     let most = vm.num(1)
-    m.near(c)
-    vm.push_table(m.agents.near.len().to_u32(), 0)
-    let n: u32 = 0
-    for i in 0u64..m.agents.near.len() {
-        let x = m.agents.near[i]
-        if most is .Some(yards) && !(tenth(x.far) <= yards) { break }
-        // It may have gone since the list was made.
-        if !c.see.known(x.guid) { continue }
-        push_seen(vm, seen(mut c, x))
-        n += 1
-        let _ = vm.put_at(-2, n)
-    }
+    let b = m.near_now(c, vm)
+    let k = b.view_of_mut()
+    k[0].push(most, mut c, vm)
+    m.near_back(move b)
     // WrathPlus says here that a film hides who is near. We have none.
     vm.push_nil()
     2
@@ -282,15 +293,16 @@ fn agent_find_npc(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { lu
         return vm.fail("AgentFindNpc: no service \"$want\"; one of ${std.text.join(known, ", ")}")
     }
     let most = vm.num(2)
-    m.near(c)
-    for i in 0u64..m.agents.near.len() {
-        let x = m.agents.near[i]
+    let found: Option<Near> = .None
+    let b = m.near_now(c, vm)
+    for x in b.view().near {
         if most is .Some(yards) && !(tenth(x.far) <= yards) { break }
         if !c.see.is_unit(x.guid) || c.see.is_dead(x.guid) || c.see.field(x.guid, fields.UNIT_NPC_FLAGS) & bits == 0 { continue }
-        push_seen(vm, seen(mut c, x))
-        return 1
+        found = .Some(x)
+        break
     }
-    vm.push_nil()
+    m.near_back(move b)
+    if found is .Some(x) { push_seen(vm, seen(mut c, x)) } else { vm.push_nil() }
     1
 }
 

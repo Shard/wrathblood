@@ -40,6 +40,12 @@ pub struct Login {
     /// Nobody is watching, so log in again after a lost connection. Leave it off for an account that
     /// someone else may use: every new login throws out whoever holds the account.
     pub unattended: bool = false,
+    /// Somebody looks on who can choose a realm: when it isn't clear which one, the session stops at `.Picking`
+    /// with the list instead of ending or taking the first.
+    pub lists: bool = false,
+    /// Nobody has said yet who logs in. The session is over from the start and never dials: a program with a
+    /// login screen has one until its person has typed a name.
+    pub idle: bool = false,
 }
 
 /// What a session is waiting for.
@@ -48,6 +54,8 @@ pub enum Stage {
     /// Its first dial, or its next one after a loss.
     Waiting,
     LogonDial, Challenge, Proof, Realms,
+    /// At the list of realms, until someone chooses. Only with `Login.lists`.
+    Picking,
     WorldDial, Seed, Admission, Queued, Characters,
     /// At the character screen, until someone chooses.
     Choosing,
@@ -143,6 +151,7 @@ pub struct Session {
     proof: Option<Box<srp.Proof>>,
     pings: Pings,
     guid: u64,
+    /// The map we are on, and in a queue our place in it.
     map: u32,
     /// When this connection asked to enter the world.
     since: u64,
@@ -150,6 +159,8 @@ pub struct Session {
     /// Losses in a row.
     losses: u16,
     realm: u8,
+    /// Its kind, as the list has it.
+    kind: u8 = 0,
     /// Someone called `logout`.
     leaving: bool,
     /// The server has been asked to log us out and hasn't said no, nor yes to taking it back.
@@ -167,6 +178,8 @@ pub struct Session {
     back: bool,
     /// See `Session.hidden_addons`.
     hides: bool,
+    /// The list of realms was asked for, so it is shown whatever is in it.
+    listing: bool,
     lobby: Lobby,
     why: Option<Why>,
     stats: Stats,
@@ -179,9 +192,9 @@ priv fn nowhere(seed: [u8; 32]) -> world.World { world.World.keyed(drawn(seed, 0
 pub fn Session.new(move l: Login) -> Session {
     let named = !l.choose || l.unattended && !l.character.is_empty()
     Session {
-        world: nowhere(l.seed), login: move l, stage: .Waiting, until: 0, whole_by: NEVER,
+        world: nowhere(l.seed), stage: if l.idle { .Closed } else { .Waiting }, until: if l.idle { NEVER } else { 0 }, login: move l, whole_by: NEVER,
         frames: wire.Frames.new(), held: [], proof: .None, pings: Pings.new(), guid: 0, map: 0, since: NEVER,
-        draws: 0, losses: 0, realm: 0, leaving: false, asked: false, coming: false, picked: false, named, own: false, back: false, hides: false, lobby: Lobby {}, why: .None, stats: Stats {},
+        draws: 0, losses: 0, realm: 0, leaving: false, asked: false, coming: false, picked: false, named, own: false, back: false, hides: false, listing: false, lobby: Lobby {}, why: .None, stats: Stats {},
     }
 }
 
@@ -199,7 +212,7 @@ pub fn Session.name(s: Session) -> str { if s.picked { s.login.character.clone()
 pub fn Session.hidden_addons(s: Session) -> Vec<str> { if s.hides { [x.clone() for x in wire.ADDONS] } else { [] } }
 
 /// The map we are on.
-pub fn Session.map(s: Session) -> u32 { s.map }
+pub fn Session.map(s: Session) -> u32 { if s.stage is .Queued { 0 } else { s.map } }
 
 /// The name of the realm: the one that was asked for, or else the one it found. Empty until then.
 pub fn Session.realm_name(s: Session) -> str { s.login.realm.clone() }
@@ -295,7 +308,7 @@ fn Session.enter(mut s: Session, stage: Stage, until: u64) {
 }
 
 /// Asks for a connection to the logon server.
-priv fn Session.dial(mut s: Session, now_ms: u64, mut out: Out) {
+fn Session.dial(mut s: Session, now_ms: u64, mut out: Out) {
     if srp.name(s.login.account) is .None || srp.name(s.login.password) is .None { return s.end(.BadLogin, now_ms, mut out) }
     s.stats.logons = s.stats.logons.wrapping_add(1)
     let (host, port) = wire.host_port(s.login.logon, wire.LOGON_PORT)
@@ -304,7 +317,7 @@ priv fn Session.dial(mut s: Session, now_ms: u64, mut out: Out) {
 }
 
 /// Ends the connection, and the session too unless it may try again.
-priv fn Session.end(mut s: Session, why: Why, now_ms: u64, mut out: Out) {
+fn Session.end(mut s: Session, why: Why, now_ms: u64, mut out: Out) {
     // Only a login that held for a while clears the slate. That takes longer than the longest
     // delay, so two hosts that throw each other out of one account slow down for good.
     if std.u64.saturating_sub(now_ms, s.since) >= STEADY { s.losses = 0 }
@@ -319,6 +332,7 @@ priv fn Session.end(mut s: Session, why: Why, now_ms: u64, mut out: Out) {
     s.since = NEVER
     s.asked = false
     s.back = false
+    s.listing = false
     s.lobby = Lobby {}
     if again {
         let wait = delay(s.losses.to_u32(), std.bytes.load_u64_le(s.draw(), 0))
@@ -340,10 +354,15 @@ fn Session.logon_bytes(mut s: Session, data: [u8], now_ms: u64, mut out: Out) {
     let all = std.mem.take(mut s.held)
     all.push_bytes(data)
     let at: u64 = 0
+    // At `.Picking` the first in `all` is the list that is shown, until the whole of the next is there.
+    if s.stage is .Picking { return s.next_list(move all, now_ms, mut out) }
     while s.stage is .Challenge | .Proof | .Realms {
         let r = std.bytes.Reader.new(all[at..])
         match try s.reply(mut r, now_ms, mut out) {
-            .Ok(true) => at = at + r.pos(),
+            .Ok(true) => {
+                if s.stage is .Picking { s.held = all[at..].to_vec(); return }
+                at = at + r.pos()
+            },
             .Ok(false) => {
                 s.held = if at == 0 { move all } else { all[at..].to_vec() }
                 return
@@ -371,13 +390,14 @@ priv fn Session.reply(mut s: Session, mut r: std.bytes.Reader, now_ms: u64, mut 
         },
         _ => {
             let .Some(list) = wire.read_realms(mut r).map_err({ move e => no_logon(e, stage) })? else { return false }
+            if s.asks_for_realm(list) {
+                s.listing = false
+                s.lobby.changes = s.lobby.changes.wrapping_add(1)
+                s.enter(.Picking, NEVER)
+                return true
+            }
             let i = pick_realm(list, s.login.realm)?
-            s.realm = list[i].id
-            // The one it goes to is the one it comes back to.
-            if s.login.realm.is_empty() { s.login.realm = list[i].name.clone() }
-            let (host, port) = wire.host_port(list[i].address, wire.WORLD_PORT)
-            out.want = .Dial { host, port }
-            s.enter(.WorldDial, later(now_ms, DIAL))
+            s.go_to(list[i], now_ms, mut out)
         },
     }
     true
@@ -409,7 +429,7 @@ priv fn no_logon(e: wire.LogonErr, stage: Stage) -> Why {
     }
 }
 
-priv fn pick_realm(list: [wire.Realm], name: str) -> u64 fails { Why } {
+fn pick_realm(list: [wire.Realm], name: str) -> u64 fails { Why } {
     let asleep = false
     for i in 0u64..list.len() {
         if !named(list[i].name, name) { continue }
@@ -505,7 +525,12 @@ priv fn Session.on_admission(mut s: Session, op: u16, body: [u8], now_ms: u64, m
             s.send(wire.CMSG_CHAR_ENUM, [], mut out)
             s.enter(.Characters, later(now_ms, ANSWER))
         },
-        .Queued { .. } => s.enter(.Queued, later(now_ms, QUEUE)),
+        .Queued { position } => {
+            // There is no map yet, and every session pays for a field of its own.
+            s.map = position
+            s.lobby.changes = s.lobby.changes.wrapping_add(1)
+            s.enter(.Queued, later(now_ms, QUEUE))
+        },
         .Refused { code } => fail Why.WorldRefused { code },
     }
     .Ok

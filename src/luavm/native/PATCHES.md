@@ -28,6 +28,7 @@ Each place says `wrathblood`. `lua/lv_hooks.h` is what they ask of the shim.
 | `lbaselib.c` | `unpack` counts its range in 64 bits | the count of an int range may not fit an int, and values were written past the stack |
 | `ltable.c` | `#t` of a table made to mislead it stops at any border | it searched all of it from 1 |
 | `lvm.c` | text of more than 4,096 bytes is not a number | nobody means one, and reading it takes time by the square |
+| `lobject.h`, `ltable.c`, `ltable.h`, `lgc.c` | a table may lean on a row outside of it (`leans`): `luaH_getstr` reads there, and whatever else touches the table gives it fields of its own first; the collector marks what rows hold | hundreds of tables of twenty fields each are made ten times a second and hardly read: see `rows.c` |
 | `luaconf.h` | `LUAL_BUFFERSIZE` is 1,024 everywhere | glibc's `BUFSIZ` is 8,192, and 200 nested calls may each have one on the C stack |
 
 The C is built with `-fwrapv`, because Lua looks for overflow after it happened.

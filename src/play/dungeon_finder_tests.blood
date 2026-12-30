@@ -269,3 +269,123 @@ test "broken packets of the finder change nothing" {
     d.mangle(wire.SMSG_LFG_JOIN_RESULT, words_of([6, 0]))
     for op in [wire.SMSG_LFG_OFFER_CONTINUE, wire.SMSG_LFG_TELEPORT_DENIED, wire.SMSG_OPEN_LFG_DUNGEON_FINDER] { d.holds(op, words_of([1])) }
 }
+
+test "what we ask, answer and vote is known before the server says so" {
+    let d = a_finder()
+    // Whoever has just come in asks two things, and they don't count for the three in ten seconds.
+    d.play.finder.greet(mut d.tx)
+    assert ops_in(d.tx) == [wire.CMSG_LFG_GET_STATUS, wire.CMSG_LFD_PLAYER_LOCK_INFO_REQUEST] && d.play.finder.heap() == 0
+    d.tx.clear()
+    assert !d.play.finder.has_asked() && d.play.finder.locked_count() is .None && d.play.finder.own_vote() is .None && !d.play.finder.accepted()
+    // Why the others can't come, with the refusal, and an empty list is a list too.
+    let j = Ink.new()
+    j.words([6, 0])
+    j.byte(1)
+    j.guid(MATE)
+    j.words([1, DEADMINES, 2])
+    assert d.hears(wire.SMSG_LFG_JOIN_RESULT, j.b) == [Note.Finder(.Says(.FinderNoSlotsGroup))] && d.play.finder.locked_count() == .Some(1u64)
+    assert d.hears(wire.SMSG_LFG_JOIN_RESULT, words_of([6, 0])).len() == 1 && d.play.finder.locked_count() == .Some(0u64)
+    assert d.play.join_finder(proto.finder.DAMAGE, [261u32], b"", d.now, eyes(d.world, d.tables), mut d.tx) is .None && d.play.finder.has_asked()
+    assert d.play.finder.leave(mut d.tx) is .None && !d.play.finder.has_asked()
+    // Forty of the seconds were over when it came.
+    let _ = d.hears(wire.SMSG_LFG_QUEUE_STATUS, a_queue([1u8, 0u8, 0u8]))
+    assert d.play.finder.queue_began() is .Some(q) && q.1 == d.now - 40_000
+    let _ = d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 0u8, 0u8]]))
+    assert d.play.finder.answer(true, d.now, mut d.tx) is .None && d.play.finder.accepted()
+    let _ = d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 0, 1))
+    assert d.play.finder.vote(false, d.now, mut d.tx) is .None && d.play.finder.own_vote() == .Some(false)
+    let _ = d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 1, 1))
+    assert d.play.finder.own_vote() is .None
+}
+
+/// SMSG_UPDATE_LFG_LIST: players with their level, the first `count` of them from `from`.
+priv fn some_seekers(entry: u32, changes: bool, gone: [u64], from: u64, count: u32) -> std.bytes.Bytes {
+    let b = Ink.new()
+    b.words([2, entry])
+    b.byte(if changes { 1 } else { 0 })
+    if changes {
+        b.words([gone.len().to_u32()])
+        for g in gone { b.guid(g) }
+    }
+    b.words([1, 0])
+    b.guid(0x99)
+    b.words([2])
+    b.text(b"lfm")
+    b.words([count, 0])
+    for i in 0u64..count.to_u64() {
+        b.guid(from + i)
+        b.words([2])
+        b.text(b"tank")
+    }
+    b.b
+}
+
+test "who looks for a raid: a whole list, changes, and no more than anybody reads" {
+    let d = a_finder()
+    d.play.finder.seek_raid(RAID_LIST, mut d.notes, mut d.tx)
+    d.play.finder.seek_raid(RAID_LIST, mut d.notes, mut d.tx)
+    assert is_just(d.tx, wire.CMSG_SEARCH_LFG_JOIN, words_of([RAID_LIST])) && d.notes.list == [Note.Finder(.Listed)]
+    d.holds(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, true, [3u64], 0x1000, 2))
+    d.play.finder.stop_seeking(mut d.notes, mut d.tx)
+    d.play.finder.seek_raid(RAID_LIST, mut d.notes, mut d.tx)
+    let n = (0u64, 0u64)
+    assert d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, false, [], 0x1000, 3)) == [Note.Finder(.Listed)]
+    d.play.finder.with_raids({ l => n = (l.groups.len(), l.players.len()) })
+    assert n == (1u64, 3u64)
+    // One goes and two come, one of whom was there.
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, true, [0x1000u64], 0x1002, 2))
+    d.play.finder.with_raids({ l => n = (l.groups.len(), l.players.len()) })
+    assert n == (1u64, 3u64)
+    // Changes to another list are a list of their own.
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST + 1, true, [], 0x1000, 1))
+    d.play.finder.with_raids({ l => n = (l.groups.len(), l.players.len()) })
+    assert n == (1u64, 1u64)
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, false, [], 0x1000, 1500))
+    d.play.finder.with_raids({ l => n = (l.groups.len(), l.players.len()) })
+    assert n == (1u64, MOST_SEEKERS) && d.play.finder.heap() < 400_000
+    d.tx.clear()
+    d.play.finder.stop_seeking(mut d.notes, mut d.tx)
+    assert is_just(d.tx, wire.CMSG_SEARCH_LFG_LEAVE, words_of([RAID_LIST]))
+}
+
+test "turned off, the finder shuts what it had asked us" {
+    let d = a_finder()
+    let _ = d.hears(wire.SMSG_LFG_PROPOSAL_UPDATE, a_group(9, 0, [[1u8, 0u8, 0u8]]))
+    let _ = d.hears(wire.SMSG_LFG_ROLE_CHECK_UPDATE, a_check(2, 1, [(ME, 0u8, 0u32)]))
+    let _ = d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(1, 0, 1))
+    assert d.hears(wire.SMSG_LFG_DISABLED, []) == [Note.Finder(.Changed), .Finder(.ProposalFailed), .Finder(.RolesOver), .Finder(.Vote), .Finder(.Says(.FinderOff))]
+    // What is over isn't told to be over: a check that ended, a vote that was counted.
+    let _ = d.hears(wire.SMSG_LFG_ROLE_CHECK_UPDATE, a_check(5, 0, [(ME, 0u8, 0u32)]))
+    let _ = d.hears(wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, a_vote(0, 1, 3))
+    assert d.hears(wire.SMSG_LFG_DISABLED, []) == [Note.Finder(.Changed), .Finder(.Says(.FinderOff))] && d.play.finder.heap() == 0
+}
+
+test "a body that no finder sends is neither kept nor told" {
+    let d = a_finder()
+    // Whole ones, but for the comment that never ends.
+    let long = [0x61u8; 70_000]
+    assert d.got(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(5, .Some(1), [DEADMINES], long)) && d.notes.bad == 1u32 && d.notes.list.is_empty() && d.play.finder.heap() == 0
+    assert d.hears(wire.SMSG_LFG_UPDATE_PLAYER, alone_now(5, .Some(1), [DEADMINES], long[..60_000])).len() == 2
+}
+
+test "a flood of those who look for a raid asks for no more names than are shown, and takes no more time" {
+    let d = a_finder()
+    d.play.finder.seek_raid(RAID_LIST, mut d.notes, mut d.tx)
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, false, [], 0x1000, 1500))
+    let asked = 0u64
+    for op in ops_in(d.notes.tx) { if op == wire.CMSG_NAME_QUERY { asked += 1 } }
+    assert asked > 0 && asked <= MOST_SEEKERS
+    // Whoever comes after so many rows isn't looked at, whether he is new, known or gone.
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, some_seekers(RAID_LIST, false, [], 0x1000, 2))
+    let same = Ink.new()
+    same.words([2, RAID_LIST])
+    same.byte(1)
+    same.words([5000])
+    for _ in 0u32..5000 { same.guid(0x5000) }
+    same.words([0, 0, 0, 0])
+    let last = 0u64
+    same.b.put_u64_le(9 + 4 + 8 * 4999, 0x1000)
+    let _ = d.hears(wire.SMSG_UPDATE_LFG_LIST, same.b)
+    d.play.finder.with_raids({ l => last = l.players.len() })
+    assert last == 2
+}

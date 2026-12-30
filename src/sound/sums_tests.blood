@@ -1,0 +1,152 @@
+/// The sums, the limiter, the echo and the settings. Expected values are those of WrathPlus's tests in
+/// sound/{math,limiter}.rs.
+namespace sound
+
+test "one shot is louder or fainter by a draw, and never over full" {
+    // The draw in the middle changes nothing.
+    assert varied_volume(.Some(15), 0.8, 1.0) == 0.8
+    assert near_to(varied_volume(.Some(30), 0.8, 1.0), 0.95, 0.000001) && near_to(varied_volume(.Some(0), 0.8, 1.0), 0.65, 0.000001)
+    assert varied_volume(.Some(30), 0.95, 1.0) == 1.0 && varied_volume(.Some(15), 0.8, 0.0) == 0.0 && varied_volume(.None, 0.5, 1.0) == 0.5
+    assert varied_rate(15) == 22050 && varied_rate(0) == 18742 && varied_rate(30) == 25357
+    assert draw_of(0) == 0 && draw_of(0xffff_ffff) == 30 && draw_of(1 << 31) == 15
+    for raw in [1u32, 0x1234_5678, 0xdead_beef] { assert draw_of(raw) <= 30 }
+}
+
+test "far away it is fainter, and at the limit nothing" {
+    for (d, left) in [(0.0f32, 1.0f32), (80.0, 1.0), (90.0, 1.0), (95.0, 0.5), (100.0, 0.0), (140.0, 0.0)] { assert near_to(at_the_edge(d * d, 100.0), left, 0.00001) }
+    assert at_the_edge(99999.0, 0.0) == 1.0
+    assert audible(99.9 * 99.9, 100.0) && !audible(100.0 * 100.0, 100.0) && audible(1e12, 0.0)
+    assert falloff(16.0, 8.0) == 1.0 && falloff(64.0, 8.0) == 1.0 && falloff(100.0, 0.0) == 1.0
+    // Twice as far as the near distance: 8 / (8 + 4 * 8).
+    assert near_to(falloff(256.0, 8.0), 0.2, 0.000001)
+}
+
+test "each side has what comes from it" {
+    let e = Ear { at: [100.0, 50.0, 10.0], yaw: 0.0 }
+    // He looks north, along x. West is y, on his left.
+    let left = sides(e, [100.0, 60.0, 10.0])
+    let right = sides(e, [100.0, 40.0, 10.0])
+    assert left[0] > 1.3 && left[1] < 0.5 && left[1] > 0.1 && near_to(left[0], right[1], 0.0001) && near_to(left[1], right[0], 0.0001)
+    for at in [[110.0f32, 50.0, 10.0], [90.0, 50.0, 10.0], [100.0, 50.0, 30.0], [100.0, 50.0, 10.0]] { let s = sides(e, at); assert near_to(s[0], 1.0, 0.0001) && near_to(s[1], 1.0, 0.0001) }
+    // He turns to the west, and what was on his left is ahead.
+    let turned = sides(Ear { yaw: std.f32.PI / 2.0, ..e }, [100.0, 60.0, 10.0])
+    assert near_to(turned[0], 1.0, 0.0001) && near_to(turned[1], 1.0, 0.0001)
+    // What was ahead is on his right.
+    assert sides(Ear { yaw: std.f32.PI / 2.0, ..e }, [110.0, 50.0, 10.0])[1] > 1.3
+    // Together the ears always get the same, and nothing jumps when it passes under him.
+    let last = 1.0f32
+    for i in 0u32..=200 {
+        let s = sides(e, [100.0, 40.0 + i.to_f32() * 0.1, 10.0])
+        assert near_to(s[0] * s[0] + s[1] * s[1], 2.0, 0.0001)
+        if i > 0 { assert (s[0] - last).abs() < 0.06 }
+        last = s[0]
+    }
+}
+
+fn tone(n: u64, hz: f32, loud: f32) -> Vec<f32> { let b: Vec<f32> = []; for i in 0u64..n { let x = loud * (i.to_f32() * hz * 2.0 * std.f32.PI / 48000.0).sin(); b.push(x); b.push(x) }; b }
+fn most(b: [f32]) -> f32 { let m = 0.0f32; for x in b { m = m.max(x.abs()) }; m }
+
+test "the limiter never lets anything over its ceiling" {
+    for loud in [2.0f32, 5.0, 12.0, 40.0] {
+        let l = Limiter.new()
+        let b = tone(9600, 440.0, loud)
+        // In blocks, as the mixer calls it.
+        for k in 0u64..9600 / BLOCK { let _ = l.pass(mut b[k * BLOCK * 2..(k + 1) * BLOCK * 2]) }
+        assert most(b.view_of()[0..9600 / BLOCK * BLOCK * 2]) <= CEILING + 0.00001
+    }
+    // One loud sample out of silence.
+    let l = Limiter.new()
+    let b = Vec.filled(1024, 0.0f32)
+    b[600] = 5.0
+    b[601] = 5.0
+    b[602] = -5.0
+    let deepest = l.pass(mut b)
+    assert most(b) <= CEILING + 0.00001 && most(b) > 0.9 && deepest < 0.21
+}
+
+test "a loud sample at the end of a block isn't forgotten in the next" {
+    let l = Limiter.new()
+    let b = Vec.filled(BLOCK * 2, 0.0f32)
+    for _ in 0..3 { let _ = l.pass(mut b) }
+    b[BLOCK * 2 - 2] = 0.9905
+    let _ = l.pass(mut b)
+    let b = Vec.filled(BLOCK * 2, 0.0f32)
+    let _ = l.pass(mut b)
+    assert most(b) > 0.98 && most(b) <= CEILING + 0.00001
+}
+
+test "what is quiet only comes 2 ms later" {
+    let l = Limiter.new()
+    let was = tone(2048, 220.0, 0.5)
+    let b = was.clone()
+    assert l.pass(mut b) == 1.0
+    for i in AHEAD * 2..4096 { assert b[i] == was[i - AHEAD * 2] }
+    // Calm again after something loud, it is the same again, without a step on the way.
+    let b = tone(4800, 440.0, 3.0)
+    let _ = l.pass(mut b)
+    let was = tone(96000, 220.0, 0.5)
+    let b = was.clone()
+    for k in 0u64..375 { let _ = l.pass(mut b[k * 512..(k + 1) * 512]) }
+    for i in 150_000u64..192_000 { assert (b[i] - was[i - AHEAD * 2]).abs() < 0.0001 }
+    for i in 2u64..192_000 { assert (b[i] - b[i - 2]).abs() < 0.1 || i < 300 }
+}
+
+test "the loudness is back a second after a burst, on both sides alike" {
+    let l = Limiter.new()
+    let b = Vec.filled(4800, 5.0f32)
+    let _ = l.pass(mut b)
+    let low = l.gain
+    assert low < 0.3
+    let b = Vec.filled(24000, 0.0f32)
+    let _ = l.pass(mut b)
+    assert l.gain > 1.0 - (1.0 - low) * 0.2
+    for _ in 0..3 { let _ = l.pass(mut b) }
+    assert l.gain > 0.999
+    let l = Limiter.new()
+    let b: Vec<f32> = [if i % 2 == 0 { 4.0 } else { 1.0 } for i in 0u64..4000]
+    let _ = l.pass(mut b)
+    for i in AHEAD + 200..2000 { assert near_to(b[i * 2] / b[i * 2 + 1], 4.0, 0.001) }
+    // Turned off while it holds something down, it lets go slowly.
+    l.on = false
+    let last = l.gain
+    for _ in 0..24000 { let _ = l.step(4.0, 1.0); assert l.gain - last < 0.01; last = l.gain }
+    assert last > 0.98
+}
+
+test "the echo rings on after the sound, and dies" {
+    // A row of a big hall, and one that isn't sane.
+    let e = Echo.of(3.6, 0.7, -1000, -300, 200)
+    assert near_to(e.back, 0.9333, 0.001) && e.loud > 0.3 && e.loud < 0.5
+    for bad in [Echo.of(std.f32.NAN, 0.0, 0, 0, 0), Echo.of(0.0, std.f32.INFINITY, 9999, -99999, 9999), Echo.of(-1.0, -1.0, -10000, 0, -10000)] { assert bad.back >= 0.0 && bad.back <= 0.98 && bad.dull >= 0.0 && bad.dull <= 1.0 && bad.loud >= 0.0 && bad.loud < 2.1 }
+    let h = Hall.new()
+    h.wanted = e
+    let dry = Vec.filled(BLOCK, 0.0f32)
+    let loudest: Vec<f32> = []
+    for k in 0..800 {
+        dry[0] = if k == 3 { 1.0 } else { 0.0 }
+        let bus = Vec.filled(BLOCK * 2, 0.0f32)
+        h.pass(dry, mut bus)
+        loudest.push(most(bus))
+    }
+    // Nothing comes back sooner than after the shortest way, 23 ms.
+    assert loudest[3] == 0.0 && loudest[5] == 0.0
+    let (early, late, end): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for k in 10u64..40 { early = early.max(loudest[k]) }
+    for k in 200u64..230 { late = late.max(loudest[k]) }
+    for k in 770u64..800 { end = end.max(loudest[k]) }
+    assert early > 0.001 && late < early * 0.7 && late > early * 0.01 && end < early * 0.05
+}
+
+test "the settings are the game's, and junk in them does no harm" {
+    let s = Settings {}
+    assert s.level(.Sfx) == 1.0 && s.level(.Music) == 0.4 && s.level(.Air) == 0.6 && s.voices == 32 && !s.behind && !s.echo && s.at_character
+    assert s.set("sound_sfxvolume", "0.25") && s.set("Sound_MusicVolume", " 0.5 ") && s.set("SOUND_NUMCHANNELS", "64") && s.level(.Sfx) == 0.25 && s.level(.Music) == 0.5 && s.voices == 64
+    assert s.set("Sound_EnableMusic", "0") && s.level(.Music) == 0.0 && s.level(.Air) == 0.6
+    assert s.set("Sound_EnableAllSound", "0") && s.level(.Sfx) == 0.0 && s.level(.Air) == 0.0
+    assert !s.set("Sound_Nothing", "1") && !s.set("", "")
+    for junk in ["", "nan", "inf", "-1e99", "1e99", "loud", "\n"] {
+        for name in SETTINGS { assert s.set(name, junk) }
+        for c in [Class.Sfx, .Music, .Air] { assert s.level(c) >= 0.0 && s.level(c) <= 1.0 }
+        assert s.voices >= 12 && s.voices <= 64 && s.speaker <= 1000
+    }
+}

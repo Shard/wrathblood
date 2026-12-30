@@ -1,0 +1,150 @@
+/// Which music and which ambience a place has: pieces with silence between them, a greeting for whoever comes
+/// to a town, birds by day and crickets by night, rain, and the hum of a cellar.
+///
+/// From wrathplus-app-world/src/sound/{zone,interior,weather,net,cinematic}.rs, and what an area, a room and a
+/// piece say of it from lore.blood. The rules, in short: only another row of ZoneMusic changes the music, not
+/// another area; a piece that ended is followed by silence of a chance length; an ambience crosses over in five
+/// seconds, but at once when one goes under water or comes up.
+///
+/// Not here: pausing a script's music for a film, since there are no films yet.
+namespace sound
+
+/// Where the listener is, once the land around him is there.
+@derive(Copy)
+pub struct Around {
+    /// A row of AreaTable, or 0 while nobody knows.
+    pub area: u32 = 0
+    /// Of a building, if he is indoors.
+    pub room: Option<Room> = .None
+    /// Of the game's day, 0 to 1439.
+    pub minute: u32 = 720
+    pub ghost: bool = false
+    /// The listener's ears are under water.
+    pub drowned: bool = false
+    /// The kit of the weather, or 0.
+    pub weather: u32 = 0
+}
+
+/// Day is from half past five in the morning to nine in the evening.
+const DAWN: u32 = 330
+const DUSK: u32 = 1260
+pub fn is_night(minute: u32) -> bool { minute < DAWN || minute >= DUSK }
+
+const BED_FADE: f32 = 5.0
+const COVER_FADE: f32 = 0.25
+/// Silence after a script's music, after a film, and after the server's when nothing says how long.
+const AFTER_SCRIPT: f64 = 6.0
+const AFTER_FILM: f64 = 3.0
+
+pub struct Mood {
+    area: u32 = 0
+    room: Option<Room> = .None
+    place: Place = Place {}
+    /// The row of ZoneMusic whose music it is.
+    row: u32 = 0
+    /// When the next piece is due, on the caller's clock.
+    next: Option<f64> = .None
+    plays: bool = false
+    bed: u32 = 0
+    drowned: bool = false
+    /// When each greeting was played last. It outlives everything else.
+    intros: Map<u32, f64> = Map.new()
+    calls: u32 = 0
+    film: bool = false
+}
+
+pub fn Mood.new() -> Mood { Mood {} }
+
+/// The row of SoundProviderPreferences for how it echoes here, or 0.
+pub fn Mood.hall(m: Mood) -> u32 { m.place.hall[if m.drowned { 1 } else { 0 }] }
+
+/// Forgets where it was, so that the next place begins anew, and lets all fade.
+priv fn Mood.forget(mut m: Mood, mut s: Sounds) {
+    s.empty(.Zone, COVER_FADE)
+    s.empty(.Air, COVER_FADE)
+    let old = std.mem.replace(mut m.intros, Map.new())
+    m = Mood { intros: old, calls: s.music_calls }
+}
+
+/// One turn for each picture. `a`: nothing while a loading screen is up. `now`: seconds of a clock that goes on.
+pub fn Mood.turn(mut m: Mood, l: Lore, mut s: Sounds, now: f64, a: Option<Around>) {
+    let .Some(a) = a else {
+        if m.area != 0 || m.plays || m.bed != 0 || m.row != 0 { m.forget(mut s) }
+        return
+    }
+    let phase: u64 = if is_night(a.minute) { 1 } else { 0 }
+    if s.music_calls != m.calls { m.calls = s.music_calls; m.next = .Some(now + AFTER_SCRIPT) }
+    let film = s.filled(.Film)
+    if film != m.film {
+        m.film = film
+        if film { m.plays = false; m.next = .None; s.empty(.Zone, 0.0) } else if !s.filled(.Lua) { m.next = .Some(now + AFTER_FILM) }
+    }
+    if a.area != m.area || a.room != m.room {
+        m.area = a.area
+        m.room = a.room
+        let p = l.area(a.area)
+        if a.room is .Some(r) && l.room(r) is .Some(own) { p = own.over(p) }
+        m.place = p
+        if p.music != m.row {
+            m.row = p.music
+            s.empty(.Zone, MUSIC_FADE)
+            m.plays = false
+            m.begin(l, mut s, now, phase)
+        }
+    }
+    m.breathe(l, mut s, a, phase)
+
+    if m.plays && !s.filled(.Zone) {
+        m.plays = false
+        // A script's music has set its own time.
+        if !s.filled(.Lua) && !m.film { m.next = m.silence(l, mut s, now, phase) }
+    }
+    if m.next is .Some(t) && now >= t && !m.plays {
+        match l.tunes(m.row) {
+            .None => m.next = .None,
+            .Some(t) => if t.kits[phase] != 0 && s.fill(.Zone, .Kit(t.kits[phase]), Fades { out: MUSIC_FADE }) { m.plays = true; m.next = .None },
+        }
+    }
+}
+
+/// Another zone: its greeting, unless that was heard a short time ago, or else a piece of its music at once.
+priv fn Mood.begin(mut m: Mood, l: Lore, mut s: Sounds, now: f64, phase: u64) {
+    m.next = .None
+    let (kit, minutes) = l.intro(m.place.intro)
+    let rested: bool = if (try m.intros.get(m.place.intro)) is .Ok(t) { now >= t + minutes.to_f64() * 60.0 } else { true }
+    if kit != 0 && rested && s.fill(.Zone, .Kit(kit), Fades { out: MUSIC_FADE }) {
+        m.intros.insert(m.place.intro, now)
+        m.plays = true
+        return
+    }
+    let .Some(t) = l.tunes(m.row) else { return }
+    if t.kits[phase] != 0 && s.fill(.Zone, .Kit(t.kits[phase]), Fades { out: MUSIC_FADE }) { m.plays = true } else { m.next = .Some(now) }
+}
+
+/// When the next piece begins after one that ended.
+priv fn Mood.silence(m: Mood, l: Lore, mut s: Sounds, now: f64, phase: u64) -> Option<f64> {
+    if m.row == 0 { return .None }
+    if s.settings.no_delay { return .Some(now) }
+    let .Some(t) = l.tunes(m.row) else { return .Some(now + AFTER_SCRIPT) }
+    let (least, most) = (t.least[phase], t.most[phase])
+    let ms = if most > least { least.to_u64() + s.roll().to_u64() % ((most - least).to_u64() + 1) } else { least.to_u64() }
+    .Some(now + ms.to_f64() / 1000.0)
+}
+
+/// What sounds all the time.
+priv fn Mood.breathe(mut m: Mood, l: Lore, mut s: Sounds, a: Around, phase: u64) {
+    let own = l.bed(m.place.bed)[phase]
+    let bed = if a.ghost { s.kits.ghost_bed() } else if a.drowned { s.kits.water_bed() } else if a.weather != 0 && a.room is .None { a.weather } else if own != 0 || a.room is .None { own } else { l.bed(l.area(a.area).bed)[phase] }
+    if bed != m.bed {
+        let fade: f32 = if a.drowned != m.drowned { 0.0 } else { BED_FADE }
+        m.bed = bed
+        if bed == 0 || !s.fill(.Air, .Kit(bed), Fades { out: fade, into: fade, loops: true }) { s.empty(.Air, fade) }
+    }
+    m.drowned = a.drowned
+}
+
+/// The server wants a piece to be heard here.
+pub fn Mood.play(mut m: Mood, mut s: Sounds, kit: u32) {
+    if s.slot_kit(.Zone) == kit { return }
+    if s.fill(.Zone, .Kit(kit), Fades { out: MUSIC_FADE }) { m.plays = true; m.next = .None }
+}

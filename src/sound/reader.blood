@@ -1,0 +1,148 @@
+/// Whoever reads the files for the mixer: short sounds whole, long ones a piece at a time.
+///
+/// WrathPlus unpacks a short sound on the thread that draws, when it is first played, and leaves long ones to
+/// a thread of `kira` for each. Here one thread does it all, and the short ones first.
+namespace sound
+
+/// A sound that is longer isn't kept whole.
+const WHOLE_SECONDS: u32 = 20
+/// Pieces of a second in which a long sound comes, and how much of that the first one has: it should begin at
+/// once.
+const PIECES: u32 = 2
+const FIRST: u32 = 5
+/// No file of a sound is larger. The longest film's has 11 MB.
+const MOST_FILE: u64 = 64 << 20
+
+/// One long sound.
+priv struct Reel {
+    voice: u32
+    loops: bool
+    file: Vec<u8>
+    wave: Option<Wave>
+    mp3: Option<Mp3>
+    at: u64
+    /// The last samples that were given, and what was missing at the last new beginning (see `Tone.bend`), of
+    /// which so many frames are to come.
+    tail: Vec<i16>
+    jump: [f32; 2]
+    smooth: u32
+}
+
+pub struct Reader { reels: Vec<Reel> }
+
+pub fn Reader.new() -> Reader { Reader { reels: [] } }
+pub fn Reader.close(mut r: Reader) needs { System } { for x in r.reels { x.close() }; r.reels.clear() }
+
+priv fn Reel.close(r: Reel) needs { System } { if r.mp3 is .Some(m) { m.close() } }
+
+/// What the bytes are is seen in themselves and not in the file's name: addons are careless.
+priv fn open_reel(voice: u32, move file: Vec<u8>, loops: bool) -> Result<Reel, str> needs { System } {
+    if file.len() > MOST_FILE { return .Err("it is too large") }
+    let wave: Option<Wave> = .None
+    try { wave = .Some(Wave.read(file)?) } catch { e => if e != .NotWav { return .Err("$e") } }
+    if wave.is_some() { return .Ok(Reel { voice, loops, file: move file, wave: move wave, mp3: .None, at: 0, tail: [], jump: [0.0, 0.0], smooth: 0 }) }
+    let .Some(m) = Mp3.open(file) else { return .Err("it is neither WAV nor MP3") }
+    // The system has a copy.
+    .Ok(Reel { voice, loops, file: [], wave: .None, mp3: .Some(m), at: 0, tail: [], jump: [0.0, 0.0], smooth: 0 })
+}
+
+priv fn Reel.kind(r: Reel) -> (u32, u32) { if r.wave is .Some(w) { (w.channels, w.rate) } else if r.mp3 is .Some(m) { (m.channels, m.rate) } else { (1, RATE) } }
+
+/// Adds so many frames, and goes round if it does that. True when nothing comes after them.
+priv fn Reel.read(mut r: Reel, frames: u64, mut out: Vec<i16>) -> bool needs { System } {
+    let ch = r.kind().0.to_u64()
+    let want = out.len() + frames * ch
+    // A file that has nothing after a new beginning would go round for ever.
+    let fresh = r.at == 0
+    while out.len() < want {
+        let was = out.len()
+        if r.wave is .Some(w) { r.at = w.unpack(r.file, r.at, (want - was) / ch, mut out) }
+        else if r.mp3 is .Some(m) { r.at += m.read((want - was) / ch, mut out) }
+        if r.loops { r.join(mut out, was, fresh, ch) }
+        if out.len() >= want { break }
+        if out.len() == was && fresh { return true }
+        if !r.loops { return true }
+        r.at = 0
+        fresh = true
+        if r.mp3 is .Some(m) && !m.rewind() { return true }
+    }
+    false
+}
+
+/// Makes the end fit the beginning where it goes round. `from`: what was read just now begins there.
+priv fn Reel.join(mut r: Reel, mut out: Vec<i16>, from: u64, begins: bool, ch: u64) {
+    if begins && r.tail.len() == LOOKED * ch && out.len() - from >= LOOKED * ch {
+        let both = out.view_of()[from..from + LOOKED * ch].to_vec()
+        both.append_copy(r.tail)
+        r.jump = [seam_of(both, ch, 0), if ch == 2 { seam_of(both, ch, 1) } else { 0.0 }]
+        r.smooth = r.span()
+    }
+    // The next beginning is compared with the file's own end.
+    let n = std.num.min(out.len() - from, LOOKED * ch)
+    for k in out.len() - n..out.len() { r.tail.push(out[k]) }
+    if r.tail.len() > LOOKED * ch { r.tail = r.tail.view_of()[r.tail.len() - LOOKED * ch..].to_vec() }
+    let (i, span) = (from, r.span().to_f32())
+    while r.smooth > 0 && i + ch <= out.len() {
+        let left = r.smooth.to_f32() / span
+        for c in 0u64..ch { out[i + c] = (out[i + c].to_f32() + r.jump[c] * left * left).clamp(-32768.0, 32767.0).to_i32().to_i16() }
+        r.smooth -= 1
+        i += ch
+    }
+}
+/// How many frames of the file are as long as `SMOOTH` of ours.
+priv fn Reel.span(r: Reel) -> u32 { std.num.max(r.kind().1 * SMOOTH / RATE, 1) }
+
+/// Does one errand and says what came of it with `tell`. `read` fills a buffer with a file.
+pub fn Reader.run(mut r: Reader, move e: Errand, read: |str, mut Vec<u8>| -> bool, tell: |move Order| -> ()) needs { System } {
+    match move e {
+        .Fetch { clip, path } => tell(.Clip { clip, got: whole(path, read) }),
+        .Open { voice, path, loops } => {
+            let b: Vec<u8> = []
+            if !read(path, mut b) { tell(.Piece { voice, got: .Nothing("there is no such file"), last: true }); return }
+            match move open_reel(voice, move b, loops) {
+                .Err(why) => tell(.Piece { voice, got: .Nothing(move why), last: true }),
+                .Ok(x) => {
+                    let (channels, rate) = x.kind()
+                    let samples: Vec<i16> = []
+                    let last = x.read((rate / FIRST).to_u64(), mut samples)
+                    let empty = samples.is_empty()
+                    tell(.Piece { voice, got: if empty { .Nothing("it has no samples") } else { .Sound(Pcm { samples: move samples, channels, rate }) }, last })
+                    if last { x.close() } else { r.reels.push(move x) }
+                },
+            }
+        },
+        .More { voice } => {
+            let .Some(i) = r.reels.find_index({ x => x.voice == voice }) else { return }
+            let (channels, rate) = r.reels[i].kind()
+            let samples: Vec<i16> = []
+            let last = r.reels[i].read((rate / PIECES).to_u64(), mut samples)
+            tell(.Piece { voice, got: .Sound(Pcm { samples: move samples, channels, rate }), last })
+            if last { r.drop(voice) }
+        },
+        .Shut { voice } => r.drop(voice),
+        .List => tell(.Names(speakers())),
+    }
+}
+
+priv fn Reader.drop(mut r: Reader, voice: u32) needs { System } {
+    if r.reels.find_index({ x => x.voice == voice }) is .Some(i) && r.reels.try_remove(i) is .Some(x) { x.close() }
+}
+
+/// All of a short sound.
+priv fn whole(path: str, read: |str, mut Vec<u8>| -> bool) -> Got needs { System } {
+    let b: Vec<u8> = []
+    if !read(path, mut b) { return .Nothing("there is no such file") }
+    match move open_reel(0, move b, false) {
+        .Err(why) => .Nothing(move why),
+        .Ok(x) => {
+            let (channels, rate) = x.kind()
+            let most = (rate * WHOLE_SECONDS).to_u64()
+            if x.wave is .Some(w) && w.frames() > most { return .Long }
+            let samples: Vec<i16> = []
+            let last = x.read(most + 1, mut samples)
+            x.close()
+            if !last { return .Long }
+            if samples.is_empty() { .Nothing("it has no samples") } else { .Sound(Pcm { samples: move samples, channels, rate }) }
+        },
+    }
+}

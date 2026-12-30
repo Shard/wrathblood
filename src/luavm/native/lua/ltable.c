@@ -161,8 +161,9 @@ static int findindex (lua_State *L, Table *t, StkId key) {
 
 
 int luaH_next (lua_State *L, Table *t, StkId key) {
-  int i = findindex(L, t, key);  /* find original element */
-  int from = i;
+  int i, from;
+  if (t->leans) lv_row_open(t);  /* wrathblood */
+  from = i = findindex(L, t, key);  /* find original element */
   for (i++; i < t->sizearray; i++) {  /* try first array part */
     if (!ttisnil(&t->array[i])) {  /* a non-nil value? */
       if (i - from > 64) lv_charge(L, (unsigned long)(i - from) >> 3);  /* wrathblood */
@@ -331,7 +332,9 @@ static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
 
 
 void luaH_resizearray (lua_State *L, Table *t, int nasize) {
-  int nsize = (t->node == dummynode) ? 0 : sizenode(t);
+  int nsize;
+  if (t->leans) lv_row_open(t);  /* wrathblood */
+  nsize = (t->node == dummynode) ? 0 : sizenode(t);
   resize(L, t, nasize, nsize);
 }
 
@@ -366,6 +369,7 @@ Table *luaH_new (lua_State *L, int narray, int nhash) {
   luaC_link(L, obj2gco(t), LUA_TTABLE);
   t->metatable = NULL;
   t->flags = cast_byte(~0);
+  t->leans = 0;
   /* temporary values (kept only if some malloc fails) */
   t->array = NULL;
   t->sizearray = 0;
@@ -378,10 +382,37 @@ Table *luaH_new (lua_State *L, int narray, int nhash) {
 
 
 void luaH_free (lua_State *L, Table *t) {
+  if (t->leans) lv_row_left(L, t);  /* wrathblood */
   if (t->node != dummynode)
     luaM_freearray(L, t->node, sizenode(t), Node);
   luaM_freearray(L, t->array, t->sizearray, TValue);
   luaM_free(L, t);
+}
+
+
+/* wrathblood: room for fields in a table that has none. */
+void luaH_room (lua_State *L, Table *t, int nhash) { setnodevector(L, t, nhash); }
+
+
+/* wrathblood: the same table once more, down to the place of each key, and the tables in it too. It is for
+   what the host has made: nothing in it leads back to itself, and no key is a table. */
+Table *luaH_copy (lua_State *L, const Table *from) {
+  Table *t = luaH_new(L, from->sizearray, from->node == dummynode ? 0 : sizenode(from));
+  int i;
+  for (i = 0; i < from->sizearray; i++) {
+    if (ttistable(&from->array[i])) sethvalue(L, &t->array[i], luaH_copy(L, hvalue(&from->array[i])))
+    else setobj2t(L, &t->array[i], &from->array[i]);
+  }
+  if (from->node == dummynode) return t;
+  for (i = 0; i < sizenode(from); i++) {
+    const Node *o = gnode(from, i);
+    Node *n = gnode(t, i);
+    *n = *o;
+    if (gnext(o)) gnext(n) = gnode(t, gnext(o) - from->node);
+    if (ttistable(gval(o))) sethvalue(L, gval(n), luaH_copy(L, hvalue(gval(o))));
+  }
+  t->lastfree = gnode(t, from->lastfree - from->node);
+  return t;
 }
 
 
@@ -465,7 +496,7 @@ const TValue *luaH_getstr (Table *t, TString *key) {
       return gval(n);  /* that's it */
     else n = gnext(n);
   } while (n);
-  return luaO_nilobject;
+  return t->leans ? lv_row_get(t, key) : luaO_nilobject;  /* wrathblood */
 }
 
 
@@ -498,7 +529,9 @@ const TValue *luaH_get (Table *t, const TValue *key) {
 
 
 TValue *luaH_set (lua_State *L, Table *t, const TValue *key) {
-  const TValue *p = luaH_get(t, key);
+  const TValue *p;
+  if (t->leans) lv_row_open(t);  /* wrathblood */
+  p = luaH_get(t, key);
   t->flags = 0;
   if (p != luaO_nilobject)
     return cast(TValue *, p);
@@ -512,7 +545,9 @@ TValue *luaH_set (lua_State *L, Table *t, const TValue *key) {
 
 
 TValue *luaH_setnum (lua_State *L, Table *t, int key) {
-  const TValue *p = luaH_getnum(t, key);
+  const TValue *p;
+  if (t->leans) lv_row_open(t);  /* wrathblood */
+  p = luaH_getnum(t, key);
   if (p != luaO_nilobject)
     return cast(TValue *, p);
   else {
@@ -524,7 +559,9 @@ TValue *luaH_setnum (lua_State *L, Table *t, int key) {
 
 
 TValue *luaH_setstr (lua_State *L, Table *t, TString *key) {
-  const TValue *p = luaH_getstr(t, key);
+  const TValue *p;
+  if (t->leans) lv_row_open(t);  /* wrathblood */
+  p = luaH_getstr(t, key);
   if (p != luaO_nilobject)
     return cast(TValue *, p);
   else {

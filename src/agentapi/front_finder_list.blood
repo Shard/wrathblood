@@ -1,0 +1,280 @@
+/// The raid browser: who looks for a raid, in the order of its window.
+///
+/// From wrathplus-ui/src/script/wrath_lfg/raid_browser.rs and the rows of
+/// wrathplus-app-ui/src/ui_native/wrath_raid_browser_feed.rs. `play.RaidList` has the list. The game's own window sorts
+/// every list by the same rules and asks for one row at a time, so the order is made once for each list.
+namespace agentapi
+
+@derive(Copy, Show, bind.Pack)
+pub enum FinderListFn {
+    SearchLFGJoin, SearchLFGLeave, SearchLFGGetJoinedID, SearchLFGGetNumResults, SearchLFGGetResults, SearchLFGGetPartyResults,
+    SearchLFGGetEncounterResults, SearchLFGSort, RefreshLFGList,
+}
+
+fn FinderListFn.doc(f: FinderListFn) -> str {
+    match f {
+        .SearchLFGJoin => "SearchLFGJoin(typeID, dungeonID): shows who looks for this raid. UPDATE_LFG_LIST brings them",
+        .SearchLFGLeave => "SearchLFGLeave(): shows nobody any more",
+        .SearchLFGGetJoinedID => "SearchLFGGetJoinedID() -> dungeonID | nothing",
+        .SearchLFGGetNumResults => "SearchLFGGetNumResults() -> numResults, totalResults",
+        .SearchLFGGetResults => "SearchLFGGetResults(index) -> name, level, areaName, className, comment, partyMembers, status, class, encountersTotal, encountersComplete, isLeader, isTank, isHealer, isDamage, ... the numbers of his character",
+        .SearchLFGGetPartyResults => "SearchLFGGetPartyResults(index, partyIndex) -> name, level, relationship, className, areaName, comment, isLeader, isTank, isHealer, isDamage, ...",
+        .SearchLFGGetEncounterResults => "SearchLFGGetEncounterResults(index, encounterIndex) -> bossName, texture, isKilled",
+        .SearchLFGSort => "SearchLFGSort(zone | level | class | name | tank | healer | damage | group): again turns it round",
+        .RefreshLFGList => "RefreshLFGList()",
+    }
+}
+
+const SEEKER_COLUMNS: [str; 7] = ["zone", "level", "class", "name", "tank", "healer", "damage"]
+
+/// By what the list is sorted: the columns, the last chosen first and with `TURNED` when they go backwards, and whether
+/// those who are alone stand before the groups. `stamp` goes up with each change.
+@derive(Copy, Eq)
+struct SeekerSorts { columns: [u8; 7] = [0, 1, 2, 3, 4, 5, 6], alone_first: bool = true, stamp: u32 = 0 }
+
+/// The column goes to the front as it was. The first one turns round.
+priv fn SeekerSorts.choose(mut s: SeekerSorts, column: u8) {
+    s.stamp = s.stamp.wrapping_add(1)
+    if s.columns[0] & ~TURNED == column { s.columns[0] = s.columns[0] ^ TURNED; return }
+    let carried = s.columns[0]
+    for i in 1u64..7 {
+        let was = s.columns[i]
+        s.columns[i] = carried
+        if was & ~TURNED == column { s.columns[0] = was; return }
+        carried = was
+    }
+}
+
+/// The words by which one is sorted, in small letters. Empty for what nobody knows.
+struct SeekerWords { name: str, class: str, zone: str }
+
+priv fn seeker_class(c: game.Call, p: play.RaidSeeker) -> Option<gamedata.Class> { c.see.tables.data.class(p.character.class.to_u32()) }
+priv fn zone_word(c: game.Call, area: u32) -> str { if c.see.tables.data.area(area) is .Some(a) { text_of(a.name()) } else { "" } }
+priv fn seeker_name(c: game.Call, who: u64) -> str { if c.kit.shared.player(who) is .Some(p) { text_of(p.name) } else { "" } }
+
+priv fn seeker_words(c: game.Call, p: play.RaidSeeker) -> SeekerWords {
+    SeekerWords {
+        name: seeker_name(c, p.who),
+        class: if seeker_class(c, p) is .Some(k) { text_of(k.name()).lower() } else { "" },
+        zone: zone_word(c, p.area).lower(),
+    }
+}
+
+priv fn by_word(a: str, b: str) -> std.Ordering { if a.is_empty() || b.is_empty() { .Equal } else { a.cmp(b) } }
+
+/// Groups are compared by their leaders, and not by roles.
+priv fn compare_seekers(a: play.RaidSeeker, x: SeekerWords, b: play.RaidSeeker, y: SeekerWords, by: SeekerSorts, leaders: bool) -> std.Ordering {
+    for column in by.columns {
+        let k = column & ~TURNED
+        if leaders && k > 3u8 { continue }
+        let o = match k {
+            0 => by_word(x.zone, y.zone),
+            1 => a.character.level.cmp(b.character.level),
+            2 => by_word(x.class, y.class),
+            3 => by_word(x.name, y.name),
+            _ => { let bit = 2u8 << (k - 4u8); (b.roles & bit).cmp(a.roles & bit) },
+        }
+        if o != .Equal { return if column & TURNED != 0 { o.reverse() } else { o } }
+    }
+    .Equal
+}
+
+/// Those of a listed group by their places, its leader first.
+priv fn group_seats(l: play.RaidList, group: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for leads in [true, false] { for i in 0u64..l.players.len() { if l.players[i].group == group && l.players[i].leads == leads { out.push(i.to_u32()) } } }
+    out
+}
+
+/// A row that is a group has this bit, and its place among the groups.
+const GROUP_ROW: u32 = 0x8000_0000
+
+priv fn seeker_rows(c: game.Call, l: play.RaidList, by: SeekerSorts) -> Vec<u32> {
+    let words: Vec<SeekerWords> = Vec.with_capacity(l.players.len())
+    for p in l.players { words.push(seeker_words(c, p)) }
+    let alone: Vec<u32> = []
+    for i in 0u64..l.players.len() { if l.players[i].group == 0 { alone.push(i.to_u32()) } }
+    alone.sort_by({ a, b =>
+        let (i, j) = (a.to_u64(), b.to_u64())
+        let o = compare_seekers(l.players[i], words[i], l.players[j], words[j], by, false)
+        if o == .Equal { a.cmp(b) } else { o }
+    })
+    // Each group with its leader. A group of nobody comes first.
+    let groups: Vec<(u32, Option<u64>)> = []
+    for i in 0u64..l.groups.len() {
+        let seats = group_seats(l, l.groups[i].group)
+        groups.push((i.to_u32(), if seats.is_empty() { .None } else { .Some(seats[0].to_u64()) }))
+    }
+    groups.sort_by({ a, b =>
+        let o = match (a.1, b.1) {
+            (.Some(i), .Some(j)) => compare_seekers(l.players[i], words[i], l.players[j], words[j], by, true),
+            (.None, .Some(_)) => std.Ordering.Less,
+            (.Some(_), .None) => std.Ordering.Greater,
+            _ => std.Ordering.Equal,
+        }
+        if o == .Equal { a.0.cmp(b.0) } else { o }
+    })
+    let out: Vec<u32> = Vec.with_capacity(alone.len() + groups.len())
+    if by.alone_first { for x in alone { out.push(x) } }
+    for g in groups { out.push(g.0 | GROUP_ROW) }
+    if !by.alone_first { for x in alone { out.push(x) } }
+    out
+}
+
+/// Sorts the list again when it is another or is to stand in another order.
+priv fn sort_seekers(c: game.Call, mut m: Mind) {
+    let by = m.agents.front[0].finder[0].sorts
+    let have = (m.agents.front[0].finder[0].rows_list, m.agents.front[0].finder[0].rows_sorts)
+    let rows: Option<(Vec<u32>, u32)> = .None
+    c.game.play.finder.with_raids({ l => if have != (l.stamp, by.stamp) { rows = .Some((seeker_rows(c, l, by), l.stamp)) } })
+    if rows is .Some((order, stamp)) {
+        m.agents.front[0].finder[0].rows = order.clone()
+        m.agents.front[0].finder[0].rows_list = stamp
+        m.agents.front[0].finder[0].rows_sorts = by.stamp
+    }
+}
+
+/// The last 28 answers about somebody.
+priv fn push_seeker_tail(vm: luavm.Vm, p: play.RaidSeeker) needs { luavm.Lua } {
+    let k = p.character
+    for bit in [1u8, 2, 4, 8] { vm.push_bool(p.roles & bit != 0u8) }
+    vm.push(0.0)
+    for n in k.talents { vm.push(n.to_f64()) }
+    vm.push_bool(false)
+    for n in k.armed { vm.push(n.to_f64()) }
+    for x in k.mana_back { vm.push(cut_off(x)) }
+    for n in k.body { vm.push(n.to_f64()) }
+    vm.push(cut_off(k.item_level))
+    for n in k.guards { vm.push(n.to_f64()) }
+}
+
+priv fn cut_off(x: f32) -> f64 { cut_number(x.to_f64()).to_f64() }
+
+priv fn push_or_unknown(vm: luavm.Vm, goods: Goods, words: str) needs { luavm.Lua } { if words.is_empty() { push_key(goods, vm, "UNKNOWN") } else { vm.push_text(words) } }
+
+/// The dungeon whose list we have, 0 without one.
+priv fn listed_dungeon(c: game.Call) -> u32 {
+    let entry = 0u32
+    c.game.play.finder.with_raids({ l => entry = l.entry })
+    entry
+}
+
+/// Calls `on` with a row from 1: the place of its group when it is one, and the places of its players, the leader first.
+priv fn with_row(c: game.Call, m: Mind, index: i32, on: |play.RaidList, Option<u64>, Vec<u32>| -> ()) -> bool {
+    let found = false
+    if index < 1 || index.to_u64() > m.agents.front[0].finder[0].rows.len() { return false }
+    let row = m.agents.front[0].finder[0].rows[index.to_u64() - 1]
+    c.game.play.finder.with_raids({ l =>
+        let at = (row & ~GROUP_ROW).to_u64()
+        if row & GROUP_ROW == 0 {
+            if at < l.players.len() { found = true; on(l, .None, [at.to_u32()]) }
+        } else if at < l.groups.len() {
+            found = true
+            on(l, .Some(at), group_seats(l, l.groups[at].group))
+        }
+    })
+    found
+}
+
+fn FinderListFn.call(f: FinderListFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_finder()
+    match f {
+        .SearchLFGJoin => {
+            let (.Some(kind), .Some(id)) = (whole_at(vm, 1), whole_at(vm, 2)) else { return vm.fail("Usage: SearchLFGJoin(typeID, lfgID)") }
+            if kind < 7 && dungeon_row(c, id.to_u32()) is .Some(_) { c.game.play.finder.seek_raid(kind.to_u32() << 24u32 | proto.finder.id_of(id.to_u32()), mut c.kit.notes, mut c.kit.tx) }
+            0
+        },
+        .SearchLFGLeave => { c.game.play.finder.stop_seeking(mut c.kit.notes, mut c.kit.tx); 0 },
+        .SearchLFGGetJoinedID => {
+            let id = 0u32
+            c.game.play.finder.with_raids({ l => id = proto.finder.id_of(l.sought) })
+            if id == 0 { 0 } else { vm.push(id.to_f64()); 1 }
+        },
+        .SearchLFGGetNumResults => {
+            sort_seekers(c, mut m)
+            let n = if listed_dungeon(c) == 0 { 0u64 } else { m.agents.front[0].finder[0].rows.len() }
+            for _ in 0u32..2 { vm.push(n.to_f64()) }
+            2
+        },
+        .SearchLFGSort => {
+            let .Some(word) = vm.text(1) else { return vm.fail("Usage: SearchLFGSort(\"type\")") }
+            let want = std.text.ascii_lower_str(word)
+            if want == "group" {
+                m.agents.front[0].finder[0].sorts.alone_first = !m.agents.front[0].finder[0].sorts.alone_first
+                m.agents.front[0].finder[0].sorts.stamp = m.agents.front[0].finder[0].sorts.stamp.wrapping_add(1)
+            } else {
+                // A word that is no column is the name.
+                let column = 3u8
+                for i in 0u8..7 { if SEEKER_COLUMNS[i.to_u64()] == want { column = i } }
+                m.agents.front[0].finder[0].sorts.choose(column)
+            }
+            m.events.add("UPDATE_LFG_LIST", c.now)
+            0
+        },
+        .RefreshLFGList => { m.events.add("UPDATE_LFG_LIST", c.now); 0 },
+        .SearchLFGGetResults => {
+            let .Some(n) = vm.num(1) else { return vm.fail("Usage: SearchLFGGetResults(index)") }
+            sort_seekers(c, mut m)
+            let .Some(r) = dungeon_row(c, proto.finder.id_of(listed_dungeon(c))) else { return 0 }
+            let count = 0i32
+            let _ = with_row(c, m, near_number(n), { l, group, seats =>
+                if seats.is_empty() { return }
+                let p = l.players[seats[0].to_u64()]
+                let name = seeker_name(c, p.who)
+                let (comment, bosses) = if group is .Some(g) { (l.groups[g].comment.clone(), l.groups[g].bosses) } else { (p.comment.clone(), p.bosses) }
+                push_or_unknown(vm, goods, name)
+                vm.push(p.character.level.to_f64())
+                push_or_unknown(vm, goods, zone_word(c, p.area))
+                let class: Option<gamedata.Class> = if name.is_empty() { .None } else { seeker_class(c, p) }
+                push_or_unknown(vm, goods, if class is .Some(k) { text_of(k.name()) } else { "" })
+                vm.push_text(comment)
+                vm.push((seats.len() - 1).to_f64())
+                vm.push_bool(p.status)
+                if class is .Some(k) { vm.push_bytes(k.file_name()) } else { vm.push_nil() }
+                let (total, dead) = count_bosses(c, r.u32(23), r.u32(24), bosses)
+                vm.push(total.to_f64())
+                vm.push(dead.to_f64())
+                push_seeker_tail(vm, p)
+                count = 38
+            })
+            count
+        },
+        .SearchLFGGetPartyResults => {
+            let (.Some(n), .Some(who)) = (whole_at(vm, 1), whole_at(vm, 2)) else { return vm.fail("Usage: SearchLFGGetPartyResults(index, partyIndex)") }
+            sort_seekers(c, mut m)
+            let count = 0i32
+            let _ = with_row(c, m, n, { l, group, seats =>
+                count = 33
+                if group is .Some(_) && who >= 0 && who.to_u64() < seats.len() {
+                    let p = l.players[seats[who.to_u64()].to_u64()]
+                    let name = seeker_name(c, p.who)
+                    if name.is_empty() { return }
+                    count = 34
+                    vm.push_text(name)
+                    vm.push(p.character.level.to_f64())
+                    vm.push_nil()
+                    vm.push_text(if seeker_class(c, p) is .Some(k) { text_of(k.name()) } else { "" })
+                    push_or_unknown(vm, goods, zone_word(c, p.area))
+                    vm.push_text(p.comment)
+                    push_seeker_tail(vm, p)
+                }
+            })
+            // Nobody there, or nobody with a name.
+            if count == 33 {
+                vm.push_nil()
+                vm.push_text("")
+                for _ in 0u32..3 { vm.push_nil() }
+                for i in 0u32..28 { if i == 8 { vm.push_bool(false) } else { vm.push_nil() } }
+            }
+            count
+        },
+        .SearchLFGGetEncounterResults => {
+            let (.Some(n), .Some(boss)) = (whole_at(vm, 1), whole_at(vm, 2)) else { return vm.fail("Usage: SearchLFGGetEncounterResults(index, encounterIndex)") }
+            sort_seekers(c, mut m)
+            let .Some(r) = dungeon_row(c, proto.finder.id_of(listed_dungeon(c))) else { return 0 }
+            let bosses: Option<u32> = .None
+            if !with_row(c, m, n, { l, group, seats => if !seats.is_empty() { bosses = .Some(if group is .Some(g) { l.groups[g].bosses } else { l.players[seats[0].to_u64()].bosses }) } }) { return 0 }
+            push_boss(c, vm, if bosses is .Some(_) { .Some((r.u32(23), r.u32(24))) } else { .None }, boss, bosses ?? 0)
+        },
+    }
+}

@@ -1,0 +1,478 @@
+/// What one does to one's own things: a spell or an item that waits for an item, for a glyph's socket or for a unit,
+/// the questions before it goes, food for the pet, and what is dropped on others.
+///
+/// Whoever has no interface aims with the same functions: `UseContainerItem(bag, slot)` of a poison, then
+/// `PickupInventoryItem(16)`, or `SpellTargetItem("Worn Dagger")`. A question comes as an event, such as
+/// REPLACE_ENCHANT, and `ReplaceEnchant()` says yes.
+///
+/// From WrathPlus: wrathplus-app-world/src/spell/targeting/{mod,item,glyph}.rs, wrathplus-app-ui/src/ui_action/
+/// drop_item.rs and wrathplus-ui/src/script/{wrath_state_queries,wrath_glyphs,wrath_static_popup,wrath_chat_verbs}.rs.
+/// New here, since WrathPlus doesn't have them: the last place of a trade, and things dropped on a player.
+/// The rules of a click are in play/enchanting.blood. Left out: spells of a pet that want a click.
+namespace agentapi
+
+/// What a session keeps of all this and of the windows beside it: none, or one from the first need on.
+struct Hands {
+    /// The item whose use waits for a target. 0 when it is a spell of ours.
+    used: u64 = 0,
+    /// The item that a question is about, or the entry of the one in a trade, and the spell that waited then. The answer counts for no other spell.
+    asked: u64 = 0,
+    asked_for: u32 = 0,
+    /// An addon called what runs just now, and whether it wanted what it can't have: see `GUARDED` in names.blood.
+    outsider: Option<bool> = .None,
+    /// What was dropped on a player, until the trade with him opens, and how long it waits.
+    gift: u64 = 0,
+    gift_for: u64 = 0,
+    gift_until: u64 = 0,
+    /// We were told that what lies in the last place of our side would become ours for good.
+    warned: bool = false,
+    /// See front_preview.blood and front_barber.blood.
+    tried: Vec<Tried> = [],
+    tried_seen: [u32; 3] = [0; 3],
+    tried_pet: u64 = 0,
+    chair: Option<Chair> = .None,
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum AimFn {
+    SpellTargetItem, SpellCanTargetItem, SpellCanTargetGlyph, DropItemOnUnit, BindEnchant, ReplaceEnchant, ReplaceTradeEnchant,
+    CancelItemTempEnchantment, PlaceGlyphInSocket, RemoveGlyphFromSocket, GlyphMatchesSocket,
+}
+
+/// Bits of `UnitsMind.aim_bits`: a unit, an item, something with a lock, a place, an object, a glyph's socket.
+const AIMS_UNIT: u32 = 0x878e
+const AIMS_ITEM: u32 = 0x5010
+const AIMS_PLACE: u32 = 0x60
+const AIMS_OBJECT: u32 = 0x4800
+const AIMS_GLYPH: u32 = 0x2_0000
+/// The place of a trade whose item is only worked on, as Lua counts.
+const WORKED_ON: i32 = 7
+/// How long a thing dropped on a player waits for the trade.
+const GIFT_MS: u64 = 60_000
+
+fn AimFn.doc(f: AimFn) -> str {
+    match f {
+        .SpellTargetItem => "SpellTargetItem(itemID | \"name\" | \"link\"): casts the waiting spell at the first such item in our bags, or that we wear",
+        .SpellCanTargetItem => "SpellCanTargetItem() -> 1 or nil: a spell or an item waits for an item",
+        .SpellCanTargetGlyph => "SpellCanTargetGlyph() -> 1 or nil: a glyph waits for its socket",
+        .DropItemOnUnit => "DropItemOnUnit(\"unit\"): feeds our pet with what the cursor holds, or offers it to a player in a trade",
+        .BindEnchant => "BindEnchant(): yes to BIND_ENCHANT",
+        .ReplaceEnchant => "ReplaceEnchant(): yes to REPLACE_ENCHANT",
+        .ReplaceTradeEnchant => "ReplaceTradeEnchant(): yes to TRADE_REPLACE_ENCHANT",
+        .CancelItemTempEnchantment => "CancelItemTempEnchantment(slot): wipes the poison or oil off the main hand (1) or the off hand (2)",
+        .PlaceGlyphInSocket => "PlaceGlyphInSocket(index): puts the glyph that waits into a socket, 1 to 6",
+        .RemoveGlyphFromSocket => "RemoveGlyphFromSocket(index): destroys the glyph in a socket",
+        .GlyphMatchesSocket => "GlyphMatchesSocket(socketIndex) -> 1 when the glyph that waits is of the socket's kind",
+    }
+}
+
+fn Mind.need_hands(mut m: Mind) { if m.units.hands.is_empty() { m.units.hands.push(Hands {}) } }
+
+// --- Waiting for a target -----------------------------------------------------------------------
+
+/// A spell waits for its target from now on. `item` is what casts it, or 0.
+fn Mind.start_aiming(mut m: Mind, spell: u32, bits: u32, item: u64, now: u64) {
+    if item != 0 { m.need_hands() }
+    if !m.units.hands.is_empty() { m.units.hands[0].used = item }
+    m.units.aiming = spell
+    m.units.aim_bits = bits
+    m.events.add("CURRENT_SPELL_CAST_CHANGED", now)
+    if bits & AIMS_GLYPH != 0 {
+        m.events.add("USE_GLYPH", now)
+        m.events.int(spell.to_i64())
+    }
+}
+
+/// Whether one of these is what a spell waits for.
+fn Mind.aims(m: Mind, bits: u32) -> bool { m.units.aiming != 0 && m.units.aim_bits & bits != 0 }
+
+/// Nothing waits any more. False when nothing did.
+pub fn Mind.end_aim(mut m: Mind, now: u64) -> bool {
+    if m.units.aiming == 0 { return false }
+    m.units.aiming = 0
+    m.events.add("CURRENT_SPELL_CAST_CHANGED", now)
+    true
+}
+
+/// The item that casts the waiting spell, or 0.
+priv fn Mind.aimed_with(m: Mind) -> u64 { if m.units.hands.is_empty() { 0 } else { m.units.hands[0].used } }
+
+/// Whether an addon asks for this spell and the game wouldn't let it. It may start and aim what belongs to a
+/// profession.
+fn Mind.keeps_from(mut m: Mind, spell: u32, c: game.Call) -> bool {
+    if m.units.hands.is_empty() || m.units.hands[0].outsider is .None { return false }
+    let kind = if c.see.spell(spell) is .Some(s) && s.effect(0) is .Some(e) { e.kind() } else { 0u32 }
+    let craft = kind == CRAFTS || (c.see.spell(spell) is .Some(s) && s.attributes(0) & 0x20 != 0)
+    if craft || kind == DUELS || kind == SETS_TALENTS || kind == SWITCHES_TALENTS { return false }
+    m.units.hands[0].outsider = .Some(true)
+    true
+}
+
+/// Kinds of effects.
+const CRAFTS: u32 = 47
+const DUELS: u32 = 83
+const SETS_TALENTS: u32 = 152
+const SWITCHES_TALENTS: u32 = 162
+
+/// Casts the waiting spell, or uses the waiting item, at something.
+fn aim_at(mut c: game.Call, mut m: Mind, aim: play.Aim) {
+    let (spell, item) = (m.units.aiming, m.aimed_with())
+    if spell == 0 || m.keeps_from(spell, c) { return }
+    if aim is .Unit(who) && c.see.spell(spell) is .Some(s) && m.units.aim_bits & AIMS_UNIT != 0 {
+        // One that it doesn't take, or too far away: it goes on waiting.
+        let on = takes(c, s, who)
+        if on is .None { m.cast_refused(spell, play.BAD_TARGETS, 0, mut c); return }
+        if fits_range(c, s, on ?? 0) is .Some(false) { m.cast_refused(spell, play.OUT_OF_RANGE, 0, mut c); return }
+    }
+    if aim is .Corpse(body) && c.see.spell(spell) is .Some(s) {
+        // The game says nothing to a body that isn't for this spell.
+        if play.binds_corpse(s, body, c.see) is .None { return }
+        if fits_range(c, s, body) is .Some(false) { m.cast_refused(spell, play.OUT_OF_RANGE, 0, mut c); return }
+    }
+    if item == 0 { cast_here(mut c, mut m, spell, aim) } else {
+        m.units.aiming = 0
+        // It may lie elsewhere by now, or be gone.
+        if lies_at(c, item) is .Some(at) { used(mut c, mut m, at, aim) }
+    }
+    m.events.add("CURRENT_SPELL_CAST_CHANGED", c.now)
+}
+
+/// Uses an item, and says what the player hears of it.
+priv fn used(mut c: game.Call, mut m: Mind, at: play.At, aim: play.Aim) {
+    let item = c.see.item_at(at)
+    m.heed_self_cast(mut c)
+    told_of_use(c.game.play.use_item(at, aim, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx), item, mut c, mut m)
+}
+
+/// A use that waits for a click, or is refused. The others are the bags' business.
+fn told_of_use(what: play.Cast, item: u64, mut c: game.Call, mut m: Mind) {
+    let spell = if template_of(c, c.see.entry(item)) is .Some(t) && play.use_spell(t) is .Some(use) { use.id } else { 0u32 }
+    match what {
+        .NeedsAim { bits } => m.start_aiming(spell, bits, item, c.now),
+        .Refused { reason, more } => m.cast_refused(spell, reason, more, mut c),
+        _ => (),
+    }
+}
+
+/// Where an item of ours is: worn, or in a bag that we carry.
+fn lies_at(c: game.Call, item: u64) -> Option<play.At> {
+    let found: Option<play.At> = .None
+    if item == 0 { return .None }
+    c.see.each_item(.OnUs, { at, guid =>
+        if guid == item { found = .Some(at) }
+        found is .None
+    })
+    found
+}
+
+// --- At an item ---------------------------------------------------------------------------------
+
+/// A click on an item while a spell waits for one. True when it was that, and nothing is to be picked up or used.
+fn aim_click(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
+    if !m.aims(AIMS_ITEM) { return false }
+    let item = c.see.item_at(at)
+    if item != 0 { aim_at_item(mut c, mut m, item, false) }
+    true
+}
+
+/// What a question calls an enchantment.
+priv fn enchant_name(c: game.Call, id: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if c.see.tables.table(.Enchantments).find(id) is .Some(r) { out.push_bytes(r.local(14)) }
+    out
+}
+
+/// Casts the waiting spell at an item of ours, or asks first.
+priv fn aim_at_item(mut c: game.Call, mut m: Mind, item: u64, sure: bool) {
+    if !m.aims(AIMS_ITEM) { return }
+    let spell = m.units.aiming
+    let gate = if c.see.spell(spell) is .Some(s) && c.see.clicked(item, c.kit.shared) is .Some(x) { play.item_gate(s, x, c.see.tables, sure) } else { play.OnItem.Goes }
+    if gate != .Goes && gate != .BadTarget {
+        m.need_hands()
+        m.units.hands[0].asked = item
+        m.units.hands[0].asked_for = spell
+    }
+    match gate {
+        .Goes => aim_at(mut c, mut m, .Item(item)),
+        .BadTarget => m.cast_refused(spell, play.BAD_TARGETS, 0, mut c),
+        .AsksBinding => m.events.add("BIND_ENCHANT", c.now),
+        .AsksRefund => { m.events.add("END_REFUND", c.now); m.events.int(1) },
+        .AsksTradeable => { m.events.add("END_BOUND_TRADEABLE", c.now); m.events.str("itemenchant") },
+        .AsksReplace { old, new } => m.ask_to_replace("REPLACE_ENCHANT", old, new, c),
+    }
+}
+
+/// "Do you want to replace %s with %s?"
+priv fn Mind.ask_to_replace(mut m: Mind, event: str, old: u32, new: u32, c: game.Call) {
+    m.events.add(event, c.now)
+    m.events.bytes(enchant_name(c, old).view_of())
+    m.events.bytes(enchant_name(c, new).view_of())
+}
+
+/// The item that a yes is about: 0 when another spell waits by now, or when the item isn't ours any more.
+priv fn Mind.asked_about(m: Mind, c: game.Call) -> u64 {
+    if !m.aims(AIMS_ITEM) || m.units.hands.is_empty() || m.units.hands[0].asked_for != m.units.aiming { return 0 }
+    if lies_at(c, m.units.hands[0].asked) is .None { 0 } else { m.units.hands[0].asked }
+}
+
+/// Yes to a question about binding, giving back or trading. The one about replacing may come after it.
+fn go_on_enchanting(mut c: game.Call, mut m: Mind) {
+    let item = m.asked_about(c)
+    if item != 0 { aim_at_item(mut c, mut m, item, true) }
+}
+
+/// The first item of ours that argument 1 names: worn, or in a bag.
+priv fn item_named_by(c: game.Call, vm: luavm.Vm) -> u64 needs { luavm.Lua } {
+    let (id, name) = if vm.num(1) is .Some(n) { (cut_number(n).to_u32(), "") } else {
+        let b = vm.bytes(1) ?? std.bytes.Bytes.new()
+        if after_item(b.view_of()) is .Some(_) { (item_field(b.view_of(), 0).to_u32(), "") } else { (0u32, vm.text(1) ?? "") }
+    }
+    let found: u64 = 0
+    c.see.each_item(.OnUs, { _, guid =>
+        if (id != 0 && c.see.entry(guid) == id) || (!name.is_empty() && is_named(c, guid, name)) { found = guid }
+        found == 0
+    })
+    found
+}
+
+// --- In a trade ---------------------------------------------------------------------------------
+
+/// A click on what the other laid into the last place, while a spell waits for an item. True when it was that.
+fn aim_at_trade(mut c: game.Call, mut m: Mind, place: i32) -> bool {
+    if !m.aims(AIMS_ITEM) || !c.game.play.trading.open { return false }
+    if place != WORKED_ON { return true }
+    let .Some(x) = c.game.play.trading.theirs.at(proto.trade.SLOT_NOT_TRADED) else { return true }
+    let spell = m.units.aiming
+    let known = has_template(mut c, x.item)
+    let gate = if known && c.see.spell(spell) is .Some(s) && template_of(c, x.item) is .Some(t) {
+        // Whether it binds is for the other to say.
+        play.item_gate(s, play.Clicked { class: t.class, subclass: t.subclass, worn: t.worn, has: [x.enchant, 0] }, c.see.tables, true)
+    } else { play.OnItem.Goes }
+    match gate {
+        .Goes => aim_at(mut c, mut m, .TradeItem),
+        .AsksReplace { old, new } => {
+            m.need_hands()
+            // The entry stands for the item, whose GUID nobody tells us. No GUID is as small.
+            m.units.hands[0].asked = x.item.to_u64()
+            m.units.hands[0].asked_for = spell
+            m.ask_to_replace("TRADE_REPLACE_ENCHANT", old, new, c)
+        },
+        _ => m.cast_refused(spell, play.BAD_TARGETS, 0, mut c),
+    }
+    true
+}
+
+/// Pushes the name of the enchantment that will be put on what lies in the last place, ours or the other's.
+fn push_trade_enchant(c: game.Call, vm: luavm.Vm, place: i32, ours: bool) needs { luavm.Lua } {
+    let t = c.game.play.trading
+    // Whoever casts has the spell on his side, and it goes on the other's item.
+    let spell = if place != WORKED_ON { 0u32 } else if ours { t.theirs.spell } else { t.ours.spell }
+    if c.see.spell(spell) is .Some(s) && c.see.tables.enchants(s) is .Some(e) { vm.push_bytes(enchant_name(c, e.0).view_of()) } else { vm.push_nil() }
+}
+
+/// The other means to enchant something of ours that would then be ours for good: TRADE_POTENTIAL_BIND_ENCHANT,
+/// each time that changes.
+fn Mind.look_at_trade(mut m: Mind, c: game.Call) {
+    let t = c.game.play.trading
+    let binds = t.open && c.see.spell(t.theirs.spell) is .Some(s) && c.see.tables.enchants(s) is .Some((_, _, true)) && t.ours.at(proto.trade.SLOT_NOT_TRADED) is .Some(x) && !own_is_bound(c, x)
+    let was = !m.units.hands.is_empty() && m.units.hands[0].warned
+    if binds == was { return }
+    m.need_hands()
+    m.units.hands[0].warned = binds
+    m.events.add("TRADE_POTENTIAL_BIND_ENCHANT", c.now)
+    m.events.bool(binds)
+}
+
+/// Whether the item that we laid there is bound. The trade doesn't say which one it is: the first of its kind.
+priv fn own_is_bound(c: game.Call, x: proto.trade.Item) -> bool {
+    let bound = false
+    c.see.each_item(.OnUs, { _, guid =>
+        if c.see.entry(guid) != x.item { true } else {
+            bound = c.see.clicked(guid, c.kit.shared) is .Some(i) && i.bound
+            false
+        }
+    })
+    bound
+}
+
+/// A trade has begun. What was dropped on somebody goes into it if it is his: when he said no and another one comes,
+/// nothing does.
+fn Mind.give(mut m: Mind, mut c: game.Call) {
+    if m.units.hands.is_empty() || m.units.hands[0].gift == 0 { return }
+    let (item, in_time) = (m.units.hands[0].gift, c.now < m.units.hands[0].gift_until && c.game.play.trading.partner == m.units.hands[0].gift_for)
+    m.units.hands[0].gift = 0
+    if in_time && lies_at(c, item) is .Some(at) { trade_into_free(mut c, mut m, at, item) }
+}
+
+// --- On a unit ----------------------------------------------------------------------------------
+
+/// `UNIT_CREATED_BY_SPELL` is set, we made it, and we can feed it: an imp has the first two.
+priv fn feeds(c: game.Call, pet: u64) -> u32 {
+    if c.see.field(pet, fields.UNIT_CREATED_BY_SPELL) == 0 || c.see.guid(pet, fields.UNIT_CREATEDBY) != c.see.me() { return 0 }
+    for id in c.game.play.spells.all() { if c.see.spell(id) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 101 { return id } }
+    0
+}
+
+/// Lets go of the held item over a unit. False when it means nothing there, and the cursor keeps it.
+pub fn Mind.drop_on(mut m: Mind, mut c: game.Call, who: u64) -> bool {
+    let .Item { at, item, .. } = m.things.held else { return false }
+    let me = c.see.me()
+    if who == 0 || who == me { return false }
+    if who == my_pet_of(c, me) {
+        let spell = feeds(c, who)
+        if spell == 0 || c.see.item_at(at) != item { return false }
+        cast_here(mut c, mut m, spell, .Item(item))
+        drop_held(mut m, c.now)
+        return true
+    }
+    if !c.see.is_player(who) || c.game.play.can_attack(who, c.see) { return false }
+    if c.game.play.trading.open {
+        if c.game.play.trading.partner != who { return false }
+        drop_held(mut m, c.now)
+        trade_into_free(mut c, mut m, at, item)
+        return true
+    }
+    if c.game.play.trading.ask(who, c.now, mut c.kit.notes, c.see, mut c.kit.shared) is .Some(_) { return false }
+    drop_held(mut m, c.now)
+    m.need_hands()
+    m.units.hands[0].gift = item
+    m.units.hands[0].gift_for = who
+    m.units.hands[0].gift_until = c.now.saturating_add(GIFT_MS)
+    true
+}
+
+pub fn Mind.is_aiming(m: Mind) -> bool { m.units.aiming != 0 }
+
+/// How large the place is that the waiting spell takes, in yards, for the circle under the mouse. 0 when its row
+/// doesn't say, and `.None` when it goes to no place on the ground. Only the first two effects count, as in the client.
+pub fn Mind.aim_reach(m: Mind, c: game.Call) -> Option<f32> {
+    if m.units.aim_bits & AIMS_PLACE == 0 { return .None }
+    let s = c.see.spell(m.units.aiming)?
+    let level: f32 = c.see.level(c.see.me()).to_f32()
+    let most: f32 = 0.0
+    for i in 0u64..2 {
+        let .Some(e) = s.effect(i) else { continue }
+        let .Some(r) = c.see.tables.table(.SpellRadii).find(e.radius_index()) else { continue }
+        most = most.max(r.f32(1) + level * r.f32(2))
+    }
+    if c.game.play.spells.change(s, play.MOD_RADIUS, c.see.family()) is .Some(x) { most = (most + x.add.to_f32()) * x.percent.to_f32() / 100.0 }
+    .Some(most)
+}
+
+/// Whether the mouse stops at this thing of the world while a spell waits. It goes through what the spell can't
+/// take to what lies behind, to the ground too.
+pub fn Mind.aim_sees(m: Mind, c: game.Call, what: u64) -> bool {
+    let .Some(s) = c.see.spell(m.units.aiming) else { return false }
+    if wire.kind_of(what) is .Some(.GameObject) { return m.units.aim_bits & AIMS_OBJECT != 0 }
+    if wire.kind_of(what) is .Some(.Corpse) { return m.units.aim_bits & AIMS_UNIT != 0 && play.binds_corpse(s, what, c.see) is .Some(_) }
+    m.units.aim_bits & AIMS_UNIT != 0 && takes(c, s, what) is .Some(_)
+}
+
+/// A click on the world while a spell waits: on a thing that `aim_sees`, or with 0 on the ground there. Where the
+/// spell can't go it goes on waiting. How far away the place or object is, the server judges.
+pub fn Mind.aim_at_world(mut m: Mind, mut c: game.Call, what: u64, ground: Option<[f32; 3]>) {
+    if what != 0 {
+        if wire.kind_of(what) is .Some(.GameObject) { if m.aims(AIMS_OBJECT) { aim_at(mut c, mut m, .Object(what)) } } else if m.aims(AIMS_UNIT) {
+            aim_at(mut c, mut m, if wire.kind_of(what) is .Some(.Corpse) { play.Aim.Corpse(what) } else { play.Aim.Unit(what) })
+        }
+        return
+    }
+    if m.aims(AIMS_PLACE) && ground is .Some(p) { aim_at(mut c, mut m, .Place { x: p[0], y: p[1], z: p[2] }) }
+}
+
+/// What the pointer over the world has to say about a waiting spell: whether it could go at this unit or object,
+/// or with 0 at the ground there. `far` is how far that ground is away.
+pub fn Mind.aim_fits(m: Mind, c: game.Call, what: u64, far: Option<f32>) -> bool {
+    let .Some(s) = c.see.spell(m.units.aiming) else { return false }
+    let bits = m.units.aim_bits
+    if what != 0 && wire.kind_of(what) is .Some(.GameObject) { return bits & AIMS_OBJECT != 0 && opens(c, s, what) && within(c, s, what) }
+    if what != 0 && wire.kind_of(what) is .Some(.Corpse) { return play.binds_corpse(s, what, c.see) is .Some(_) && (fits_range(c, s, what) ?? true) }
+    if what != 0 && bits & AIMS_UNIT != 0 { return takes(c, s, what) is .Some(on) && (fits_range(c, s, on) ?? true) }
+    let .Some(d) = far else { return false }
+    if bits & AIMS_PLACE == 0 { return false }
+    if c.see.tables.range(s.range_index()) is .Some(r) { d <= r.most[1] || r.most[1] == 0.0 } else { true }
+}
+
+/// Whether a spell opens an object's lock.
+priv fn opens(c: game.Call, s: gamedata.Spell, what: u64) -> bool {
+    let .Some(o) = c.kit.shared.object(c.see.entry(what)) else { return false }
+    let lock = play.lock_of(o) ?? 0
+    if lock == 0 { return false }
+    for i in 0u64..3 {
+        let .Some(e) = s.effect(i) else { continue }
+        // Open lock, with the kind of lock that it opens.
+        if e.kind() != 33 { continue }
+        for k in 0u64..8 { if c.see.tables.lock_way(lock, k) is .Some(w) && w.kind == 2 && w.index.to_i32() == e.misc() { return true } }
+    }
+    false
+}
+
+priv fn within(c: game.Call, s: gamedata.Spell, what: u64) -> bool {
+    let (Some(p), Some(r)) = (c.see.objects.position(what), c.see.tables.range(s.range_index())) else { return true }
+    play.apart(c.game.play.stand.pose(), p) <= std.num.max(r.most[1], 5.0)
+}
+
+// --- The functions ------------------------------------------------------------------------------
+
+fn AimFn.call(f: AimFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match f {
+        .SpellCanTargetItem => flag(vm, m.aims(AIMS_ITEM)),
+        .SpellCanTargetGlyph => flag(vm, m.aims(AIMS_GLYPH)),
+        .SpellTargetItem => {
+            if !m.aims(AIMS_ITEM) { return 0 }
+            if vm.num(1) is .None && vm.kind(1) != .Text { return usage(vm, "SpellTargetItem(itemID|\"name\"|\"itemlink\")") }
+            let item = item_named_by(c, vm)
+            if item != 0 { aim_at_item(mut c, mut m, item, false) }
+            0
+        },
+        .DropItemOnUnit => {
+            let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, "DropItemOnUnit(\"unit\")") }
+            let _ = m.drop_on(mut c, who)
+            0
+        },
+        .BindEnchant => { go_on_enchanting(mut c, mut m); 0 },
+        .ReplaceEnchant => {
+            let item = m.asked_about(c)
+            if item != 0 { aim_at(mut c, mut m, .Item(item)) }
+            0
+        },
+        .ReplaceTradeEnchant => {
+            if !m.aims(AIMS_ITEM) || m.units.hands.is_empty() || m.units.hands[0].asked_for != m.units.aiming || !c.game.play.trading.open { return 0 }
+            // He may have taken it back, or laid something else there.
+            if c.game.play.trading.theirs.at(proto.trade.SLOT_NOT_TRADED) is .Some(x) && x.item.to_u64() == m.units.hands[0].asked { aim_at(mut c, mut m, .TradeItem) }
+            0
+        },
+        .CancelItemTempEnchantment => {
+            if c.see.me() == 0 { return 0 }
+            let n = whole_at(vm, 1) ?? 0
+            if n != 1 && n != 2 { return usage(vm, "CancelItemTempEnchantment(slot)") }
+            let slot = play.MAIN_HAND + (n - 1).to_u8()
+            if c.see.item_at(play.At { bag: play.OURSELVES, slot }) != 0 {
+                let b = std.bytes.Bytes.new()
+                proto.items.put_word(mut b, slot.to_u32())
+                c.send(wire.CMSG_CANCEL_TEMP_ENCHANTMENT, b)
+            }
+            0
+        },
+        .PlaceGlyphInSocket => {
+            let .Some(n) = whole_at(vm, 1) else { return usage(vm, "PlaceGlyphInSocket(index)") }
+            if n < 1 || n > 6 || !m.aims(AIMS_GLYPH) { return 0 }
+            let .Some(s) = c.see.spell(m.units.aiming) else { return 0 }
+            if c.see.glyph_refusal((n - 1).to_u32(), s) is .Some(why) { m.cast_refused(m.units.aiming, why, 0, mut c); return 0 }
+            aim_at(mut c, mut m, .Socket((n - 1).to_u32()))
+            0
+        },
+        .RemoveGlyphFromSocket => {
+            let .Some(n) = whole_at(vm, 1) else { return usage(vm, "RemoveGlyphFromSocket(index)") }
+            if n >= 1 && n <= 6 { let _ = play.remove_glyph((n - 1).to_u32(), c.see, mut c.kit.tx) }
+            0
+        },
+        .GlyphMatchesSocket => {
+            let .Some(n) = whole_at(vm, 1) else { return usage(vm, "GlyphMatchesSocket(socketIndex)") }
+            if c.see.me() == 0 { vm.push_nil(); return 1 }
+            if n < 1 || n > 6 || !m.aims(AIMS_GLYPH) { return 0 }
+            if c.see.spell(m.units.aiming) is .Some(s) && c.see.glyph_fits((n - 1).to_u32(), s) { vm.push(1.0); return 1 }
+            0
+        },
+    }
+}

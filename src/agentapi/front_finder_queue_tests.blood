@@ -1,0 +1,340 @@
+// Expected values are WrathPlus's, from wrathplus-ui/src/script/wrath_lfg/{queue_tests,raid_browser}.rs and
+// wrathplus-app-ui/src/ui_lfg/l2_tests.rs.
+namespace agentapi
+
+const HALLS: u32 = 0x0100_0007
+const RAID: u32 = 0x0200_0009
+const LUCKY: u32 = 0x0600_0102
+
+/// Halls has two bosses, and their places in the server's mask are 0 and 3.
+fn halls() -> play.Tables {
+    let t = finder_tables([
+        Dungeon { id: 7, name: "Halls", map: 600, difficulty: 1, texture: "HALLS", flags: 2 }, Dungeon { id: 9, name: "Raid", kind: 2, map: 615 }, Dungeon { id: 0x102, name: "Lucky", kind: 6, texture: "LUCK" },
+        Dungeon { id: 0x11e, name: "Horseman", flags: 4, texture: "HORSE" },
+    ])
+    let assert .Ok(_) = try t.load(.Bosses, table_of(23, [
+        (1, [(1, .W(600)), (2, .W(1)), (4, .W(0)), (5, .T("Boss A")), (22, .W(1))]), (2, [(1, .W(600)), (2, .W(1)), (4, .W(3)), (5, .T("Boss B"))]), (3, [(1, .W(600)), (2, .W(0)), (5, .T("Easy"))]),
+        (4, [(1, .W(615)), (4, .W(1)), (5, .T("Sartharion"))]),
+    ]))
+    let assert .Ok(_) = try t.load(.SpellIcons, table_of(2, [(1, [(1, .T("IconA"))])]))
+    move t
+}
+
+/// SMSG_LFG_UPDATE_PLAYER, and with `group` SMSG_LFG_UPDATE_PARTY.
+fn queue_side(kind: u8, group: bool, queued: bool, entries: [u32], comment: str) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.byte(kind)
+    p.byte(1)
+    if group { p.byte(1) }
+    p.byte(if queued { 1 } else { 0 })
+    for _ in 0u32..if group { 5u32 } else { 2u32 } { p.byte(0) }
+    p.byte(entries.len().to_u8())
+    p.words(entries)
+    p.text(comment)
+    p.b
+}
+
+fn queue_times(entry: u32, needs: [u8; 3], waited: u32) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.words([entry, 60, 45, 0xffff_ffff, 30, 90])
+    for n in needs { p.byte(n) }
+    p.words([waited])
+    p.b
+}
+
+fn role_check(state: u32, begins: bool, rows: [(u64, bool, u32, u8)]) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.words([state])
+    p.byte(if begins { 1 } else { 0 })
+    p.byte(1)
+    p.words([HALLS])
+    p.byte(rows.len().to_u8())
+    for (who, ready, roles, level) in rows {
+        p.guid(who)
+        p.byte(if ready { 1 } else { 0 })
+        p.words([roles])
+        p.byte(level)
+    }
+    p.b
+}
+
+/// Seats with their roles, and whether it is us, whether he answered and how.
+fn proposed_group(entry: u32, id: u32, bosses: u32, seats: [(u32, u8, u8, u8)]) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.words([entry])
+    p.byte(0)
+    p.words([id, bosses])
+    p.byte(0)
+    p.byte(seats.len().to_u8())
+    for (roles, me, answered, yes) in seats {
+        p.words([roles])
+        for x in [me, 0u8, 0u8, answered, yes] { p.byte(x) }
+    }
+    p.b
+}
+
+fn kick_vote(open: u8, voted: u8, agreed: u8, victim: u64, agrees: u32, seconds: u32) -> std.bytes.Bytes {
+    let p = Pen.new()
+    for x in [open, voted, agreed] { p.byte(x) }
+    p.guid(victim)
+    p.words([3, agrees, seconds, 3])
+    p.text("afk")
+    p.b
+}
+
+fn dungeon_reward(random: u32, entry: u32, strangers: u32) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.words([random, entry])
+    p.byte(0)
+    p.words([strangers, 100, 200, 10, 20])
+    p.byte(1)
+    p.words([5, 6, 3])
+    p.b
+}
+
+/// A group of the finder with others in it, whom a letter names.
+fn finder_group(kind: u8, state: u8, entry: u32, others: [(str, u64)], leader: u64) -> std.bytes.Bytes {
+    let p = Pen.new()
+    for x in [kind, 0u8, 0u8, 0u8] { p.byte(x) }
+    if kind & proto.group.KIND_LFG != 0u8 { p.byte(state); p.words([entry]) }
+    p.guid(0x99)
+    p.words([1, others.len().to_u32()])
+    for (name, who) in others {
+        p.text(name)
+        p.guid(who)
+        for x in [1u8, 0u8, 0u8, 0u8] { p.byte(x) }
+    }
+    p.guid(leader)
+    if !others.is_empty() { p.byte(3); p.guid(0); for x in [2u8, 1u8, 0u8, 0u8] { p.byte(x) } }
+    p.b
+}
+
+test "the queue, the role check, the proposal, the vote and the reward as the windows read them" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        assert r.all(mut crew, "select('#', GetLFGQueueStats()), select('#', GetLFGBootProposal()), GetLFGBootProposal()") == "0 1 false"
+        assert r.all(mut crew, "GetLFGInfoServer()") == "false false false false false  0 0 0 0" && r.all(mut crew, "GetLFGRoleUpdate()") == "false 0 0"
+        r.feed(mut crew, wire.SMSG_LFG_UPDATE_PLAYER, queue_side(5, false, true, [HALLS, RAID], "hi"))
+        // Five seconds of it have passed when it comes.
+        r.wait(mut crew, 15_000)
+        r.feed(mut crew, wire.SMSG_LFG_QUEUE_STATUS, queue_times(HALLS, [1u8, 0, 2], 5))
+        assert r.all(mut crew, "(function(t) t[13] = math.floor(GetTime() - t[13] + 0.5) return unpack(t) end)({GetLFGQueueStats()})") == "true 0 1 0 2 1 Halls 60 -1 30 90 45 5"
+        assert r.all(mut crew, "GetLFGInfoServer()") == "false true true false false hi 2 0 0 0"
+        assert r.all(mut crew, "GetLFGQueuedList()[7], GetLFGQueuedList(nil)[9], IsListedInLFR(), select('#', GetLastQueueStatusIndex()), GetLastQueueStatusIndex()") == "true true true 1 nil"
+        assert r.all(mut crew, "fails(GetLFGQueuedList, 1)").contains("Usage: GetLFGQueuedList([table])")
+        r.feed(mut crew, wire.SMSG_LFG_UPDATE_PLAYER, queue_side(5, false, true, [HALLS, RAID, 0], "hi"))
+        assert r.all(mut crew, "GetLastQueueStatusIndex()") == "3"
+        // The role check. A stranger has no name yet.
+        r.feed(mut crew, wire.SMSG_LFG_ROLE_CHECK_UPDATE, role_check(2, false, [(ME, true, 3, 80), (BOB, false, 0, 79)]))
+        assert r.all(mut crew, "GetLFGRoleUpdate()") == "true 1 2" && r.all(mut crew, "GetLFGRoleUpdateSlot(1)") == "1 7"
+        assert r.all(mut crew, "select('#', GetLFGRoleUpdateSlot(2)), select('#', GetLFGRoleUpdateMember(3)), select('#', GetLFGRoleUpdateMember(0))") == "0 0 0"
+        assert r.all(mut crew, "GetLFGRoleUpdateMember(1)") == "true 80 Thrall  true true false false" && r.all(mut crew, "GetLFGRoleUpdateMember(2)") == "false 79 nil nil nil nil nil nil"
+        // The proposal: one boss of two is dead, and we lead and tank.
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(HALLS, 44, 8, [(4, 0, 0, 0), (3, 1, 0, 0)]))
+        assert r.all(mut crew, "GetLFGProposal()") == "true 1 7 Halls HALLS TANK false 2 1 5 true false"
+        assert r.all(mut crew, "GetLFGProposalMember(1)") == "false HEALER 0 false false nil nil" && r.all(mut crew, "GetLFGProposalMember(5)") == "false UNKNOWN 0 false false nil nil"
+        assert r.all(mut crew, "select('#', GetLFGProposalMember(6)), select('#', GetLFGProposalMember(0))") == "0 0"
+        assert r.all(mut crew, "GetLFGProposalEncounter(1)") == "Boss A IconA false" && r.all(mut crew, "GetLFGProposalEncounter(2)") == "Boss B nil true" && r.all(mut crew, "GetLFGProposalEncounter(3)") == "nil nil nil"
+        // Of a random dungeon nobody knows the bosses, only whether it has begun. A holiday has one.
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(LUCKY, 45, 8, [(8, 1, 0, 0)]))
+        assert r.all(mut crew, "GetLFGProposal()") == "true 6 258 Lucky LUCK DAMAGER false 0 1 5 false false"
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(0x0100_011e, 46, 0, [(8, 1, 0, 0)]))
+        assert r.all(mut crew, "GetLFGProposal()") == "true 1 286 Horseman HORSE DAMAGER false 1 0 5 false true"
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(0x0100_0099, 47, 0, [(8, 1, 0, 0)]))
+        assert r.all(mut crew, "select('#', GetLFGProposal())") == "0"
+        // The vote: our own counts at once, and until the next packet about it.
+        r.name_player(mut crew, BOB, "Bob")
+        r.feed(mut crew, wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, kick_vote(1, 0, 0, BOB, 2, 40))
+        assert r.all(mut crew, "GetLFGBootProposal()") == "true false false Bob 3 2 40 afk"
+        assert r.all(mut crew, "SetLFGBootVote(true), GetLFGBootProposal()") == "nil true false true Bob 3 2 40 afk" && r.count(wire.CMSG_LFG_SET_BOOT_VOTE) == 1
+        r.feed(mut crew, wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, kick_vote(1, 1, 0, BOB, 2, 30))
+        assert r.all(mut crew, "GetLFGBootProposal()") == "true true false Bob 3 2 30 afk"
+        r.feed(mut crew, wire.SMSG_LFG_BOOT_PROPOSAL_UPDATE, kick_vote(0, 1, 0, BOB, 2, 30))
+        assert r.all(mut crew, "GetLFGBootProposal()") == "false" && r.all(mut crew, "SetLFGBootVote(true)") == "" && r.count(wire.CMSG_LFG_SET_BOOT_VOTE) == 1
+        // The reward is for the random dungeon that we had asked for, with lines in the chat before the event.
+        let _ = r.lua(mut crew, "seen()")
+        r.feed(mut crew, wire.SMSG_LFG_PLAYER_REWARD, dungeon_reward(LUCKY, HALLS, 2))
+        r.hear(mut crew)
+        assert r.all(mut crew, "seen()") == "CHAT_MSG_SYSTEM ERR_QUEST_REWARD_EXP_I, CHAT_MSG_SYSTEM ERR_QUEST_REWARD_EXP_I, CHAT_MSG_SYSTEM ERR_QUEST_REWARD_MONEY_S, CHAT_MSG_SYSTEM ERR_QUEST_REWARD_MONEY_S, LFG_COMPLETION_REWARD"
+        assert r.all(mut crew, "GetLFGCompletionReward()") == "Lucky 6 LUCK 100 10 200 20 2 1"
+        r.feed(mut crew, wire.SMSG_LFG_PLAYER_REWARD, dungeon_reward(0, HALLS, 0))
+        assert r.all(mut crew, "GetLFGCompletionReward()") == "Halls 1 HALLS 100 10 200 20 0 1"
+        assert r.all(mut crew, "GetLFGCompletionRewardItem(0.6)") == "Interface\\\\Icons\\\\INV_Misc_QuestionMark 3" && r.all(mut crew, "select('#', GetLFGCompletionRewardItem(2))") == "0"
+        for (call, usage) in [("GetLFGRoleUpdateSlot", "(index)"), ("GetLFGRoleUpdateMember", "(index)"), ("GetLFGProposalEncounter", "(index)"), ("GetLFGCompletionRewardItem", "(index)"), ("SetLFGDungeon", "(type)")] {
+            assert r.all(mut crew, "fails($call, {})") == "Usage: $call$usage"
+        }
+        // In a group its record counts, and there is none.
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, group_body([("Bob", BOB)], ME))
+        assert r.all(mut crew, "select('#', GetLFGQueueStats()), (GetLFGInfoServer()), IsListedInLFR()") == "0 true false"
+        // The server has no finder: everything goes.
+        r.feed(mut crew, wire.SMSG_LFG_DISABLED, [])
+        r.hear(mut crew)
+        assert r.all(mut crew, "seen()").contains("LFG_UPDATE") && r.all(mut crew, "select('#', GetLFGCompletionReward()), (GetLFGRoleUpdate())") == "0 false"
+        r.shut()
+    }
+}
+
+test "a group that the finder made: its dungeon, those who are missing, and who deserted" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        assert r.all(mut crew, "IsPartyLFG(), select('#', IsInLFGDungeon()), HasLFGRestrictions(), CanPartyLFGBackfill(), select('#', GetPartyLFGBackfillInfo())") == "nil 0 false false 0"
+        // 8 is the finder's and 4 its restrictions.
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, finder_group(12, 0, HALLS, [("Bob", BOB)], ME))
+        assert r.all(mut crew, "IsPartyLFG(), IsInLFGDungeon(), HasLFGRestrictions(), CanPartyLFGBackfill()") == "1 false true true" && r.all(mut crew, "GetPartyLFGBackfillInfo()") == "Halls 7 1"
+        // Without a role nobody is looked for.
+        assert r.all(mut crew, "select('#', PartyLFGStartBackfill())") == "0" && r.count(wire.CMSG_LFG_JOIN) == 0
+        r.hear(mut crew)
+        assert r.lua(mut crew, "SetLFGRoles(true, true) SetLFGDungeon(9) return PartyLFGStartBackfill()") == "[true]"
+        assert r.count(wire.CMSG_LFG_JOIN) == 1 && std.bytes.load_u32_le(r.last(wire.CMSG_LFG_JOIN), 7) == HALLS
+        // The dungeon is done, and then there are four others.
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, finder_group(12, 2, HALLS, [("Bob", BOB)], ME))
+        assert r.all(mut crew, "CanPartyLFGBackfill(), select('#', PartyLFGStartBackfill())") == "false 0"
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, finder_group(12, 0, HALLS, [("Bob", BOB), ("Carol", CAROL), ("Dan", 0x2c), ("Eve", 0x2d)], ME))
+        assert r.all(mut crew, "CanPartyLFGBackfill()") == "false"
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, group_body([("Bob", BOB)], ME))
+        assert r.all(mut crew, "IsPartyLFG(), HasLFGRestrictions(), CanPartyLFGBackfill()") == "nil false false"
+        // Whoever left a group too early can't join for a while.
+        r.say(mut crew, wire.SMSG_AURA_UPDATE, [.Q(ME), .B(0), .W(71041), .B(0x18), .B(80), .B(0)])
+        assert r.all(mut crew, "UnitHasLFGDeserter('player'), UnitHasLFGRandomCooldown('player'), select('#', UnitHasLFGDeserter('target')), fails(UnitHasLFGDeserter)") == "true false 0 Usage: UnitHasLFGDeserter(\\\"unit\\\")"
+        r.shut()
+    }
+}
+
+test "what is chosen, with roles and comment, goes out when it is new" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        let join = wire.CMSG_LFG_JOIN
+        let _ = r.lua(mut crew, "JoinLFG() SetLFGDungeon(7) SetLFGDungeon(7) SetLFGDungeon(99) JoinLFG()")
+        assert r.all(mut crew, "seen()") == "UI_ERROR_MESSAGE ERR_LFG_NO_SLOTS_SELECTED, UI_ERROR_MESSAGE ERR_LFG_NO_ROLES_SELECTED" && r.count(join) == 0
+        // A warrior can't heal.
+        assert r.all(mut crew, "SetLFGRoles(true, true, true, false), GetLFGRoles()") == "nil true true false false"
+        assert r.all(mut crew, "seen(), GetCVar('lfgSelectedRoles')") == "LFG_ROLE_UPDATE 3"
+        // Twice the same is one packet. A comment before it goes along, and one after it by itself.
+        let _ = r.lua(mut crew, "SetLFGComment('lfm') JoinLFG() JoinLFG()")
+        assert r.count(join) == 1
+        let want = Pen.new()
+        want.words([3])
+        for x in [0u8, 0, 1] { want.byte(x) }
+        want.words([HALLS])
+        for x in [3u8, 0, 0, 0] { want.byte(x) }
+        want.text("lfm")
+        assert std.bytes.eq(r.last(join), want.b)
+        let _ = r.lua(mut crew, "ClearAllLFGDungeons() SetLFGDungeon(7) JoinLFG() SetLFGComment('new') LeaveLFG() LeaveLFG()")
+        assert r.count(join) == 2 && r.count(wire.CMSG_SET_LFG_COMMENT) == 1 && std.bytes.eq(r.last(wire.CMSG_SET_LFG_COMMENT), b"new\0") && r.count(wire.CMSG_LFG_LEAVE) == 1
+        let _ = r.lua(mut crew, "seen() ClearAllLFGDungeons() JoinLFG()")
+        assert r.all(mut crew, "seen()") == "UI_ERROR_MESSAGE ERR_LFG_NO_SLOTS_SELECTED"
+        assert r.lua(mut crew, r"SetLFGComment('l|f|m\\nmore') return (select(4, GetLFGInfoLocal()))") == r#"["lfm"]"#
+        assert r.lua(mut crew, r"SetLFGComment('a|b\rc') return (select(4, GetLFGInfoLocal()))") == r#"["ab"]"#
+        assert r.lua(mut crew, "SetLFGComment(('x'):rep(70)) return #select(4, GetLFGInfoLocal())") == "[63]"
+        // A dungeon drops a raid, and a raid a dungeon.
+        assert r.all(mut crew, "SetLFGDungeon(9), SetLFGDungeon(7), select(5, GetLFGInfoLocal())") == "nil nil 1 0 0 0"
+        assert r.v.agent.mind.agents.front[0].finder[0].chosen == [HALLS] && r.lua(mut crew, "SetLFGDungeon(9)") == "[]" && r.v.agent.mind.agents.front[0].finder[0].chosen == [RAID]
+        assert r.lua(mut crew, "ClearLFGDungeon(1, 9) ClearLFGDungeon(2, 7)") == "[]" && r.v.agent.mind.agents.front[0].finder[0].chosen == [RAID]
+        assert r.lua(mut crew, "ClearLFGDungeon(2, '9')") == "[]" && r.v.agent.mind.agents.front[0].finder[0].chosen.is_empty()
+        assert r.all(mut crew, "fails(ClearLFGDungeon, 'x', {})") == "Usage: ClearLFGDungeon(type, id)"
+        assert r.all(mut crew, "GetLFGInfoLocal()").starts_with("false false false xxx") && r.all(mut crew, "select('#', GetLFGInfoLocal())") == "8"
+        // In a group a raid stands alone.
+        let f = FinderMind { chosen: [RAID] }
+        f.choose(0x0200_0008, true)
+        assert f.chosen == [0x0200_0008u32] && f.pending
+        f = FinderMind { chosen: [RAID] }
+        f.choose(RAID, false)
+        assert f.chosen == [RAID] && !f.pending
+        r.shut()
+    }
+}
+
+test "a server without a dungeon finder never answers" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        r.v.agent.mind.setting.windows = true
+        let join = wire.CMSG_LFG_JOIN
+        let _ = r.lua(mut crew, "SetLFGRoles(false, true, false, false) SetLFGDungeon(7) JoinLFG() seen()")
+        // One turn looks, and the next hears of it.
+        r.wait(mut crew, 9000)
+        assert r.lua(mut crew, "") == "[]"
+        assert r.count(join) == 1 && r.all(mut crew, "seen()") == ""
+        r.wait(mut crew, 1500)
+        assert r.lua(mut crew, "") == "[]"
+        assert r.all(mut crew, "seen()") == "UI_ERROR_MESSAGE ERR_SYSTEM_DISABLED"
+        r.wait(mut crew, 11_000)
+        assert r.lua(mut crew, "") == "[]"
+        // It's said once, and the button works again. This time there's an answer.
+        assert r.all(mut crew, "seen()") == "" && r.lua(mut crew, "JoinLFG()") == "[]" && r.count(join) == 2
+        r.feed(mut crew, wire.SMSG_LFG_UPDATE_PLAYER, queue_side(5, false, true, [HALLS], ""))
+        r.hear(mut crew)
+        let _ = r.lua(mut crew, "seen()")
+        r.wait(mut crew, 11_000)
+        assert r.lua(mut crew, "") == "[]"
+        assert !r.all(mut crew, "seen()").contains("ERR_SYSTEM_DISABLED")
+        // A group is asked for its roles first, which is an answer too.
+        let _ = r.lua(mut crew, "LeaveLFG() JoinLFG()")
+        r.feed(mut crew, wire.SMSG_LFG_UPDATE_PLAYER, [7u8, 0])
+        r.feed(mut crew, wire.SMSG_LFG_ROLE_CHECK_UPDATE, role_check(2, true, [(ME, true, 2, 5), (0x2b, false, 0, 5)]))
+        r.hear(mut crew)
+        r.wait(mut crew, 11_000)
+        assert r.lua(mut crew, "") == "[]"
+        assert !r.all(mut crew, "seen()").contains("ERR_SYSTEM_DISABLED")
+        r.shut()
+    }
+}
+
+test "answers to the role check, to a proposed group and to the teleport" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        // Nobody asks yet.
+        let _ = r.lua(mut crew, "SetLFGRoles(true, true, false, false)")
+        assert r.all(mut crew, "CompleteLFGRoleCheck(true)") == "false" && r.count(wire.CMSG_LFG_SET_ROLES) == 0
+        r.feed(mut crew, wire.SMSG_LFG_ROLE_CHECK_UPDATE, role_check(2, true, [(ME, false, 0, 5)]))
+        r.hear(mut crew)
+        assert r.all(mut crew, "seen()").contains("LFG_ROLE_CHECK_SHOW")
+        // Three times, and then nothing for ten seconds.
+        assert r.lua(mut crew, "CompleteLFGRoleCheck(true), CompleteLFGRoleCheck(false), CompleteLFGRoleCheck(true)") == "[true,true,true]" && r.all(mut crew, "select('#', CompleteLFGRoleCheck(true))") == "0"
+        assert r.count(wire.CMSG_LFG_SET_ROLES) == 3 && r.last(wire.CMSG_LFG_SET_ROLES) == [3u8]
+        assert r.lua(mut crew, "SetLFGRoles(true) return CompleteLFGRoleCheck(true)") == "[false]" && r.all(mut crew, "seen()").contains("ERR_LFG_NO_ROLES_SELECTED")
+        // Yes marks our own seat before the server does. No drops the proposal.
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(HALLS, 44, 0, [(4, 0, 0, 0), (3, 1, 0, 0)]))
+        r.hear(mut crew)
+        assert r.all(mut crew, "seen()") == "LFG_PROPOSAL_UPDATE, LFG_PROPOSAL_SHOW"
+        assert r.all(mut crew, "AcceptProposal(), (select(7, GetLFGProposal())), select(4, GetLFGProposalMember(2))") == "nil true true true nil nil"
+        assert r.all(mut crew, "seen()") == "LFG_PROPOSAL_UPDATE" && r.last(wire.CMSG_LFG_PROPOSAL_RESULT) == [44u8, 0, 0, 0, 1]
+        r.feed(mut crew, wire.SMSG_LFG_PROPOSAL_UPDATE, proposed_group(HALLS, 45, 0, [(4, 0, 0, 0), (3, 1, 0, 0)]))
+        assert r.all(mut crew, "(select(7, GetLFGProposal())), RejectProposal(), select('#', GetLFGProposal())") == "false nil 0"
+        assert r.last(wire.CMSG_LFG_PROPOSAL_RESULT) == [45u8, 0, 0, 0, 0] && r.lua(mut crew, "AcceptProposal()") == "[]" && r.count(wire.CMSG_LFG_PROPOSAL_RESULT) == 2
+        // Only a group of the finder has somewhere to go.
+        assert r.all(mut crew, "LFGTeleport(false)") == "false" && r.count(wire.CMSG_LFG_TELEPORT) == 0
+        r.feed(mut crew, wire.SMSG_GROUP_LIST, finder_group(8, 0, HALLS, [("Bob", BOB)], ME))
+        assert r.all(mut crew, "LFGTeleport(true)") == "true" && r.last(wire.CMSG_LFG_TELEPORT) == [1u8]
+        r.shut()
+    }
+}
+
+test "why nobody can be put out of the finder's group now" {
+    provide { luavm.Lua } {
+        let tables = halls()
+        let crew = game.Crew.new(tables)
+        let r = finder_rig(mut crew)
+        for (why, value, want) in [
+            (27u32, 0u32, "VOTE_KICK_REASON_NEEDED Bob"), (22u32, 0u32, "UI_ERROR_MESSAGE ERR_PARTY_LFG_BOOT_IN_PROGRESS"), (21u32, 60u32, "UI_ERROR_MESSAGE ERR_PARTY_LFG_BOOT_COOLDOWN_S"), (25u32, 0u32, ""),
+        ] {
+            let p = Pen.new()
+            p.words([1])
+            p.text("Bob")
+            p.words([why, value])
+            r.feed(mut crew, wire.SMSG_PARTY_COMMAND_RESULT, p.b)
+            r.hear(mut crew)
+            assert r.all(mut crew, "seen()") == want
+        }
+        r.shut()
+    }
+}

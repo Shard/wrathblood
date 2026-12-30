@@ -1,0 +1,447 @@
+/// Which sounds play, how loud each is and who gives way: what the game asks for, turned into orders for the
+/// mixer. This is the side of the thread that draws, and it never waits for anything.
+///
+/// From WrathPlus's sound/kit.rs (the way from a kit to a voice, the buses, the latches and the turn of each
+/// picture), the slots of sound/zone.rs and sound/glue.rs, and `CVar`s from sound/mod.rs. Two rules are
+/// WrathPlus's own and not the game's, and stay: no more than two of one kit at once, and when all voices are
+/// taken the faintest gives way, if the new one is louder.
+///
+/// Different from there: there are 32 voices at once, or 64, as `Sound_NumChannels` of 3.3.5a says; WrathPlus
+/// has the 12 of 1.12. Voices of raid bosses lower the other sounds while they speak
+/// (SoundEntriesAdvanced.dbc). A kit that goes round does so only for a caller that will end it (`Play.kept`);
+/// there every caller gets the loop, and some of them never end. Left out: the emitters of a map, the footsteps
+/// and all else that the world does: they are callers of this.
+namespace sound
+
+/// Voices that compete with each other: 13 groups, each with a most at once. A play on a full one is dropped.
+pub const BUS_FREE: u8 = 0
+/// One's own character says why something can't be done.
+pub const BUS_ERRORS: u8 = 1
+/// The shout of whoever strikes.
+pub const BUS_EXERTION: u8 = 5
+/// The weapon in the air when it will hit.
+pub const BUS_SWING: u8 = 6
+/// The cry of whoever is hit, and that of one's own character.
+pub const BUS_INJURY: u8 = 7
+pub const BUS_OWN_INJURY: u8 = 8
+pub const BUS_FOOTSTEP: u8 = 9
+/// The weapon that hits or is parried.
+pub const BUS_IMPACT: u8 = 10
+const BUS_MOST: [u32; 13] = [0x7fff_ffff, 1, 2, 2, 1, 1, 2, 2, 1, 6, 4, 1, 2]
+
+/// So many of one kit at once.
+const SAME_KIT: u64 = 2
+
+/// What a voice is for its unit. A unit has one of each, and may refuse another while it sounds.
+@derive(Copy, Eq, Show)
+pub enum Latch {
+    /// It only belongs to the unit.
+    None
+    Greeting
+    /// A shout with its rank: 0 aggression, 1 and 2 a pet's orders, 3 silent, 4 death.
+    Bark(u8)
+    /// The server told the unit to say it.
+    Told
+    Emote
+}
+
+pub struct Play {
+    /// Where it comes from. Without a place it is heard the same everywhere.
+    pub at: Option<[f32; 3]> = .None
+    /// Whose it is, or 0.
+    pub unit: u64 = 0
+    /// It goes where its unit goes. Loops with a unit always do.
+    pub follows: bool = false
+    /// It goes round until somebody ends it, whatever its kit says.
+    pub loops: bool = false
+    /// Whoever plays it will end it, so it goes round if its kit does. Without this it sounds once: a loop that
+    /// nobody ends would be heard for ever.
+    pub kept: bool = false
+    pub class: Class = .Sfx
+    pub bus: u8 = 0
+    /// This file of the kit, and not one by chance.
+    pub variant: Option<u64> = .None
+    pub volume: f32 = 1.0
+    pub latch: Latch = .None
+    /// The rules for many of one kit don't count.
+    pub many: bool = false
+    /// It comes in within so many seconds.
+    pub into: f32 = 0.0
+}
+
+/// Places for one long sound each.
+@derive(Copy, Eq, Show)
+pub enum Slot { Zone, Lua, Screen, Air, Film }
+
+pub enum What { Kit(u32), File(str) }
+
+pub struct Fades { pub out: f32 = 0.0, pub into: f32 = 0.0, pub loops: bool = false, pub volume: f32 = 1.0 }
+
+/// The number of a voice. None is used twice.
+@derive(Copy, Eq, Show)
+pub struct Voice { pub n: u32 }
+
+struct Live {
+    n: u32
+    kit: u32
+    unit: u64
+    follows: bool
+    at: Option<[f32; 3]>
+    near: f32
+    far: f32
+    /// Of the shot, and what its owner makes of it.
+    v: f32
+    gain: f32
+    class: Class
+    loops: bool
+    bus: u8
+    latch: Latch
+    slot: Option<Slot>
+    duck: Option<Duck>
+    /// How loud it is now, and what the mixer was told last.
+    amp: f32
+    told: [f32; 2]
+    ends: bool
+}
+
+/// What was played, for whoever logs or tests.
+pub struct Said { pub voice: u32, pub kit: u32, pub path: str, pub class: Class, pub at: Option<[f32; 3]>, pub amp: f32 }
+
+/// What didn't come to a voice, since the beginning.
+@derive(Copy)
+pub struct Dropped { pub far: u64 = 0, pub bus: u64 = 0, pub same: u64 = 0, pub faint: u64 = 0, pub gave_way: u64 = 0 }
+
+pub struct Sounds {
+    pub kits: Kits
+    pub settings: Settings
+    /// Under a loading screen nothing new begins.
+    pub hold: bool
+    pub ear: Ear
+    /// How often `PlayMusic` or `StopMusic` was called. Each time a zone's next music waits six seconds.
+    pub music_calls: u32
+    pub dropped: Dropped
+    /// Every sound that begins is written down in `take_said`.
+    pub says: bool
+    said: Vec<Said>
+    live: Vec<Live>
+    /// How often each file of a kit may still be chosen, until all have had their turn.
+    turns: Map<u32, Vec<u32>>
+    random: u32
+    next: u32
+    orders: Vec<Order>
+    /// What is left of each class while somebody speaks.
+    ducked: [f32; 3]
+    /// How many seconds it takes until they are back, as the last who spoke has it.
+    rise: f32
+    was: Settings
+    open: bool
+    behind: bool
+    /// Files that can't be had.
+    lost: Set<str>
+    troubles: Vec<str>
+    begun: f64
+}
+
+pub fn Sounds.new(move kits: Kits, seed: u32) -> Sounds {
+    Sounds {
+        kits: move kits, settings: Settings {}, hold: false, ear: Ear {}, music_calls: 0, dropped: Dropped {}, says: false, said: [], live: [], turns: Map.new(), random: if seed == 0 { 0x9e37_79b9 } else { seed }, next: 0,
+        orders: [], ducked: [1.0, 1.0, 1.0], rise: 1.0, was: Settings {}, open: true, behind: false, lost: Set.new(), troubles: [], begun: 0.0,
+    }
+}
+
+pub fn Sounds.take_orders(mut s: Sounds) -> Vec<Order> { std.mem.take(mut s.orders) }
+pub fn Sounds.take_said(mut s: Sounds) -> Vec<Said> { std.mem.take(mut s.said) }
+/// What the log should hear: each file that can't be played, once.
+pub fn Sounds.take_troubles(mut s: Sounds) -> Vec<str> { std.mem.take(mut s.troubles) }
+/// How many voices there are, those in a slot too.
+pub fn Sounds.count(s: Sounds) -> u64 { s.live.len() }
+
+/// 32 random bits.
+@overflow(wrap)
+pub fn Sounds.roll(mut s: Sounds) -> u32 {
+    let x = s.random
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    s.random = x
+    x
+}
+
+// ---- one sound ----
+
+/// Plays a kit by its number. `.None`: a rule dropped it, or there is no such kit.
+pub fn Sounds.play(mut s: Sounds, kit: u32, p: Play) -> Option<Voice> {
+    if s.hold { return .None }
+    // Everything about the kit is copied out first, since it's borrowed from the tables.
+    let .Some(k) = s.kits.find(kit) else { return .None }
+    let (flags, volume, near, far, echoes, count, loops, duck) = (k.flags(), k.volume(), k.near(), k.far(), k.echoes(), k.variants(), k.loops() && p.kept || p.loops, s.kits.duck(k))
+    let weights: Vec<u32> = [k.weight(i) for i in 0u64..count]
+    let d2: f32 = if p.at is .Some(at) { apart2(s.ear.at, at) } else { 0.0 }
+    if p.at is .Some(_) && !audible(d2, far) { s.dropped.far += 1; return .None }
+    if count == 0 { return .None }
+    let bus = std.num.min(p.bus, 12)
+    if bus != BUS_FREE {
+        let n: u32 = 0
+        for l in s.live { if l.bus == bus && !l.ends { n += 1 } }
+        if n >= BUS_MOST[bus.to_u64()] { s.dropped.bus += 1; return .None }
+    }
+    if !p.many {
+        let n: u64 = 0
+        for l in s.live { if l.kit == kit && !l.ends { n += 1 } }
+        if n >= SAME_KIT || n > 0 && flags & NO_DUPLICATES != 0 { s.dropped.same += 1; return .None }
+    }
+    let i = if p.variant is .Some(i) { if i >= count { return .None }; i } else { s.choose(kit, weights) }
+    let path = s.kits.path(kit, i)
+    let v = varied_volume(if flags & VARY_VOLUME != 0 { .Some(draw_of(s.roll())) } else { .None }, volume, p.volume)
+    let amp = s.settings.level(p.class) * v * (if p.at is .Some(_) { falloff(d2, near) * at_the_edge(d2, far) } else { 1.0 })
+    let pitch: f32 = if flags & VARY_PITCH != 0 { varied_rate(draw_of(s.roll())).to_f32() / 22050.0 } else { 1.0 }
+    let l = Live { n: 0, kit, unit: p.unit, follows: p.unit != 0 && (loops || p.follows), at: p.at, near, far, v, gain: 1.0, class: p.class, loops, bus, latch: p.latch, slot: .None, duck, amp, told: [0.0, 0.0], ends: false }
+    s.begin(move l, path, Start { voice: 0, path: "", loops, pitch, mono: p.at is .Some(_), echoes: echoes && p.at is .Some(_), into: p.into })
+}
+
+/// The same by the kit's name.
+pub fn Sounds.play_named(mut s: Sounds, name: str, p: Play) -> Option<Voice> {
+    let id = if s.kits.named(name) is .Some(k) { k.id() } else { return .None }
+    s.play(id, p)
+}
+
+/// A file as it is, without a kit's rules.
+pub fn Sounds.play_file(mut s: Sounds, path: str, class: Class) -> Option<Voice> {
+    if s.hold { return .None }
+    let l = Live { n: 0, kit: 0, unit: 0, follows: false, at: .None, near: 0.0, far: 0.0, v: 1.0, gain: 1.0, class, loops: false, bus: BUS_FREE, latch: .None, slot: .None, duck: .None, amp: s.settings.level(class), told: [0.0, 0.0], ends: false }
+    s.begin(move l, path, Start { voice: 0, path: "" })
+}
+
+priv fn Sounds.begin(mut s: Sounds, move l: Live, path: str, move o: Start) -> Option<Voice> {
+    if s.lost.contains(std.text.ascii_lower_str(path.clone())) { return .None }
+    if l.slot is .None && !s.find_room(l.amp) { return .None }
+    s.next = s.next.wrapping_add(1)
+    l.n = s.next
+    let ear = s.ear
+    let told = s.loudness(mut l, ear)
+    l.told = told
+    o.voice = l.n
+    o.path = path.clone()
+    o.left = l.told[0]
+    o.right = l.told[1]
+    if s.says { s.said.push(Said { voice: l.n, kit: l.kit, path: path.clone(), class: l.class, at: l.at, amp: l.amp }) }
+    s.orders.push(.Start(move o))
+    let v = Voice { n: l.n }
+    s.live.push(move l)
+    .Some(v)
+}
+
+/// Which file of a kit: by weight, and each as often as its weight says before any comes again.
+priv fn Sounds.choose(mut s: Sounds, kit: u32, weights: [u32]) -> u64 {
+    if weights.len() <= 1 { return 0 }
+    let random = s.roll()
+    let left = s.turns.remove(kit) ?? weights.to_vec()
+    let sum: u64 = 0
+    for w in left { sum += w.to_u64() }
+    if sum == 0 { left = weights.to_vec(); for w in left { sum += w.to_u64() } }
+    let at: u64 = 0
+    if sum > 0 {
+        let r = random.to_u64() % sum
+        for i in 0u64..left.len() { if r < left[i].to_u64() { at = i; break }; r -= left[i].to_u64() }
+        left[at] -= 1
+    }
+    s.turns.insert(kit, move left)
+    at
+}
+
+/// Whether one more may sound. If all voices are taken, the faintest that isn't a loop and has no meaning for
+/// its unit goes, unless it's louder than the new one.
+priv fn Sounds.find_room(mut s: Sounds, amp: f32) -> bool {
+    let n: u64 = 0
+    let least: Option<u64> = .None
+    for i in 0u64..s.live.len() {
+        let l = s.live[i]
+        if l.ends { continue }
+        n += 1
+        if l.loops || l.slot is .Some(_) || !(l.latch is .None | .Emote) { continue }
+        if least is .None || l.amp < s.live[least ?? 0].amp { least = .Some(i) }
+    }
+    if n < s.settings.voices.to_u64() { return true }
+    if least is .Some(i) && s.live[i].amp < amp { s.end(i, 0.0); s.dropped.gave_way += 1; return true }
+    s.dropped.faint += 1
+    false
+}
+
+priv fn Sounds.end(mut s: Sounds, i: u64, seconds: f32) {
+    s.live[i].ends = true
+    s.live[i].slot = .None
+    s.orders.push(.Stop { voice: s.live[i].n, seconds })
+}
+
+// ---- voices that play ----
+
+/// Whether it sounds and wasn't told to end.
+pub fn Sounds.lives(s: Sounds, v: Voice) -> bool { s.live.any({ l => l.n == v.n && !l.ends }) }
+
+/// Ends it within so many seconds. 0 is at once, without a click.
+pub fn Sounds.stop(mut s: Sounds, v: Voice, seconds: f32) { if s.live.find_index({ l => l.n == v.n }) is .Some(i) { s.end(i, seconds) } }
+
+/// It comes from there now.
+pub fn Sounds.put(mut s: Sounds, v: Voice, at: [f32; 3]) { for l in mut s.live { if l.n == v.n { l.at = .Some(at) } } }
+
+/// Another factor for its loudness, 0 to 1, for whoever fades something himself.
+pub fn Sounds.gain(mut s: Sounds, v: Voice, x: f32) { for l in mut s.live { if l.n == v.n { l.gain = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 } } } }
+
+/// Ends all that belongs to a unit. Returns how many that were.
+pub fn Sounds.stop_unit(mut s: Sounds, unit: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..s.live.len() { if unit != 0 && s.live[i].unit == unit && !s.live[i].ends { s.end(i, 0.0); n += 1 } }
+    n
+}
+pub fn Sounds.stop_kit(mut s: Sounds, unit: u64, kit: u32) { for i in 0u64..s.live.len() { if s.live[i].unit == unit && s.live[i].kit == kit && !s.live[i].ends { s.end(i, 0.0) } } }
+pub fn Sounds.unit_plays(s: Sounds, unit: u64, kit: u32) -> bool { s.live.any({ l => l.unit == unit && l.kit == kit && !l.ends }) }
+
+/// The voice that has this meaning for a unit. Of a bark any rank counts.
+pub fn Sounds.latched(s: Sounds, unit: u64, latch: Latch) -> Option<Voice> {
+    for l in s.live { if l.unit == unit && !l.ends && (l.latch == latch || l.latch is .Bark(_) && latch is .Bark(_)) { return .Some(Voice { n: l.n }) } }
+    .None
+}
+/// The rank of the shout that a unit utters now.
+pub fn Sounds.bark(s: Sounds, unit: u64) -> Option<u8> {
+    for l in s.live { if l.unit == unit && !l.ends && l.latch is .Bark(b) { return .Some(b) } }
+    .None
+}
+
+/// Ends what belongs to the world: all that has a place or a unit. A click goes on, and so does music.
+pub fn Sounds.leave_world(mut s: Sounds, seconds: f32) { for i in 0u64..s.live.len() { if !s.live[i].ends && (s.live[i].at is .Some(_) || s.live[i].unit != 0) { s.end(i, seconds) } } }
+
+/// Ends everything, as at the end. What is in a slot stays unless `slots`.
+pub fn Sounds.stop_all(mut s: Sounds, seconds: f32, slots: bool) { for i in 0u64..s.live.len() { if !s.live[i].ends && (slots || s.live[i].slot is .None) { s.end(i, seconds) } } }
+
+// ---- long ones ----
+
+priv fn Sounds.in_slot(s: Sounds, slot: Slot) -> Option<u64> { s.live.find_index({ l => l.slot == .Some(slot) && !l.ends }) }
+
+/// Whether something sounds there.
+pub fn Sounds.filled(s: Sounds, slot: Slot) -> bool { s.in_slot(slot) is .Some(_) }
+/// The kit that sounds there, or 0.
+pub fn Sounds.slot_kit(s: Sounds, slot: Slot) -> u32 { if s.in_slot(slot) is .Some(i) { s.live[i].kit } else { 0 } }
+
+/// Ends what sounds there.
+pub fn Sounds.empty(mut s: Sounds, slot: Slot, seconds: f32) { if s.in_slot(slot) is .Some(i) { s.end(i, seconds) } }
+
+/// Begins a long sound in a slot. What was there fades out over `out` seconds. False when nothing can begin:
+/// there is no such kit or file, or the slot is somebody else's now. Then what was there plays on.
+pub fn Sounds.fill(mut s: Sounds, slot: Slot, what: What, f: Fades) -> bool {
+    // While a script has its music or a film runs, the zone's doesn't begin.
+    if slot is .Zone && (s.filled(.Lua) || s.filled(.Film)) { return false }
+    let (kit, path, volume, loops) = match what {
+        .File(path) => (0u32, path.clone(), 1.0f32, false),
+        .Kit(id) => {
+            let .Some(k) = s.kits.find(id) else { return false }
+            let (n, volume, loops) = (k.variants(), k.volume(), k.loops())
+            if n == 0 { return false }
+            let weights: Vec<u32> = [k.weight(i) for i in 0u64..n]
+            let i = s.choose(id, weights)
+            (id, s.kits.path(id, i), volume, loops)
+        },
+    }
+    if s.lost.contains(std.text.ascii_lower_str(path.clone())) { return false }
+    let class: Class = if slot is .Air { .Air } else if slot is .Film { .Sfx } else { .Music }
+    let v = (volume * f.volume).clamp(0.0, 1.0)
+    s.empty(slot, f.out)
+    let l = Live { n: 0, kit, unit: 0, follows: false, at: .None, near: 0.0, far: 0.0, v, gain: 1.0, class, loops: loops || f.loops, bus: BUS_FREE, latch: .None, slot: .Some(slot), duck: .None, amp: s.settings.level(class) * v, told: [0.0, 0.0], ends: false }
+    if slot is .Film { s.empty(.Zone, 0.0) }
+    s.begin(move l, path, Start { voice: 0, path: "", long: true, loops: loops || f.loops, into: f.into }) is .Some(_)
+}
+
+/// How long music takes to go, in the game.
+pub const MUSIC_FADE: f32 = 4.0
+
+/// `PlayMusic` of a script: a file that goes round until the next, or silence for an empty one. The zone's
+/// music fades out once it sounds; if there is no such file it plays on. Under a loading screen none begins, but
+/// silence can be asked for.
+pub fn Sounds.music(mut s: Sounds, path: str) {
+    if s.hold && !path.is_empty() { return }
+    s.music_calls = s.music_calls.wrapping_add(1)
+    s.empty(.Lua, MUSIC_FADE)
+    if !path.is_empty() { let _ = s.fill(.Lua, .File(path.clone()), Fades { loops: true }) }
+}
+
+// ---- each picture ----
+
+/// Takes in what the mixer said.
+pub fn Sounds.hear(mut s: Sounds, news: [News]) {
+    for n in news {
+        match n {
+            .Began { voice, .. } => {
+                if s.live.any({ l => l.n == voice && l.slot == .Some(.Lua) }) { s.empty(.Zone, MUSIC_FADE) }
+            },
+            .Over { voice } => s.live.retain({ l => l.n != voice }),
+            .Lost { voice, path, why } => {
+                s.live.retain({ l => l.n != voice })
+                if !path.is_empty() && s.lost.len() < 10_000 && s.lost.insert(std.text.ascii_lower_str(path.clone())) { s.troubles.push("$path: $why") }
+            },
+            .How(_) | .Say { .. } | .Speakers(_) => (),
+        }
+    }
+}
+
+/// What the ears get of a voice, and how loud it is as a whole.
+priv fn Sounds.loudness(s: Sounds, mut l: Live, ear: Ear) -> [f32; 2] {
+    let c: u64 = match l.class { .Sfx => 0, .Music => 1, .Air => 2 }
+    let v = s.settings.level(l.class) * l.v * l.gain * (if l.duck is .None { s.ducked[c] } else { 1.0 })
+    let .Some(at) = l.at else { l.amp = v; return [v, v] }
+    let d2 = apart2(ear.at, at)
+    l.amp = v * falloff(d2, l.near) * at_the_edge(d2, l.far)
+    let side = sides(ear, at)
+    [l.amp * side[0], l.amp * side[1]]
+}
+
+/// One turn for each picture: who hears from where, whether the window has the keyboard, and where units are.
+/// `seconds` is any clock that goes on.
+pub fn Sounds.turn(mut s: Sounds, seconds: f64, ear: Ear, ahead: bool, place: |u64| -> Option<[f32; 3]>) {
+    let passed: f32 = if s.begun == 0.0 { 0.0 } else { (seconds - s.begun).clamp(0.0, 1.0).to_f32() }
+    s.begun = seconds
+    if (ear.at[0] + ear.at[1] + ear.at[2] + ear.yaw).is_finite() { s.ear = ear }
+    s.tell_settings(ahead)
+    s.duck(passed)
+    let told: Vec<Loudness> = []
+    for i in 0u64..s.live.len() {
+        if s.live[i].follows && place(s.live[i].unit) is .Some(p) { s.live[i].at = .Some(p) }
+        let l = s.live[i]
+        if l.at is .Some(p) && !l.ends && !audible(apart2(s.ear.at, p), l.far) { s.end(i, 0.0); continue }
+        let to = s.loudness(mut l, s.ear)
+        // Less than a step of 16 bits is no news.
+        if (to[0] - l.told[0]).abs() > 0.00002 || (to[1] - l.told[1]).abs() > 0.00002 { l.told = to; told.push(Loudness { voice: l.n, left: to[0], right: to[1] }) }
+        s.live[i].amp = l.amp
+        s.live[i].told = l.told
+    }
+    if !told.is_empty() { s.orders.push(.Loudness(move told)) }
+}
+
+priv fn Sounds.tell_settings(mut s: Sounds, ahead: bool) {
+    let open = ahead || s.settings.behind
+    if open != s.open { s.open = open; s.orders.push(.Gate { open }) }
+    if s.settings.master != s.was.master { s.orders.push(.Master(s.settings.master)) }
+    if s.settings.limiter != s.was.limiter { s.orders.push(.Limit { on: s.settings.limiter }) }
+    s.was = s.settings
+}
+
+/// How far a voice lowers the others from where it is.
+priv fn Duck.reach(d: Duck, distance: f32) -> f32 {
+    if d.outer <= 0.0 || distance <= d.inner { return 1.0 }
+    if distance >= d.outer { return 0.0 }
+    (d.outer - distance) / (d.outer - d.inner)
+}
+
+priv fn Sounds.duck(mut s: Sounds, passed: f32) {
+    let (goal, down) = ([1.0f32, 1.0, 1.0], 1.0f32)
+    for l in s.live {
+        let .Some(d) = l.duck else { continue }
+        if l.ends { continue }
+        let reach = d.reach(if l.at is .Some(p) { apart2(s.ear.at, p).sqrt() } else { 0.0 })
+        for c in 0u64..3 { goal[c] = goal[c].min(1.0 - (1.0 - d.left[c]) * reach) }
+        down = d.down
+        s.rise = d.up
+    }
+    for c in 0u64..3 {
+        let x = s.ducked[c]
+        s.ducked[c] = if goal[c] < x { (x - passed / down.max(0.01)).max(goal[c]) } else { (x + passed / s.rise.max(0.01)).min(goal[c]) }
+    }
+}

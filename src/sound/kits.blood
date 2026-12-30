@@ -1,0 +1,196 @@
+/// The kits: rows of SoundEntries.dbc, each a sound with up to ten files, and what goes with them.
+///
+/// From wrathplus-formats/src/{sound_entries,item_sounds}.rs. The files stay as they were read, and a kit is
+/// put together when somebody asks for it: 13,000 rows as structs of their own would be 4 MB more.
+///
+/// 3.3.5a has a column more than 1.12, the row of SoundEntriesAdvanced.dbc. WrathPlus doesn't read it: from
+/// it comes how much a voice lowers the other sounds while it speaks.
+namespace sound
+
+/// Bits of a kit's flags.
+pub const NO_DUPLICATES: u32 = 0x20
+pub const LOOPING: u32 = 0x200
+pub const VARY_PITCH: u32 = 0x400
+pub const VARY_VOLUME: u32 = 0x800
+
+const FILES: u64 = 10
+
+/// One row, borrowed.
+@derive(Copy)
+pub struct Kit { priv r: gamedata.Row }
+
+pub fn Kit.id(k: Kit) -> u32 { k.r.id() }
+/// Its kind: 1 spells, 2 windows, 3 footsteps, 28 music of a zone, 50 its ambience.
+pub fn Kit.kind(k: Kit) -> u32 { k.r.u32(1) }
+pub fn Kit.name(k: Kit) -> str { std.text.from_utf8_lossy(k.r.text(2)) }
+pub fn Kit.flags(k: Kit) -> u32 { k.r.u32(25) }
+pub fn Kit.loops(k: Kit) -> bool { k.flags() & LOOPING != 0 }
+/// Between 0 and 1.
+pub fn Kit.volume(k: Kit) -> f32 { sane(k.r.f32(24), 1.0).clamp(0.0, 1.0) }
+/// Up to here it has its full volume.
+pub fn Kit.near(k: Kit) -> f32 { sane(k.r.f32(26), 0.0).max(0.0) }
+/// From here on nobody hears it. 0: everywhere.
+pub fn Kit.far(k: Kit) -> f32 { sane(k.r.f32(27), 0.0).max(0.0) }
+/// Whether the room's echo takes it. Voices have 0 and stay dry.
+pub fn Kit.echoes(k: Kit) -> bool { k.r.u32(28) != 0 }
+
+fn sane(x: f32, otherwise: f32) -> f32 { if x.is_finite() { x } else { otherwise } }
+
+/// How many files it has. An empty column doesn't count.
+pub fn Kit.variants(k: Kit) -> u64 { let n: u64 = 0; for i in 0u64..FILES { if !k.r.text(3 + i).is_empty() { n += 1 } }; n }
+
+/// The column of variant `i`.
+priv fn Kit.column(k: Kit, i: u64) -> Option<u64> {
+    let n = i
+    for c in 0u64..FILES { if k.r.text(3 + c).is_empty() { continue }; if n == 0 { return .Some(c) }; n -= 1 }
+    .None
+}
+
+/// How often variant `i` is chosen among the others.
+pub fn Kit.weight(k: Kit, i: u64) -> u32 { if k.column(i) is .Some(c) { k.r.u32(13 + c) } else { 0 } }
+
+/// The file of variant `i`: folder and file, with a `\` between them unless there is one. Nothing else is put
+/// right, as in the game: of kit 8940 the folder begins with a `\`, and nobody hears it.
+pub fn Kit.file(k: Kit, i: u64) -> Option<str> {
+    let c = k.column(i)?
+    let (folder, file) = (std.text.from_utf8_lossy(k.r.text(23)), std.text.from_utf8_lossy(k.r.text(3 + c)))
+    .Some(if folder.is_empty() || folder.ends_with("\\") { "$folder$file" } else { "$folder\\$file" })
+}
+
+/// How a kit lowers the others while it sounds, from SoundEntriesAdvanced.dbc: what is left of effects, music
+/// and ambience, and how many seconds it takes to get there and back. Whoever is nearer than `inner` has all
+/// of it, and beyond `outer` nothing happens; without radii it is everywhere the same.
+@derive(Copy, Eq, Show)
+pub struct Duck { pub left: [f32; 3], pub inner: f32, pub outer: f32, pub down: f32, pub up: f32 }
+
+struct Sheet { bytes: Vec<u8>, index: gamedata.Index }
+
+pub struct Kits {
+    entries: Sheet
+    more: Sheet
+    goods: Sheet
+    /// ItemDisplayInfo.dbc: the group of each look of an item, sorted by the look.
+    looks: Vec<(u32, u16)>
+    /// The rows by a hash of the name in small letters, sorted. Whoever finds one compares the name too.
+    names: Vec<(u32, u32)>
+    ghost: u32
+    water: u32
+}
+
+const ENTRIES: str = "DBFilesClient\\SoundEntries.dbc"
+const MORE: str = "DBFilesClient\\SoundEntriesAdvanced.dbc"
+const GOODS: str = "DBFilesClient\\ItemGroupSounds.dbc"
+const LOOKS: str = "DBFilesClient\\ItemDisplayInfo.dbc"
+
+/// Without tables there is no kit, and files can still be played.
+pub fn Kits.none() -> Kits { Kits { entries: no_sheet(), more: no_sheet(), goods: no_sheet(), looks: [], names: [], ghost: 0, water: 0 } }
+
+fn no_sheet() -> Sheet { Sheet { bytes: [], index: gamedata.Index.empty() } }
+
+fn read_sheet(name: str, columns: u32, read: |str, mut Vec<u8>| -> bool, mut bad: Vec<str>) -> Sheet {
+    let b: Vec<u8> = []
+    if !read(name, mut b) { bad.push("$name isn't there"); return no_sheet() }
+    match try gamedata.Index.of(b, columns) {
+        .Ok(ix) => Sheet { bytes: move b, index: move ix },
+        .Err(e) => { bad.push("$name: $e"); no_sheet() },
+    }
+}
+
+/// Reads the tables with `read`, which fills a buffer with a file. What is missing or broken is empty then, and
+/// `bad` says so.
+pub fn Kits.read(read: |str, mut Vec<u8>| -> bool, mut bad: Vec<str>) -> Kits {
+    let k = Kits { entries: read_sheet(ENTRIES, 30, read, mut bad), more: read_sheet(MORE, 24, read, mut bad), goods: read_sheet(GOODS, 5, read, mut bad), looks: [], names: [], ghost: 0, water: 0 }
+    let t = k.entries.table()
+    let names: Vec<(u32, u32)> = Vec.with_capacity(t.len())
+    // The names of these two are what the game looks for, letter by letter, and of several the first counts.
+    let (ghost, water) = (0u32, 0u32)
+    let is_ghost: [u8] = GHOST
+    let is_water: [u8] = WATER
+    for n in 0u64..t.len() {
+        let .Some(r) = t.at(n) else { continue }
+        let name = r.text(2)
+        if name.is_empty() { continue }
+        names.push((name_hash(name), n.to_u32()))
+        if ghost == 0 && name == is_ghost { ghost = r.id() }
+        if water == 0 && name == is_water { water = r.id() }
+    }
+    names.sort()
+    k.names = move names
+    k.ghost = ghost
+    k.water = water
+    // Of this one only two columns are of use, so the rest doesn't stay.
+    let looks = read_sheet(LOOKS, 25, read, mut bad)
+    let t = looks.table()
+    for n in 0u64..t.len() { if t.at(n) is .Some(r) && r.u32(12) != 0 && r.u32(12) < 0x1_0000 { k.looks.push((r.id(), r.u32(12).to_u16())) } }
+    k.looks.sort()
+    k
+}
+const GHOST: str = "Ghost (DONOTRENAME)"
+const WATER: str = "Underwater (DONOTRENAME)"
+
+fn Sheet.table(s: Sheet) -> gamedata.Table { gamedata.Table.of(s.bytes, s.index, 0) }
+
+@inline
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@overflow(wrap)
+priv fn name_hash(name: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for b in name { h = (h ^ small(b).to_u32()) * 0x0100_0193 }
+    h
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if small(a[i]) != small(b[i]) { return false } }
+    true
+}
+
+pub fn Kits.len(k: Kits) -> u64 { k.entries.table().len() }
+pub fn Kits.find(k: Kits, id: u32) -> Option<Kit> { if k.entries.table().find(id) is .Some(r) { .Some(Kit { r }) } else { .None } }
+
+/// The file of a kit's variant, or nothing.
+fn Kits.path(k: Kits, id: u32, i: u64) -> str { if k.find(id) is .Some(x) { x.file(i) ?? "" } else { "" } }
+
+/// A kit by its name, in any case. Of several with one name the last counts, as in WrathPlus.
+pub fn Kits.named(k: Kits, name: [u8]) -> Option<Kit> {
+    let h = name_hash(name)
+    let (lo, hi) = (0u64, k.names.len())
+    // The first behind all rows with this hash.
+    while lo < hi { let mid = (lo + hi) / 2; if k.names[mid].0 <= h { lo = mid + 1 } else { hi = mid } }
+    let t = k.entries.table()
+    while lo > 0 && k.names[lo - 1].0 == h {
+        lo -= 1
+        if t.at(k.names[lo].1.to_u64()) is .Some(r) && same(r.text(2), name) { return .Some(Kit { r }) }
+    }
+    .None
+}
+
+/// The ambience of ghosts, and that under water. 0 when the tables have none.
+pub fn Kits.ghost_bed(k: Kits) -> u32 { k.ghost }
+pub fn Kits.water_bed(k: Kits) -> u32 { k.water }
+
+/// What an item does when it's taken, put down or used: columns of ItemGroupSounds.dbc.
+@derive(Copy, Eq, Show)
+pub enum Gesture { Take, Put, Use }
+
+/// The group that an item with this look belongs to, or 0.
+pub fn Kits.group_of(k: Kits, look: u32) -> u32 {
+    let (lo, hi) = (0u64, k.looks.len())
+    while lo < hi { let mid = (lo + hi) / 2; if k.looks[mid].0 < look { lo = mid + 1 } else { hi = mid } }
+    if lo < k.looks.len() && k.looks[lo].0 == look { k.looks[lo].1.to_u32() } else { 0 }
+}
+
+/// The kit of a group of items for that, or 0.
+pub fn Kits.gesture(k: Kits, group: u32, g: Gesture) -> u32 { if k.goods.table().find(group) is .Some(r) { r.u32(match g { .Take => 1, .Put => 2, .Use => 3 }) } else { 0 } }
+
+/// How the kit lowers others, if it does.
+pub fn Kits.duck(k: Kits, kit: Kit) -> Option<Duck> {
+    let row = kit.r.u32(29)
+    if row == 0 { return .None }
+    let r = k.more.table().find(row)?
+    let d = Duck { left: [share(r, 12), share(r, 13), share(r, 14)], inner: sane(r.f32(15), 0.0), outer: sane(r.f32(16), 0.0), down: millis(r.u32(17)), up: millis(r.u32(18)) }
+    if d.left[0] >= 1.0 && d.left[1] >= 1.0 && d.left[2] >= 1.0 { .None } else { .Some(d) }
+}
+priv fn share(r: gamedata.Row, col: u64) -> f32 { sane(r.f32(col), 1.0).clamp(0.0, 1.0) }
+priv fn millis(n: u32) -> f32 { std.num.min(n, 60_000).to_f32() / 1000.0 }

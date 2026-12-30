@@ -1,0 +1,293 @@
+/// The barber: what he offers, what it costs, and the look that one tries on in his chair.
+///
+/// From wrathplus-ui/src/script/wrath_barber.rs, wrathplus-app-ui/src/ui_native/wrath_appearance.rs and
+/// wrathplus-formats/src/barber.rs. Other than there, BARBER_SHOP_APPEARANCE_APPLIED waits until our own fields have
+/// the new look, which the server sends after its yes: the window paints itself anew then, and would show the old one.
+/// And the window shuts when we die in the chair or are taken away from it: a server may leave us sitting then, and in
+/// WrathPlus the barber still asks for his money at the graveyard.
+/// `Mind.tried_look` is for whoever draws our figure.
+namespace agentapi
+
+/// A row of BarberShopStyle.dbc. Kinds: 0 hair, 2 beard, 3 skin.
+struct BarberStyle { id: u32, kind: u32, race: u32, sex: u32, data: u32, cost: f32, name: str, text: str }
+
+/// His tables, one for a process.
+struct Barbers {
+    styles: Vec<BarberStyle> = [],
+    /// The price by level, from 1.
+    base: Vec<f32> = [],
+    /// The colours of hair, a bit for each, by race and sex. The second half are a death knight's own, besides those.
+    colours: [u32; 48] = [0; 48],
+}
+
+/// We sit in the chair, or are about to. A look is skin, hair, colour of hair and beard.
+@derive(Copy)
+struct Chair {
+    seated: bool = false,
+    tried: [u32; 4],
+    /// What we looked like when that was looked at last.
+    was: [u32; 4],
+    /// He said yes, and until then we wait for the look. 0 when he didn't.
+    done_by: u64 = 0,
+    /// The map, and where the chair is.
+    map: u32,
+    at: [f32; 2],
+}
+
+@derive(Copy, Show, bind.Pack)
+pub enum BarberFn {
+    GetBarberShopStyleInfo, SetNextBarberShopStyle, GetBarberShopTotalCost, CanAlterSkin, GetHairCustomization,
+    GetFacialHairCustomization, BarberShopReset, CancelBarberShop, ApplyBarberShopStyle,
+}
+
+const HAIR: u64 = 1
+const COLOUR: u64 = 2
+const COLOUR_COST: f32 = 0.5
+/// How long the new look may take after the barber's yes.
+const NEW_LOOK_MS: u64 = 2_000
+
+fn BarberFn.doc(f: BarberFn) -> str {
+    match f {
+        .GetBarberShopStyleInfo => "GetBarberShopStyleInfo(catId) -> name, description, cost, isCurrent. 1 hair, 2 its colour, 3 beard or the like, 4 skin. Nothing while we don't sit in the chair",
+        .SetNextBarberShopStyle => "SetNextBarberShopStyle(type[, backward]): tries on the next one",
+        .GetBarberShopTotalCost => "GetBarberShopTotalCost() -> copper",
+        .CanAlterSkin => "CanAlterSkin() -> true for a tauren in the chair",
+        .GetHairCustomization => "GetHairCustomization() -> \"NORMAL\" | \"HORNS\" | ..",
+        .GetFacialHairCustomization => "GetFacialHairCustomization() -> \"NORMAL\" | \"PIERCINGS\" | ..",
+        .BarberShopReset => "BarberShopReset(): back to how we look",
+        .CancelBarberShop => "CancelBarberShop(): gets up without a new look",
+        .ApplyBarberShopStyle => "ApplyBarberShopStyle(): pays, and the look is ours",
+    }
+}
+
+/// The tables from their files, the last three of `ATLAS_FILES`. A broken one leaves its part empty.
+fn Barbers.read(styles: [u8], base: [u8], sections: [u8]) -> Barbers {
+    let b = Barbers { base: column_of(base) }
+    with_rows(styles, 40, { r =>
+        let x = BarberStyle { id: r.id(), kind: r.u32(1), race: r.u32(37), sex: r.u32(38), data: r.u32(39), cost: r.f32(36), name: text_of(r.local(2)), text: text_of(r.local(19)) }
+        // What the fields can't say is no look.
+        if x.data < 256 { b.styles.push(move x) }
+    })
+    with_rows(sections, 10, { r =>
+        let (race, sex, colour, marks) = (r.u32(1), r.u32(2), r.u32(9), r.u32(7))
+        // Hair of players (1) or of the barber's own (2). Creatures have neither mark, and a death knight's has 4.
+        if race < 12 && sex < 2 && colour < 32 && r.u32(3) == 3 && marks & 3 != 0 { b.colours[(race * 2 + sex + if marks & 4 != 0 { 24 } else { 0 }).to_u64()] |= 1 << colour }
+    })
+    b
+}
+
+/// A table of one column, whose rows have no number.
+priv fn column_of(file: [u8]) -> Vec<f32> {
+    let b = std.bytes.Reader.new(file)
+    let (Some(magic), Some(rows), Some(columns), Some(size), Some(_)) = (b.u32_le(), b.u32_le(), b.u32_le(), b.u32_le(), b.u32_le()) else { return [] }
+    let out: Vec<f32> = []
+    if magic != 0x4342_4457 || columns != 1 || size != 4 { return out }
+    for _ in 0u32..rows {
+        let .Some(v) = b.u32_le() else { return [] }
+        out.push(std.f32.from_bits(v))
+    }
+    out
+}
+
+// --- The chair ----------------------------------------------------------------------------------
+
+/// Skin, hair, colour of hair and beard, as our fields have them.
+fn own_look(see: play.See) -> [u32; 4] {
+    let (a, b) = (see.field(see.me(), fields.PLAYER_BYTES), see.field(see.me(), fields.PLAYER_BYTES2))
+    [a & 0xff, (a >> 16) & 0xff, a >> 24, b & 0xff]
+}
+
+/// The barber's chair: 4 to 6 are chairs, low to high.
+priv fn in_chair(see: play.See) -> bool {
+    let how = see.field(see.me(), fields.UNIT_BYTES1) & 0xff
+    how >= 4 && how <= 6
+}
+
+fn Mind.chair(m: Mind) -> Option<Chair> { if m.units.hands.is_empty() { .None } else { m.units.hands[0].chair } }
+
+/// The look that is tried on, while we sit in the chair: skin, hair, colour of hair and beard.
+pub fn Mind.tried_look(m: Mind) -> Option<[u8; 4]> {
+    let t = m.chair()?.tried
+    .Some([t[0].to_u8(), t[1].to_u8(), t[2].to_u8(), t[3].to_u8()])
+}
+
+fn Mind.sit_down(mut m: Mind, c: game.Call) {
+    m.need_hands()
+    let look = own_look(c.see)
+    let us = c.game.play.stand
+    m.units.hands[0].chair = .Some(Chair { tried: look, was: look, map: c.game.map, at: [us.x, us.y] })
+    m.events.add("BARBER_SHOP_OPEN", c.now)
+}
+
+fn Mind.tell_barber(mut m: Mind, why: u32, now: u64) {
+    if why == 1 { m.line("ERR_NOT_ENOUGH_MONEY", [], now) }
+    if why != 0 { return }
+    m.events.add("BARBER_SHOP_SUCCESS", now)
+    if m.chair() is .Some(x) { m.units.hands[0].chair = .Some(Chair { done_by: now.saturating_add(NEW_LOOK_MS), ..x }) } else { m.events.add("BARBER_SHOP_APPEARANCE_APPLIED", now) }
+}
+
+/// Dead, on another map, or so many yards away from where we sat down.
+const CHAIR_YARDS: f32 = 10.0
+
+priv fn torn_away(x: Chair, c: game.Call) -> bool {
+    let us = c.game.play.stand
+    let (dx, dy) = (us.x - x.at[0], us.y - x.at[1])
+    c.see.is_dead(c.see.me()) || c.game.map != x.map || !(dx * dx + dy * dy <= CHAIR_YARDS * CHAIR_YARDS)
+}
+
+/// We got up, or have a new look.
+fn Mind.look_at_chair(mut m: Mind, c: game.Call) {
+    let .Some(x) = m.chair() else { return }
+    let look = own_look(c.see)
+    if look != x.was { x.was = look; x.tried = look }
+    let applied = x.done_by != 0 && (look == x.tried || c.now >= x.done_by)
+    if applied { x.done_by = 0 }
+    let there = in_chair(c.see)
+    let left = (x.seated && !there) || torn_away(x, c)
+    if there { x.seated = true }
+    m.units.hands[0].chair = if left { .None } else { .Some(x) }
+    if applied { m.events.add("BARBER_SHOP_APPEARANCE_APPLIED", c.now) }
+    if left { m.events.add("BARBER_SHOP_CLOSE", c.now) }
+}
+
+// --- What he offers -----------------------------------------------------------------------------
+
+/// The kinds of the four rows of his window, and which part of a look each one is.
+const KINDS: [u32; 4] = [0, 1, 2, 3]
+const PARTS: [u64; 4] = [HAIR, COLOUR, 3, 0]
+
+/// Our race and sex: 0 male, 1 female.
+priv fn own_kind(see: play.See) -> (u32, u32) { (see.race(see.me()), (see.field(see.me(), fields.UNIT_BYTES0) >> 16) & 0xff) }
+
+/// The rows of a kind for our race and sex, as places in `Barbers.styles`.
+priv fn offers(c: game.Call, b: Barbers, kind: u32) -> Vec<u64> {
+    let (race, sex) = own_kind(c.see)
+    let out: Vec<u64> = []
+    for i in 0u64..b.styles.len() { if b.styles[i].kind == kind && b.styles[i].race == race && b.styles[i].sex == sex { out.push(i) } }
+    out
+}
+
+/// Where the row is in `Barbers.styles` that a look has of a kind.
+priv fn chosen(c: game.Call, b: Barbers, x: Chair, cat: u64) -> Option<u64> {
+    if cat == 1 { return .None }
+    for i in offers(c, b, KINDS[cat]) { if b.styles[i].data == x.tried[PARTS[cat]] { return .Some(i) } }
+    .None
+}
+
+priv fn as_it_is(c: game.Call, x: Chair, cat: u64) -> bool { x.tried[PARTS[cat]] == own_look(c.see)[PARTS[cat]] }
+
+priv fn base_cost(c: game.Call, b: Barbers) -> f32 {
+    if b.base.is_empty() { return 0.0 }
+    b.base[std.num.min(std.num.max(c.see.level(c.see.me()), 1).to_u64() - 1, b.base.len() - 1)]
+}
+
+/// Copper, rounded half to even.
+priv fn copper(x: f32) -> i64 { std.num.max(near_number(x.to_f64()), 0).to_i64() }
+
+/// The price of all that is new. A cut comes with its colour. Each is taken from the whole price that he begins with.
+priv fn total_cost(c: game.Call, b: Barbers, x: Chair) -> i64 {
+    let base = copper(base_cost(c, b)).to_f32()
+    let n: i64 = 0
+    if !as_it_is(c, x, 0) { n += copper(base * style_cost(c, b, x, 0)) } else if !as_it_is(c, x, 1) { n += copper(base * COLOUR_COST) }
+    if !as_it_is(c, x, 2) { n += copper(base * style_cost(c, b, x, 2)) }
+    if !as_it_is(c, x, 3) { n += copper(base * style_cost(c, b, x, 3)) }
+    n
+}
+
+priv fn style_cost(c: game.Call, b: Barbers, x: Chair, cat: u64) -> f32 { if chosen(c, b, x, cat) is .Some(i) { b.styles[i].cost } else { 0.0 } }
+
+/// Tries on the next look of a kind, or the one before.
+priv fn step_look(c: game.Call, b: Barbers, x: Chair, cat: u64, back: bool) -> [u32; 4] {
+    let look = x.tried
+    if cat == 1 {
+        let (race, sex) = own_kind(c.see)
+        if race >= 12 || sex > 1 { return look }
+        let who = (race * 2 + sex).to_u64()
+        let bits = b.colours[who] | (if c.see.class(c.see.me()) == 6 { b.colours[who + 24] } else { 0 })
+        if bits == 0 { return look }
+        for _ in 0u32..32 {
+            look[COLOUR] = (look[COLOUR] + if back { 31 } else { 1 }) & 31
+            if (bits >> look[COLOUR]) & 1 != 0 { break }
+        }
+        return look
+    }
+    let all = offers(c, b, KINDS[cat])
+    if all.is_empty() { return look }
+    let n = all.len()
+    let at = all.find_index({ i => b.styles[i].data == look[PARTS[cat]] }) ?? 0
+    look[PARTS[cat]] = b.styles[all[if back { (at + n - 1) % n } else { (at + 1) % n }]].data
+    look
+}
+
+/// A word of ChrRaces.dbc for our hair, or for what we have for a beard. `NORMAL` when we don't sit in the chair.
+priv fn look_word(c: game.Call, m: Mind, beard: bool) -> str {
+    let (race, sex) = own_kind(c.see)
+    if m.chair() is .Some(_) && c.see.tables.data.race(race) is .Some(r) {
+        let w = text_of(r.row.text(if !beard { 67 } else if sex == 1 { 66 } else { 65 }))
+        if !w.is_empty() { return w }
+    }
+    "NORMAL"
+}
+
+// --- The functions ------------------------------------------------------------------------------
+
+/// The kind that argument 1 means, from 0. `.None` for no number.
+priv fn kind_at(vm: luavm.Vm) -> Option<u64> needs { luavm.Lua } {
+    let n = near_number(vm.num(1)?)
+    .Some(if n < 1 || n > 4 { 4 } else { (n - 1).to_u64() })
+}
+
+fn BarberFn.call(f: BarberFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let b: view Barbers = goods.atlas.barbers
+    let x = m.chair()
+    match f {
+        .GetBarberShopStyleInfo => {
+            let .Some(x) = x else { return 0 }
+            let .Some(cat) = kind_at(vm) else { return usage(vm, "GetBarberShopStyleInfo(catId)") }
+            if cat > 3 || (cat == 3 && offers(c, b, 3).is_empty()) { return 0 }
+            let base = base_cost(c, b)
+            if cat == 1 {
+                vm.push_nil()
+                vm.push_nil()
+                vm.push(copper(base * COLOUR_COST).to_f64())
+            } else if chosen(c, b, x, cat) is .Some(i) {
+                vm.push_text(b.styles[i].name)
+                vm.push_text(b.styles[i].text)
+                vm.push(copper(base * b.styles[i].cost).to_f64())
+            } else { vm.push_text(""); vm.push_text(""); vm.push(0.0) }
+            put_flag(vm, as_it_is(c, x, cat))
+            4
+        },
+        .SetNextBarberShopStyle => {
+            let .Some(cat) = kind_at(vm) else { return usage(vm, "SetNextBarberShopStyle(type[, backward])") }
+            let .Some(x) = x else { return 0 }
+            if cat <= 3 { m.units.hands[0].chair = .Some(Chair { tried: step_look(c, b, x, cat, switch(vm, 2, false)), ..x }) }
+            0
+        },
+        .GetBarberShopTotalCost => number(vm, if x is .Some(x) { total_cost(c, b, x).to_f64() } else { 0.0 }),
+        .CanAlterSkin => { vm.push_bool(x is .Some(_) && !offers(c, b, 3).is_empty()); 1 },
+        .GetHairCustomization => { vm.push_text(look_word(c, m, false)); 1 },
+        .GetFacialHairCustomization => { vm.push_text(look_word(c, m, true)); 1 },
+        .BarberShopReset => { m.take_off_look(c); 0 },
+        .CancelBarberShop => {
+            if x is .None { return 0 }
+            m.take_off_look(c)
+            // The window shuts once we stand.
+            play.stand_up(c.see, mut c.kit.tx)
+            0
+        },
+        .ApplyBarberShopStyle => {
+            let .Some(x) = x else { return 0 }
+            let ids: [u32; 4] = [0; 4]
+            for cat in 0u64..4 { if chosen(c, b, x, cat) is .Some(i) { ids[cat] = b.styles[i].id } }
+            let out = std.bytes.Bytes.new()
+            proto.barber.put_look(mut out, ids[0], x.tried[COLOUR], ids[2], if as_it_is(c, x, 3) { 0 } else { ids[3] })
+            c.send(wire.CMSG_ALTER_APPEARANCE, out)
+            0
+        },
+    }
+}
+
+priv fn Mind.take_off_look(mut m: Mind, c: game.Call) {
+    if m.chair() is .Some(x) { m.units.hands[0].chair = .Some(Chair { tried: own_look(c.see), ..x }) }
+}

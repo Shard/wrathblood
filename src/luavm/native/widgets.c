@@ -13,6 +13,7 @@
    LV_PRIVATE the shelf, LV_EVENTS a closure for each native that is a method. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include "luavm.h"
@@ -404,6 +405,47 @@ uint64_t lv_ui_failed_in (uint64_t h, uint8_t *to, size_t cap) {
   size_t n = p->nsource < cap ? p->nsource : cap;
   memcpy(to, p->source, n);
   return n;
+}
+
+/* The folder of the addon that a file is in, and how long its name is. NULL when it is the game's own or none. */
+static const char *addon_folder (const TString *s, size_t *n) {
+  static const char way[] = "interface\\addons\\", own[] = "blizzard_";
+  const char *p = getstr(s), *end = p + s->tsv.len, *q;
+  size_t i;
+  if (p < end && *p == '@') p++;
+  if ((size_t)(end - p) < sizeof way) return NULL;
+  for (i = 0; i < sizeof way - 1; i++) {
+    int c = (unsigned char)p[i];
+    if (c == '/') c = '\\';
+    if (tolower(c) != way[i]) return NULL;
+  }
+  p += sizeof way - 1;
+  for (q = p; q < end && *q != '\\' && *q != '/'; q++) ;
+  if (q == end) return NULL;
+  for (i = 0; i < sizeof own - 1 && p + i < q && tolower((unsigned char)p[i]) == own[i]; i++) ;
+  if (i == sizeof own - 1) return NULL;
+  *n = (size_t)(q - p);
+  return p;
+}
+
+/* The folder of the innermost addon among the functions that run just now. 0 when only the game's own files, macros
+   and code without a file do. */
+uint64_t lv_ui_outsider (uint64_t h, uint8_t *to, size_t cap) {
+  lua_State *L = VM(h)->cur;
+  CallInfo *ci;
+  for (ci = L->ci; ci > L->base_ci; ci--) {
+    const char *p;
+    size_t n;
+    lv_add(L, 1);
+    if (!f_isLua(ci)) continue;
+    p = addon_folder(ci_func(ci)->l.p->source, &n);
+    if (p) {
+      if (n > cap) n = cap;
+      memcpy(to, p, n);
+      return n;
+    }
+  }
+  return 0;
 }
 
 double lv_ui_now (uint64_t h) { return VM(h)->now; }

@@ -1,0 +1,597 @@
+/// Puts all that sounds into one stream of samples: orders in, 256 frames at a time out.
+///
+/// From WrathPlus's sound/mixer.rs, which leaves the work to the library `kira`; the numbers are WrathPlus's:
+/// a changed loudness takes 15 ms so that it doesn't click, a voice between two samples follows the curve
+/// through the four around it, and the way of the whole is master volume, limiter, tap, gate. Here it is a
+/// plain struct without a thread, a clock or a device, so the same orders always give the same samples.
+///
+/// **Files that jump.** Of the game's 20,554 files 5,791 begin or end more than 32 steps of 16 bits from silence,
+/// 649 of them more than 1,000, and of 755 that go round 106 don't fit themselves. Those would be clicks. What the step is short of is
+/// added after it and fades away within 5 ms (`Tone.bend`). WrathPlus plays them as they are.
+///
+/// It reads no file. Short sounds are unpacked by somebody else (`Errand.Fetch`) and stay here for the next
+/// time, up to `most_bytes`; long ones come in pieces of half a second.
+namespace sound
+
+/// A changed loudness is there after three blocks, 16 ms.
+const GLIDE: u32 = 3
+/// The shortest fade, for a voice that is to stop at once.
+const LEAST_FADE: f32 = 0.016
+/// What short sounds may take together, unpacked: 370 of one and a half seconds.
+pub const CLIPS_BYTES: u64 = 24 << 20
+/// A long sound asks for the next piece when it has less than so many seconds left.
+const ENOUGH: f32 = 1.0
+
+const ONE: u64 = 1 << 32
+/// So many frames are smoothed after a jump.
+const SMOOTH: u32 = 240
+/// A step to or from silence that nobody hears, in steps of 16 bits.
+const STILL: f32 = 32.0
+
+@derive(Copy, Eq)
+priv enum From { Clip(u64), Tank(u64) }
+
+struct Tone {
+    id: u32
+    from: From
+    loops: bool
+    mono: bool
+    echoes: bool
+    begun: bool
+    /// Frames in the file, with 32 bits behind the point.
+    at: u64
+    step: u64
+    pitch: f32
+    now: [f32; 2]
+    goal: [f32; 2]
+    glide: u32
+    /// Another factor over all: it comes in or goes out, by this much a block.
+    fade: f32
+    fade_by: f32
+    ends: bool
+    over: bool
+    /// Where the file jumped this was missing, for each ear, and so many frames of it are left.
+    jump: [f32; 2]
+    smooth: u32
+    /// The file is over, and only that is still heard.
+    tail: bool
+}
+
+/// A short sound.
+struct Clip {
+    path: str
+    pcm: Pcm
+    state: State
+    /// When it was last begun, in blocks, and how many voices have it.
+    used: u64
+    users: u32
+}
+@derive(Copy, Eq)
+priv enum State { Coming, Here, Long, Gone }
+
+/// What has come of a long sound and hasn't been played.
+struct Tank {
+    pcm: Pcm
+    busy: bool
+    /// An order for more is out.
+    asked: bool
+    last: bool
+    /// Blocks in which it had nothing to give, although it had begun.
+    dry: u64
+}
+
+/// How the mix went since the last look.
+@derive(Copy)
+pub struct Health {
+    pub frames: u64 = 0
+    /// The loudest sample before the limiter, and how many were over full scale.
+    pub peak: f32 = 0.0
+    pub over: u64 = 0
+    /// The least that the limiter left of the loudness.
+    pub least: f32 = 1.0
+    /// Samples that were no number.
+    pub wrong: u64 = 0
+    pub voices: u64 = 0
+    /// Blocks that a long sound was late for.
+    pub dry: u64 = 0
+    pub clips: u64 = 0
+    pub clip_bytes: u64 = 0
+}
+
+pub struct Mixer {
+    voices: Vec<Tone>
+    clips: Vec<Clip>
+    /// A clip's place, by its file in small letters.
+    places: Map<str, u32>
+    free: Vec<u64>
+    tanks: Vec<Tank>
+    pub most_bytes: u64
+    bytes: u64
+    blocks: u64
+    master: [f32; 2]
+    gate: [f32; 2]
+    limiter: Limiter
+    /// Empty until somebody wants an echo.
+    hall: Vec<Hall>
+    bus: Vec<f32>
+    dry: Vec<f32>
+    errands: Vec<Errand>
+    news: Vec<News>
+    health: Health
+}
+
+pub fn Mixer.new() -> Mixer {
+    Mixer {
+        voices: [], clips: [], places: Map.new(), free: [], tanks: [], most_bytes: CLIPS_BYTES, bytes: 0, blocks: 0, master: [1.0, 1.0], gate: [1.0, 1.0],
+        limiter: Limiter.new(), hall: [], bus: Vec.filled(BLOCK * 2, 0.0f32), dry: Vec.filled(BLOCK, 0.0f32), errands: [], news: [], health: Health {},
+    }
+}
+
+/// What files are wanted since the last time.
+pub fn Mixer.take_errands(mut m: Mixer) -> Vec<Errand> { std.mem.take(mut m.errands) }
+pub fn Mixer.take_news(mut m: Mixer) -> Vec<News> { std.mem.take(mut m.news) }
+/// How many frames it has made.
+pub fn Mixer.frames(m: Mixer) -> u64 { m.blocks * BLOCK }
+
+pub fn Mixer.take_health(mut m: Mixer) -> Health {
+    let h = m.health
+    h.frames = m.frames()
+    h.voices = m.voices.len()
+    h.clip_bytes = m.bytes
+    h.clips = m.places.len()
+    m.health = Health {}
+    h
+}
+
+pub fn Mixer.obey(mut m: Mixer, move o: Order) {
+    match move o {
+        .Start(s) => m.start(move s),
+        .Loudness(all) => for l in all {
+            let .Some(i) = m.voices.find_index({ v => v.id == l.voice }) else { continue }
+            m.voices[i].goal = [sound_level(l.left), sound_level(l.right)]
+            m.voices[i].glide = GLIDE
+            // Before its first sample there is nothing to glide from.
+            if !m.voices[i].begun { m.voices[i].now = m.voices[i].goal }
+        },
+        .Stop { voice, seconds } => for v in mut m.voices { if v.id == voice { v.leave(seconds) } },
+        .StopAll { seconds } => for v in mut m.voices { v.leave(seconds) },
+        .Master(x) => m.master[1] = sound_level(x),
+        .Gate { open } => m.gate[1] = if open { 1.0 } else { 0.0 },
+        .Limit { on } => m.limiter.on = on,
+        .Echo(e) => {
+            if e is .Some(_) && m.hall.is_empty() { m.hall.push(Hall.new()) }
+            if !m.hall.is_empty() { m.hall[0].wanted = e ?? Echo { loud: 0.0, ..m.hall[0].wanted } }
+        },
+        .Clip { clip, got } => m.fetched(clip.to_u64(), move got),
+        .Piece { voice, got, last } => m.poured(voice, move got, last),
+        .Speaker(_) | .List | .Names(_) => (),
+    }
+}
+
+/// A loudness that is a number and not absurd.
+priv fn sound_level(x: f32) -> f32 { if x.is_finite() { x.clamp(0.0, 8.0) } else { 0.0 } }
+
+priv fn Tone.leave(mut v: Tone, seconds: f32) {
+    let blocks = (if seconds.is_finite() { seconds.clamp(LEAST_FADE, 3600.0) } else { LEAST_FADE }) * RATE.to_f32() / BLOCK.to_f32()
+    let by = v.fade / blocks
+    // A second order may only make it shorter.
+    if v.ends && -v.fade_by >= by { return }
+    v.ends = true
+    v.fade_by = -by
+    if !v.begun { v.over = true }
+}
+
+priv fn steps(rate: u32, pitch: f32) -> u64 {
+    let r = rate.to_f64() * (if pitch.is_finite() { pitch.to_f64().clamp(0.05, 16.0) } else { 1.0 }) / RATE.to_f64()
+    std.num.max((r * ONE.to_f64()).to_u64(), 1)
+}
+
+priv fn Mixer.start(mut m: Mixer, move s: Start) {
+    if s.long { return m.start_long(s) }
+    let key = std.text.ascii_lower_str(s.path.clone())
+    let place = m.places.lookup(key) ?? {
+        let clip = Clip { path: s.path.clone(), pcm: Pcm { samples: [], channels: 1, rate: RATE }, state: .Coming, used: 0, users: 0 }
+        let i = if m.free.try_pop() is .Some(i) { m.clips[i] = move clip; i } else { m.clips.push(move clip); m.clips.len() - 1 }
+        m.places.insert(move key, i.to_u32())
+        m.errands.push(.Fetch { clip: i.to_u32(), path: s.path.clone() })
+        i.to_u32()
+    }
+    let i = place.to_u64()
+    m.clips[i].used = m.blocks
+    match m.clips[i].state {
+        .Gone => m.news.push(.Lost { voice: s.voice, path: s.path.clone(), why: "it wasn't there before" }),
+        .Long => m.start_long(s),
+        x => {
+            m.clips[i].users += 1
+            let v = voice_of(s, .Clip(i))
+            if x is .Here { v.step = steps(m.clips[i].pcm.rate, s.pitch) }
+            m.voices.push(move v)
+        },
+    }
+}
+
+priv fn voice_of(s: Start, from: From) -> Tone {
+    let level = [sound_level(s.left), sound_level(s.right)]
+    let blocks = if s.into.is_finite() { s.into.clamp(0.0, 3600.0) * RATE.to_f32() / BLOCK.to_f32() } else { 0.0 }
+    Tone {
+        id: s.voice, from, loops: s.loops, mono: s.mono, echoes: s.echoes, begun: false, at: 0, step: 0, pitch: s.pitch, now: level, goal: level, glide: 0,
+        fade: if blocks > 0.0 { 0.0 } else { 1.0 }, fade_by: if blocks > 0.0 { 1.0 / blocks } else { 0.0 }, ends: false, over: false, jump: [0.0, 0.0], smooth: 0, tail: false,
+    }
+}
+
+priv fn Mixer.start_long(mut m: Mixer, s: Start) {
+    let t = m.tanks.find_index({ t => !t.busy }) ?? { m.tanks.push(Tank { pcm: Pcm { samples: [], channels: 1, rate: RATE }, busy: false, asked: false, last: false, dry: 0 }); m.tanks.len() - 1 }
+    m.tanks[t].busy = true
+    m.tanks[t].asked = true
+    m.tanks[t].last = false
+    m.tanks[t].dry = 0
+    m.voices.push(voice_of(s, .Tank(t)))
+    m.errands.push(.Open { voice: s.voice, path: s.path.clone(), loops: s.loops })
+}
+
+/// A short sound has come. Who waited for it begins with the next block.
+priv fn Mixer.fetched(mut m: Mixer, i: u64, move got: Got) {
+    if i >= m.clips.len() || m.clips[i].state != .Coming { return }
+    match move got {
+        .Sound(p) if p.is_good() && !p.samples.is_empty() => {
+            m.bytes += p.samples.len() * 2
+            for v in mut m.voices { if v.from == .Clip(i) { v.step = steps(p.rate, v.pitch) } }
+            m.clips[i].pcm = move p
+            m.clips[i].state = .Here
+            m.make_room()
+        },
+        .Long => {
+            m.clips[i].state = .Long
+            m.clips[i].users = 0
+            // They get the file bit by bit.
+            let t = m.tanks.len()
+            let path = m.clips[i].path.clone()
+            for v in mut m.voices {
+                if v.from != .Clip(i) { continue }
+                v.from = .Tank(t)
+                t += 1
+                m.errands.push(.Open { voice: v.id, path: path.clone(), loops: v.loops })
+            }
+            while m.tanks.len() < t { m.tanks.push(Tank { pcm: Pcm { samples: [], channels: 1, rate: RATE }, busy: true, asked: true, last: false, dry: 0 }) }
+        },
+        x => {
+            m.clips[i].state = .Gone
+            m.clips[i].users = 0
+            let why = if move x is .Nothing(why) { move why } else { "it has no samples" }
+            let path = m.clips[i].path.clone()
+            m.voices.retain({ v =>
+                let lost = v.from == .Clip(i)
+                if lost { m.news.push(.Lost { voice: v.id, path: path.clone(), why: why.clone() }) }
+                !lost
+            })
+        },
+    }
+}
+
+fn Pcm.is_good(p: Pcm) -> bool { p.channels >= 1 && p.channels <= 2 && p.rate >= LEAST_RATE && p.rate <= MOST_RATE && p.samples.len() % p.channels.to_u64() == 0 }
+@inline
+fn Pcm.frames(p: Pcm) -> u64 { p.samples.len() / p.channels.to_u64() }
+
+/// Forgets the short sounds that nobody has had for the longest time, until the rest fits.
+priv fn Mixer.make_room(mut m: Mixer) {
+    while m.bytes > m.most_bytes {
+        let best: Option<u64> = .None
+        for i in 0u64..m.clips.len() {
+            let c = m.clips[i]
+            if c.state != .Here || c.users != 0 { continue }
+            if best is .None || c.used < m.clips[best ?? 0].used { best = .Some(i) }
+        }
+        let .Some(i) = best else { return }
+        let key = std.text.ascii_lower_str(m.clips[i].path.clone())
+        m.bytes -= m.clips[i].pcm.samples.len() * 2
+        m.clips[i].pcm.samples = []
+        m.clips[i].state = .Gone
+        let _ = m.places.remove(key)
+        m.free.push(i)
+    }
+}
+
+/// The next piece of a long sound.
+priv fn Mixer.poured(mut m: Mixer, voice: u32, move got: Got, last: bool) {
+    let .Some(i) = m.voices.find_index({ v => v.id == voice }) else { return }
+    let .Tank(t) = m.voices[i].from else { return }
+    m.tanks[t].asked = false
+    m.tanks[t].last = last
+    match move got {
+        .Sound(p) if p.is_good() => {
+            if m.voices[i].step == 0 {
+                m.voices[i].step = steps(p.rate, m.voices[i].pitch)
+                m.tanks[t].pcm = move p
+            } else if p.channels == m.tanks[t].pcm.channels {
+                // What has been played goes, but for the frame before.
+                let ch = p.channels.to_u64()
+                let gone = std.num.min((m.voices[i].at >> 32).saturating_sub(1), m.tanks[t].pcm.frames())
+                let old = std.mem.take(mut m.tanks[t].pcm.samples)
+                let new: Vec<i16> = Vec.with_capacity(old.len() - gone * ch + p.samples.len())
+                for k in gone * ch..old.len() { new.push(old[k]) }
+                new.append_copy(p.samples)
+                m.tanks[t].pcm.samples = move new
+                m.voices[i].at -= gone << 32
+            }
+        },
+        x => {
+            m.tanks[t].last = true
+            let why = if move x is .Nothing(why) { move why } else { "its samples are odd" }
+            if !m.voices[i].begun {
+                m.news.push(.Lost { voice, path: "", why })
+                m.tanks[t].empty()
+                let _ = try m.voices.swap_remove(i)
+            }
+        },
+    }
+}
+
+priv fn Tank.empty(mut t: Tank) { t.busy = false; t.asked = false; t.last = false; t.pcm.samples = [] }
+
+/// Makes the next `BLOCK` frames, left and right in turn.
+pub fn Mixer.mix(mut m: Mixer, mut out: [f32]) requires out.len() == BLOCK * 2 {
+    let bus = std.mem.take(mut m.bus)
+    let dry = std.mem.take(mut m.dry)
+    for x in mut bus { x = 0.0 }
+    let hall = !m.hall.is_empty() && (m.hall[0].wanted.loud > 0.0 || m.hall[0].now.loud > 0.0)
+    if hall { for x in mut dry { x = 0.0 } }
+    for i in 0u64..m.voices.len() {
+        match m.voices[i].from {
+            .Clip(c) => if m.clips[c].state is .Here { m.voices[i].pour(m.clips[c].pcm, true, m.blocks * BLOCK, hall, mut bus, mut dry, mut m.news) },
+            .Tank(t) => {
+                let was = m.voices[i].begun
+                let made = m.voices[i].at
+                m.voices[i].pour(m.tanks[t].pcm, m.tanks[t].last, m.blocks * BLOCK, hall, mut bus, mut dry, mut m.news)
+                if was && !m.voices[i].over && m.voices[i].at == made { m.tanks[t].dry += 1; m.health.dry += 1 }
+                let left = m.tanks[t].pcm.frames().saturating_sub(m.voices[i].at >> 32)
+                if !m.tanks[t].asked && !m.tanks[t].last && !m.voices[i].over && left.to_f32() < m.tanks[t].pcm.rate.to_f32() * ENOUGH {
+                    m.tanks[t].asked = true
+                    m.errands.push(.More { voice: m.voices[i].id })
+                }
+            },
+        }
+    }
+    let i: u64 = 0
+    while i < m.voices.len() {
+        if !m.voices[i].over { i += 1; continue }
+        let .Ok(v) = try m.voices.swap_remove(i) else { break }
+        m.news.push(.Over { voice: v.id })
+        match v.from {
+            .Clip(c) => m.clips[c].users = m.clips[c].users.saturating_sub(1),
+            .Tank(t) => { m.errands.push(.Shut { voice: v.id }); m.tanks[t].empty() },
+        }
+    }
+    if hall { m.hall[0].pass(dry, mut bus) }
+    ramp(mut m.master, mut bus)
+    for k in 0u64..BLOCK * 2 {
+        let a = bus[k].abs()
+        // Of what is no number nothing may get into the limiter, which would never lose it.
+        if !(a < 1.0e6) { bus[k] = 0.0; m.health.wrong += 1; continue }
+        if a > m.health.peak { m.health.peak = a }
+        if a > 1.0 { m.health.over += 1 }
+    }
+    m.health.least = m.health.least.min(m.limiter.pass(mut bus))
+    out.copy_from(bus)
+    ramp(mut m.gate, mut out)
+    m.blocks += 1
+    m.bus = move bus
+    m.dry = move dry
+}
+
+/// Goes from `g[0]` to `g[1]` within three blocks.
+priv fn ramp(mut g: [f32; 2], mut b: [f32]) {
+    if g[0] == g[1] {
+        if g[0] != 1.0 { for x in mut b { x *= g[0] } }
+        return
+    }
+    let most = BLOCK.to_f32() / (LEAST_FADE * RATE.to_f32())
+    let to = if (g[1] - g[0]).abs() <= most { g[1] } else if g[1] > g[0] { g[0] + most } else { g[0] - most }
+    let by = (to - g[0]) / BLOCK.to_f32()
+    let x = g[0]
+    for i in 0u64..BLOCK { x += by; b[i * 2] *= x; b[i * 2 + 1] *= x }
+    g[0] = to
+}
+
+const SCALE: f32 = 0.000030517578125
+
+/// Adds the voice's next frames. `last`: nothing comes after these samples. `frame` is the first of this block.
+priv fn Tone.pour(mut v: Tone, p: Pcm, last: bool, frame: u64, hall: bool, mut bus: [f32], mut dry: [f32], mut news: Vec<News>) {
+    let frames = p.frames()
+    if v.over || v.step == 0 || frames == 0 {
+        if last && !v.over && v.step != 0 { v.over = true }
+        return
+    }
+    let fresh = !v.begun
+    if fresh { v.begun = true; news.push(.Began { voice: v.id, frame }) }
+    // Where the loudness is at the end of this block.
+    let from = [v.now[0] * v.fade * SCALE, v.now[1] * v.fade * SCALE]
+    if v.glide > 0 {
+        for k in 0u64..2 { v.now[k] += (v.goal[k] - v.now[k]) / v.glide.to_f32() }
+        v.glide -= 1
+    }
+    v.fade += v.fade_by
+    if v.fade >= 1.0 && !v.ends { v.fade = 1.0; v.fade_by = 0.0 }
+    if v.fade <= 0.0 && v.ends { v.fade = 0.0; v.over = true }
+    let to = [v.now[0] * v.fade * SCALE, v.now[1] * v.fade * SCALE]
+    let by = [(to[0] - from[0]) / BLOCK.to_f32(), (to[1] - from[1]) / BLOCK.to_f32()]
+    let whole = v.loops && last
+    let end = frames << 32
+    if from[0] == 0.0 && from[1] == 0.0 && to[0] == 0.0 && to[1] == 0.0 {
+        // Nobody hears it: only its place goes on.
+        v.smooth = 0
+        if v.tail { v.over = true; return }
+        v.at += v.step * BLOCK
+        if whole { v.at %= end } else if v.at >= end { if last { v.over = true } else { v.at = end } }
+        return
+    }
+    let (left, right) = (from[0], from[1])
+    let k: u64 = 0
+    let bent: u64 = 0
+    let ch = p.channels.to_u64()
+    let echoes = hall && v.echoes
+    if fresh { let x = v.sample(p, frames, false); v.bend([-x[0], -x[1]], STILL) }
+    while k < BLOCK && !v.tail {
+        if v.at >= end {
+            if !whole {
+                if !last { v.at = end; break }
+                v.at = end - 1
+                let x = v.sample(p, frames, false)
+                v.straighten(mut bus, bent, k, from, by)
+                bent = k
+                v.tail = true
+                v.bend(x, STILL)
+                break
+            }
+            v.straighten(mut bus, bent, k, from, by)
+            bent = k
+            v.at %= end
+            let d = p.leap()
+            v.bend(if v.mono { [(d[0] + d[1]) * 0.5; 2] } else { d }, 0.0)
+        }
+        let i = v.at >> 32
+        // Inside the file all four samples are there.
+        if i >= 1 && i + 2 < frames {
+            let n = std.num.min(BLOCK - k, (((frames - 2) << 32) - v.at + v.step - 1) / v.step)
+            if ch == 1 { mono(p.samples, mut v.at, v.step, n, mut left, mut right, by, mut bus[k * 2..(k + n) * 2]) }
+            else { stereo(p.samples, mut v.at, v.step, n, mut left, mut right, by, v.mono, mut bus[k * 2..(k + n) * 2]) }
+            if echoes { send(p.samples, ch, v.at - v.step * n, v.step, n, left + right, mut dry[k..k + n]) }
+            k += n
+            continue
+        }
+        // At its ends the last sample stands for those beyond, or the other end if it goes round. The end of
+        // a piece waits for the next one.
+        if !last && i + 2 >= frames { break }
+        let x = v.sample(p, frames, whole && p.leap() == [0.0, 0.0])
+        left += by[0]
+        right += by[1]
+        bus[k * 2] += x[0] * left
+        bus[k * 2 + 1] += x[1] * right
+        if echoes { dry[k] += (x[0] + x[1]) * 0.25 * (left + right) }
+        v.at += v.step
+        k += 1
+    }
+    v.straighten(mut bus, bent, BLOCK, from, by)
+    if v.tail && v.smooth == 0 { v.over = true }
+}
+
+/// The samples at its place, for the left and the right. `round`: after the last comes the first.
+priv fn Tone.sample(v: Tone, p: Pcm, frames: u64, round: bool) -> [f32; 2] {
+    let x = v.near(p, frames, round, 0)
+    if p.channels == 1 { return [x, x] }
+    let y = v.near(p, frames, round, 1)
+    if v.mono { [(x + y) * 0.5; 2] } else { [x, y] }
+}
+
+/// The next sample is this much too low. Less than `least` is left alone.
+priv fn Tone.bend(mut v: Tone, by: [f32; 2], least: f32) {
+    let left = v.smooth.to_f32() / SMOOTH.to_f32()
+    let rest = left * left
+    let to = [v.jump[0] * rest + by[0], v.jump[1] * rest + by[1]]
+    if by[0].abs() <= least && by[1].abs() <= least { return }
+    v.jump = to
+    v.smooth = SMOOTH
+}
+
+/// Adds what is left of a jump to the frames from `k` on, up to `to`. `level` is the loudness before the first
+/// frame of the block, and `by` how it grows with each.
+priv fn Tone.straighten(mut v: Tone, mut bus: [f32], k: u64, to: u64, level: [f32; 2], by: [f32; 2]) {
+    let i = k
+    while i < to && v.smooth > 0 {
+        let left = v.smooth.to_f32() / SMOOTH.to_f32()
+        let x = left * left
+        let n = (i + 1).to_f32()
+        bus[i * 2] += v.jump[0] * x * (level[0] + by[0] * n)
+        bus[i * 2 + 1] += v.jump[1] * x * (level[1] + by[1] * n)
+        v.smooth -= 1
+        i += 1
+    }
+}
+
+/// How much is missing at the beginning when this follows on itself: 0 if the step isn't greater than those
+/// around it.
+fn Pcm.leap(p: Pcm) -> [f32; 2] {
+    let n = p.frames()
+    if n < 2 * LOOKED { return [0.0, 0.0] }
+    let ch = p.channels.to_u64()
+    let d = [seam_of(p.samples, ch, 0), if ch == 2 { seam_of(p.samples, ch, 1) } else { 0.0 }]
+    if ch == 1 { d[1] = d[0] }
+    d
+}
+const LOOKED: u64 = 16
+/// The same for one side, and of any samples whose end comes before their beginning.
+fn seam_of(s: [i16], ch: u64, c: u64) -> f32 {
+    let n = s.len() / ch
+    let usual = 0.0f32
+    for i in 1u64..LOOKED {
+        usual += (s[i * ch + c].to_f32() - s[(i - 1) * ch + c].to_f32()).abs()
+        usual += (s[(n - i) * ch + c].to_f32() - s[(n - i - 1) * ch + c].to_f32()).abs()
+    }
+    let d = s[(n - 1) * ch + c].to_f32() - s[c].to_f32()
+    if d.abs() > usual / (2 * (LOOKED - 1)).to_f32() * 4.0 + STILL { d } else { 0.0 }
+}
+
+/// A sample between two, where some of the four around it may lie beyond the file.
+priv fn Tone.near(v: Tone, p: Pcm, frames: u64, round: bool, c: u64) -> f32 {
+    let i = (v.at >> 32).to_i64()
+    let s: [f32; 4] = [0.0; 4]
+    let n = frames.to_i64()
+    for k in 0u64..4 {
+        let j = i + k.to_i64() - 1
+        let j = if round { ((j % n) + n) % n } else { std.num.clamp(j, 0, n - 1) }
+        s[k] = p.samples[j.to_u64() * p.channels.to_u64() + c].to_f32()
+    }
+    curve(s[0], s[1], s[2], s[3], part(v.at))
+}
+
+@inline
+priv fn part(at: u64) -> f32 { (at & 0xffff_ffff).to_u32().to_f32() * 2.3283064e-10 }
+
+/// The curve through four samples, between the second and the third.
+@inline
+priv fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let one = 0.5 * (c - a)
+    let two = a - 2.5 * b + 2.0 * c - 0.5 * d
+    let three = 0.5 * (d - a) + 1.5 * (b - c)
+    ((three * t + two) * t + one) * t + b
+}
+
+priv fn mono(s: [i16], mut at: u64, step: u64, n: u64, mut left: f32, mut right: f32, by: [f32; 2], mut bus: [f32]) {
+    let (l, r, p) = (left, right, at)
+    for k in 0u64..n {
+        let i = p >> 32
+        let x = curve(s[i - 1].to_f32(), s[i].to_f32(), s[i + 1].to_f32(), s[i + 2].to_f32(), part(p))
+        l += by[0]
+        r += by[1]
+        bus[k * 2] += x * l
+        bus[k * 2 + 1] += x * r
+        p += step
+    }
+    left = l
+    right = r
+    at = p
+}
+
+priv fn stereo(s: [i16], mut at: u64, step: u64, n: u64, mut left: f32, mut right: f32, by: [f32; 2], one: bool, mut bus: [f32]) {
+    let (l, r, p) = (left, right, at)
+    for k in 0u64..n {
+        let i = (p >> 32) * 2
+        let t = part(p)
+        let x = curve(s[i - 2].to_f32(), s[i].to_f32(), s[i + 2].to_f32(), s[i + 4].to_f32(), t)
+        let y = curve(s[i - 1].to_f32(), s[i + 1].to_f32(), s[i + 3].to_f32(), s[i + 5].to_f32(), t)
+        if one { x = (x + y) * 0.5; y = x }
+        l += by[0]
+        r += by[1]
+        bus[k * 2] += x * l
+        bus[k * 2 + 1] += y * r
+        p += step
+    }
+    left = l
+    right = r
+    at = p
+}
+
+/// What goes into the echo: both sides as one. It needs no curve, since the echo is dull anyway.
+priv fn send(s: [i16], ch: u64, from: u64, step: u64, n: u64, loud: f32, mut dry: [f32]) {
+    let at = from
+    for k in 0u64..n { dry[k] += s[(at >> 32) * ch].to_f32() * loud * 0.5; at += step }
+}

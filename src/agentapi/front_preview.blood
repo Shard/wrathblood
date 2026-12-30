@@ -1,0 +1,289 @@
+/// Trying out talents, and whose talents a question is about: ours in either set, the pet's, or those of a player
+/// whom we inspect.
+///
+/// `AddPreviewTalentPoints(tab, talent, 1)` lays a point down, `GetTalentInfo` shows it as its ninth value, and
+/// `LearnPreviewTalents()` learns all of them at once. Nothing goes to the server before that.
+///
+/// From wrathplus-ui/src/script/{wrath_talent_preview,wrath_inspect_talents}.rs and
+/// wrathplus-app-ui/src/ui_pet_talent_tree.rs. New here: the pet's talents and our other set can be tried too, and of
+/// two talents of the pet's with the same place only the one shows that its family can learn, by the masks in
+/// Talent.dbc. WrathPlus shows Dash and Dive on top of each other.
+namespace agentapi
+
+/// A talent that is tried out. `rank` counts from 1. `sheet` is 0 or 1 for our sets, and 2 for the pet.
+@derive(Copy)
+struct Tried { sheet: u8, talent: u32, rank: u32 }
+
+/// Whose talents.
+@derive(Copy, Eq, Show)
+enum Whose { Nobody, Ours(u8), Pet, Theirs(u8) }
+
+@derive(Copy, Show, bind.Pack)
+pub enum PreviewFn {
+    AddPreviewTalentPoints, ResetPreviewTalentPoints, ResetGroupPreviewTalentPoints, GetGroupPreviewTalentPointsSpent,
+    GetPreviewTalentPointsSpent, LearnPreviewTalents,
+}
+
+fn PreviewFn.doc(f: PreviewFn) -> str {
+    match f {
+        .AddPreviewTalentPoints => "AddPreviewTalentPoints(tabIndex, talentIndex, points[, isPet[, groupIndex]]): lays points on a talent, or takes them off again, without learning it",
+        .ResetPreviewTalentPoints => "ResetPreviewTalentPoints(tabIndex[, isPet[, groupIndex]]): takes back what was laid into a tree",
+        .ResetGroupPreviewTalentPoints => "ResetGroupPreviewTalentPoints([isPet[, groupIndex]]): takes back everything",
+        .GetGroupPreviewTalentPointsSpent => "GetGroupPreviewTalentPointsSpent([isPet[, groupIndex]]) -> points laid down",
+        .GetPreviewTalentPointsSpent => "GetPreviewTalentPointsSpent(tabIndex[, isPet[, groupIndex]]) -> 0. Always, as in the game: ask GetTalentTabInfo",
+        .LearnPreviewTalents => "LearnPreviewTalents([isPet]): learns all that was laid down in the set that is in use",
+    }
+}
+
+fn Whose.sheet(w: Whose) -> Option<u8> { match w { .Ours(n) => .Some(n), .Pet => .Some(2u8), _ => .None } }
+/// How many points open the next row.
+fn Whose.a_row(w: Whose) -> u32 { if w == .Pet { 3 } else { 5 } }
+
+/// Which one the arguments mean: `inspect` and `pet` are places of flags, and `set` that of a number.
+fn whose(c: game.Call, vm: luavm.Vm, inspect: i32, pet: i32, set: i32) -> Whose needs { luavm.Lua } {
+    let n = whole(vm.num(set))
+    if switch(vm, pet, false) { return if switch(vm, inspect, false) || (n ?? 1) != 1 || pet_tree(c) == 0 { .Nobody } else { .Pet } }
+    let (sets, active): (u8, u8) = (1, 0)
+    if switch(vm, inspect, false) {
+        sets = 0
+        c.game.play.inspecting.with_seen({ s => sets = s.groups; active = s.active })
+        if sets == 0 { return .Nobody }
+    } else if c.game.play.progress.talent_list(false) is .Some(t) { sets = std.num.max(t.groups, 1u8); active = t.active }
+    let k = (n ?? active.to_i64() + 1) - 1
+    if k < 0 || k >= sets.to_i64() { return .Nobody }
+    if switch(vm, inspect, false) { .Theirs(k.to_u8()) } else { .Ours(k.to_u8()) }
+}
+
+/// The tree that our pet learns from, once the server has told of its talents. 0 for a pet without one.
+priv fn pet_tree(c: game.Call) -> u32 {
+    let pet = c.game.play.pets.guid()
+    if pet == 0 || c.game.play.progress.talent_list(true) is .None { return 0 }
+    c.see.tables.family_tree(play.pet_family(pet, c.see, c.kit.shared))
+}
+
+/// Their trees, in the order of the table, which is the game's.
+fn trees_of(c: game.Call, w: Whose) -> Vec<gamedata.Row> {
+    match w {
+        .Nobody => [],
+        .Ours(_) => trees(c, c.see.me()),
+        .Theirs(_) => trees(c, c.game.play.inspecting.who()),
+        .Pet => if c.see.tables.table(.TalentTabs).find(pet_tree(c)) is .Some(r) { [r] } else { [] },
+    }
+}
+
+/// The talents of a tree. Some of a pet's are for a few families only.
+fn talents_of(c: game.Call, w: Whose, tab: u32) -> Vec<play.TalentRow> {
+    let all = tree_talents(c, tab)
+    if w == .Pet {
+        let kind = if c.see.tables.table(.CreatureFamilies).find(play.pet_family(c.game.play.pets.guid(), c.see, c.kit.shared)) is .Some(r) { r.u32(9) } else { 64u32 }
+        all.retain({ t => (t.row.u32(21) | t.row.u32(22)) == 0 || (kind < 64 && t.row.u32(21 + (kind / 32).to_u64()) & (1u32 << (kind % 32)) != 0) })
+    }
+    all
+}
+
+/// Each talent that somebody has learned, and its rank from 1.
+priv fn each_learned(c: game.Call, w: Whose, on: |u32, u32| -> ()) {
+    match w {
+        .Nobody => (),
+        .Ours(n) => if c.game.play.progress.talent_list(false) is .Some(t) { t.each(n, { id, r => on(id, r.to_u32() + 1) }) },
+        .Pet => if c.game.play.progress.talent_list(true) is .Some(t) { t.each(t.active, { id, r => on(id, r.to_u32() + 1) }) },
+        .Theirs(n) => c.game.play.inspecting.with_seen({ s => s.each_talent(n, { id, r => on(id, r.to_u32() + 1) }) }),
+    }
+}
+
+/// A rank, counted from 1. 0 for what isn't learned.
+fn learned(c: game.Call, w: Whose, talent: u32) -> u32 {
+    let rank: u32 = 0
+    each_learned(c, w, { id, r => if id == talent { rank = r } })
+    rank
+}
+
+/// The points in a tree, or with 0 in all.
+fn learned_in(c: game.Call, w: Whose, tab: u32) -> u32 {
+    let n: u32 = 0
+    each_learned(c, w, { id, r => if tab == 0 || (c.see.tables.talent(id) is .Some(x) && x.tab() == tab) { n = n.saturating_add(r) } })
+    n
+}
+
+/// Points that can still be laid down, with none of them tried out.
+fn unspent(c: game.Call, w: Whose) -> u32 {
+    let p = c.game.play.progress
+    match w {
+        .Nobody => 0,
+        .Pet => if p.talent_list(true) is .Some(t) { t.unspent } else { 0 },
+        .Theirs(n) => {
+            // He tells the points of the set in use. The other has as many in all.
+            let (free, active): (u32, u8) = (0, 0)
+            c.game.play.inspecting.with_seen({ s => free = s.unspent; active = s.active })
+            if n == active { free } else { learned_in(c, .Theirs(active), 0).saturating_add(free).saturating_sub(learned_in(c, w, 0)) }
+        },
+        .Ours(n) => {
+            let free = p.free_points(c.see)
+            let active = if p.talent_list(false) is .Some(t) { t.active } else { n }
+            if n == active { free } else { learned_in(c, .Ours(active), 0).saturating_add(free).saturating_sub(learned_in(c, w, 0)) }
+        },
+    }
+}
+
+// --- What is laid down --------------------------------------------------------------------------
+
+/// A talent's rank with what was laid on it: never less than what is learned.
+fn Mind.tried_rank(m: Mind, w: Whose, talent: u32, now: u32) -> u32 {
+    let .Some(sheet) = w.sheet() else { return now }
+    if m.units.hands.is_empty() { return now }
+    for t in m.units.hands[0].tried { if t.sheet == sheet && t.talent == talent { return std.num.max(t.rank, now) } }
+    now
+}
+
+/// The rank that is shown: with what is laid down, or without.
+fn shown_rank(c: game.Call, m: Mind, w: Whose, talent: u32, tried: bool) -> u32 {
+    let now = learned(c, w, talent)
+    if tried { m.tried_rank(w, talent, now) } else { now }
+}
+
+/// The points laid into a tree, or with 0 into all of a set.
+fn Mind.tried_in(m: Mind, c: game.Call, w: Whose, tab: u32) -> u32 {
+    let .Some(sheet) = w.sheet() else { return 0 }
+    if m.units.hands.is_empty() { return 0 }
+    let n: u32 = 0
+    for t in m.units.hands[0].tried {
+        if t.sheet != sheet || (tab != 0 && !(c.see.tables.talent(t.talent) is .Some(x) && x.tab() == tab)) { continue }
+        n += t.rank.saturating_sub(learned(c, w, t.talent))
+    }
+    n
+}
+
+/// Forgets what was laid down once talents are gone, as after a visit to the trainer, or with another pet.
+fn Mind.look_at_tried(mut m: Mind, c: game.Call) {
+    if m.units.hands.is_empty() || m.units.hands[0].tried.is_empty() { return }
+    let pet = c.game.play.pets.guid()
+    if pet != m.units.hands[0].tried_pet { m.units.hands[0].tried.retain({ t => t.sheet != 2u8 }) }
+    m.units.hands[0].tried_pet = pet
+    for w in [Whose.Ours(0), .Ours(1), .Pet] {
+        let i = (w.sheet() ?? 0).to_u64()
+        let n = learned_in(c, w, 0)
+        let fewer = n < m.units.hands[0].tried_seen[i]
+        m.units.hands[0].tried_seen[i] = n
+        // What was laid down is learned by now, or lost.
+        let now = std.mem.replace(mut m.units.hands[0].tried, [])
+        now.retain({ t => t.sheet.to_u64() != i || (!fewer && t.rank > learned(c, w, t.talent)) })
+        m.units.hands[0].tried = move now
+    }
+}
+
+/// Whether all that is laid down would be learned: the rows open, what must come first is there, and the spell that a
+/// talent asks for is known.
+priv fn Mind.is_settled(m: Mind, c: game.Call, w: Whose) -> bool {
+    for r in trees_of(c, w) {
+        let all = talents_of(c, w, r.id())
+        // Each talent's row, its rank, and the one that is tried.
+        let ranks: Vec<(u32, u32, u32)> = Vec.with_capacity(all.len())
+        for t in all {
+            let now = learned(c, w, t.row.id())
+            ranks.push((t.tier(), now, m.tried_rank(w, t.row.id(), now)))
+        }
+        for i in 0u64..all.len() {
+            let (row, now, tried) = ranks[i]
+            if tried <= now { continue }
+            if !talent_open(c, all[i]) { return false }
+            let below: u32 = 0
+            for (other, a, b) in ranks { below += if other < row { b } else { a } }
+            if below < row * w.a_row() { return false }
+            let (first, rank) = all[i].needs()
+            if first != 0 && m.tried_rank(w, first, learned(c, w, first)) < rank + 1 { return false }
+        }
+    }
+    true
+}
+
+/// Whether we know the spell that a talent asks for.
+fn talent_open(c: game.Call, t: play.TalentRow) -> bool { t.row.u32(20) == 0 || c.game.play.spells.has(t.row.u32(20)) }
+
+/// Lays points on a talent, or takes some off. Answers how many it were.
+priv fn Mind.try_points(mut m: Mind, c: game.Call, w: Whose, t: play.TalentRow, points: i64) -> i64 {
+    let .Some(sheet) = w.sheet() else { return 0 }
+    let id = t.row.id()
+    let now = learned(c, w, id)
+    let rank = m.tried_rank(w, id, now)
+    let free = unspent(c, w).to_i64() - m.tried_in(c, w, 0).to_i64()
+    let by = if points > 0 { std.num.max(std.num.min(points, std.num.min(t.ranks().to_i64() - rank.to_i64(), free)), 0) } else { std.num.min(std.num.max(points, now.to_i64() - rank.to_i64()), 0) }
+    if by == 0 { return 0 }
+    m.need_hands()
+    let was = m.units.hands[0].tried.clone()
+    if was.is_empty() {
+        m.units.hands[0].tried_pet = c.game.play.pets.guid()
+        for x in [Whose.Ours(0), .Ours(1), .Pet] { m.units.hands[0].tried_seen[(x.sheet() ?? 0).to_u64()] = learned_in(c, x, 0) }
+    }
+    m.units.hands[0].tried.retain({ x => x.sheet != sheet || x.talent != id })
+    let next = (rank.to_i64() + by).to_u32()
+    if next > now { m.units.hands[0].tried.push(Tried { sheet, talent: id, rank: next }) }
+    if m.is_settled(c, w) { return by }
+    m.units.hands[0].tried = was
+    0
+}
+
+priv fn Mind.tell_tried(mut m: Mind, w: Whose, talent: i64, tab: i64, by: i64, now: u64) {
+    if by == 0 { return }
+    m.events.add(if w == .Pet { "PREVIEW_PET_TALENT_POINTS_CHANGED" } else { "PREVIEW_TALENT_POINTS_CHANGED" }, now)
+    for n in [talent, tab, if w is .Ours(k) { k.to_i64() + 1 } else { 1i64 }, by] { m.events.int(n) }
+}
+
+/// Takes back what lies in a tree, or with 0 in all of a set.
+priv fn Mind.take_back_points(mut m: Mind, c: game.Call, w: Whose, tab: u32, shown: i64) {
+    let .Some(sheet) = w.sheet() else { return }
+    let n = m.tried_in(c, w, tab)
+    if n == 0 { return }
+    m.units.hands[0].tried.retain({ t => t.sheet != sheet || (tab != 0 && !(c.see.tables.talent(t.talent) is .Some(x) && x.tab() == tab)) })
+    m.tell_tried(w, 0, shown, 0 - n.to_i64(), c.now)
+}
+
+/// All that is laid down, for the server: by tree, row and column, since it learns them one after the other. Ranks
+/// count from 0.
+priv fn Mind.plan(m: Mind, c: game.Call, w: Whose) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for r in trees_of(c, w) {
+        let rows: Vec<(u32, u32, u32)> = []
+        for t in talents_of(c, w, r.id()) {
+            let now = learned(c, w, t.row.id())
+            let tried = m.tried_rank(w, t.row.id(), now)
+            if tried > now { rows.push((t.tier() * 256 + t.column(), t.row.id(), tried - 1)) }
+        }
+        rows.sort_by({ (a: (u32, u32, u32), b: (u32, u32, u32)) -> std.Ordering => a.0.cmp(b.0) })
+        for x in rows { out.push((x.1, x.2)) }
+    }
+    out
+}
+
+// --- The functions ------------------------------------------------------------------------------
+
+fn PreviewFn.call(f: PreviewFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match f {
+        .AddPreviewTalentPoints => {
+            let (Some(tab), Some(n), Some(points)) = (whole(vm.num(1)), whole(vm.num(2)), whole(vm.num(3))) else { return usage(vm, "AddPreviewTalentPoints(tabIndex, talentIndex, points[, isPet[, groupIndex]])") }
+            let w = whose(c, vm, 99, 4, 5)
+            if talent_in(c, w, tab, n) is .Some(t) {
+                let by = m.try_points(c, w, t, points)
+                m.tell_tried(w, n, tab, by, c.now)
+            }
+            0
+        },
+        .ResetPreviewTalentPoints => {
+            let .Some(tab) = whole(vm.num(1)) else { return usage(vm, "ResetPreviewTalentPoints(tabIndex[, isPet[, groupIndex]])") }
+            let w = whose(c, vm, 99, 2, 3)
+            let list = trees_of(c, w)
+            if tab >= 1 && tab.to_u64() <= list.len() { m.take_back_points(c, w, list[tab.to_u64() - 1].id(), tab) }
+            0
+        },
+        .ResetGroupPreviewTalentPoints => { m.take_back_points(c, whose(c, vm, 99, 1, 2), 0, 0); 0 },
+        .GetGroupPreviewTalentPointsSpent => number(vm, m.tried_in(c, whose(c, vm, 99, 1, 2), 0).to_f64()),
+        .GetPreviewTalentPointsSpent => number(vm, 0.0),
+        .LearnPreviewTalents => {
+            // Only the set in use can learn.
+            let w = whose(c, vm, 99, 1, 99)
+            let list = m.plan(c, w)
+            if list.is_empty() { return 0 }
+            if w == .Pet { let _ = c.game.play.pets.teach_plan(list, mut c.kit.tx) } else { play.learn_plan(list, mut c.kit.tx) }
+            0
+        },
+    }
+}

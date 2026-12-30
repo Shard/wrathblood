@@ -1,0 +1,384 @@
+/// A session that goes from the login screen into the world and back, over and over, and what is kept on disk.
+/// The interfaces are a few lines of our own, so no game files are needed, except for the last test.
+namespace wrathblood
+
+/// The screens as Blizzard's Lua uses them: it hears of everything and asks for things.
+const GLUE_LUA: str = """
+    heard = {}
+    local f = CreateFrame('Frame')
+    for _, e in ipairs({ 'SET_GLUE_SCREEN', 'OPEN_STATUS_DIALOG', 'UPDATE_STATUS_DIALOG', 'CLOSE_STATUS_DIALOG', 'OPEN_REALM_LIST', 'CHARACTER_LIST_UPDATE', 'DISCONNECTED_FROM_SERVER' }) do f:RegisterEvent(e) end
+    f:SetScript('OnEvent', function(_, e, a, b)
+        if e == 'SET_GLUE_SCREEN' then SetCurrentScreen(a) screen = a end
+        heard[#heard + 1] = e .. (a and ' ' .. tostring(a) or '')
+    end)
+    """
+const GLUE_DISK: [(str, str); 2] = [("Interface/GlueXML/GlueXML.toc", "Main.lua\n"), ("Interface/GlueXML/Main.lua", GLUE_LUA)]
+
+priv fn small_screens() -> Loaded fails { gamedata.TableError } {
+    let l = ui.Library.new()
+    l.add_screens()
+    while l.wants() is .Some(path) {
+        let found = false
+        for (name, text) in GLUE_DISK { if name == path { l.give(path, bytes_of(text)); found = true; break } }
+        if !found { l.none(path) }
+    }
+    let table: [u8; 21] = [0u8; 21]
+    for (at, n) in [(0u64, 0x43424457u32), (8, 28), (12, 112), (16, 1)] { std.bytes.store_u32_le_slice(mut table, at, n) }
+    Loaded { stock: ui.Stock.new(move l), keys: "", rooms: ground.RoomAreas.read(table)? }
+}
+
+/// What the window does with the screens for each picture, without the picture.
+priv fn picture(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, w: Turning, i: u64, code: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let (gear, folder, said) = (w.gear, seats.at(i).folder.clone(), "")
+    seats.lend(i, mut s, mut crew, w.limit, { mut c, mut a, mut f =>
+        let batch = port.Batch.new()
+        gear.names.look_at_screens(mut c, mut a.mind, .Fine)
+        let _ = a.tick_with(gear.names, mut c, gear.limits.handler, unix(), { v, id => front_answer(mut f, gear, folder, v, id) })
+        let _ = a.deliver_with(gear.names, mut c, gear.limits.handler, unix(), mut batch, { v, id => front_answer(mut f, gear, folder, v, id) })
+        if !code.is_empty() { let _ = a.run_with(gear.names, mut c, .Eval, code, gear.limits.chunk, unix(), { v, id => front_answer(mut f, gear, folder, v, id) }); said = a.vm.reply().to_str() ?? "?" }
+    })
+    said
+}
+
+/// Presses buttons, by code that has to go well.
+priv fn press(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, w: Turning, i: u64, code: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let said = picture(mut s, mut crew, mut seats, w, i, code)
+    if !said.contains("\"ok\":true") { let _ = dbg(said.clone()); assert said == code }
+}
+
+/// Whether the screens say this, waiting for it for up to two seconds.
+priv fn says(code: str, want: str, mut h: Host, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning, i: u64) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sim.ClockCtrl, luavm.Lua } fails { std.sys.IoError } {
+    let said = ""
+    for _ in 0u32..200 {
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 10)?
+        said = picture(mut s, mut crew, mut seats, w, i, code)
+        if said.contains(want) { return true }
+    }
+    let _ = dbg(said)
+    false
+}
+
+/// Does what the screens ask of their host, as far as a session goes.
+priv fn dial_asked(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, l: shard.Limiter, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    let asks: Vec<agentapi.ScreenAsk> = []
+    seats.lend(i, mut s, mut crew, l, { _, mut a, _ => for x in move a.mind.take_screen_asks() { asks.push(move x) } })
+    for x in move asks { if move x is .Login { account, password } { seats.log_in(i, session.Login { account, password, realm: seats.last_realm(i), character: "", choose: true, lists: true, seed: [6u8; 32] }, mut s, mut crew, l) } }
+}
+
+/// What is left without the functions of the client: locals, words of comments, a mistake of Blizzard's, and what code
+/// that both interfaces share calls of the world's own. The screens never come there.
+const WORLDS_OWN: str = "Armor CloseMenus OnAccept OnAlt OnCancel OnShow OptionsFrame_ToggleSubCategories PanelTemplates_TabResize RealmWizard_OnChar ResetLights SetLogo ShowUIPanel StaticPopup_EditBoxOnEnterPressed StaticPopup_EditBoxOnEscapePressed UIDropDownMenu_DisableDropDown UIDropDownMenu_EnableDropDown"
+
+/// The words of the game's Lua before a bracket, as far as they may be functions of the client: not a method's and
+/// not the name of one that is being made.
+priv fn words_called(b: [u8], mut out: Set<str>) {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if !(c >= 0x41u8 && c <= 0x5au8) && !(c >= 0x61u8 && c <= 0x7au8) && c != 0x5fu8 { i += 1; continue }
+        let from = i
+        while i < b.len() && (b[i] >= 0x41u8 && b[i] <= 0x5au8 || b[i] >= 0x61u8 && b[i] <= 0x7au8 || b[i] == 0x5fu8 || b[i] >= 0x30u8 && b[i] <= 0x39u8) { i += 1 }
+        let to = i
+        while i < b.len() && b[i] == 0x20u8 { i += 1 }
+        if i >= b.len() || b[i] != 0x28u8 || from > 0 && (b[from - 1] == 0x2eu8 || b[from - 1] == 0x3au8) { continue }
+        let word = std.text.from_utf8_lossy(b[from..to])
+        let before = std.text.from_utf8_lossy(b[from.saturating_sub(9)..from])
+        if c <= 0x5au8 && c >= 0x41u8 && !before.ends_with("function ") { let _ = out.insert(word) }
+    }
+}
+
+test "a whole evening with Blizzard's own screens" {
+    let kept: Vec<(Gear, Set<str>, play.Tables)> = []
+    let limits = Limits { lua_bytes: 64 << 20, chunk: 60_000_000, handler: 20_000_000, log_bytes: 65_536 }
+    provide { std.sys.Host, luavm.Lua } {
+        let data = std.sys.Env.var("WOW_DATA") ?? ""
+        if data.is_empty() { std.sys.Stdio.eprintln("skipped, WOW_DATA is not set"); return }
+        let bare = agentapi.Names.new()
+        let tables = load_tables(data, "enUS", mut bare.goods)?
+        let names = agentapi.Names.new()
+        let loaded = load_stock(data, "enUS", "", sizes_under(std.sys.Env.var("TMPDIR") ?? "/tmp", "enUS"), .Screens, tables, mut names)?
+        let c = open_chain(data, "enUS")?
+        defer archive.Chain.close(move c)
+        let u = archive.Unpacker.new()
+        let calls: Set<str> = Set.new()
+        for n in c.names(mut u) { let k = std.text.ascii_lower_str(n); if k.starts_with("interface\\gluexml\\") && (k.ends_with(".lua") || k.ends_with(".xml")) { words_called(file_of(c, mut u, "", n) ?? [], mut calls) } }
+        kept.push((Gear.new(move names, limits, "", [move loaded], false)?, move calls, move tables))
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Unix.Live, luavm.Lua } {
+        let (gear, calls, tables): (view Gear, view Set<str>, view play.Tables) = (kept[0].0, kept[0].1, kept[0].2)
+        let asked = std.sync.Channel.unbounded<game.Wish>()
+        defer std.sync.Channel.release(move asked)
+        let flown = std.sync.Channel.unbounded<Flown>()
+        defer std.sync.Channel.release(move flown)
+        let tiles = std.sync.Channel.unbounded<Dig>()
+        defer std.sync.Channel.release(move tiles)
+        let dug = std.sync.Channel.unbounded<Dug>()
+        defer std.sync.Channel.close_drain(move dug) { move d => Dug.drop(move d) }
+        let country = game.Country.new()
+        defer game.Country.close(move country)
+        let l = shard.Limiter.new(4)
+        let h = realm_up(realm.Script { units: 5, decoys: true, queue: 5, queue_step_ms: 400 })?
+        defer { let _ = Host.close(move h) }
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        let crew = record.Taped.new(game.Crew.new(tables))
+        let seats = Seats.new(1)
+        let desk = Desk.new("operator-0123456789")?
+        defer desk.close()
+        let w = Turning { gear, limit: l, asked, flown, spade: Spade { country, asked: tiles, dug } }
+        let who = newcomer("me", TOKEN, "")
+        who.front = .Some("/me")
+        who.login = session.Login { account: "", password: "", realm: "", character: "", choose: true, idle: true, seed: [5u8; 32] }
+        let i = admit(who, mut s, mut seats, mut desk, gear)?
+        seats.raise_screens(i, gear, agentapi.Opening { server: "127.0.0.1:3724" }, mut s, mut crew, l)
+        assert seats.complaints(i) == []
+
+        // Everything they call is there, but for a few that only the world's files have: these are in code that
+        // both share and that the screens never come to.
+        assert calls.len() > 300
+        press(mut s, mut crew, mut seats, w, i, "none = {} function look(n) if type(_G[n]) ~= 'function' then none[#none + 1] = n end end")
+        for n in calls.items_view() { press(mut s, mut crew, mut seats, w, i, "look('$n')") }
+        let said = picture(mut s, mut crew, mut seats, w, i, "table.sort(none) return table.concat(none, ' ')")
+        for n in ["DefaultServerLogin", "GetCharacterInfo", "GetRandomName", "SaveAddOns", "PlayGlueMusic"] { assert calls.contains(n) && !said.contains(n) }
+        assert said.contains("[\"$WORLDS_OWN\"]")
+
+        // From the login to the realms and the characters, by the functions behind the buttons.
+        assert says("return CURRENT_GLUE_SCREEN, AccountLoginUI:IsVisible(), AccountLoginServerEdit:GetText()", "[\"login\",1,\"127.0.0.1:3724\"]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "AccountLogin_Login()")
+        assert says("return GlueDialogText:GetText()", "enter your account name", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "GlueDialogButton1:Click() AccountLoginSaveAccountName:SetChecked(1) AccountLoginAccountEdit:SetText('me') AccountLoginPasswordEdit:SetText('wrong') AccountLogin_Login()")
+        dial_asked(mut s, mut crew, mut seats, l, i)
+        assert says("return GlueDialog:IsVisible(), GlueDialogButton1:GetText()", "[1,\"Okay\"]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "GlueDialogButton1:Click() AccountLoginPasswordEdit:SetText('bench') AccountLogin_Login()")
+        dial_asked(mut s, mut crew, mut seats, l, i)
+        assert says("return RealmList:IsVisible(), GetNumRealms(1), GlueDialog:IsVisible()", "[1,2,null]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "RealmListRealmButton1:Click() RealmListOkButton:Click()")
+        assert says("return GlueDialogText:GetText(), GlueDialogButton1:GetText()", "Position in queue: 3", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        assert says("return CURRENT_GLUE_SCREEN, GetNumCharacters(), CharSelectCharacterButton2ButtonTextName:GetText()", "[\"charselect\",2,\"Bench\"]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        seats.keep_screens(i, mut s, mut crew, l)
+        assert read_or("/me/WTF/Config.wtf").contains("accountName \"me\"") && !read_or("/me/WTF/Config.wtf").contains("bench")
+
+        // One is made, and doesn't get so far without a name.
+        press(mut s, mut crew, mut seats, w, i, "CharSelectCreateCharacterButton:Click()")
+        assert says("return CURRENT_GLUE_SCREEN, CharacterCreate:IsVisible()", "[\"charcreate\",1]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "for r = 1, 10 do _G['CharacterCreateRaceButton' .. r]:Click() for s = 2, 3 do SetCharacterGender(s) for f = 1, 5 do CycleCharCustomization(f, 1) end CharacterCreate_Randomize() end end CharacterCreateRandomName:Click() rolled = CharacterCreateNameEdit:GetText() CharacterCreateNameEdit:SetText('') CharCreateOkayButton:Click()")
+        assert says("return GlueDialogText:GetText(), #rolled > 1", "[\"Enter a name for your character\",true]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "GlueDialogButton1:Click() CharCreateBackButton:Click()")
+        assert says("return CURRENT_GLUE_SCREEN", "charselect", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        press(mut s, mut crew, mut seats, w, i, "CharacterSelectDeleteButton:Click() CharacterDeleteEditBox:SetText('delet') CharacterDeleteEditBox:GetScript('OnTextChanged')(CharacterDeleteEditBox) a = CharacterDeleteButton1:IsEnabled() CharacterDeleteEditBox:SetText('DELETE')")
+        assert says("return a, CharacterDeleteButton1:IsEnabled()", "[0,1]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+
+        // The windows beside it all.
+        press(mut s, mut crew, mut seats, w, i, "CharacterDeleteDialog:Hide() CharacterSelect_Exit()")
+        assert says("return CURRENT_GLUE_SCREEN, AccountLoginAccountEdit:GetText()", "[\"login\",\"me\"]", mut h, mut s, mut crew, mut seats, mut desk, w, i)?
+        for (code, look) in [("OptionsSelectFrame:Show()", "OptionsSelectFrame"), ("OptionsSelectFrame:Hide() VideoOptionsFrame:Show()", "VideoOptionsFrame"), ("VideoOptionsFrameOkay:Click() AudioOptionsFrame:Show()", "AudioOptionsFrame"), ("AudioOptionsFrameOkay:Click() AccountLogin_Cinematics()", "CinematicsFrame"),
+            ("CinematicsButton3:Click()", "GlueDialog"), ("GlueDialogButton1:Click() AccountLogin_Credits()", "CreditsFrame"), ("CreditsFrame_OnKeyDown('ESCAPE')", "AccountLoginUI"), ("AccountLogin_TOS()", "TOSText")] {
+            press(mut s, mut crew, mut seats, w, i, code)
+            if !says("return $look:IsVisible()", "[1]", mut h, mut s, mut crew, mut seats, mut desk, w, i)? { assert code == "" }
+        }
+        // In a wide window everything stays where the scene is, and in a narrow one it fills the window.
+        for (size, want) in [([2560.0f32, 1080.0, 1.0], "[1284,768]"), ([1280.0f32, 960.0, 1.0], "[1024,768]")] {
+            seats.lend(i, mut s, mut crew, l, { mut c, mut a, mut f => f[0].size = size; if f[0].fit(1.0) { a.mind.say("DISPLAY_SIZE_CHANGED", c.now) } })
+            if !says("return floor(GlueParent:GetWidth() + 0.5), floor(GlueParent:GetHeight() + 0.5)", want, mut h, mut s, mut crew, mut seats, mut desk, w, i)? { assert want == "" }
+        }
+        assert seats.complaints(i) == []
+        // Whatever a server answers at the character screen, this client has words for it.
+        for deed in [session.Deed.Create, .Delete, .Enter, .Rename] { for code in 0u8..=255 { let key = agentapi.screen_key(code, deed); if gear.names.goods.text(key).is_empty() { assert key == "" } } }
+        dismiss(i, mut s, mut crew, mut seats, mut desk, w)
+    }
+    for (gear, _, _) in kept { provide { luavm.Lua } { gear.image.free() } }
+}
+
+/// What a player typed or pasted for a logon server.
+test "the address of the logon server" {
+    for (typed, is) in [("127.0.0.1", "127.0.0.1"), (" host.example:3724 ", "host.example:3724"), ("set realmlist \"127.0.0.1:3725\"", "127.0.0.1:3725"), ("SET REALMLIST = a.b", "a.b"), ("[::1]:3724", "[::1]:3724"), ("fe80::a", "fe80::a")] { assert server_of(typed) == .Some(is.clone()) }
+    for bad in ["", "  ", "two words", "h:", "h:x", "h:70000", ":1", "a\tb", "set realmlist", "\"\""] { assert server_of(bad) is .None }
+    assert server_of("x".repeat(5000)) is .None
+    // A letter of several bytes may stand where the words of a setting would end.
+    for typed in ["\u{e9}\u{e9}", "s\u{e9}t x", "\u{65e5}\u{672c}", "set\u{e9}", "a\u{1f600}"] { let _ = server_of(typed) }
+    assert server_of("\u{e9}\u{e9}") == .Some("\u{e9}\u{e9}") && server_of("set realmlist \u{fc}n.example") == .Some("\u{fc}n.example")
+    assert server_in("\u{e9}\u{e9}\n\u{65e5}\u{672c}\nset realmli\u{e9}t x\nset realmlist a.b\n") == .Some("a.b")
+    // The last line that sets one counts, and other settings don't.
+    assert server_in("set patchlist x\nset realmlist a.b\r\nSET realmList \"127.0.0.1:3725\"\nset realmlistbn y\n") == .Some("127.0.0.1:3725")
+    assert server_in("set patchlist x\nrealmlist a") is .None && server_in("") is .None
+}
+
+test "where the server, the realm and the addons are read from" {
+    provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+        assert server_from_files("/me", "/wow/Data", "enUS") == NO_SERVER
+        assert keep_file("/wow/realmlist.wtf", "set realmlist old") && server_from_files("/me", "/wow/Data", "enUS") == "old"
+        assert keep_file("/wow/Data/enUS/realmlist.wtf", "set realmlist install") && server_from_files("/me", "/wow/Data", "enUS") == "install"
+        assert keep_server("/me", "typed:1") && server_from_files("/me", "/wow/Data", "enUS") == "typed:1"
+        // The folders too: what a variable names goes before what was kept.
+        let named = Places { data: "/wow/Data", locale: "enUS", mmaps: "/my maps" }
+        named.keep("/me")
+        let found = Places { data: "", locale: "enUS", mmaps: "" }.or_as_last("/me")
+        assert found.data == "/wow/Data" && found.mmaps == "/my maps"
+        assert Places { data: "/other", locale: "enUS", mmaps: "" }.or_as_last("/me").data == "/other"
+        assert Places { data: "", locale: "enUS", mmaps: "" }.or_as_last("/nobody").data == ""
+        assert realm_of_last_time("/me") == ""
+        assert keep_file("/me/WTF/Config.wtf", "SET x \"1\"\nSET REALMNAME \"Ice Crown\"\n") && realm_of_last_time("/me") == "Ice Crown"
+        assert addon_facts("/me").is_empty()
+        for (folder, toc) in [("Zed", "## Interface: 30300\n## Title: alpha\n## Notes: n\n## Dependencies: Bags, Other\n"), ("Bags", "## Interface: 11200\n## LoadOnDemand: 1\n## DefaultState: Disabled\n"), (".git", ""), ("Empty", "")] {
+            if folder != "Empty" { assert keep_file("/me/AddOns/$folder/$folder.toc", toc) } else { assert keep_file("/me/AddOns/Empty/x", "") }
+        }
+        // By their titles, and what has no TOC file is no addon.
+        let all = addon_facts("/me")
+        assert [a.folder.clone() for a in all] == ["Zed", "Bags"]
+        assert all[0].title == .Some("alpha") && all[0].needs == ["Bags", "Other"] && all[0].version == 30300 && all[0].starts_on && !all[0].on_demand
+        assert all[1].title is .None && all[1].version == 11200 && all[1].on_demand && !all[1].starts_on
+    }
+}
+
+test "ten times from the login screen into the world and back, and nothing is left behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Unix.Live, luavm.Lua } {
+        std.sys.Fs.make_dir_all("/maps")?
+        let limits = Limits { lua_bytes: 64 << 20, chunk: 3_000_000, handler: 3_000_000, log_bytes: 65_536 }
+        let asked = std.sync.Channel.unbounded<game.Wish>()
+        defer std.sync.Channel.release(move asked)
+        let flown = std.sync.Channel.unbounded<Flown>()
+        defer std.sync.Channel.release(move flown)
+        let tiles = std.sync.Channel.unbounded<Dig>()
+        defer std.sync.Channel.release(move tiles)
+        let dug = std.sync.Channel.unbounded<Dug>()
+        defer std.sync.Channel.close_drain(move dug) { move d => Dug.drop(move d) }
+        let country = game.Country.new()
+        defer game.Country.close(move country)
+        let (one, two) = (agentapi.Names.new(), agentapi.Names.new())
+        one.add_screens()
+        two.add_front(agentapi.Atlas {})
+        let screens = Gear.new(move one, limits, "/maps", [small_screens()?], false)?
+        defer screens.image.free()
+        let world = Gear.new(move two, limits, "/maps", [small_front()?], false)?
+        defer world.image.free()
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let l = shard.Limiter.new(4)
+        // Two realms, and the first is down: so there is a choice.
+        let h = realm_up(realm.Script { units: 5, decoys: true })?
+        defer { let _ = Host.close(move h) }
+        let s = shard.Shard.open(.{})?
+        defer s.close(l)
+        let tables = play.Tables.new(move d)
+        let crew = record.Taped.new(game.Crew.new(tables))
+        let seats = Seats.new(1)
+        let desk = Desk.new("operator-0123456789")?
+        defer desk.close()
+        let spade = Spade { country, asked: tiles, dug }
+        let at_glue = Turning { gear: screens, limit: l, asked, flown, spade }
+        let in_world = Turning { gear: world, limit: l, asked, flown, spade }
+        let who = newcomer("me", TOKEN, "")
+        who.front = .Some("/me")
+        who.login = session.Login { account: "", password: "", realm: "", character: "", choose: true, idle: true, seed: [5u8; 32] }
+        let i = admit(who, mut s, mut seats, mut desk, screens)?
+        seats.raise_screens(i, screens, agentapi.Opening { server: "127.0.0.1:3724" }, mut s, mut crew, l)
+        assert seats.at_screens(i) && !seats.may_leave_screens(i, mut s, mut crew, l)
+        let sockets: Vec<u64> = []
+        let sizes: Vec<u64> = []
+        for round in 0u32..10 {
+            pass(mut h, mut s, mut crew, mut seats, mut desk, at_glue, 20)?
+            assert picture(mut s, mut crew, mut seats, at_glue, i, "return screen").contains("[\"login\"]")
+            sockets.push(std.sim.NetCtrl.open_socket_count())
+            let _ = picture(mut s, mut crew, mut seats, at_glue, i, "heard = {} DefaultServerLogin('me', 'bench')")
+            // What the host does with the question.
+            let asks: Vec<agentapi.ScreenAsk> = []
+            seats.lend(i, mut s, mut crew, l, { _, mut a, _ => for x in move a.mind.take_screen_asks() { asks.push(move x) } })
+            assert asks == [.Login { account: "me", password: "bench" }]
+            seats.log_in(i, session.Login { account: "me", password: "bench", realm: seats.last_realm(i), character: "", choose: true, lists: true, seed: [6u8; 32] }, mut s, mut crew, l)
+            // Nothing is left of the realm of the round before, whose addons and settings are of another folder.
+            assert seats.at(i).realm == "" && seats.at(i).agent[0].mind.realm == ""
+            for _ in 0u32..100 { pass(mut h, mut s, mut crew, mut seats, mut desk, at_glue, 10)?; let _ = picture(mut s, mut crew, mut seats, at_glue, i, ""); if s.session(i).stage() is .Picking | .Choosing { break } }
+            // Only the first time somebody has to choose: then the realm is remembered.
+            if round == 0 {
+                assert s.session(i).stage() is .Picking
+                let said = picture(mut s, mut crew, mut seats, at_glue, i, "return table.concat(heard, ','), GetNumRealms(1), (GetRealmInfo(1, 1)), (GetRealmInfo(1, 2))")
+                assert said.contains("OPEN_STATUS_DIALOG CANCEL") && said.contains("CLOSE_STATUS_DIALOG,OPEN_REALM_LIST") && said.contains(",2,\"Bench\",")
+                let _ = picture(mut s, mut crew, mut seats, at_glue, i, "ChangeRealm(1, 1)")
+            }
+            for _ in 0u32..100 { pass(mut h, mut s, mut crew, mut seats, mut desk, at_glue, 10)?; let _ = picture(mut s, mut crew, mut seats, at_glue, i, ""); if s.session(i).stage() is .Choosing { break } }
+            assert s.session(i).stage() is .Choosing
+            seats.keep_screens(i, mut s, mut crew, l)
+            let said = picture(mut s, mut crew, mut seats, at_glue, i, "return screen, GetServerName(), GetNumCharacters(), (GetCharacterInfo(1)), (GetCharacterInfo(2))")
+            assert said.contains("[\"charselect\",\"Bench\"") && said.contains("2,\"Decoy\",\"Bench\"]")
+            let _ = picture(mut s, mut crew, mut seats, at_glue, i, "SelectCharacter(2) EnterWorld()")
+            for _ in 0u32..200 { pass(mut h, mut s, mut crew, mut seats, mut desk, at_glue, 10)?; if seats.may_leave_screens(i, mut s, mut crew, l) { break } }
+            assert s.session(i).stage() is .InWorld && seats.at_screens(i)
+            seats.leave_screens(i, world, mut s, mut crew, l)
+            assert !seats.at_screens(i)
+            pass(mut h, mut s, mut crew, mut seats, mut desk, in_world, 300)?
+            assert seats.at(i).front[0].up && seats.complaints(i) == []
+            let said = ""
+            seats.lend(i, mut s, mut crew, l, { mut c, mut a, mut f => let _ = a.run_with(world.names, mut c, .Eval, "return named, Runs, IsLoggedIn(), screen", world.limits.chunk, unix(), { v, id => front_answer(mut f, world, "/home/me", v, id) }); said = a.vm.reply().to_str() ?? "?" })
+            // The world's state knows nothing of the screens', and what an addon keeps is there each time.
+            assert said.contains("[\"Bench nil nil\",${round + 1},1,null]")
+            sizes.push(seats.at(i).agent[0].vm.used())
+            seats.lend(i, mut s, mut crew, l, { mut c, mut a, mut f => let _ = a.run_with(world.names, mut c, .Eval, "Logout()", world.limits.chunk, unix(), { v, id => front_answer(mut f, world, "/home/me", v, id) }) })
+            for _ in 0u32..200 { pass(mut h, mut s, mut crew, mut seats, mut desk, in_world, 10)?; if s.session(i).stage() is .Choosing { break } }
+            assert s.session(i).stage() is .Choosing
+            seats.raise_screens(i, screens, agentapi.Opening { server: "127.0.0.1:3724", screen: "charselect" }, mut s, mut crew, l)
+            let said = picture(mut s, mut crew, mut seats, at_glue, i, "return screen, GetNumCharacters(), GetServerName()")
+            if !said.contains("[\"charselect\",2,\"Bench\"") { let _ = dbg(said.clone()); assert said == "" }
+            let _ = picture(mut s, mut crew, mut seats, at_glue, i, "DisconnectFromServer()")
+            for _ in 0u32..100 { pass(mut h, mut s, mut crew, mut seats, mut desk, at_glue, 10)?; let _ = picture(mut s, mut crew, mut seats, at_glue, i, ""); if s.session(i).stage() is .Closed { break } }
+            assert s.session(i).stage() is .Closed && seats.at_screens(i)
+        }
+        // The same sockets and the same memory each time. The first round has none of the login's yet.
+        for n in sockets[2..10] { assert n == sockets[1] }
+        for n in sizes[1..10] { assert std.num.max(n, sizes[0]) - std.num.min(n, sizes[0]) < sizes[0] / 20 }
+        assert h.realm.faults() == []
+        // On disk: the realm and nothing secret.
+        let config = read_or("/me/WTF/Config.wtf")
+        assert config.contains("realmName \"Bench\"") && !config.contains("bench\"")
+        assert realm_of_last_time("/me") == "Bench"
+        dismiss(i, mut s, mut crew, mut seats, mut desk, at_glue)
+    }
+}
+
+/// An archive with a table of one place, and nothing in it.
+priv const EMPTY_MPQ: [u8; 48] = [
+    0x4d, 0x50, 0x51, 0x1a, 0x20, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+    0x20, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x33, 0x30, 0xc3, 0x79, 0x28, 0xd9, 0x32, 0x98, 0xbc, 0x73, 0x6f, 0x9f, 0xb2, 0x88, 0x4e, 0xe9,
+]
+
+priv fn why_no_tables(data: str) -> str needs { std.sys.Fs } {
+    let names = agentapi.Names.new()
+    try { let _ = load_tables(data, "enUS", mut names.goods)?; "" } catch { Refused { why } => why }
+}
+
+test "a damaged install: which file is to blame" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert why_no_tables("/gone").contains("/gone")
+        std.sys.Fs.make_dir_all("/one/deDE")?
+        assert why_no_tables("/one").contains("not the Data folder of a client that speaks enUS")
+        std.sys.Fs.make_dir_all("/two/enUS")?
+        assert why_no_tables("/two").contains("there are no archives")
+        std.sys.Fs.write("/two/common.MPQ", EMPTY_MPQ.to_vec())?
+        std.sys.Fs.write("/two/patch-3.MPQ", b"nothing of the kind".to_vec())?
+        assert why_no_tables("/two") == "the game's archive /two/patch-3.MPQ is damaged: Error.NotMpq"
+        // Cut anywhere, it is a message and never more.
+        for n in 0u64..EMPTY_MPQ.len() {
+            std.sys.Fs.write("/two/patch-3.MPQ", EMPTY_MPQ[0..n].to_vec())?
+            assert why_no_tables("/two").contains("/two/patch-3.MPQ is damaged")
+        }
+        std.sys.Fs.write("/two/patch-3.MPQ", EMPTY_MPQ.to_vec())?
+        let why = why_no_tables("/two")
+        assert why.contains("DBFilesClient\\") && why.contains(".dbc: Error.NotFound")
+    }
+}
+
+test "a damaged install: neither interface is there" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wrathblood-no-interface-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("$dir/enUS")?
+        std.sys.Fs.write("$dir/common.MPQ", EMPTY_MPQ.to_vec())?
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move d)
+        for (which, file) in [(Which.Screens, "Interface\\GlueXML\\GlueXML.toc"), (Which.World, "Interface\\FrameXML\\FrameXML.toc")] {
+            let names = agentapi.Names.new()
+            let why = try { let _ = load_stock(dir, "enUS", "", "", which, tables, mut names)?; "" } catch { Refused { why } => why }
+            assert why.contains("have no $file")
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

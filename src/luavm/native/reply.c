@@ -225,6 +225,7 @@ void lv_json_value (lv_buf *b, const TValue *o, int depth) {
       TValue num;
       int len, count = 0, at = 0, i;
       if (depth >= MAX_DEPTH) { add(b, "\"<table>\""); break; }
+      if (t->leans) lv_row_open(t);
       len = luaH_getn(t);
       while (count <= MAX_ENTRIES && (at = pairs(b, t, at, &k, &x, &num)) != 0) count++;
       if (len > 0 && count == len) {

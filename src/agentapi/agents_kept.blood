@@ -1,0 +1,329 @@
+/// What `AgentNearby` has told of each one, kept for the next time.
+///
+/// WrathPlus's library asks for everybody in view up to ten times a second. In a crowd that is a hundred tables
+/// of twenty fields each time, nearly all as before, and it took two thirds of a client's processor time to make
+/// them and to collect them again. So each one has a row in Lua's memory (`luavm.Vm.row_end`), over which any
+/// number of tables lie, and a number for its `Look`: all that its fields are made from. A look costs a few reads. Only when it
+/// has changed is the row written anew. Where somebody is stands in a short row above, since that changes most.
+///
+/// What Lua gets is the same as from `push_seen`, a table for each call that it may change as it likes, and a
+/// test compares the two.
+namespace agentapi
+
+/// All that the fields of one object are made from, but for its place.
+@derive(Copy)
+struct Look {
+    kind: u8 = 0,
+    entry: u32 = 0,
+    /// Of a unit its dynamic flags, of a game object its state and type.
+    state: u32 = 0,
+    level: u32 = 0,
+    health: u32 = 0,
+    most: u32 = 0,
+    fights: bool = false,
+    target: u64 = 0,
+    offers: u32 = 0,
+    pet: u32 = 0,
+    ring: u32 = 0,
+    /// The mark over its head, 0 for none.
+    mark: u8 = 0,
+    /// Whether we know this flight master: 0 nobody said, 1 no, 2 yes.
+    flight: u8 = 0,
+    /// A number for the quests that a player's fields name, and one for its names and what its template says.
+    quests: u64 = 0,
+    words: u64 = 0,
+}
+
+/// One in view. A session has some two hundred of these in a crowd, so a look is kept as a number of 64 bits.
+@derive(Copy)
+struct Kept {
+    /// 0: the place is free.
+    guid: u64,
+    look: u64 = 0,
+    /// Its entry, and above it the number of its pet, which its name goes by.
+    who: u64 = 0,
+    words: u64 = 0,
+    /// Its rows in Lua: who it is, and where. 0 for none.
+    row: u64 = 0,
+    over: u64 = 0,
+    /// Where the world had it last.
+    spot: u32 = 0,
+    /// The list that it was in last.
+    list: u32 = 0,
+    /// As of which state of the names its own and its template have been answered for: see `stamp`. 0 if they haven't.
+    names: u32 = 0,
+    /// Where it is, and how far from us.
+    place: [f32; 4] = [0.0; 4],
+}
+
+/// How many places are added at a time.
+const MORE: u64 = 32
+
+/// The state of the shared names as a number that isn't 0.
+@overflow(wrap)
+priv fn stamp(changes: u64) -> u32 { ((changes & 0x7fff_ffff) << 1 | 1).to_u32() }
+
+fn Look.sum(l: Look) -> u64 {
+    let h = blend(l.kind.to_u64() | l.mark.to_u64() << 8 | l.flight.to_u64() << 16 | (if l.fights { 1u64 << 24 } else { 0 }) | l.ring.to_u64() << 32, l.entry.to_u64() | l.pet.to_u64() << 32)
+    h = blend(blend(h, l.state.to_u64() | l.level.to_u64() << 32), l.health.to_u64() | l.most.to_u64() << 32)
+    blend(blend(blend(blend(h, l.target), l.offers.to_u64()), l.quests), l.words)
+}
+
+/// Rows belong to one Lua state, `vm`.
+struct KeptMind {
+    vm: u64 = 0,
+    /// Who is near, when that was looked up, or 0, and on which map. The list serves for a quarter of a second.
+    near: Vec<Near> = [],
+    near_ms: u64 = 0,
+    near_map: u32 = 0,
+    all: Vec<Kept> = [],
+    free: Vec<u32> = [],
+    at: Map<u64, u32> = Map.new(),
+    list: u32 = 0,
+    used_ms: u64 = 0,
+    /// Within one call, how each faction feels about us.
+    rings: Vec<(u32, u32)> = [],
+}
+
+/// Rows that nobody has asked for in this time are given back.
+const KEPT_MS: u64 = 3_000
+
+fn KeptMind.forget_list(mut k: KeptMind) {
+    k.near.clear()
+    k.near_ms = 0
+}
+
+/// Takes a new list, gives each on it a place among the kept, and forgets whoever isn't on it any more.
+fn KeptMind.follow(mut k: KeptMind, move near: Vec<Near>, vm: luavm.Vm) needs { luavm.Lua } {
+    if k.vm != vm.raw() {
+        // The rows went with their state.
+        k = KeptMind { vm: vm.raw() }
+    }
+    k.list = k.list.wrapping_add(1)
+    for i in 0u64..near.len() {
+        let guid = near[i].guid
+        let at = k.at.lookup(guid) ?? std.u32.MAX
+        if at == std.u32.MAX {
+            let one = Kept { guid }
+            if k.free.try_pop() is .Some(old) {
+                at = old
+                k.all[at.to_u64()] = one
+            } else {
+                at = k.all.len().to_u32()
+                if k.all.len() == k.all.cap() {
+                    let more: Vec<Kept> = Vec.with_capacity(k.all.len() + MORE)
+                    for x in k.all { more.push(x) }
+                    k.all = move more
+                }
+                k.all.push(one)
+            }
+            k.at.insert(guid, at)
+        }
+        k.all[at.to_u64()].list = k.list
+        near[i].kept = at
+    }
+    let gone = k.at.len() != near.len()
+    k.near = move near
+    if !gone { return }
+    for i in 0u64..k.all.len() {
+        if k.all[i].guid == 0 || k.all[i].list == k.list { continue }
+        k.let_go(i, vm)
+        let _ = k.at.remove(k.all[i].guid)
+        k.all[i].guid = 0
+        k.free.push(i.to_u32())
+    }
+}
+
+priv fn KeptMind.let_go(mut k: KeptMind, i: u64, vm: luavm.Vm) needs { luavm.Lua } {
+    vm.row_drop(k.all[i].over)
+    vm.row_drop(k.all[i].row)
+    k.all[i].over = 0
+    k.all[i].row = 0
+}
+
+/// Gives all rows back.
+fn KeptMind.drop_all(k: KeptMind, vm: luavm.Vm) needs { luavm.Lua } {
+    if k.vm == 0 || k.vm != vm.raw() { return }
+    for one in k.all {
+        vm.row_drop(one.over)
+        vm.row_drop(one.row)
+    }
+}
+
+@overflow(wrap)
+priv fn blend(h: u64, x: u64) -> u64 { let y = (h ^ x) * 0x9e37_79b9_7f4a_7c15; y ^ (y >> 32) }
+
+priv fn blend_text(h: u64, t: [u8]) -> u64 {
+    let n = blend(h, t.len())
+    for b in t { n = blend(n, b.to_u64()) }
+    n
+}
+
+priv fn both(w: [u32], at: u16) -> u64 { w[at.to_u64()].to_u64() | (w[at.to_u64() + 1].to_u64() << 32) }
+
+/// `Play.reaction(guid, me)`. How a unit feels about us is a matter of its faction, but for duels, free-for-all
+/// and what a player controls, and there are few factions in one view.
+priv fn KeptMind.ring(mut k: KeptMind, c: game.Call, guid: u64, player: bool, w: [u32], ours: bool) -> u32 {
+    let plain = w[fields.UNIT_FLAGS.to_u64()] & 0x8 == 0
+        || player && ours && both(w, fields.UNIT_CHARMEDBY) == 0 && both(w, fields.UNIT_CREATEDBY) == 0
+            && w[fields.PLAYER_DUEL_TEAM.to_u64()] == 0 && w[fields.UNIT_BYTES2.to_u64()] & 0x400 == 0
+    let me = c.see.me()
+    if !plain { return c.game.play.reaction(guid, me, c.see) }
+    let faction = w[fields.UNIT_FACTION_TEMPLATE.to_u64()]
+    for r in k.rings { if r.0 == faction { return r.1 } }
+    let ring = c.game.play.reaction(guid, me, c.see)
+    k.rings.push((faction, ring))
+    ring
+}
+
+/// The names and the template of one in view: whether all is answered, and a number that changes with them. What
+/// is missing is asked for, as `near_names` does.
+priv fn words_of(mut c: game.Call, guid: u64, kind: fields.Kind, entry: u32, pet: u32) -> (bool, u64) {
+    let h: u64 = 1
+    match kind {
+        .Player => {
+            if !c.ask(.Player, guid, guid) { return (false, 0) }
+            if c.kit.shared.player(guid) is .Some(p) && p.known { h = blend_text(2, p.name) }
+        },
+        .GameObject => {
+            if !c.ask(.Object, entry.to_u64(), guid) { return (false, 0) }
+            if c.kit.shared.object(entry) is .Some(o) && o.known {
+                // Its lock is among the data, in a place that depends on its kind.
+                h = blend(blend_text(3, o.name), o.kind.to_u64())
+                for x in o.data { h = blend(h, x.to_u32().to_u64()) }
+            }
+        },
+        _ => {
+            let done = true
+            if entry != 0 {
+                if !c.ask(.Creature, entry.to_u64(), guid) { done = false }
+                else if c.kit.shared.creature(entry) is .Some(t) && t.known { h = blend(blend(blend_text(blend_text(4, t.name), t.title), t.rank.to_u64()), t.kind.to_u64()) }
+            }
+            if pet != 0 {
+                if !c.ask(.Pet, pet.to_u64(), guid) { done = false }
+                else if c.kit.shared.pet(pet) is .Some(p) { h = blend_text(blend(h, 5), p.name) }
+            }
+            return (done, h)
+        },
+    }
+    (true, h)
+}
+
+/// How one of the list looks now. `.None` when it has gone since the list was made.
+priv fn KeptMind.look(mut k: KeptMind, i: u64, mut c: game.Call, ours: bool) -> Option<Look> {
+    let guid = k.all[i].guid
+    let spot = c.see.objects.spot_of(guid, k.all[i].spot)
+    if spot == 0 { return .None }
+    k.all[i].spot = spot
+    let kind = world.kind_of(spot)
+    let w = c.see.objects.words_at(spot)
+    let l = Look { kind: kind.wire(), entry: w[fields.OBJECT_ENTRY.to_u64()] }
+    match kind {
+        .Unit | .Player => {
+            l.state = w[fields.UNIT_DYNAMIC_FLAGS.to_u64()]
+            l.level = w[fields.UNIT_LEVEL.to_u64()]
+            l.health = w[fields.UNIT_HEALTH.to_u64()]
+            l.most = w[fields.UNIT_MAX_HEALTH.to_u64()]
+            l.fights = w[fields.UNIT_FLAGS.to_u64()] & 0x8_0000 != 0
+            l.target = both(w, fields.UNIT_TARGET)
+            l.offers = w[fields.UNIT_NPC_FLAGS.to_u64()]
+            l.pet = w[fields.UNIT_PETNUMBER.to_u64()]
+            l.ring = k.ring(c, guid, kind == .Player, w, ours)
+            l.mark = c.game.play.quests.mark(guid) ?? 0
+            if l.offers & 0x2000 != 0 { l.flight = match c.game.play.flights.knows(guid) { .None => 0, .Some(yes) => if yes { 2 } else { 1 } } }
+            if kind == .Player {
+                for n in 0u16..QUEST_SLOTS {
+                    let at = (fields.PLAYER_QUEST_LOG + n * QUEST_WORDS).to_u64()
+                    if w[at] != 0 { l.quests = blend(l.quests, w[at].to_u64() << 1 | (if w[at + 1] == 1 { 1u64 } else { 0u64 })) }
+                }
+            }
+        },
+        .GameObject => {
+            l.state = w[fields.GAMEOBJECT_BYTES1.to_u64()]
+            l.mark = c.game.play.quests.mark(guid) ?? 0
+        },
+        _ => return .Some(l),
+    }
+    let who = l.entry.to_u64() | l.pet.to_u64() << 32
+    let names = stamp(c.kit.shared.changes())
+    if k.all[i].names != names || k.all[i].who != who {
+        let (done, words) = words_of(mut c, guid, kind, l.entry, l.pet)
+        k.all[i].words = words
+        k.all[i].who = who
+        k.all[i].names = if done { names } else { 0 }
+    }
+    l.words = k.all[i].words
+    .Some(l)
+}
+
+/// Brings the rows of one of the list up to now. False when it has gone.
+priv fn KeptMind.renew(mut k: KeptMind, n: Near, mut c: game.Call, vm: luavm.Vm, ours: bool) -> bool needs { luavm.Lua } {
+    let i = n.kept.to_u64()
+    if i >= k.all.len() || k.all[i].guid != n.guid { return false }
+    let .Some(l) = k.look(i, mut c, ours) else { return false }
+    let place = [n.x, n.y, n.z, n.far]
+    let look = l.sum()
+    let fresh = k.all[i].row == 0 || look != k.all[i].look
+    if fresh {
+        let row = write_row(vm, seen(mut c, n))
+        vm.row_drop(k.all[i].row)
+        k.all[i].row = row
+        k.all[i].look = look
+    }
+    if fresh || k.all[i].over == 0 || place != k.all[i].place {
+        k.all[i].over = vm.row_over(k.all[i].over, k.all[i].row, luavm.columns.X, [n.x.to_f64(), n.y.to_f64(), n.z.to_f64(), tenth(n.far)])
+        k.all[i].place = place
+    }
+    true
+}
+
+/// `AgentNearby`'s list, on Lua's stack: all within `most` yards.
+fn KeptMind.push(mut k: KeptMind, most: Option<f64>, mut c: game.Call, vm: luavm.Vm) needs { luavm.Lua } {
+    let rows: Vec<u64> = Vec.with_capacity(k.near.len())
+    k.rings.clear()
+    let ours = c.see.controller(c.see.me()) == c.see.me()
+    for x in 0u64..k.near.len() {
+        let n = k.near[x]
+        if most is .Some(yards) && !(tenth(n.far) <= yards) { break }
+        if k.renew(n, mut c, vm, ours) { rows.push(k.all[n.kept.to_u64()].over) }
+    }
+    vm.push_rows(rows)
+}
+
+/// The row for what `push_seen` would push, but for its place.
+priv fn write_row(vm: luavm.Vm, s: port.Seen) -> u64 needs { luavm.Lua } {
+    vm.row_begin()
+    vm.row_text(luavm.columns.GUID, guid_text(s.guid))
+    vm.row_text(luavm.columns.KIND, s.kind)
+    row_word(vm, luavm.columns.NAME, s.name)
+    row_word(vm, luavm.columns.TITLE, s.title)
+    row_word(vm, luavm.columns.CREATURE_TYPE, s.creature_type)
+    if s.entry is .Some(x) { vm.row_num(luavm.columns.ENTRY, x.to_f64()) }
+    if s.level is .Some(x) { vm.row_num(luavm.columns.LEVEL, x.to_f64()) }
+    if s.health is .Some(x) { vm.row_num(luavm.columns.HEALTH, x.to_f64()) }
+    if s.health_max is .Some(x) { vm.row_num(luavm.columns.HEALTH_MAX, x.to_f64()) }
+    vm.row_bool(luavm.columns.DEAD, s.dead)
+    row_word(vm, luavm.columns.REACTION, s.reaction)
+    vm.row_bool(luavm.columns.IN_COMBAT, s.in_combat)
+    vm.row_bool(luavm.columns.LOOTABLE, s.lootable)
+    vm.row_bool(luavm.columns.TAPPED, s.tapped)
+    vm.row_bool(luavm.columns.TAPPED_BY_ME, s.tapped_by_me)
+    if s.target is .Some(x) { vm.row_text(luavm.columns.TARGET, guid_text(x)) }
+    if !s.npc.is_empty() {
+        push_offers(vm, s.npc)
+        vm.row_put(luavm.columns.NPC)
+    }
+    row_word(vm, luavm.columns.QUEST, s.quest)
+    row_word(vm, luavm.columns.CLASSIFICATION, s.classification)
+    if s.critter { vm.row_bool(luavm.columns.CRITTER, true) }
+    if s.go_type is .Some(x) { vm.row_num(luavm.columns.GO_TYPE, x.to_f64()) }
+    row_word(vm, luavm.columns.LOCK, s.lock)
+    if s.taxi is .Some(known) { vm.row_text(luavm.columns.TAXI, if known { "known" } else { "unknown" }) }
+    if !s.quests.is_empty() {
+        push_quests(vm, s.quests)
+        vm.row_put(luavm.columns.QUESTS)
+    }
+    vm.row_end()
+}
+
+priv fn row_word(vm: luavm.Vm, column: u32, x: Option<str>) needs { luavm.Lua } { if x is .Some(t) { vm.row_text(column, t) } }

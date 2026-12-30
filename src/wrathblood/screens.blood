@@ -1,0 +1,240 @@
+/// The login and character screens of a session with a person: their files, the state of Lua they run in, how that
+/// begins and ends, and what they keep. The functions are agentapi's: see its screens.blood.
+///
+/// From wrathplus-app-ui/src/ui_script/glue/{mod,host}.rs and wrathplus-app-net/src/realmlist.rs.
+///
+/// **Two interfaces.** The screens have a `Gear` of their own, with a stock and an image of their own, and a session
+/// is always at one of the two: everything that runs its Lua must get the `Gear` that this Lua was made of, since a
+/// function's number means another function in the other one. While it is at the screens its news waits:
+///
+/// ```blood
+/// seats.raise_screens(i, screens, agentapi.Opening { server }, mut s, mut crew, limit)
+/// if seats.may_leave_screens(i, mut s, mut crew, limit) { seats.leave_screens(i, world, mut s, mut crew, limit) }    // from here on the world's
+/// if back_at_the_characters { seats.raise_screens(i, screens, agentapi.Opening { server, screen: "charselect" }, mut s, mut crew, limit) }
+/// ```
+///
+/// **What is kept,** under the player's folder as the game does it: the account's name, the realm and the character
+/// played last in Config.wtf, and in realmlist.wtf the logon server that was typed. A password never.
+namespace wrathblood
+
+/// All that the screens call and show. `tables` are the process's, for the names of races and places.
+fn Places.screens_gear(p: Places, home: str, tables: play.Tables) -> Gear needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, luavm.Lua } fails { Refused } {
+    p.front_gear(agentapi.Names.new(), home, .Screens, tables, false)?
+}
+
+/// Reads what only the screens want of the archives.
+fn fill_screens(c: archive.Chain, mut u: archive.Unpacker, data: str, locale: str, mut names: agentapi.Names) needs { std.sys.Fs } {
+    let lang = gamedata.language(locale) ?? 0
+    for i in 0u64..agentapi.SCREEN_FILES.len() { if file_of(c, mut u, "", agentapi.SCREEN_FILES[i]) is .Some(b) { let _ = names.goods.load_screens(i, b, lang) } }
+    let looks = gamedata.Looks.read({ (file: str, mut out: Vec<u8>) -> bool => (try c.read(file, mut u, mut out)) is .Ok(_) }, locale)
+    names.goods.screens.looks.push(move looks)
+    for f in agentapi.SCREEN_PAGES { names.goods.screens.pages.push(read_file("$data/$locale/$f") ?? []) }
+}
+
+/// What the player's addons say of themselves, in the order of the list. From `installed_rows` of
+/// ui_script/addons.rs.
+fn addon_facts(home: str) -> Vec<agentapi.AddonFacts> needs { std.sys.Fs } {
+    let all: Vec<(str, agentapi.AddonFacts)> = []
+    let at = addons_under(home)
+    for folder in folders_in(at) {
+        let .Some(text) = read_file("$at/$folder/$folder.toc") else { continue }
+        let t = ui.Toc.parse(text)
+        let title = t.said("Title")
+        let key = std.text.ascii_lower_str(title ?? folder.clone())
+        all.push((key, agentapi.AddonFacts {
+            title, notes: t.said("Notes"), url: t.said("URL"), needs: t.needs_first(), version: t.version(), on_demand: t.on_demand(),
+            starts_on: !std.text.eq_ignore_ascii_case(t.said("DefaultState") ?? "", "disabled"), secure: (t.said("Secure") ?? "") == "1", folder: folder.clone(),
+        }))
+    }
+    all.sort_by({ (a: (str, agentapi.AddonFacts), b: (str, agentapi.AddonFacts)) -> std.Ordering => a.0.cmp(b.0) })
+    let out: Vec<agentapi.AddonFacts> = []
+    for (_, f) in move all { out.push(f) }
+    out
+}
+
+/// Whether the session is at the screens.
+fn Seats.at_screens(t: Seats, i: u64) -> bool { t.has(i) && t.list[i][0].front.any({ f => f.screens }) }
+
+/// Whether the character has come into the world, and the server has told enough of him for the world's interface to
+/// come up at once, while the session's Lua is still that of the screens.
+fn Seats.may_leave_screens(mut t: Seats, i: u64, mut s: shard.Shard, mut crew: record.Taped, limit: shard.Limiter) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    if !t.at_screens(i) || !t.list[i][0].news.any({ n => n is .Entered { login: true, .. } }) { return false }
+    let here = false
+    t.lend(i, mut s, mut crew, limit, { mut c, _, _ => here = is_whole(c) })
+    here
+}
+
+/// Begins the screens in a state of their own, at one of them. The present state goes, whichever it was.
+fn Seats.raise_screens(mut t: Seats, i: u64, gear: Gear, move how: agentapi.Opening, mut s: shard.Shard, mut crew: record.Taped, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let from = std.sys.Clock.now()
+    t.renew(i, gear)
+    t.list[i][0].news.clear()
+    if !t.wake(i, gear, mut s, mut crew, limit) { return }
+    let folder = t.list[i][0].folder.clone()
+    let (seed, unix) = (t.seed, unix())
+    how.addons = addon_facts(t.list[i][0].front[0].home)
+    let how: Vec<agentapi.Opening> = [how]
+    t.lend(i, mut s, mut crew, limit, { mut c, mut a, mut f =>
+        if a.mind.settings().is_empty() { a.mind.give_settings(agentapi.Settings.new(read_sets(read_or(f[0].config())))) }
+        let _ = a.mind.take_changes()
+        a.mind.setting.windows = true
+        a.vm.set_gc(150, 200)
+        // The player's own scale is that of the windows in the world.
+        let _ = f[0].fit(1.0)
+        f[0].screens = true
+        f[0].u.start(gear.stock.view_of()[0], ui.Known {})
+        let _ = a.run_with(gear.names, mut c, .Event, "", gear.limits.chunk, unix, { v, id => front_answer(mut f, gear, folder, v, id) })
+        let _ = f[0].u.take_wants()
+        if how.try_pop() is .Some(o) { a.mind.begin_screens(o, seed) }
+        let late = port.Batch.new()
+        let _ = a.hand_out(gear.names, mut c, gear.limits.chunk, unix, mut late, { v, id => front_answer(mut f, gear, folder, v, id) })
+        f[0].took = (std.sys.Clock.now() - from).to_f64() / 1_000_000.0
+    })
+}
+
+/// The character is in the world: the screens go, and with `gear`, which is the world's, its interface comes up as
+/// soon as its news is heard.
+fn Seats.leave_screens(mut t: Seats, i: u64, gear: Gear, mut s: shard.Shard, mut crew: record.Taped, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    t.keep_screens(i, mut s, mut crew, limit)
+    // What came before it was for nobody.
+    let news = std.mem.take(mut t.list[i][0].news)
+    let k = news.find_index({ n => n is .Entered { login: true, .. } }) ?? news.len()
+    t.list[i][0].news = rest_of(move news, k)
+    t.renew(i, gear)
+    t.hear(i, gear, mut s, mut crew, limit)
+}
+
+/// Writes the settings down, and the realm if there is one.
+fn Seats.keep_screens(mut t: Seats, i: u64, mut s: shard.Shard, mut crew: record.Taped, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    if !t.at_screens(i) { return }
+    let realm = s.session(i).realm_name()
+    t.lend(i, mut s, mut crew, limit, { _, mut a, mut f =>
+        if !realm.is_empty() { let _ = a.mind.set(REALM_KNOB, realm) }
+        if !a.mind.settings().is_empty() { let _ = keep_file(f[0].config(), write_sets(a.mind.settings()[0].changed())) }
+    })
+}
+const REALM_KNOB: str = "realmName"
+
+/// The realm of last time, or empty.
+fn Seats.last_realm(t: Seats, i: u64) -> str {
+    let m = t.list[i][0].agent[0].mind
+    if m.settings().is_empty() { "" } else { m.settings()[0].get(REALM_KNOB) ?? "" }
+}
+
+/// The same before there is any session.
+fn realm_of_last_time(home: str) -> str needs { std.sys.Fs } {
+    for (name, value) in read_sets(read_or("$home/WTF/Config.wtf")) { if std.text.eq_ignore_ascii_case(name, REALM_KNOB) { return value.clone() } }
+    ""
+}
+
+/// Logs in from the login screen. Whatever the session was before is over.
+fn Seats.log_in(mut t: Seats, i: u64, move login: session.Login, mut s: shard.Shard, mut crew: record.Taped, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, luavm.Lua } {
+    t.list[i][0].realm = ""
+    t.list[i][0].agent[0].mind.realm = ""
+    t.list[i][0].agent[0].mind.logs_in()
+    for k in 0u64..t.list[i][0].front.len() { t.list[i][0].front[k].account = as_folder(std.text.ascii_upper_str(login.account)) }
+    // Routes that somebody else had asked for.
+    t.turns.leave(i.to_u32())
+    s.begin(i, move login, limit, mut crew)
+}
+
+/// Before each picture: gives the screens the switches of the characters' addons, and writes them when they say so.
+fn Front.tend_switches(f: Front, mut c: game.Call, mut a: agentapi.Agent, keep: bool) needs { std.sys.Fs } {
+    let at = "${f.shared()}/${as_folder(c.session.realm_name())}"
+    for who in a.mind.lacks_switches(c) { a.mind.put_switches(who, ui.addon_rows(read_or("$at/${as_folder(who)}/AddOns.txt")), c.now) }
+    if !keep { return }
+    for (who, rows) in a.mind.take_switches() {
+        let text = ""
+        for (name, on) in rows { text = "$text$name: ${if on { "enabled" } else { "disabled" }}\n" }
+        let _ = keep_file("$at/${as_folder(who)}/AddOns.txt", text)
+    }
+}
+
+/// The switches of an account's other characters on this realm, for an addon that this one's file doesn't name.
+fn Front.others(f: Front) -> Vec<(str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, bool)> = []
+    let slash = (try f.own.find("/")).ok() ?? 0
+    let realm = "${f.shared()}/${f.own[0..slash]}"
+    let .Ok(all) = try std.sys.Fs.list(realm) else { return out }
+    for e in all {
+        if "${f.own[0..slash]}/${e.name}" == f.own || !is_folder("$realm/${e.name}") { continue }
+        for row in ui.addon_rows(read_or("$realm/${e.name}/AddOns.txt")) { out.push(row.clone()) }
+    }
+    out
+}
+
+// ---- the logon server ----
+
+const NO_SERVER: str = "127.0.0.1"
+const LONGEST_SERVER: u64 = 64
+
+/// Text without a word at its start, whatever the case of its letters.
+priv fn past(s: str, word: str) -> Option<str> {
+    // By bytes, since the first few of what somebody types may end within a letter.
+    let b = std.bytes.of_str(s)
+    if b.len() < word.len() || !std.bytes.eq_ignore_ascii_case(b, 0, word.len(), word) { return .None }
+    .Some(s[word.len()..s.len()].clone())
+}
+priv fn begins_blank(s: str) -> bool { let b = std.bytes.of_str(s); b.len() > 0 && (b[0] == 0x20u8 || b[0] == 0x09u8) }
+
+/// The value of a line `set realmlist host`. `.None` for any other line.
+priv fn set_value(line: str) -> Option<str> {
+    let rest = past(line.trim().clone(), "set")?
+    if !begins_blank(rest) { return .None }
+    let value = past(rest.trim().clone(), "realmlist")?
+    if !begins_blank(value) && !value.starts_with("=") { return .None }
+    let v = value.trim().clone()
+    .Some(if v.starts_with("=") { v[1..v.len()].trim().clone() } else { v })
+}
+
+/// What somebody typed or pasted as `host` or `host:port`, also as a line of realmlist.wtf. `.None` when it can't be
+/// one. Whether anybody is there shows when it's dialled.
+fn server_of(typed: str) -> Option<str> {
+    let s = set_value(typed) ?? typed.trim().clone()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s = s[1..s.len() - 1].trim().clone() }
+    if s.is_empty() || s.len() > LONGEST_SERVER { return .None }
+    let b = std.bytes.of_str(s)
+    let (colons, last) = (0u32, 0u64)
+    for i in 0u64..b.len() { if b[i] <= 0x20u8 || b[i] == 0x7fu8 { return .None }; if b[i] == 0x3au8 { colons += 1; last = i } }
+    // Two colons or more are an address of the newer kind.
+    if colons == 1 {
+        let port: Option<u64> = try std.num.parse_u64(s[last + 1..s.len()].clone())
+        if last == 0 || port is .None || (port ?? 0) > 65_535 { return .None }
+    }
+    .Some(s)
+}
+
+/// What a realmlist.wtf says: its last line that sets one.
+fn server_in(text: str) -> Option<str> {
+    let out: Option<str> = .None
+    for line in text.lines() { if set_value(line) is .Some(v) && server_of(v) is .Some(s) { out = .Some(s) } }
+    out
+}
+
+/// The logon server when no flag names one: what was typed last, then the installation's own, then this machine.
+fn server_from_files(home: str, data: str, locale: str) -> str needs { std.sys.Fs } {
+    let last = data.split("/").len() - 1
+    let above = ""
+    for p in data.split("/") { if last > 0 { above = "$above$p/"; last -= 1 } }
+    for at in ["$home/realmlist.wtf", "$data/$locale/realmlist.wtf", "${above}realmlist.wtf"] { if server_in(read_or(at)) is .Some(s) { return s } }
+    NO_SERVER.clone()
+}
+
+/// The folders of the game and of the maps for routes, as the variables name them, and for those that don't what
+/// `keep` wrote down the last time: so a start without a terminal finds them.
+fn Places.or_as_last(p: Places, home: str) -> Places needs { std.sys.Fs } {
+    let (data, mmaps) = (p.data.clone(), p.mmaps.clone())
+    for line in read_or("$home/$FOLDERS").lines() {
+        if past(line, "data ") is .Some(x) && p.data.is_empty() { data = x.trim().clone() }
+        if past(line, "mmaps ") is .Some(x) && p.mmaps.is_empty() { mmaps = x.trim().clone() }
+    }
+    Places { data, locale: p.locale.clone(), mmaps }
+}
+/// Once the game's files could be read.
+fn Places.keep(p: Places, home: str) needs { std.sys.Fs } {
+    let text = "data ${p.data}\n${if p.mmaps.is_empty() { "" } else { "mmaps ${p.mmaps}\n" }}"
+    if read_or("$home/$FOLDERS") != text { let _ = keep_file("$home/$FOLDERS", text) }
+}
+const FOLDERS: str = "folders.txt"
+
+fn keep_server(home: str, address: str) -> bool needs { std.sys.Fs } { keep_file("$home/realmlist.wtf", "set realmlist $address\n") }
