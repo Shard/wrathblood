@@ -1,0 +1,143 @@
+/// A shaman's bar of four totems, which one call sets all at once.
+///
+/// From wrathplus-ui/src/script/{wrath_totems,wrath_state_queries}.rs, wrathplus-app-ui/src/ui_totems.rs and
+/// wrathplus-app-world/src/spell/multi_cast.rs. What WrathPlus leaves open is as build 12340 does it, at the addresses
+/// given: the order of the spells and that only the highest rank is there (0x5428ad), the refusal of a spell of
+/// another element (0x5a7bc0), and that free places are filled by themselves (0x5ab9d0).
+///
+/// The bar's buttons are the last twelve of the 144, four for each of three calls, and lie with the server like all.
+namespace agentapi
+
+@derive(Copy, Show, bind.Pack)
+pub enum TotemFn { GetMultiCastTotemSpells, SetMultiCastSpell, TargetTotem }
+
+fn TotemFn.doc(f: TotemFn) -> str {
+    match f {
+        .GetMultiCastTotemSpells => "GetMultiCastTotemSpells(slot) -> the totems that we know for fire 1, earth 2, water 3 or air 4",
+        .SetMultiCastSpell => "SetMultiCastSpell(133 .. 144, spell): lays a totem on the bar of the calls. 0 clears the place",
+        .TargetTotem => "TargetTotem(1 .. 4): makes our totem the target",
+    }
+}
+
+const TOTEM_BAR: i64 = 133
+/// Call of the Elements, of the Ancestors and of the Spirits, and Totemic Recall.
+const CALLS: [u32; 4] = [66842, 66843, 66844, 36936]
+/// Rows of TotemCategory: what one must carry to set a totem of this element.
+const TOTEM_TOOLS: [u32; 4] = [4, 2, 5, 3]
+/// The setting that remembers which elements have filled their places.
+const FILLED: str = "autoFilledMultiCastSlots"
+
+/// The elements a spell is for, as bits from fire on. 0 for whatever is no totem of a player.
+priv fn elements_of(s: gamedata.Spell) -> u32 {
+    if s.attributes(7) & 0x20 == 0 { return 0 }
+    let bits: u32 = 0
+    for i in 0u64..2 { bits = bits | (match s.tool_kind(i) { 4 => 1, 2 => 2, 5 => 4, 3 => 8, 21 => 0xf, _ => 0u32 }) }
+    bits
+}
+
+/// The number in "Rank 3", or the level of a spell that has no ranks.
+priv fn height_of(s: gamedata.Spell) -> u32 {
+    let n = rank_number(s.rank())
+    if n != 0 { n } else { s.level() }
+}
+
+/// The totems that we know for one element, each with its highest rank.
+priv fn totem_spells(c: game.Call, element: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in c.game.play.spells.all() {
+        let .Some(s) = c.see.spell(id) else { continue }
+        if elements_of(s) & (1u32 << element.to_u32()) == 0 { continue }
+        let same = out.find_index({ other => c.see.spell(other) is .Some(o) && same_text(o.name(), s.name()) })
+        if same is .Some(i) { if c.see.spell(out[i]) is .Some(o) && height_of(o) < height_of(s) { out[i] = id } } else { out.push(id) }
+    }
+    out
+}
+
+/// Whether we carry what sets a totem of this element.
+fn has_totem_tool(c: game.Call, slot: i64) -> bool { slot >= 1 && slot <= 4 && carries_kind(c, TOTEM_TOOLS[slot.to_u64() - 1]) }
+
+/// The same for all four, by bits. Asks what the things we carry are, since after the login nobody else may.
+fn totem_tools(mut c: game.Call) -> u32 {
+    let entries: Vec<u32> = []
+    c.see.each_item(.Carried, { _, item =>
+        entries.push(c.see.entry(item))
+        true
+    })
+    for e in entries { let _ = c.ask(.Item, e.to_u64(), 0) }
+    let bits: u32 = 0
+    for i in 0i64..4 { if has_totem_tool(c, i + 1) { bits = bits | (1u32 << i.to_u32()) } }
+    bits
+}
+
+/// Whether an action may lie on a button. On the bar of the calls only a totem of the right element may, and else
+/// it says so. `slot` counts from 1.
+fn fits_totem_bar(mut c: game.Call, mut m: Mind, slot: i64, b: play.Button) -> bool {
+    if slot < TOTEM_BAR { return true }
+    let element = ((slot - TOTEM_BAR) & 3).to_u64()
+    if b.kind == play.BUTTON_SPELL && c.see.spell(b.id) is .Some(s) && elements_of(s) & (1u32 << element.to_u32()) != 0 { return true }
+    if c.see.tables.table(.TotemCategories).find(TOTEM_TOOLS[element]) is .Some(r) { m.line("ERR_MULTI_CAST_ACTION_TOTEM_S", [.Text(r.local(1))], c.now) }
+    false
+}
+
+fn TotemFn.call(f: TotemFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = whole(vm.num(1))
+    match f {
+        .GetMultiCastTotemSpells => {
+            let .Some(slot) = n else { return usage(vm, "GetMultiCastTotemSpells(slot)") }
+            // The bar asks with the numbers of its buttons too.
+            let all = totem_spells(c, ((slot - 1) & 3).to_u64())
+            for id in all { vm.push(id.to_f64()) }
+            return all.len().to_i32()
+        },
+        .SetMultiCastSpell => {
+            let spell = whole(vm.num(2))
+            if n is .None && spell is .None { return usage(vm, "SetMultiCastSpell(slot, spellID)") }
+            let (slot, id) = (n ?? 0, spell ?? 0)
+            if slot < TOTEM_BAR || slot > 144 || id < 0 || id > 0x00ff_ffff { return 0 }
+            let place = (slot - 1).to_u8()
+            if id == 0 {
+                let _ = c.game.play.actions.set(place, .None, mut c.kit.notes, mut c.kit.tx)
+                return 0
+            }
+            let b = play.Button { kind: play.BUTTON_SPELL, id: id.to_u32() }
+            if c.see.spell(b.id) is .Some(_) && fits_totem_bar(mut c, mut m, slot, b) { let _ = c.game.play.actions.set(place, .Some(b), mut c.kit.notes, mut c.kit.tx) }
+        },
+        .TargetTotem => {
+            let .Some(slot) = n else { return usage(vm, "TargetTotem(slot)") }
+            if slot < 1 || slot > 4 { return vm.fail("Totem slot must be in range of 1 to 4") }
+            if c.game.play.totems.at(slot.to_u64() - 1, c.now) is .Some(t) { let _ = choose(mut c, t.guid) }
+        },
+    }
+    0
+}
+
+priv fn is_call(spell: u32) -> bool {
+    for c in CALLS { if c == spell { return true } }
+    false
+}
+
+/// A spell came or went. The bar is told when it is one of its own.
+fn Mind.totem_learned(mut m: Mind, spell: u32, mut c: game.Call) {
+    if !is_call(spell) && (c.see.spell(spell) is .None || (c.see.spell(spell) is .Some(s) && elements_of(s) == 0)) { return }
+    m.fill_totem_bar(mut c)
+    m.events.add("UPDATE_MULTI_CAST_ACTIONBAR", c.now)
+}
+
+/// Once for each element: as soon as there is a totem for it, it lies on the free places of all three calls.
+fn Mind.fill_totem_bar(mut m: Mind, mut c: game.Call) {
+    if !m.setting.windows || m.settings().is_empty() || c.see.class(c.see.me()) != 7 { return }
+    let was = m.setting(FILLED, 0.0).to_i64() & 0xf
+    let now = was
+    for element in 0u64..4 {
+        let bit = 1i64 << element.to_i64()
+        let all = totem_spells(c, element)
+        if all.is_empty() { now = now & ~bit; continue }
+        if was & bit != 0 { continue }
+        for call in 0u64..3 {
+            let place = (TOTEM_BAR - 1).to_u64() + call * 4 + element
+            if c.game.play.actions.get(place.to_u8()) is .None { let _ = c.game.play.actions.set(place.to_u8(), .Some(play.Button { kind: play.BUTTON_SPELL, id: all[0] }), mut c.kit.notes, mut c.kit.tx) }
+        }
+        now = now | bit
+    }
+    if now != was { let _ = m.set(FILLED, "$now") }
+}
