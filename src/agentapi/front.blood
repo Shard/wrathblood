@@ -133,11 +133,16 @@ pub enum FrontFn {
     ConfirmSummon, CancelSummon, GetSummonConfirmTimeLeft, GetSummonConfirmSummoner, GetSummonConfirmAreaName,
     ResetInstances, GetInstanceDifficulty, SetPVP, GetPVPDesired, IsFalling, IsIndoors, IsOutdoors, GetZoneText, GetSubZoneText, GetMinimapZoneText, GetDamageBonusStat,
     KBSetup_BeginLoading, KBQuery_BeginLoading, KBArticle_BeginLoading, IsThreatWarningEnabled, GetPVPRankInfo, InteractUnit, SetLFGComment,
+    SetTaxiMap, GetAutoCompleteResults, SendSystemMessage, NotWhileDeadError,
 }
 
 fn FrontFn.doc(f: FrontFn) -> str {
     match f {
         .SetLFGComment => "SetLFGComment(\"text\"): what others read about us while we look for a group",
+        .SetTaxiMap => "SetTaxiMap() -> the picture of the land that the flight master shows. The interface puts it into the texture it is called with",
+        .GetAutoCompleteResults => "GetAutoCompleteResults(\"text\", include, exclude, most [, cursor [, whole]]) -> names of the group, the guild and friends",
+        .SendSystemMessage => "SendSystemMessage(\"message\"): a line in our own chat",
+        .NotWhileDeadError => "NotWhileDeadError(): says that the dead can't do that",
         .GetText => "GetText(\"token\" [, gender]) -> the word of that name, in its form for a woman if there is one",
         .GetCVarDefault => "GetCVarDefault(\"cvar\") -> value",
         .GetCVarInfo => "GetCVarInfo(\"cvar\") -> value, default, account, character",
@@ -251,8 +256,19 @@ fn land_kind(c: game.Call) -> (str, bool) {
 /// The two sides as FactionGroup.dbc names them.
 priv fn side_name(mask: u32) -> str { if mask & 2 != 0 { "Alliance" } else if mask & 4 != 0 { "Horde" } else { "" } }
 
-fn FrontFn.call(f: FrontFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn FrontFn.call(f: FrontFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     match f {
+        // From taxi.rs. A picture is set by the interface, whose part of this function is in wrathblood/front.blood.
+        .SetTaxiMap => { if c.game.play.flights.map.shown { vm.push_text("Interface\\TaxiFrame\\TAXIMAP${c.game.map}") } else { vm.push_nil() }; 1 },
+        .GetAutoCompleteResults => complete_name(mut c, vm),
+        .SendSystemMessage => {
+            let .Some(b) = vm.bytes(1) else { return vm.fail("Usage: SendSystemMessage(\"message\")") }
+            m.events.add("CHAT_MSG_SYSTEM", c.now)
+            m.events.str(text_of(b))
+            m.chat_tail()
+            0
+        },
+        .NotWhileDeadError => { tell_error(mut m, goods, "ERR_PLAYER_DEAD", c.now); 0 },
         // While we look for nothing there is nobody to tell, and WrathPlus says nothing either.
         .SetLFGComment => { let _ = c.game.play.finder.comment(vm.bytes(1) ?? std.bytes.Bytes.new(), c.now, mut c.kit.tx); 0 },
         .GetText => {
@@ -445,4 +461,39 @@ fn FrontFn.call(f: FrontFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 
         .GetPVPRankInfo => { vm.push_nil(); vm.push(0.0); 2 },
         .InteractUnit => { let who = unit_at(c, m, vm, 1); if who != 0 { let _ = c.interact(who) }; 0 },
     }
+}
+
+/// Names that begin with what is typed. A name's flags are 1 in our group, 2 in our guild, 4 a friend, and 0x20
+/// for whoever is online. From wrath_chat_verbs.rs, which leaves out those we met lately, 0x10, as well.
+priv fn complete_name(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let (.Some(typed), .Some(a), .Some(b), .Some(k)) = (vm.bytes(1), vm.num(2), vm.num(3), vm.num(4)) else {
+        return vm.fail("Usage: GetAutoCompleteResults(text, includeBitField, excludeBitField, numReturns[, cursorPosition[, allowFullMatch]])")
+    }
+    let begins = std.text.ascii_lower_str(text_of(typed))
+    let (wants, not) = (flag_bits(a), flag_bits(b))
+    let most = std.num.clamp(cut_number(k), 0, 50).to_u64()
+    let whole = vm.count() >= 6 && vm.truth(6)
+    let all: Vec<(str, u32)> = []
+    for x in c.game.play.party.members { if c.kit.shared.player(x.who) is .Some(p) { add_known(mut all, text_of(p.name), 0x21) } }
+    if c.game.play.guild.roster() is .Some(r) {
+        let rows = r.members
+        while rows.next() is .Some(x) { add_known(mut all, text_of(x.name), 2 | if x.status & 1 != 0 { 0x20u32 } else { 0 }) }
+    }
+    for x in c.game.play.friends.list { if c.kit.shared.player(x.who) is .Some(p) { add_known(mut all, text_of(p.name), 4 | if x.online { 0x20u32 } else { 0 }) } }
+    let n = 0u64
+    for x in all {
+        if n >= most { break }
+        let name = std.text.ascii_lower_str(x.0)
+        if !name.starts_with(begins) || (!whole && name == begins) || x.1 & wants == 0 || x.1 & not != 0 { continue }
+        vm.push_text(x.0)
+        n += 1
+    }
+    n.to_i32()
+}
+
+priv fn flag_bits(x: f64) -> u32 { if x >= 1.0 && x <= 4294967295.0 { x.to_u32() } else { 0 } }
+
+/// Somebody can be in the group, the guild and the list of friends at once.
+priv fn add_known(mut all: Vec<(str, u32)>, name: str, flags: u32) {
+    if all.find_index({ x => x.0 == name }) is .Some(i) { all[i].1 |= flags } else if !name.is_empty() { all.push((name.clone(), flags)) }
 }
