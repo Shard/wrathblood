@@ -1,0 +1,165 @@
+/// What the tooltip of an item says: the facts that `ui.item_lines` puts in lines, of a kind of item
+/// and of one that somebody has.
+///
+/// From WrathPlus's crates/wrathplus-app-ui/src/ui_items/{feed,heirloom}.rs, wrathplus-app-net/src/items.rs
+/// and wrathplus-ui/src/script/tooltip_item/render.rs. Classes and races are named by the game's own
+/// tables: WrathPlus knows neither death knights nor draenei nor blood elves there. Left out: the title
+/// and the owner of a charter.
+namespace agentapi
+
+/// The enchantment's words, whether it shows none, and whether it binds the item.
+priv fn enchant_row(tables: play.Tables, id: i32) -> Option<gamedata.Row> { tables.table(.Enchantments).find((if id < 0 { 0i64 - id.to_i64() } else { id.to_i64() }).to_u32()) }
+
+fn enchant_line(tables: play.Tables, slot: u32, id: i32, charges: u32, ms_left: Option<u64>) -> Option<ui.ItemEnchant> {
+    if id == 0 { return .None }
+    let row = enchant_row(tables, id)?
+    if row.u32(32) & 2 != 0 { return .None }
+    .Some(ui.ItemEnchant { slot, name: std.text.from_utf8_lossy(row.local(14)), negative: id < 0, charges, ms_left })
+}
+
+/// What a random suffix or property adds, for an item that isn't here: a prize or a link.
+fn roll_lines(tables: play.Tables, roll: i32) -> Vec<ui.ItemEnchant> {
+    let out: Vec<ui.ItemEnchant> = []
+    if roll <= 0 { return out }
+    let .Some(row) = tables.table(.RandomProperties).find(roll.to_u32()) else { return out }
+    for i in 0u32..5u32 { if enchant_line(tables, 2 + i, row.i32(2 + i.to_u64()), 0, .None) is .Some(e) { out.push(e) } }
+    out
+}
+
+/// Whole seconds, and nothing once they are over.
+priv fn seconds_of(ms: Option<u64>) -> Option<u64> { let v = ms?; if v == 0 { .None } else { .Some(v - v % 1000) } }
+
+/// An item of ours that we can see.
+fn own_item(mut c: game.Call, vm: luavm.Vm, item: u64) -> ui.OwnItem needs { luavm.Lua } {
+    let creator = c.see.guid(item, fields.ITEM_CREATOR)
+    let made_by = if creator != 0 { called(mut c, vm, creator) } else { "" }
+    let see = c.see
+    let tables = see.tables
+    let enchants: Vec<ui.ItemEnchant> = []
+    let flags = see.field(item, fields.ITEM_FLAGS)
+    let bound = flags & 1 != 0
+    for i in 0u16..12u16 {
+        let id = enchant_in(see, item, i)
+        if id == 0 { continue }
+        if i < 7 && id > 0 && enchant_row(tables, id) is .Some(row) && row.u32(32) & 1 != 0 { bound = true }
+        let left = seconds_of(c.game.play.bags.lasts_ms(item, i.to_u32() + 1, c.now))
+        if enchant_line(tables, i.to_u32(), id, see.field(item, fields.ITEM_ENCHANTMENT + i * 3 + 2), left) is .Some(e) { enchants.push(e) }
+    }
+    let name = std.bytes.Bytes.new()
+    if template_of(c, see.entry(item)) is .Some(t) { put_rolled_name(mut name, tables, t.name, see.field(item, fields.ITEM_RANDOM_PROPERTIES_ID).to_i32()) }
+    let most = see.field(item, fields.ITEM_MAXDURABILITY)
+    ui.OwnItem {
+        name: std.text.from_utf8_lossy(name), durability: if most > 0 { .Some((see.field(item, fields.ITEM_DURABILITY), most)) } else { .None },
+        creator: made_by, flags, bound, enchants, ms_left: seconds_of(c.game.play.bags.lasts_ms(item, 0, c.now)),
+    }
+}
+
+/// Whether we know a spell that lets us hold a weapon in each hand.
+priv fn holds_two(c: game.Call) -> bool {
+    for id in c.game.play.spells.all() { if c.see.spell(id) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 40 { return true } }
+    false
+}
+
+priv fn skill_demand(c: game.Call, line: u32, rank: u32, least: u32) -> Option<ui.Demand> {
+    if line == 0 { return .None }
+    let s = c.see.tables.data.skill(line)?
+    let have = if play.skill_of(c.see, line) is .Some(x) { x.1 } else { 0i32 }
+    .Some(ui.Demand { name: std.text.from_utf8_lossy(s.name()), rank, met: have.to_i64() >= least.to_i64() })
+}
+
+/// The names of those a mask lets in, or none when it lets in all there are.
+priv fn let_in(c: game.Call, mask: i32, races: bool) -> Vec<str> {
+    let (out, all): (Vec<str>, bool) = ([], true)
+    if mask <= 0 { return out }
+    for i in 1u32..32u32 {
+        // Races nobody can play are in the table too.
+        if if races { i > 11 || i == 9 } else { i > 11 || i == 10 } { continue }
+        let name = if races { if c.see.tables.data.race(i) is .Some(r) { std.text.from_utf8_lossy(r.name()) } else { "" } } else if c.see.tables.data.class(i) is .Some(k) { std.text.from_utf8_lossy(k.name()) } else { "" }
+        if name.is_empty() { continue }
+        if mask.to_u32() & (1u32 << (i - 1)) != 0 { out.push(name) } else { all = false }
+    }
+    if all { [] } else { out }
+}
+
+priv fn has_mask(mask: i32, n: u32) -> bool { n >= 1 && n <= 32 && mask.to_u32() & (1u32 << (n - 1)) != 0 }
+
+/// Whether something of this kind is worn by us.
+fn wears_entry(see: play.See, entry: u32) -> bool {
+    if entry == 0 { return false }
+    for i in 0u8..19u8 { if see.entry(see.item_at(play.At { bag: play.OURSELVES, slot: i })) == entry { return true } }
+    false
+}
+
+/// The set an item belongs to. The names of its parts come from the server.
+priv fn set_facts(mut c: game.Call, goods: Goods, id: u32) -> Option<ui.ItemSet> {
+    if id == 0 { return .None }
+    for i in 0u64..17u64 { let _ = has_template(mut c, if c.see.tables.table(.ItemSets).find(id) is .Some(r) { r.u32(18 + i) } else { 0 }) }
+    let row = c.see.tables.table(.ItemSets).find(id)?
+    let parts: Vec<ui.SetPart> = []
+    for i in 0u64..17u64 {
+        let entry = row.u32(18 + i)
+        if entry == 0 { continue }
+        parts.push(ui.SetPart { name: if template_of(c, entry) is .Some(t) { std.text.from_utf8_lossy(t.name) } else { "" }, worn: wears_entry(c.see, entry) })
+    }
+    let bonuses: Vec<(u32, str)> = []
+    for i in 0u64..8u64 {
+        let (spell, takes) = (row.u32(35 + i), row.u32(43 + i))
+        if spell == 0 || takes == 0 { continue }
+        let what = spell_says(c, goods, spell)
+        if !what.is_empty() { bonuses.push((takes, what)) }
+    }
+    .Some(ui.ItemSet { name: std.text.from_utf8_lossy(row.local(1)), parts, skill: skill_demand(c, row.u32(51), row.u32(52), row.u32(52)), bonuses })
+}
+
+/// All about a kind of item. `.None` until its template is here: then the question is out.
+fn item_facts(mut c: game.Call, goods: Goods, entry: u32) -> Option<ui.ItemFacts> {
+    if !has_template(mut c, entry) { return .None }
+    let item_set = set_facts(mut c, goods, if template_of(c, entry) is .Some(t) { t.set } else { 0 })
+    let t = template_of(c, entry)?
+    let me = c.see.me()
+    let level = c.see.level(me)
+    let row = subclass_row(c.see.tables, t.class, t.subclass)
+    let other: Option<u32> = if row is .Some(r) { if r.i32(2) != -1 { .Some(r.u32(2)) } else if r.i32(3) != -1 { .Some(r.u32(3)) } else { .None } } else { .None }
+    let able = if t.class == 2 { c.game.play.progress.weapons } else if t.class == 4 { c.game.play.progress.armor } else { 0u32 }
+    let (kind_ok, hand_ok) = ui.may_use(if able == 0 { .None } else { .Some(able) }, t.class, t.subclass, other, t.worn, t.worn == 22 && holds_two(c))
+    let stats: Vec<(u32, i32)> = []
+    for i in 0u64..std.num.min(t.stat_count.to_u64(), 10u64) { stats.push((t.stats[i].kind, t.stats[i].value)) }
+    let damages: Vec<ui.ItemDamage> = []
+    for d in t.damage { damages.push(ui.ItemDamage { least: d.min, most: d.max, school: d.school }) }
+    let (triggers, charges, known): (Vec<(u32, str)>, u32, bool) = ([], 0, false)
+    for s in t.spells {
+        if s.id == 0 { continue }
+        let what = spell_says(c, goods, s.id)
+        if !what.is_empty() { triggers.push((s.trigger, what)) }
+        if charges == 0 && s.charges != 0 && s.charges != -1 { charges = (if s.charges < 0 { 0i64 - s.charges.to_i64() } else { s.charges.to_i64() }).to_u32() }
+        if s.trigger == 6 && c.game.play.spells.has(s.id) { known = true }
+    }
+    let standing: Option<ui.Demand> = .None
+    if t.faction != 0 && c.see.tables.data.faction(t.faction) is .Some(f) {
+        let label = std.text.from_utf8_lossy(goods.text("FACTION_STANDING_LABEL${std.num.min(t.faction_rank, 7u32) + 1}"))
+        let rank = c.game.play.progress.forced_rank(t.faction) ?? (if c.game.play.progress.reputation(t.faction, c.see) is .Some(x) { gamedata.reputation_rank(x.1) } else { 0 })
+        if !label.is_empty() { standing = .Some(ui.Demand { name: ui.fill_in(std.text.from_utf8_lossy(goods.text("ITEM_REQ_REPUTATION")), [.S(std.text.from_utf8_lossy(f.name())), .S(label)]), met: rank >= t.faction_rank }) }
+    }
+    let heirloom: Option<ui.Heirloom> = .None
+    if t.scaling != 0 && goods.heirlooms.at(t.scaling, t.scaling_mask, 0, level, t.level) is .Ok(.Some(g)) {
+        let grown: Vec<(u32, i32)> = []
+        for k in 0u64..10u64 { if g.kinds[k] >= 0 { grown.push((g.kinds[k].to_u32(), g.stats[k])) } }
+        let spread: f32 = if t.scaling_mask & 0x7e00 == 0x400 || t.scaling_mask & 0x7e00 == 0x1000 { 0.2 } else { 0.3 }
+        heirloom = .Some(ui.Heirloom {
+            stats: grown, armor: if g.armor is .Some(a) { .Some(std.num.max(a, 0i32).to_u32()) } else { .None },
+            dps: if g.dps is .Some(v) { .Some((v - v * spread, (spread + 1.0) * v)) } else { .None }, power: std.num.max(g.spell_power, 0i32).to_u32(),
+        })
+    }
+    .Some(ui.ItemFacts {
+        name: std.text.from_utf8_lossy(t.name), quality: t.quality, class: t.class, flags: t.flags, seat: t.worn,
+        class_name: std.text.from_utf8_lossy(class_name(c.see.tables, t.class)),
+        kind: if row is .Some(r) && r.u32(5) & 1 == 0 { std.text.from_utf8_lossy(r.local(10)) } else { "" },
+        kind_ok, hand_ok, bonding: t.binds, unique: std.num.max(t.owned_max, 0i32).to_u32(), starts_quest: t.quest != 0, lock: t.lock, bag_slots: t.bag_slots,
+        damages, delay: t.delay_ms, armor: t.armor, block: t.block, stats, resistances: t.resistances, random: t.random_property != 0 || t.random_suffix != 0,
+        durability: t.durability, classes: let_in(c, t.classes, false), class_ok: has_mask(t.classes, c.see.class(me)), races: let_in(c, t.races, true),
+        race_ok: has_mask(t.races, c.see.race(me)), level: t.level, level_ok: level >= t.level,
+        skill: skill_demand(c, t.skill, t.skill_rank, std.num.max(t.skill_rank, 1u32)),
+        spell: if t.spell != 0 && c.see.spell(t.spell) is .Some(s) { .Some(ui.Demand { name: std.text.from_utf8_lossy(s.name()), met: c.game.play.spells.has(t.spell) }) } else { .None },
+        standing, known, triggers, charges, item_set, words: std.text.from_utf8_lossy(t.description), page: t.page != 0, heirloom,
+    })
+}

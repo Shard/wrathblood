@@ -35,6 +35,8 @@ priv struct UnitModel {
     shines: bool
     /// The flat squares that lie on the ground when it is an effect.
     flats: Vec<Flat>
+    /// The skin's indices, if it has parts that a costume may join.
+    list: Vec<u16>
     /// The keys of `.anim` files by sequence, and which were asked for.
     keys: Vec<Option<models.Keys>>
     asked: Vec<bool>
@@ -45,6 +47,10 @@ priv struct UnitModel {
 priv struct UnitBatch {
     /// A row of the skin's draws.
     draw: u32
+    /// Its indices: the model's, or in `Costume.joined`.
+    first: u32
+    count: u32
+    is_joined: bool
     art: ModelArt
     group: gfx.Group
     /// While the unit is not opaque.
@@ -66,6 +72,9 @@ priv struct Costume {
     /// Its row on the shelf. A building has none: it is among `Costumes.houses`, by its file.
     model: Option<u32>
     batches: Vec<UnitBatch>
+    /// The indices of parts that look alike, one behind the other. A body is some forty parts of five looks or
+    /// so, and each draw costs a microsecond.
+    joined: Option<gfx.Buffer>
     worn: Vec<Hook>
     /// The textures of its particles, for each source, and then of its ribbons. Empty for a model
     /// without any.
@@ -137,6 +146,7 @@ priv fn fetch_file(chain: archive.Chain, mut u: archive.Unpacker, name: str, mut
 pub fn Costumes.close(move c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
     for x in c.made {
         for b in x.batches { dev.release_group(b.group); if b.fading is .Some(g) { dev.release_group(g) } }
+        if x.joined is .Some(b) { dev.release_buffer(b) }
     }
     for m in c.shelf { dev.release_buffer(m.points); dev.release_buffer(m.indices) }
     c.houses.for_each({ _, h => h.release(dev) })
@@ -165,11 +175,11 @@ fn Costumes.prop(mut c: Costumes, h: Hung) -> u32 {
 fn Costumes.order(mut c: Costumes, move g: Option<Guise>) -> u32 {
     let id = c.made.len().to_u32()
     let .Some(guise) = move g else {
-        c.made.push(Costume { guise: Guise { model: "", scale: 1.0, skins: [], body: .None, parts: .All, worn: [] }, model: .None, batches: [], worn: [], smoke: [], is_ready: true, used: 0, sleeps: false })
+        c.made.push(Costume { guise: Guise { model: "", scale: 1.0, skins: [], body: .None, parts: .All, worn: [] }, model: .None, batches: [], joined: .None, worn: [], smoke: [], is_ready: true, used: 0, sleeps: false })
         return id
     }
     let hung = std.mem.take(mut guise.worn)
-    c.made.push(Costume { guise: move guise, model: .None, batches: [], worn: [], smoke: [], is_ready: false, used: c.picture, sleeps: false })
+    c.made.push(Costume { guise: move guise, model: .None, batches: [], joined: .None, worn: [], smoke: [], is_ready: false, used: c.picture, sleeps: false })
     c.waiting.push(id)
     let hooks: Vec<Hook> = []
     for h in hung { hooks.push(Hook { point: h.point, costume: c.prop(h) }) }
@@ -260,8 +270,7 @@ fn Costumes.trim(mut c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
     // The older half, so that this isn't done again at once.
     for k in 0u64..(old.len() + 1) / 2 {
         let i: u64 = old[k].1.to_u64()
-        for b in c.made[i].batches { dev.release_group(b.group); if b.fading is .Some(g) { dev.release_group(g) } }
-        c.made[i].batches = []
+        c.made[i].bare(dev)
         c.made[i].model = .None
         c.made[i].is_ready = false
         c.made[i].sleeps = true
@@ -394,8 +403,9 @@ fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Mod
     let flats = if bare { [] } else { flats_of(m, skin) }
     for f in flats { let b = drape_blend(skin.draws[f.draw.to_u64()].blend); if !c.drapes.contains(b) { c.drapes.push(b) } }
     m.points = []
+    let list = if has_likes(skin.draws) { std.mem.replace(mut skin.indices, []) } else { [] }
     skin.indices = []
-    let size = on_card + m.bytes()
+    let size = on_card + m.bytes() + list.len() * 2
     let shines = m.lights.any({ l => l.kind == 1 })
     let n = m.sequences.len()
     let far: f32 = m.bounds.low.length().max(m.bounds.high.length()).max(m.bounds.radius)
@@ -409,7 +419,7 @@ fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Mod
         for lit in [false, is_ribbon_lit(how.flags, blend)] { if !c.smokes.contains((blend, lit)) { c.smokes.push((blend, lit)) } }
     }
     c.names.insert(name.clone(), c.shelf.len().to_u32())
-    c.shelf.push(UnitModel { m: move m, skin: move skin, joints: move joints, file: name.clone(), reach: if far.is_finite() { far * 1.5 + 1.0 } else { 50.0 }, points, indices, shines, flats: move flats, keys: move keys, asked: Vec.filled(n, false), bytes: size })
+    c.shelf.push(UnitModel { m: move m, skin: move skin, joints: move joints, file: name.clone(), reach: if far.is_finite() { far * 1.5 + 1.0 } else { 50.0 }, points, indices, shines, flats: move flats, list: move list, keys: move keys, asked: Vec.filled(n, false), bytes: size })
     c.stats.models += 1
     c.stats.model_bytes += size
 }
@@ -475,9 +485,11 @@ fn Costumes.finish(mut c: Costumes, p: Painter, id: u32) -> bool needs { gfx.Gpu
     }
     let u = c.shelf[shelf.to_u64()]
     let batches: Vec<UnitBatch> = []
+    let more: Vec<(u64, u64)> = []
     for i in 0u64..u.skin.draws.len() {
         let d = u.skin.draws[i]
         if !g.parts.shows(d.part) || d.count == 0 { continue }
+        if !u.list.is_empty() && can_join(u, i) && batches.find_index({ b => can_join(u, b.draw.to_u64()) && u.skin.draws[b.draw.to_u64()].is_like(d) }) is .Some(b) { more.push((b, i)); continue }
         let art = ModelArt {}
         if d.stages > 0 {
             let (t, wraps) = c.texture_of(u.m, d.one, textures)
@@ -490,8 +502,9 @@ fn Costumes.finish(mut c: Costumes, p: Painter, id: u32) -> bool needs { gfx.Gpu
             art.two_repeats = wraps
         }
         let key = model_key(u.m, d, .Rigged, false)
-        batches.push(UnitBatch { draw: i.to_u32(), art, group: p.model_group(art, key, d.blend is .Holes)?, fading: .None, said: UNSAID })
+        batches.push(UnitBatch { draw: i.to_u32(), first: d.first, count: d.count, is_joined: false, art, group: p.model_group(art, key, d.blend is .Holes)?, fading: .None, said: UNSAID })
     }
+    if !more.is_empty() { c.made[id.to_u64()].joined = .Some(join_parts(p.dev, u, mut batches, more)?) }
     c.made[id.to_u64()].batches = move batches
     let smoke: Vec<Option<gfx.Texture>> = [c.picture_of(u.m, q.texture, textures).0 for q in u.m.particles]
     for r in u.m.ribbons { smoke.push(c.picture_of(u.m, r.texture, textures).0) }
@@ -500,6 +513,43 @@ fn Costumes.finish(mut c: Costumes, p: Painter, id: u32) -> bool needs { gfx.Gpu
     c.made[id.to_u64()].is_ready = true
     c.stats.costumes += 1
     true
+}
+
+/// Whether two of a model's parts look alike.
+priv fn has_likes(draws: [models.Draw]) -> bool {
+    for i in 1u64..draws.len() { for k in 0u64..i { if draws[i].blend is .Solid | .Holes && draws[i].is_like(draws[k]) { return true } } }
+    false
+}
+
+/// Only what covers: the rest is mixed in its order. And not what may be laid on the ground by its number.
+priv fn can_join(u: UnitModel, draw: u64) -> bool { u.skin.draws[draw].blend is .Solid | .Holes && !u.flats.any({ f => f.draw.to_u64() == draw }) }
+
+/// Puts the triangles of batches and of the parts that join them behind each other. `more` has a batch and a
+/// draw of the skin for each part.
+priv fn join_parts(dev: gfx.Device, u: UnitModel, mut batches: Vec<UnitBatch>, more: [(u64, u64)]) -> gfx.Buffer needs { gfx.Gpu } fails { gfx.Failed } {
+    let bytes: Vec<u8> = []
+    for b in 0u64..batches.len() {
+        if !more.any({ q => q.0 == b }) { continue }
+        let first = bytes.len() / 2
+        put_part_indices(mut bytes, u, batches[b].draw.to_u64())
+        for q in more { if q.0 == b { put_part_indices(mut bytes, u, q.1) } }
+        batches[b].first = first.to_u32()
+        batches[b].count = (bytes.len() / 2 - first).to_u32()
+        batches[b].is_joined = true
+    }
+    while bytes.len() % 4 != 0 { bytes.push(0) }
+    dev.buffer_of("costume", bytes, gfx.INDICES)?
+}
+priv fn put_part_indices(mut out: Vec<u8>, u: UnitModel, draw: u64) {
+    let d = u.skin.draws[draw]
+    for i in d.first.to_u64()..std.num.min((d.first + d.count).to_u64(), u.list.len()) { out.push_u16_le(u.list[i]) }
+}
+
+/// Takes what a costume is drawn with off the card.
+priv fn Costume.bare(mut x: Costume, dev: gfx.Device) needs { gfx.Gpu } {
+    for b in x.batches { dev.release_group(b.group); if b.fading is .Some(g) { dev.release_group(g) } }
+    x.batches = []
+    if x.joined.take() is .Some(b) { dev.release_buffer(b) }
 }
 
 /// A stage's texture and whether it repeats: the model's own, or the one that the costume has.

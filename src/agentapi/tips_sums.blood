@@ -1,0 +1,325 @@
+/// The sums in the texts of the spells: `${$m1/5*18}`. And the client's own small floating point, which
+/// cuts where the processor rounds, so that "361.3" isn't 361.4.
+///
+/// From WrathPlus's crates/wrathplus-formats/src/spells/expr.rs and soft_float.rs, with their tests.
+namespace agentapi
+
+// --- Floating point done by hand ----------------------------------------------------------------
+
+priv fn soft_int(v: i32) -> u32 {
+    if v == 0 { return 0 }
+    let sign = if v < 0 { 0x8000_0000u32 } else { 0u32 }
+    let a = (if v < 0 { 0i64 - v.to_i64() } else { v.to_i64() }).to_u32()
+    let lead = a.leading_zeros()
+    let mantissa = if lead >= 8 { a << (lead - 8) } else { a >> (8 - lead) }
+    sign | ((158 - lead) << 23) | (mantissa & 0x7f_ffff)
+}
+
+@overflow(wrap)
+priv fn soft_times(a: u32, b: u32) -> u32 {
+    let sign = (a ^ b) & 0x8000_0000
+    let (ae, be) = (a & 0x7f80_0000, b & 0x7f80_0000)
+    let (af, bf) = (a & 0x7f_ffff, b & 0x7f_ffff)
+    let exp = be + ae - 0x3f80_0000
+    let under = (exp + 0xff80_0000) & 0x8000_0000 != 0
+    if under { return 0 }
+    if af == 0 || bf == 0 { return if ae == 0 || be == 0 { 0 } else { exp | bf | af | sign } }
+    let product = ((af | 0x80_0000) << 8).to_u64() * ((bf | 0x80_0000) << 8).to_u64()
+    let high = (product >> 32).to_u32()
+    let carry = high >> 31
+    high = high >> carry
+    ((high >> 7) & 0x7f_ffff) | ((carry << 23) + exp) | sign
+}
+
+priv fn significand(x: u32) -> i32 {
+    let m = (((x & 0x7f_ffff) | 0x80_0000) << 1).to_i32()
+    if x & 0x8000_0000 != 0 { 0 - m } else { m }
+}
+
+@overflow(wrap)
+priv fn soft_plus(a: u32, b: u32) -> u32 {
+    let (ae, be) = (a & 0x7f80_0000, b & 0x7f80_0000)
+    if ae == 0 { return b }
+    if be == 0 { return a }
+    let (sa, sb) = (significand(a), significand(b))
+    let exp = ae
+    if be > ae {
+        if be - ae >= 0xb80_0000 { return b }
+        sa = sa >> ((be - ae) >> 23).to_i32()
+        exp = be
+    } else {
+        if ae - be >= 0xb80_0000 { return a }
+        sb = sb >> ((ae - be) >> 23).to_i32()
+    }
+    let sum = sa + sb
+    if sum == 0 { return 0 }
+    let sign = if sum < 0 { 0x8000_0000u32 } else { 0u32 }
+    let size = (if sum < 0 { 0 - sum } else { sum }).to_u32()
+    let top = 31 - size.leading_zeros()
+    let mantissa = if top >= 23 { size >> (top - 23) } else { size << (23 - top) }
+    // One less than the shift, as a number that may be negative.
+    let by = (top << 23) - (24u32 << 23)
+    (by + exp) | sign | (mantissa & 0x7f_ffff)
+}
+
+priv fn soft_floor(v: f32) -> f32 { if v.abs() < 1.0 { if v < 0.0 { -1.0 } else { 0.0 } } else { v.floor() } }
+priv fn soft_ceil(v: f32) -> f32 { if v.abs() < 1.0 { if v < 0.0 { 0.0 } else { 1.0 } } else { v.ceil() } }
+
+fn soft_of(v: i32) -> f32 { std.f32.from_bits(soft_int(v)) }
+fn soft_add(a: f32, b: f32) -> f32 { std.f32.from_bits(soft_plus(a.to_bits(), b.to_bits())) }
+fn soft_mul(a: f32, b: f32) -> f32 { std.f32.from_bits(soft_times(a.to_bits(), b.to_bits())) }
+
+/// What a talent makes of a value: so much more, and then so many hundredths of it.
+fn soft_change(value: f32, c: play.Change) -> f32 {
+    std.f32.from_bits(soft_times(soft_times(soft_plus(value.to_bits(), soft_int(c.add)), soft_int(c.percent)), 0x3c23_d70a))
+}
+
+/// To the nearest 128th.
+@overflow(wrap)
+fn soft_even(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let scaled = if bits & 0x7f80_0000 != 0 { bits + 0x380_0000 } else { bits }
+    let near = soft_floor(std.f32.from_bits(soft_plus(scaled, (0.5f32).to_bits()))).to_bits()
+    if ((near - 0x400_0000) ^ near) & 0x8000_0000 != 0 { 0.0 } else { std.f32.from_bits(near - 0x380_0000) }
+}
+
+fn soft_ends(least: f32, most: f32) -> (f32, f32) { (soft_floor(least), soft_ceil(most)) }
+
+// --- Whole numbers ------------------------------------------------------------------------------
+
+/// Cut toward 0, and never out of range.
+fn cut_whole(v: f64) -> i32 {
+    if !(v > -2_147_483_648.0) { if v < 0.0 { -2_147_483_648i32 } else { 0i32 } } else if v >= 2_147_483_647.0 { 2_147_483_647i32 } else { v.trunc().to_i32() }
+}
+
+/// To the nearest, and from the middle to the even one.
+fn near_whole(v: f64) -> i32 { if v > -2_147_483_648.0 && v < 2_147_483_647.0 { near_number(v) } else { cut_whole(v) } }
+
+@overflow(wrap)
+priv fn wrapped_digits(b: [u8]) -> u32 {
+    let n: u32 = 0
+    for x in b { n = n * 10 + (x - 0x30u8).to_u32() }
+    n
+}
+
+/// Byte `i`, or 0 past the end.
+fn byte_or_nul(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+
+/// Where `x` is next, from `from` on.
+fn seek_byte(b: [u8], from: u64, x: u8) -> Option<u64> {
+    let i = from
+    while i < b.len() { if b[i] == x { return .Some(i) }; i += 1 }
+    .None
+}
+
+// --- Expressions --------------------------------------------------------------------------------
+
+/// The names of the numbers, and those of the player first of all.
+const SUM_NAMES: [str; 140] = [
+    "STR", "AGI", "STA", "INT", "SPI", "str", "agi", "sta", "int", "spi", "m1", "m2", "m3", "M1", "M2", "M3", "a1", "a2", "a3", "A1",
+    "A2", "A3", "d", "D", "c", "C", "p", "P", "x1", "x2", "x3", "X1", "X2", "X3", "t1", "t2", "t3", "T1", "T2", "T3",
+    "h", "H", "n", "N", "b1", "b2", "b3", "B1", "B2", "B3", "u", "U", "v", "V", "e1", "e2", "e3", "E1", "E2", "E3",
+    "i", "I", "f1", "f2", "f3", "F1", "F2", "F3", "q1", "q2", "q3", "Q1", "Q2", "Q3", "ap", "AP", "rap", "RAP", "mwb", "MWB",
+    "owb", "OWB", "rwb", "RWB", "mw", "MW", "ow", "OW", "rw", "RW", "ar", "AR", "mws", "MWS", "ows", "OWS", "rws", "RWS", "pl", "PL",
+    "hnd", "HND", "sp", "SP", "sph", "spfi", "spn", "spfr", "sps", "spa", "SPH", "SPFI", "SPN", "SPFR", "SPS", "SPA", "bh", "BH", "ph", "pfi",
+    "pn", "pfr", "ps", "pa", "PH", "PFI", "PN", "PFR", "PS", "PA", "pbh", "pBH", "pbhd", "pBHD", "bc1", "bc2", "bc3", "BC1", "BC2", "BC3",
+]
+
+priv const SUM_FUNCTIONS: [(str, u64); 12] = [
+    ("abs", 1), ("ceil", 1), ("floor", 1), ("min", 2), ("max", 2), ("gt", 2), ("lt", 2), ("gte", 2), ("lte", 2), ("eq", 2), ("cond", 3), ("clamp", 3),
+]
+
+@derive(Copy)
+enum SumStep {
+    Number(f32),
+    /// The next token is of another spell.
+    Of(u32),
+    /// A place in `SUM_NAMES`.
+    Token(u64),
+    Function(u64),
+    Neg, Pow, Mul, Div, Mod, Add, Sub,
+}
+
+/// A variable of `SpellDescriptionVariables.dbc`.
+struct Variable { name: std.bytes.Bytes, text: str, value: f32, rounded: i32 }
+
+/// An expression, with what works on two numbers after both of them.
+struct Sum { steps: Vec<SumStep> = [], bad: bool = false }
+
+priv fn is_mark(x: u8) -> bool { for m in b"()[]^*/%+-#,> " { if m == x { return true } }; false }
+
+/// The next word: where it begins and ends. Empty at the end.
+priv fn next_word(t: [u8], from: u64) -> (u64, u64) {
+    let at = from
+    while byte_or_nul(t, at) == 0x20u8 { at += 1 }
+    if byte_or_nul(t, at) == 0u8 { return (at, at) }
+    if is_mark(t[at]) { return (at, at + 1) }
+    let end = at
+    while byte_or_nul(t, end) != 0u8 && !is_mark(t[end]) { end += 1 }
+    (at, end)
+}
+
+priv fn Sum.want(mut s: Sum, t: [u8], x: u8, from: u64) -> u64 {
+    let (a, b) = next_word(t, from)
+    if b != a + 1 || t[a] != x { s.bad = true }
+    b
+}
+
+priv fn Sum.terms(mut s: Sum, t: [u8], from: u64, vars: [Variable]) -> u64 {
+    let at = s.factors(t, from, vars)
+    while byte_or_nul(t, at) == 0x2bu8 || byte_or_nul(t, at) == 0x2du8 {
+        let op: SumStep = if t[at] == 0x2bu8 { .Add } else { .Sub }
+        at = s.factors(t, at + 1, vars)
+        s.steps.push(op)
+    }
+    at
+}
+
+priv fn Sum.powers(mut s: Sum, t: [u8], from: u64, vars: [Variable]) -> u64 {
+    let at = s.one(t, from, vars)
+    while byte_or_nul(t, at) == 0x5eu8 {
+        at = s.one(t, at + 1, vars)
+        s.steps.push(.Pow)
+    }
+    at
+}
+
+priv fn Sum.factors(mut s: Sum, t: [u8], from: u64, vars: [Variable]) -> u64 {
+    let at = s.powers(t, from, vars)
+    loop {
+        let op: SumStep = match byte_or_nul(t, at) { 0x2au8 => .Mul, 0x2fu8 => .Div, 0x25u8 => .Mod, _ => break() }
+        at = s.powers(t, at + 1, vars)
+        s.steps.push(op)
+    }
+    at
+}
+
+priv fn Sum.one(mut s: Sum, t: [u8], from: u64, vars: [Variable]) -> u64 {
+    let (a, b) = next_word(t, from)
+    if a == b { s.bad = true; return from }
+    let x = t[a]
+    if x == 0x28u8 { let at = s.terms(t, b, vars); return s.want(t, 0x29u8, at) }
+    if x == 0x2du8 { let at = s.one(t, b, vars); s.steps.push(.Neg); return at }
+    if x != 0x24u8 {
+        if !std.text.is_ascii_digit(x) && x != 0x2eu8 { s.bad = true; return b }
+        s.steps.push(.Number(decimal(t[a..b])))
+        return b
+    }
+    let name = t[a + 1..b]
+    if byte_or_nul(name, 0) == 0x3cu8 {
+        let value: f32 = 0.0
+        for v in vars { if std.bytes.eq(v.name, name[1..]) { value = v.value; break } }
+        s.steps.push(.Number(value))
+        return s.want(t, 0x3eu8, b)
+    }
+    for i in 0u64..SUM_FUNCTIONS.len() {
+        if !same_but_case(name, SUM_FUNCTIONS[i].0) { continue }
+        let at = s.want(t, 0x28u8, b)
+        at = s.terms(t, at, vars)
+        for _ in 1..SUM_FUNCTIONS[i].1 {
+            at = s.want(t, 0x2cu8, at)
+            at = s.terms(t, at, vars)
+        }
+        s.steps.push(.Function(i))
+        return s.want(t, 0x29u8, at)
+    }
+    let digits: u64 = 0
+    while std.text.is_ascii_digit(byte_or_nul(name, digits)) { digits += 1 }
+    if digits > 0 { s.steps.push(.Of(wrapped_digits(name[0..digits]))) }
+    for i in 0u64..SUM_NAMES.len() {
+        if std.bytes.eq(SUM_NAMES[i], name[digits..]) { s.steps.push(.Token(i)); return b }
+    }
+    s.bad = true
+    b
+}
+
+/// `small` has no capitals.
+priv fn same_but_case(b: [u8], small: [u8]) -> bool {
+    if b.len() != small.len() { return false }
+    for i in 0u64..b.len() { if (if b[i] >= 0x41u8 && b[i] <= 0x5au8 { b[i] + 0x20u8 } else { b[i] }) != small[i] { return false } }
+    true
+}
+
+/// "12.5abc" is 12.5.
+priv fn decimal(b: [u8]) -> f32 {
+    let n: f64 = 0.0
+    let by: f64 = 0.0
+    for x in b {
+        if x == 0x2eu8 && by == 0.0 { by = 1.0; continue }
+        if !std.text.is_ascii_digit(x) { break }
+        n = n * 10.0 + (x - 0x30u8).to_f64()
+        if by != 0.0 { by *= 10.0 }
+    }
+    (if by > 1.0 { n / by } else { n }).to_f32()
+}
+
+/// The value of an expression, or nothing when it isn't one. `token` answers what a name stands for, of
+/// another spell when a number is given, and nothing for a spell that doesn't exist.
+fn sum_up(t: [u8], vars: [Variable], token: |u64, Option<u32>| -> Option<f32>) -> Option<f32> {
+    let s = Sum {}
+    let _ = s.terms(t, 0, vars)
+    if s.bad { return .None }
+    let stack: Vec<f32> = []
+    let of: Option<u32> = .None
+    for step in s.steps {
+        match step {
+            .Number(v) => stack.push(v),
+            .Of(id) => { of = .Some(id) },
+            .Token(i) => { stack.push(token(i, of)?); of = .None },
+            .Neg => { let v = stack.try_pop()?; stack.push(0.0 - v) },
+            .Function(f) => {
+                let n = SUM_FUNCTIONS[f].1
+                if stack.len() < n { return .None }
+                let a: [f32; 3] = [0.0, 0.0, 0.0]
+                for i in 0u64..n { a[i] = stack[stack.len() - n + i] }
+                for _ in 0u64..n { let _ = stack.try_pop() }
+                stack.push(call_sum(f, a))
+            },
+            op => {
+                let right = stack.try_pop()?.to_f64()
+                let left = stack.try_pop()?.to_f64()
+                stack.push(two_sum(op, left, right))
+            },
+        }
+        if stack.len() > 32 { return .None }
+    }
+    stack.try_pop()
+}
+
+priv fn two_sum(op: SumStep, left: f64, right: f64) -> f32 {
+    let v = match op {
+        .Pow => power_of(left, right),
+        .Mul => left * right,
+        .Div => left / right,
+        // The client's own idea of a remainder.
+        .Mod => { let q = (left / right).to_f32().to_f64(); left - (q - q.floor()) * right },
+        .Add => left + right,
+        _ => left - right,
+    }
+    v.to_f32()
+}
+
+/// No text of build 12340 has anything but whole powers.
+priv fn power_of(x: f64, n: f64) -> f64 {
+    let v = 1.0
+    for _ in 0..std.num.min(cut_whole(n.abs()), 1000i32) { v *= x }
+    if n < 0.0 { 1.0 / v } else { v }
+}
+
+priv fn call_sum(f: u64, a: [f32; 3]) -> f32 {
+    let yes = match f {
+        0 => return a[0].abs(),
+        1 => return a[0].ceil(),
+        2 => return a[0].floor(),
+        3 => return if a[1] < a[0] { a[1] } else { a[0] },
+        4 => return if a[1] > a[0] { a[1] } else { a[0] },
+        5 => a[0] > a[1],
+        6 => a[0] < a[1],
+        7 => a[0] >= a[1],
+        8 => a[0] <= a[1],
+        9 => (a[0] - a[1]).abs() < 0.0001,
+        10 => return if a[0] == 0.0 { a[2] } else { a[1] },
+        _ => { let high = if a[1] > a[0] { a[1] } else { a[0] }; return if high < a[2] { high } else { a[2] } },
+    }
+    if yes { 1.0 } else { 0.0 }
+}

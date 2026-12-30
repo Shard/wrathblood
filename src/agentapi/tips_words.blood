@@ -1,0 +1,506 @@
+/// What the texts of the spells say: "$s1 damage over $d" with the numbers of this spell for this
+/// caster, its conditions, its sums and its variables.
+///
+/// From WrathPlus's crates/wrathplus-formats/src/spells/tokens.rs, tokens_wrath.rs and variables.rs, and
+/// SelfTokens in wrathplus-app-ui/src/ui_script/token_player.rs, with their tests. One thing differs:
+/// WrathPlus answers no to every `$?s123` and `$?a123`, whatever the player knows. Here they are asked.
+namespace agentapi
+
+/// Whose spell it is, and what is known of him. It is made for one tooltip.
+@derive(Copy)
+struct Teller {
+    pub see: play.See,
+    pub spells: view play.Spells,
+    pub auras: view play.Auras,
+    pub goods: view Goods,
+    pub now: u64,
+    /// The spell family of the caster's class: only its own spells are changed by talents.
+    pub family: u32,
+    /// A pet's skill, which is the same for all its spells. Our own goes by the spell's line.
+    pub skill: Option<u32> = .None,
+    /// An aura's text has points and a duration without our talents.
+    pub plain: bool = false,
+    /// The area our hearthstone goes to.
+    pub home: u32 = 0,
+}
+
+const OP_DURATION: u8 = 1
+const OP_COST: u8 = 14
+
+/// A text of the client's own, or an empty one.
+fn Goods.words(g: Goods, key: str) -> str { std.text.from_utf8_lossy(g.text(key)) }
+
+fn Teller.text(t: Teller, key: str) -> Option<str> {
+    let b = t.goods.text(key)
+    if b.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(b)) }
+}
+
+/// The key's text with these in its holes, or nothing without such a text.
+fn Teller.say(t: Teller, key: str, all: [ui.Fill]) -> Option<str> { .Some(ui.fill_in(t.text(key)?, all)) }
+
+fn tenths(v: f64) -> str { ui.fill_in("%.1f", [.F(v)]) }
+
+priv fn signed_half(x: u32) -> i32 { if x & 0x8000 != 0 { x.to_i32() - 0x1_0000 } else { x.to_i32() } }
+
+/// The points in a skill, as our tooltips count them.
+fn line_value(see: play.See, line: u32) -> u32 {
+    if line == 0 { return 0 }
+    let me = see.me()
+    for i in 0u16..128u16 {
+        let at = fields.PLAYER_SKILL_INFO11 + i * 3
+        if see.field(me, at) & 0xffff != line { continue }
+        let value = (see.field(me, at + 1) & 0xffff).to_i32()
+        let bonus = see.field(me, at + 2)
+        if value > 0 { value += (bonus >> 16).to_i32() }
+        return std.num.max(value + signed_half(bonus & 0xffff), 0i32).to_u32()
+    }
+    0
+}
+
+fn Teller.skill_in(t: Teller, spell: u32) -> u32 { t.skill ?? line_value(t.see, t.goods.skill_of(t.see.tables, spell)) }
+
+/// The level a spell counts with.
+fn Teller.level_of(t: Teller, s: gamedata.Spell) -> u32 {
+    let v = t.skill_in(s.id())
+    (if s.max_level() > 0 { std.num.min(v, s.max_level().saturating_mul(5)) } else { v }) / 5
+}
+
+fn Teller.changed(t: Teller, s: gamedata.Spell, op: u8, value: i32) -> i32 { t.spells.changed(s, op, t.family, value) }
+
+fn Teller.changed_part(t: Teller, s: gamedata.Spell, op: u8, value: f32) -> f32 {
+    let .Some(c) = t.spells.change(s, op, t.family) else { return value }
+    ((value.to_f64() + c.add.to_f64()) * c.percent.to_f64() * (0.01f32).to_f64()).to_f32()
+}
+
+// --- Numbers of a spell -------------------------------------------------------------------------
+
+/// Whether the points are rounded to whole ones, and whether they are damage or healing.
+priv fn points_kind(effect: u32, aura: u32) -> (bool, bool) {
+    match effect {
+        2 | 9 | 17 | 31 | 58 | 121 => (true, true),
+        6 | 27 | 35 | 119 | 128 | 129 => match aura {
+            3 | 15 | 43 | 53 | 89 => (true, true),
+            8 | 20 | 21 | 24 | 62 | 63 | 64 | 162 => (true, false),
+            _ => (false, false),
+        },
+        8 | 10 | 30 | 62 | 67 | 75 => (true, false),
+        _ => (false, false),
+    }
+}
+
+priv fn aura_op(aura: u32) -> Option<u8> {
+    match aura {
+        10 | 103 | 183 => .Some(2), 31 | 32 | 33 | 58 | 129 | 130 | 171 | 172 => .Some(12), 138 => .Some(23), 65 => .Some(24), 99 => .Some(3), _ => .None,
+    }
+}
+
+/// The least and the most of an effect. `level` 0 is that of the skill.
+@overflow(wrap)
+fn Teller.points(t: Teller, s: gamedata.Spell, slot: u64, level: u32) -> (f32, f32) {
+    let .Some(e) = s.effect(slot) else { return (0.0, 0.0) }
+    let own = (if level == 0 { t.level_of(s) } else { level }).to_i32()
+    let base = s.base_level().to_i32()
+    let levels = std.num.max(if base > 0 { own - base } else { own }, 0i32)
+    // Build 12340 rolls one die, or none.
+    let dice = if e.die_sides() > 0 { 1i32 } else { 0i32 }
+    let more = soft_mul(e.points_per_level(), soft_of(levels))
+    let least = soft_add(soft_of(e.base_points() + dice), more)
+    let most = soft_add(soft_of(e.base_points() + e.die_sides() * dice), more)
+    let (rounds, hurts) = points_kind(e.kind(), e.aura())
+    if !t.plain {
+        let harm: Option<u8> = if !hurts { .None } else if e.aura() == 3 { .Some(22) } else { .Some(0) }
+        for i in 0u64..3u64 {
+            let op: Option<u8> = if i == 0 { .Some(8) } else if i == 1 { harm } else { aura_op(e.aura()) }
+            let .Some(o) = op else { continue }
+            let .Some(c) = t.spells.change(s, o, t.family) else { continue }
+            least = soft_change(least, c)
+            most = soft_change(most, c)
+        }
+    }
+    least = soft_even(least)
+    most = soft_even(most)
+    if rounds { soft_ends(least, most) } else { (least, most) }
+}
+
+@overflow(wrap)
+fn Teller.lasts(t: Teller, s: gamedata.Spell) -> i32 {
+    let .Some(d) = t.see.tables.duration(s.duration_index()) else { return 0 }
+    let levels = t.level_of(s).to_i32() - s.base_level().to_i32()
+    let ms = std.num.min(d.0 + levels * d.1, d.2)
+    if t.plain { ms } else { t.changed(s, OP_DURATION, ms) }
+}
+
+/// "30 sec", "2 hrs", "2.20 min", "until cancelled".
+fn Teller.time(t: Teller, ms: i32) -> Option<str> {
+    if ms <= 0 { return t.say("SPELL_DURATION_UNTIL_CANCELLED", []) }
+    let (unit, by): (str, i32) = if ms < 60_000 { ("SEC", 1000) } else if ms < 3_600_000 { ("MIN", 60_000) } else if ms < 86_400_000 { ("HOURS", 3_600_000) } else { ("DAYS", 86_400_000) }
+    let amount = ms.to_f64() / by.to_f64()
+    if amount - amount.floor() >= 0.01 { return t.say("SPELL_DURATION_$unit", [.F(amount)]) }
+    let n = ms / by
+    if n != 1 && t.say("INT_SPELL_DURATION_${unit}_P1", [.D(n.to_i64())]) is .Some(x) { return .Some(x) }
+    t.say("INT_SPELL_DURATION_$unit", [.D(n.to_i64())])
+}
+
+priv fn Teller.radius(t: Teller, e: gamedata.Effect) -> Option<f32> { .Some(t.see.tables.table(.SpellRadii).find(e.radius_index())?.f32(1)) }
+
+/// A value as a whole number, and whether it is one.
+priv fn whole_part(v: f32) -> (i32, bool) {
+    let x = v.to_f64()
+    let near = (0.001f32).to_f64()
+    let down = cut_whole(x.floor())
+    let to_top = x.ceil() - x < near
+    if x - x.floor() < near || to_top { (if to_top && down != cut_whole(x.ceil()) { down + 1 } else { down }, true) } else { (down, false) }
+}
+
+/// The text of `$s1`, `$m1`, `$M1`, `$o1` and their like, and the number "point:points" goes by.
+priv fn Teller.points_text(t: Teller, letter: u8, slot: u64, s: gamedata.Spell, scale: f32, level: u32) -> Option<(str, f64)> {
+    let (least, most) = t.points(s, slot, level)
+    if letter | 0x20 == 0x6fu8 {
+        let step = (if s.effect(slot) is .Some(e) { e.period_ms() } else { 0 }).to_i32()
+        let period = if step == 0 { 5000 } else { step }
+        let ms = if period > 0 { t.lasts(s) } else { 0 }
+        if ms > 0 {
+            least = (ms.to_f64() * least.to_f64() / period.to_f64()).to_f32()
+            most = (ms.to_f64() * most.to_f64() / period.to_f64()).to_f32()
+        } else { least = 0.0; most = 0.0 }
+    }
+    let low = (least.abs().to_f64() * scale.to_f64()).to_f32()
+    let high = (most.abs().to_f64() * scale.to_f64()).to_f32()
+    let ((a, a_whole), (b, b_whole)) = (whole_part(low), whole_part(high))
+    let count = if letter == 0x6du8 { if a_whole { a } else { 2i32 } } else if b_whole { b } else { 2i32 }
+    let text = match letter {
+        0x6du8 => if a_whole { "$a" } else { tenths(low.to_f64()) },
+        0x4du8 => if b_whole { "$b" } else { tenths(high.to_f64()) },
+        _ => if least == most {
+            if a_whole || letter != 0x53u8 { "$a" } else { tenths(low.to_f64()) }
+        } else if a_whole && b_whole {
+            t.say("INT_SPELL_POINTS_SPREAD_TEMPLATE", [.D(a.to_i64()), .D(b.to_i64())])?
+        } else if letter == 0x53u8 {
+            t.say("SPELL_POINTS_SPREAD_TEMPLATE", [.F(low.to_f64()), .F(high.to_f64())])?
+        } else {
+            let top = if b_whole { b.to_i64() } else { cut_whole(high.to_f64()).to_i64() + 1 }
+            t.say("INT_SPELL_POINTS_SPREAD_TEMPLATE", [.D(cut_whole(low.to_f64()).to_i64()), .D(top)])?
+        },
+    }
+    .Some((text, count.to_f64()))
+}
+
+priv fn counted(v: i32) -> Option<(str, f64)> { .Some(("$v", v.to_f64())) }
+
+priv fn Teller.token(t: Teller, letter: u8, slot: u64, s: gamedata.Spell, scale: f32, level: u32) -> Option<(str, f64)> {
+    let .Some(e) = s.effect(slot) else { return .None }
+    match (letter | 0x20).to_u32() {
+        // s, m, o
+        0x73 | 0x6d | 0x6f => t.points_text(letter, slot, s, scale, level),
+        // b, f, i, q, u, v
+        0x62 => counted(cut_whole(e.points_per_combo().to_f64())),
+        0x66 => {
+            let v = scale.to_f64() * e.damage_multiple().to_f64()
+            if letter == 0x46u8 { counted(cut_whole(if v < 0.0 { (v - 0.5).ceil() } else { (v + 0.5).floor() })) } else { .Some((tenths(v), v)) }
+        },
+        0x69 => counted(s.max_targets().to_i32()),
+        0x71 => counted(e.misc()),
+        0x75 => counted(s.max_stack().to_i32()),
+        0x76 => counted(s.max_target_level().to_i32()),
+        // d, t, a, h, x, e, n
+        0x64 => { let ms = t.lasts(s); .Some((t.time(ms)?, if ms < 0 { 0.0 } else { ms.to_f64() / 1000.0 })) },
+        0x74 => counted((if s.proc_flags() & 1 != 0 { 5000i32 } else { t.changed(s, 19, e.period_ms().to_i32()) }) / 1000),
+        0x61 => counted(if t.radius(e) is .Some(r) { t.changed(s, 6, cut_whole(r.to_f64())) } else { 0i32 }),
+        0x68 => counted(t.changed(s, 18, s.proc_chance().to_i32())),
+        0x78 => counted(t.changed(s, 17, e.chain_targets().to_i32())),
+        0x65 => { let v = t.changed_part(s, 27, e.multiple()).to_f64(); .Some((tenths(v), v)) },
+        0x6e => counted(t.changed(s, 4, s.proc_charges().to_i32())),
+        // z: where our hearthstone goes
+        0x7a => {
+            let a = t.see.tables.data.area(t.home)?
+            .Some((std.text.from_utf8_lossy(a.name()), 0.0))
+        },
+        // r
+        0x72 => {
+            let v = (if t.see.tables.range(std.num.max(s.range_index(), 1u32)) is .Some(r) { t.changed_part(s, 5, r.most[0]) } else { 0.0f32 }).to_f64()
+            .Some((tenths(v), v.ceil()))
+        },
+        _ => .None,
+    }
+}
+
+// --- Numbers in a sum ---------------------------------------------------------------------------
+
+/// A spell that a text names, and the level it counts with there.
+priv fn Teller.other(t: Teller, id: u32, level: u32) -> Option<(gamedata.Spell, u32)> {
+    let s = t.see.spell(id)?
+    .Some((s, if s.max_level() > 0 { std.num.min(level, s.max_level()) } else { level }))
+}
+
+/// The number a name of `SUM_NAMES` stands for.
+priv fn Teller.number(t: Teller, i: u64, s: gamedata.Spell, level: u32) -> f32 {
+    if i < 10 || (i >= 74 && i < 134) { return t.player_number(SUM_NAMES[i]) }
+    let first: u64 = if i < 22 { 10 } else if i < 24 { 22 } else if i < 34 { 28 } else if i < 40 { 34 } else if i < 50 { 44 } else if i < 60 { 54 } else if i < 68 { 62 } else if i < 74 { 68 } else { 134 }
+    let slot = if i >= first { (i - first) % 3 } else { 0u64 }
+    let .Some(e) = s.effect(slot) else { return 0.0 }
+    match i {
+        n if n >= 10 && n <= 12 => t.points(s, slot, level).0,
+        n if n >= 13 && n <= 15 => t.points(s, slot, level).1,
+        n if n >= 16 && n <= 21 => if t.radius(e) is .Some(r) { t.changed_part(s, 6, r) } else { 0.0 },
+        22 | 23 => t.lasts(s).to_f32() * 0.001,
+        n if n >= 28 && n <= 33 => t.changed(s, 17, e.chain_targets().to_i32()).to_f32(),
+        n if n >= 34 && n <= 39 => if s.proc_flags() & 1 != 0 { 5000.0 } else { t.changed(s, 19, e.period_ms().to_i32()).to_f32() },
+        40 | 41 => t.changed(s, 18, s.proc_chance().to_i32()).to_f32(),
+        42 | 43 => t.changed(s, 4, s.proc_charges().to_i32()).to_f32(),
+        n if n >= 44 && n <= 49 => e.points_per_combo(),
+        50 | 51 => s.max_stack().to_f32(),
+        52 | 53 => s.max_target_level().to_f32(),
+        n if n >= 54 && n <= 59 => t.changed_part(s, 27, e.multiple()),
+        60 | 61 => s.max_targets().to_f32(),
+        n if n >= 62 && n <= 67 => e.damage_multiple(),
+        n if n >= 134 && n <= 139 => t.changed_part(s, 24, e.bonus()),
+        _ => 0.0,
+    }
+}
+
+/// Attack power with what gear and auras add.
+@overflow(wrap)
+priv fn power_at(see: play.See, at: u16) -> f32 {
+    let me = see.me()
+    let mods = see.field(me, at + 1)
+    let sum = see.field(me, at).to_i32() + signed_half(mods & 0xffff) + signed_half(mods >> 16)
+    std.num.max((held_part(see, at + 2) + 1.0) * sum.to_f32(), 0.0f32)
+}
+
+/// A field that holds a fraction, 0 when it holds none.
+priv fn held_part(see: play.See, at: u16) -> f32 {
+    let v = std.f32.from_bits(see.field(see.me(), at))
+    if v > -1.0e9 && v < 1.0e9 { v } else { 0.0 }
+}
+
+/// What gear adds to the damage of a school's spells.
+@overflow(wrap)
+priv fn spell_power(see: play.See, school: u16) -> f32 {
+    let me = see.me()
+    (see.field(me, fields.PLAYER_MOD_DAMAGE_DONE_POS + school) + see.field(me, fields.PLAYER_MOD_DAMAGE_DONE_NEG + school)).to_i32().to_f32()
+}
+
+priv fn Teller.player_number(t: Teller, name: str) -> f32 {
+    let see = t.see
+    let me = see.me()
+    if me == 0 { return 0.0 }
+    match name {
+        "STR" => see.field(me, fields.UNIT_STAT0).to_f32(),
+        "AGI" => see.field(me, fields.UNIT_STAT0 + 1).to_f32(),
+        "STA" => see.field(me, fields.UNIT_STAT0 + 2).to_f32(),
+        "INT" => see.field(me, fields.UNIT_STAT0 + 3).to_f32(),
+        "SPI" => see.field(me, fields.UNIT_STAT0 + 4).to_f32(),
+        "ap" => std.num.max(see.field(me, fields.UNIT_ATTACK_POWER).to_i32(), 0i32).to_f32(),
+        "AP" => power_at(see, fields.UNIT_ATTACK_POWER),
+        "rap" => std.num.max(see.field(me, fields.UNIT_RANGED_ATTACK_POWER).to_i32(), 0i32).to_f32(),
+        "RAP" => power_at(see, fields.UNIT_RANGED_ATTACK_POWER),
+        "mw" => std.num.max(held_part(see, fields.UNIT_MINDAMAGE).floor(), 1.0f32),
+        "MW" => std.num.max(held_part(see, fields.UNIT_MAXDAMAGE).ceil(), 1.0f32),
+        "mws" | "MWS" => see.field(me, fields.UNIT_BASEATTACKTIME).to_f32() * 0.001,
+        "ows" | "OWS" => see.field(me, fields.UNIT_BASEATTACKTIME + 1).to_f32() * 0.001,
+        "rws" | "RWS" => see.field(me, fields.UNIT_RANGEDATTACKTIME).to_f32() * 0.001,
+        "pl" | "PL" => see.level(me).to_f32(),
+        "sp" | "SP" => {
+            let least = spell_power(see, 1)
+            for i in 2u16..=6u16 { if spell_power(see, i) < least { least = spell_power(see, i) } }
+            least
+        },
+        "sph" | "SPH" => spell_power(see, 1),
+        "spfi" | "SPFI" => spell_power(see, 2),
+        "spn" | "SPN" => spell_power(see, 3),
+        "spfr" | "SPFR" => spell_power(see, 4),
+        "sps" | "SPS" => spell_power(see, 5),
+        "spa" | "SPA" => spell_power(see, 6),
+        _ => 0.0,
+    }
+}
+
+// --- Sums, variables and conditions in a text ---------------------------------------------------
+
+/// `${..}` at `open`, with its precision behind it: what it prints, its value, and where it ends.
+priv fn Teller.braced(t: Teller, text: [u8], open: u64, s: gamedata.Spell, level: u32, vars: [Variable]) -> Option<(Option<(str, f32)>, u64)> {
+    let close = seek_byte(text, open, 0x7du8)?
+    let digit = byte_or_nul(text, close + 2)
+    let fine = byte_or_nul(text, close + 1) == 0x2eu8 && digit >= 0x31u8 && digit <= 0x39u8
+    let value = sum_up(text[open + 1..close], vars, { i, of =>
+        if of is .Some(id) { let (o, l) = t.other(id, level)?; .Some(t.number(i, o, l)) } else { .Some(t.number(i, s, level)) }
+    })
+    let .Some(v) = value else { return .Some((.None, close + 1)) }
+    let form = if fine { "%.${digit - 0x30u8}f" } else { "%.0f" }
+    .Some((.Some((ui.fill_in(form, [.F(v.to_f64())]), v)), if fine { close + 3 } else { close + 1 }))
+}
+
+/// The variables a spell's text uses, each of which may use those before it.
+priv fn Teller.define(t: Teller, s: gamedata.Spell, level: u32) -> Vec<Variable> {
+    let vars: Vec<Variable> = []
+    let text = t.goods.variables_of(s.description_variables())
+    let at = seek_byte(text, 0, 0x24u8)
+    while at is .Some(dollar) {
+        let .Some(eq) = seek_byte(text, dollar + 1, 0x3du8) else { break }
+        let .Some(d) = seek_byte(text, dollar + 1, 0x24u8) else { break }
+        let from = d + 1
+        let (open, resume): (Option<u64>, u64) = match byte_or_nul(text, from) {
+            0x7bu8 => (.Some(from), from + 1),
+            0x3fu8 => if t.choose(text, from + 1) is .Some((a, b, next)) { (seek_byte(text[0..b], a, 0x7bu8), next) } else { (.None, from + 1) },
+            _ => (.None, from),
+        }
+        if open is .Some(o) {
+            let (made, next) = t.braced(text, o, s, level, vars) ?? (.None, o + 1)
+            if text[from] == 0x7bu8 { resume = next }
+            let v = Variable { name: std.bytes.Bytes.new(), text: "", value: 0.0, rounded: 0 }
+            if made is .Some((shown, value)) {
+                v = Variable { name: std.bytes.Bytes.new(), text: shown, value, rounded: near_whole(value.to_f64()) }
+                v.name.push_bytes(text[dollar + 1..std.num.max(std.num.min(eq, dollar + 15), dollar + 1)])
+            }
+            vars.push(move v)
+        }
+        at = seek_byte(text, resume, 0x24u8)
+    }
+    move vars
+}
+
+/// `?s123[this][that]`, from behind the `?`: where the chosen text begins and ends, and where all ends.
+priv fn Teller.choose(t: Teller, text: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    let open = seek_byte(text, at, 0x5bu8)?
+    let close = seek_byte(text, open, 0x5du8)?
+    let place: u64 = at
+    let yes = t.holds(text[0..open], mut place)
+    if byte_or_nul(text, close + 1) == 0x3fu8 {
+        let rest = t.choose(text, close + 2)?
+        return .Some(if yes { (open + 1, close, rest.2) } else { rest })
+    }
+    let or_open = seek_byte(text, close, 0x5bu8)?
+    let or_close = seek_byte(text, or_open, 0x5du8)?
+    .Some(if yes { (open + 1, close, or_close + 1) } else { (or_open + 1, or_close, or_close + 1) })
+}
+
+/// A condition: `s1&!s2|(a3)`.
+priv fn Teller.holds(t: Teller, text: [u8], mut at: u64) -> bool {
+    let yes = false
+    while at < text.len() {
+        match text[at] {
+            0x21u8 => {
+                at += 1
+                while at < text.len() {
+                    if is_question(text[at]) { yes = !t.asked(text, mut at); break }
+                    if text[at] == 0x28u8 {
+                        at += 1
+                        yes = !t.holds(text, mut at)
+                        at += 1
+                        break
+                    }
+                    at += 1
+                }
+            },
+            0x26u8 => { if !yes { return false }; at += 1; yes = t.holds(text, mut at) },
+            0x7cu8 => { if yes { return true }; at += 1; yes = t.holds(text, mut at) },
+            0x28u8 => { at += 1; yes = t.holds(text, mut at); at += 1 },
+            0x29u8 => return yes,
+            x => if is_question(x) { yes = t.asked(text, mut at) } else { at += 1 },
+        }
+    }
+    yes
+}
+
+priv fn is_question(x: u8) -> bool { x | 0x20 == 0x73u8 || x | 0x20 == 0x61u8 }
+
+/// `s123`: do we know this spell? `a123`: is it on us?
+@overflow(wrap)
+priv fn Teller.asked(t: Teller, text: [u8], mut at: u64) -> bool {
+    let letter = text[at] | 0x20
+    at += 1
+    let from = at
+    let id: u32 = 0
+    while std.text.is_ascii_digit(byte_or_nul(text, at)) { id = id * 10 + (text[at] - 0x30u8).to_u32(); at += 1 }
+    if at == from { return false }
+    if letter == 0x61u8 { t.auras.find(t.see.me(), id, t.now) is .Some(_) } else { t.spells.has(id) }
+}
+
+/// `$/1000;` and `$*2;` before a token: the factor, and what comes after.
+priv fn scale_at(text: [u8], at: u64) -> Option<(f32, u64)> {
+    let op = byte_or_nul(text, at)
+    if op != 0x2fu8 && op != 0x2au8 { return .None }
+    let end = seek_byte(text, at, 0x3bu8)?
+    let i = at + 1
+    let last = std.num.min(end, at + 8)
+    while i < last && (text[i] == 0x20u8 || (text[i] >= 9u8 && text[i] <= 13u8)) { i += 1 }
+    let minus = i < last && text[i] == 0x2du8
+    if i < last && (minus || text[i] == 0x2bu8) { i += 1 }
+    let n: i32 = 0
+    while i < last && std.text.is_ascii_digit(text[i]) { n = n * 10 + (text[i] - 0x30u8).to_i32(); i += 1 }
+    if minus { n = 0 - n }
+    .Some((if n == 0 { 1.0 } else if op == 0x2fu8 { (1.0 / n.to_f64()).to_f32() } else { n.to_f32() }, end + 1))
+}
+
+/// A spell's text with everything filled in.
+fn Teller.tell(t: Teller, s: gamedata.Spell, text: [u8]) -> str {
+    let level = t.level_of(s)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    t.write(s, text, level, t.define(s, level), mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_letter(x: u8) -> bool { x | 0x20 >= 0x61u8 && x | 0x20 <= 0x7au8 }
+
+priv fn Teller.write(t: Teller, s: gamedata.Spell, text: [u8], level: u32, vars: [Variable], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let last: f64 = 0.0
+    while i < text.len() {
+        if text[i] != 0x24u8 { out.push_byte(text[i]); i += 1; continue }
+        let start = i
+        i += 1
+        match byte_or_nul(text, i) {
+            0x7bu8 => if t.braced(text, i, s, level, vars) is .Some((made, next)) {
+                if made is .Some((shown, v)) { out.push_str(shown); last = near_whole(v.to_f64()).to_f64() } else { out.push_byte(0x24u8) }
+                i = next
+                continue
+            },
+            0x3cu8 => if seek_byte(text, i, 0x3eu8) is .Some(close) {
+                let name = text[i + 1..std.num.min(close, i + 16)]
+                if vars.find_index({ v => !v.name.is_empty() && std.bytes.eq(v.name, name) }) is .Some(k) {
+                    out.push_str(vars[k].text)
+                    last = vars[k].rounded.to_f64()
+                    i = close + 1
+                } else { out.push_byte(0x24u8) }
+                continue
+            },
+            0x3fu8 => {
+                if t.choose(text, i + 1) is .Some((a, b, next)) { t.write(s, text[a..b], level, vars, mut out); i = next } else { i += 1 }
+                continue
+            },
+            _ => {},
+        }
+        let scale: f32 = 1.0
+        if scale_at(text, i) is .Some((f, next)) { scale = f; i = next }
+        let id_at = i
+        let id: u64 = 0
+        while std.text.is_ascii_digit(byte_or_nul(text, i)) { id = std.num.min(id * 10 + (text[i] - 0x30u8).to_u64(), 0x1_0000_0000u64); i += 1 }
+        let id_end = i
+        let letter = byte_or_nul(text, i)
+        if letter | 0x20 == 0x6cu8 || letter | 0x20 == 0x67u8 {
+            // "$lpoint:points;" goes by the last number, "$ghis:her;" by who reads it.
+            if seek_byte(text, i + 1, 0x3bu8) is .Some(end) && seek_byte(text[0..end], i + 1, 0x3au8) is .Some(colon) {
+                let first = if letter | 0x20 == 0x6cu8 { (last - 1.0).abs() < 1.0e-9 } else { (t.see.field(t.see.me(), fields.UNIT_BYTES0) >> 16) & 0xff == 0 }
+                out.push_bytes(if first { text[i + 1..colon] } else { text[colon + 1..end] })
+                i = end + 1
+                continue
+            }
+        }
+        if i >= text.len() { out.push_byte(0x24u8); continue }
+        if !is_letter(letter) {
+            if id_end > id_at { out.push_byte(0x24u8); i = id_end } else { out.push_bytes(text[start..i + 1]); i += 1 }
+            continue
+        }
+        i += 1
+        let slot: u64 = 0
+        let digit = byte_or_nul(text, i)
+        if std.text.is_ascii_digit(digit) { slot = std.num.min(if digit > 0x30u8 { (digit - 0x31u8).to_u64() } else { 0u64 }, 2u64); i += 1 }
+        let (from, at_level) = (s, level)
+        if id_end > id_at && id < 0x1_0000_0000 {
+            let .Some((o, l)) = t.other(id.to_u32(), level) else { out.push_byte(0x24u8); i = id_end; continue }
+            from = o
+            at_level = l
+        }
+        if t.token(letter, slot, from, scale, at_level) is .Some((shown, v)) { out.push_str(shown); last = v } else { out.push_bytes(text[start..i]) }
+    }
+}

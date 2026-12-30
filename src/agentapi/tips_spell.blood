@@ -1,0 +1,287 @@
+/// What the tooltip of a spell, an aura and a talent says: the facts that `ui.spell_lines` puts in lines.
+///
+/// From WrathPlus's crates/wrathplus-app-ui/src/ui_tooltip/{spell_feed,cast_cells,cost_cell}.rs,
+/// wrathplus-app-world/src/spell/resolve.rs, and tooltip_spell.rs and talent.rs in wrathplus-ui/src/script.
+/// Left out: that a talent which lengthens melee range counts with the reach of the one we fight. Our
+/// own reach stands for it.
+namespace agentapi
+
+/// The caster is us, or our pet, whose skill is five for each of its levels.
+fn teller(c: game.Call, goods: Goods, pet: bool = false) -> Teller {
+    let skill: Option<u32> = .None
+    if pet { skill = .Some(c.see.level(my_pet_of(c, c.see.me())).saturating_mul(5)) }
+    Teller {
+        see: c.see, spells: c.game.play.spells, auras: c.game.play.auras, goods, now: c.now, family: c.see.family(), skill,
+        home: if c.game.play.places.home is .Some(h) { h.area } else { 0 },
+    }
+}
+
+/// What it costs a unit of this level, in the points the server counts.
+@overflow(wrap)
+priv fn Teller.cost(t: Teller, s: gamedata.Spell, unit: u64, level: u32) -> u32 {
+    let see = t.see
+    let cost = (level.to_i32() - s.base_level().to_i32()) * s.mana_cost_per_level().to_i32() + s.mana_cost().to_i32()
+    let base = if s.mana_cost_percent() == 0 { 0u32 } else {
+        match s.power_type() { 0 => see.field(unit, fields.UNIT_BASE_MANA), 1 | 6 => 1000u32, 2 | 3 => 100u32, 5 => 1u32, 0xffff_fffe => see.field(unit, fields.UNIT_BASE_HEALTH), _ => 0u32 }
+    }
+    cost += base.to_i32() * s.mana_cost_percent().to_i32() / 100
+    let (flat, times, any) = (0i32, 0.0f32, false)
+    for i in 0u16..7u16 {
+        if s.school_mask() & (1u32 << i.to_u32()) == 0 { continue }
+        let f = see.field(unit, fields.UNIT_POWER_COST_MODIFIER + i).to_i32()
+        let x = std.f32.from_bits(see.field(unit, fields.UNIT_POWER_COST_MULTIPLIER + i))
+        if !(x > -1000.0 && x < 1000.0) { x = 0.0 }
+        if !any || f < flat { flat = f }
+        if !any || x < times { times = x }
+        any = true
+    }
+    let scaled = near_whole(((cost + flat).to_f32().to_f64() * (1.0 + times.to_f64())).to_f32().to_f64())
+    std.num.max(t.changed(s, OP_COST, scaled), 0i32).to_u32()
+}
+
+@overflow(wrap)
+priv fn Teller.cost_each_second(t: Teller, s: gamedata.Spell, level: u32) -> i32 {
+    let v = (level.to_i32() - s.base_level().to_i32()) * s.mana_per_second_per_level().to_i32() + s.mana_per_second().to_i32()
+    if v > 0 && t.spells.change(s, OP_COST, t.family) is .Some(c) { v * c.percent / 100 } else { v }
+}
+
+/// "30 Mana", "1 Blood 1 Frost", "7 Energy". Empty for a spell that costs nothing.
+priv fn Teller.cost_text(t: Teller, s: gamedata.Spell, cost: u32, second: i32) -> str {
+    if s.power_type() == 5 {
+        let .Some(r) = t.see.tables.table(.RuneCosts).find(s.rune_cost()) else { return "" }
+        let out = ""
+        for (key, col) in [("RUNE_COST_BLOOD", 1u64), ("RUNE_COST_UNHOLY", 2), ("RUNE_COST_FROST", 3)] {
+            if r.u32(col) == 0 { continue }
+            let .Some(one) = t.say(key, [.D(r.u32(col).to_i64())]) else { continue }
+            out = if out.is_empty() { one } else { "$out $one" }
+        }
+        return out
+    }
+    let by = match s.power_type() { 1 | 6 => 10u32, 4 => 1000u32, _ => 1u32 }
+    let (all, each) = ((cost / by).to_i64(), (second.to_u32() / by).to_i64())
+    if all < 1 && each <= 0 { return "" }
+    let own = t.goods.power_key(s.power_display())
+    if s.power_display() != 0 && !own.is_empty() {
+        let name = t.text(std.text.from_utf8_lossy(own)) ?? ""
+        return if each > 0 { t.say("POWER_DISPLAY_COST_PER_TIME", [.D(all), .S(name), .D(each)]) ?? "" } else { t.say("POWER_DISPLAY_COST", [.D(all), .S(name)]) ?? "" }
+    }
+    let key = match s.power_type() { 0 => "MANA_COST", 1 => "RAGE_COST", 2 => "FOCUS_COST", 3 => "ENERGY_COST", 4 => "HAPPINESS_COST", 6 => "RUNIC_POWER_COST", _ => "HEALTH_COST" }
+    if each > 0 { t.say("${key}_PER_TIME", [.D(all), .D(each)]) ?? "" } else { t.say(key, [.D(all)]) ?? "" }
+}
+
+const UNLIMITED_YARDS: f32 = 50_000.0
+const SAME_YARDS: f32 = 0.00000023841858
+
+priv fn yards(least_enemy: f32, least: f32, most: f32) -> str {
+    let (a, b) = (near_whole(least.to_f64()), near_whole(most.to_f64()))
+    if least_enemy <= 0.0 { "$b" } else { "$a-$b" }
+}
+
+priv fn one_line(cost: str, range: str) -> Vec<(str, str)> { if cost.is_empty() { if range.is_empty() { [] } else { [(range.clone(), "")] } } else { [(cost.clone(), range.clone())] } }
+
+/// The lines with cost and range. `reach` is that of the caster, `weapon` what a ranged weapon does to
+/// the distance, in per cent.
+priv fn Teller.cost_lines(t: Teller, s: gamedata.Spell, cost: str, reach: f32, weapon: Option<f32>) -> Vec<(str, str)> {
+    if s.attributes(0) & 0x404 != 0 || s.attributes(3) & 0x4000_0000 != 0 { return one_line(cost, "") }
+    let .Some(r) = t.see.tables.range(s.range_index()) else { return one_line(cost, "") }
+    let melee = r.flags & play.RANGE_MELEE != 0
+    let farther = t.changed_part(s, 5, 0.0) != 0.0 || t.changed_part(s, 5, 1.0) != 1.0
+    if melee && !farther { return one_line(cost, t.text("MELEE_RANGE") ?? "") }
+    let ends: [(f32, f32); 2] = [(0.0, 0.0), (0.0, 0.0)]
+    for i in 0u64..2u64 {
+        if melee {
+            ends[i] = (0.0, t.changed_part(s, 5, 0.0) + std.num.max(reach + reach + 1.3333334, 5.0f32))
+            continue
+        }
+        let most = r.most[i]
+        if weapon is .Some(w) && s.attributes(0) & 0x2 != 0 { most *= w * 0.01 }
+        let least = r.least[i]
+        if r.flags & play.RANGE_RANGED != 0 { least = 5.0 + r.least[if play.is_helpful(s) { 1 } else { 0 }] }
+        ends[i] = (least, t.changed_part(s, 5, most))
+    }
+    let (enemy, friend) = (ends[0], ends[1])
+    if (enemy.0 - friend.0).abs() < SAME_YARDS && (enemy.1 - friend.1).abs() < SAME_YARDS { return one_line(cost, t.reach_text(enemy.0, enemy, "")) }
+    let (foes, friends) = (t.reach_text(enemy.0, enemy, "ENEMY"), t.reach_text(enemy.0, friend, "FRIENDLY"))
+    if cost.is_empty() { [(foes.clone(), ""), (foes, friends)] } else { [(" ", foes), (cost.clone(), friends)] }
+}
+
+priv fn Teller.reach_text(t: Teller, least_enemy: f32, ends: (f32, f32), whom: str) -> str {
+    if ends.1 <= 0.0 { return "" }
+    if ends.1 >= UNLIMITED_YARDS { return t.text("SPELL_RANGE_UNLIMITED") ?? "" }
+    let far = yards(least_enemy, ends.0, ends.1)
+    if whom.is_empty() { t.say("SPELL_RANGE", [.S(far)]) ?? "" } else { t.say("SPELL_RANGE_DUAL", [.S(t.text(whom) ?? whom), .S(far)]) ?? "" }
+}
+
+/// How long the cast takes with our speed. `weapon` is a ranged weapon's own time and our time with it.
+@overflow(wrap)
+priv fn Teller.cast_time(t: Teller, s: gamedata.Spell, unit: u64, level: u32, weapon: Option<(u32, u32)>) -> i32 {
+    let .Some(row) = t.see.tables.cast_time(s.cast_time_index()) else { return 0 }
+    let ms = t.changed(s, 10, std.num.max(row.base + row.per_level * (level.to_i32() - s.base_level().to_i32()), row.least))
+    if s.attributes(0) & 0x30 == 0 && s.attributes(3) & 0x2000_0000 == 0 && ms > 0 && unit != 0 {
+        let speed = std.f32.from_bits(t.see.field(unit, fields.UNIT_MOD_CAST_SPEED))
+        if speed >= 0.0 && speed < 1000.0 && (speed - 1.0).abs() >= SAME_YARDS { ms = near_whole((ms.to_f32() * speed).to_f64()) }
+    }
+    if s.attributes(0) & 0x2 != 0 {
+        ms += 500
+        if weapon is .Some((own, ours)) && own != 0 && ours != 0 { ms = cut_whole(ours.to_f64() / own.to_f64() * ms.to_f64()) }
+    }
+    ms
+}
+
+priv fn Teller.cast_text(t: Teller, s: gamedata.Spell, ms: i32, cost: u32) -> str {
+    if ms > 0 {
+        let long = ms > 59_999
+        return t.say(if long { "SPELL_CAST_TIME_MIN" } else { "SPELL_CAST_TIME_SEC" }, [.F((ms.to_f32() / (if long { 60_000.0 } else { 1000.0 })).to_f64())]) ?? ""
+    }
+    let key = if s.attributes(1) & 0x44 != 0 { "SPELL_CAST_CHANNELED" } else if ms < 0 { "SPELL_CAST_TIME_INSTANT" }
+        else if s.attributes(0) & 0x404 != 0 { "SPELL_ON_NEXT_SWING" } else if s.attributes(0) & 0x2 != 0 { "SPELL_ON_NEXT_RANGED" }
+        else if s.power_type() == 0 && cost > 0 { "SPELL_CAST_TIME_INSTANT" } else { "SPELL_CAST_TIME_INSTANT_NO_MANA" }
+    t.text(key) ?? ""
+}
+
+@overflow(wrap)
+priv fn Teller.cooldown_text(t: Teller, s: gamedata.Spell, main_hand: u32, ranged: u32) -> str {
+    let own = t.changed(s, 11, s.recovery_ms().to_i32())
+    let shared = s.category_recovery_ms().to_i32()
+    if t.see.tables.category_flags(s.category()) & 0x1 != 0 && main_hand != 0 { shared = main_hand.to_i32() * shared / 1000 }
+    if s.attributes(0) & 0x2 != 0 && s.attributes(2) & 0x20000 == 0 { shared += ranged.to_i32() }
+    if s.attributes(6) & 0x8000_0000 == 0 { shared = t.changed(s, 11, shared) }
+    let ms = std.num.max(own, shared)
+    if ms < 1 || s.attributes(6) & 0x1 != 0 { return "" }
+    let long = ms > 59_999
+    t.say(if long { "SPELL_RECAST_TIME_MIN" } else { "SPELL_RECAST_TIME_SEC" }, [.F((ms.to_f32() / (if long { 60_000.0 } else { 1000.0 })).to_f64())]) ?? ""
+}
+
+/// Recipes, passive spells, professions and the attack have neither a cast time nor a cooldown to show.
+priv fn has_cast_line(s: gamedata.Spell) -> bool {
+    if s.attributes(0) & 0x40 != 0 { return false }
+    for i in 0u64..3u64 {
+        let .Some(e) = s.effect(i) else { continue }
+        let k = e.kind()
+        if i == 0 && (k == 47 || k == 78) { return false }
+        if s.attributes(0) & 0x20 != 0 && (k == 53 || k == 24 || k == 157 || k == 59) { return false }
+    }
+    true
+}
+
+/// "Wands", "Bows, Guns, Crossbows" or "Melee Weapon".
+fn weapon_kinds(tables: play.Tables, goods: Goods, class: u32, mask: u32) -> str {
+    let group = goods.mask_name(class, mask)
+    if !group.is_empty() { return std.text.from_utf8_lossy(group) }
+    let out = ""
+    let t = tables.table(.ItemSubClasses)
+    for i in 0u64..t.len() {
+        let .Some(row) = t.at(i) else { continue }
+        if row.u32(0) != class || row.u32(1) > 31 || mask & (1u32 << row.u32(1)) == 0 { continue }
+        let name = std.text.from_utf8_lossy(if row.local(27).is_empty() { row.local(10) } else { row.local(27) })
+        if !name.is_empty() { out = if out.is_empty() { name } else { "$out, $name" } }
+    }
+    out
+}
+
+/// "5.00% chance to dodge", for the passive spells that say so, and the attack.
+priv fn chance_text(see: play.See, s: gamedata.Spell) -> str {
+    let kind = if s.effect(0) is .Some(e) { e.kind() } else { 0u32 }
+    let passive = s.attributes(0) & 0x40 != 0
+    let (at, what) = match kind {
+        78 => (fields.PLAYER_CRIT_PERCENTAGE, "crit"),
+        20 if passive => (fields.PLAYER_DODGE_PERCENTAGE, "dodge"),
+        22 if passive => (fields.PLAYER_PARRY_PERCENTAGE, "parry"),
+        23 if passive => (fields.PLAYER_BLOCK_PERCENTAGE, "block"),
+        _ => return "",
+    }
+    ui.fill_in("%.2f%% chance to $what", [.F(held_part(see, at).to_f64())])
+}
+
+/// What we wear in a place, if its template is here.
+priv fn worn_kind(c: game.Call, slot: u8) -> Option<proto.items.Template> {
+    let item = c.see.item_at(play.At { bag: play.OURSELVES, slot })
+    if item == 0 { .None } else { template_of(c, c.see.entry(item)) }
+}
+
+/// All about a spell but what the tooltip is for. `.None` for one that doesn't exist.
+fn spell_facts(mut c: game.Call, goods: Goods, id: u32, pet: bool = false) -> Option<ui.SpellFacts> {
+    if id == 0 { return .None }
+    let _ = c.see.spell(id)?
+    // The names of the reagents come from the server.
+    for i in 0u64..8u64 { let _ = has_template(mut c, if c.see.spell(id) is .Some(s) { s.reagent(i) } else { 0 }) }
+    let s = c.see.spell(id)?
+    let t = teller(c, goods, pet)
+    let unit = if pet { my_pet_of(c, c.see.me()) } else { c.see.me() }
+    let level = t.level_of(s)
+    let (cost, second) = if unit == 0 && pet { (0u32, 0i32) } else { (t.cost(s, unit, level), t.cost_each_second(s, level)) }
+    let ranged: Option<proto.items.Template> = if !pet && s.attributes(0) & 0x2 != 0 { worn_kind(c, 17) } else { .None }
+    let shot_ms = c.see.field(c.see.me(), fields.UNIT_RANGEDATTACKTIME)
+    let (speed, reach_of): (Option<(u32, u32)>, Option<f32>) = if ranged is .Some(w) { (.Some((w.delay_ms, shot_ms)), .Some(w.range)) } else { (.None, .None) }
+    let (cast, cooldown) = ("", "")
+    if has_cast_line(s) {
+        cast = t.cast_text(s, t.cast_time(s, unit, level, speed), cost)
+        cooldown = t.cooldown_text(s, if worn_kind(c, 15) is .Some(w) { w.delay_ms } else { 0 }, shot_ms)
+    }
+    let form: Option<ui.Demand> = .None
+    if s.stances() != 0 && s.attributes(2) & 0x80000 == 0 {
+        let names = ""
+        for i in 0u32..32u32 {
+            if s.stances() & (1u32 << i) == 0 { continue }
+            let .Some(row) = c.see.tables.table(.Forms).find(i + 1) else { continue }
+            let name = std.text.from_utf8_lossy(row.local(2))
+            if !name.is_empty() { names = if names.is_empty() { name } else { "$names, $name" } }
+        }
+        let now = c.see.form(unit)
+        if !names.is_empty() { form = .Some(ui.Demand { name: t.say("SPELL_REQUIRED_FORM", [.S(names)]) ?? "", met: (pet && unit == 0) || (now >= 1 && now <= 32 && s.stances() & (1u32 << (now - 1)) != 0) }) }
+    }
+    let item: Option<ui.Demand> = .None
+    if s.targets() & 0x10 == 0 && s.item_class() >= 0 {
+        let kinds = weapon_kinds(c.see.tables, goods, s.item_class().to_u32(), s.item_subclass_mask())
+        if !kinds.is_empty() { item = .Some(ui.Demand { name: t.say("SPELL_EQUIPPED_ITEM", [.S(kinds)]) ?? "", met: pet || play.worn_refusal(s, c.see, c.kit.shared) is .None }) }
+    }
+    let reagents = ""
+    for i in 0u64..8u64 {
+        let .Some(w) = template_of(c, s.reagent(i)) else { continue }
+        let n = s.reagent_count(i)
+        let one = std.text.from_utf8_lossy(w.name)
+        if n > 1 { one = "$one ($n)" }
+        if c.see.count_item(s.reagent(i), .Carried) < n { one = "|cffff2020$one|r" }
+        reagents = if reagents.is_empty() { "Reagents: $one" } else { "$reagents, $one" }
+    }
+    let mine = play.unit_reach(unit, c.see).reach
+    .Some(ui.SpellFacts {
+        name: std.text.from_utf8_lossy(s.name()),
+        rank: std.text.from_utf8_lossy(s.rank()),
+        dispels: if s.dispel() != 0 && c.see.tables.table(.Dispels).find(s.dispel()) is .Some(r) { std.text.from_utf8_lossy(r.local(1)) } else { "" },
+        costs: t.cost_lines(s, t.cost_text(s, cost, second), mine, reach_of),
+        cast, cooldown, item, form, reagents,
+        chance: chance_text(c.see, s),
+        words: t.tell(s, s.description()),
+        aura: Teller { plain: true, ..t }.tell(s, s.aura_description()),
+    })
+}
+
+/// What a spell's text says, for an item, a set or the next rank of a talent.
+fn spell_says(c: game.Call, goods: Goods, id: u32) -> str { if c.see.spell(id) is .Some(s) && id != 0 { teller(c, goods).tell(s, s.description()) } else { "" } }
+
+// --- Talents ------------------------------------------------------------------------------------
+
+/// The lines about a talent of ours, and the spell they are about.
+fn talent_facts(c: game.Call, goods: Goods, t: play.TalentRow, set: u8) -> (u32, ui.TalentFacts) {
+    let rank = rank_in(c, t.row.id(), set)
+    let most = t.ranks()
+    let missing: Vec<str> = []
+    let ok = true
+    if t.tier() > 0 && spent_in(c, t.tab(), set) < t.tier() * 5 {
+        ok = false
+        let tree = if c.see.tables.table(.TalentTabs).find(t.tab()) is .Some(r) { std.text.from_utf8_lossy(r.local(1)) } else { "" }
+        missing.push(ui.fill_in(std.text.from_utf8_lossy(goods.text("TOOLTIP_TALENT_TIER_POINTS")), [.D((t.tier() * 5).to_i64()), .S(tree)]))
+    }
+    let (needs, needs_rank) = t.needs()
+    if needs != 0 && c.see.tables.talent(needs) is .Some(o) && rank_in(c, needs, set) < needs_rank + 1 {
+        ok = false
+        let name = if c.see.spell(o.spell(0)) is .Some(s) { std.text.from_utf8_lossy(s.name()) } else { "" }
+        let n = needs_rank + 1
+        let key = if n != 1 && !goods.text("TOOLTIP_TALENT_PREREQ_P1").is_empty() { "TOOLTIP_TALENT_PREREQ_P1" } else { "TOOLTIP_TALENT_PREREQ" }
+        missing.push(ui.fill_in(std.text.from_utf8_lossy(goods.text(key)), [.D(n.to_i64()), .S(name)]))
+    }
+    let next: Option<str> = if rank > 0 && rank < most { .Some(spell_says(c, goods, t.spell(rank.to_u64()))) } else { .None }
+    let learn = ok && rank < most && c.game.play.progress.free_points(c.see) > 0
+    (t.spell(std.num.max(rank, 1).to_u64() - 1), ui.TalentFacts { like_spell: t.row.u32(19) & 1 != 0, rank, ranks: most, missing, next, can_learn: learn })
+}
