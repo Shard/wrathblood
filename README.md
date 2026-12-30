@@ -84,6 +84,7 @@ For comparison, the same load with WrathPlus's own protocol code, in a small tes
 ## Work on it
 
 - [AGENTS.md](AGENTS.md) has the rules, [docs/DESIGN.md](docs/DESIGN.md) the design.
+- `tools/gfx-fetch` brings the graphics library that the viewer and the cameras need. Run it once in a fresh copy; `tools/check` does so by itself. The client doesn't need it.
 - `tools/check` runs everything there is to check, in less than a minute. If you have a second fake realm to test against, name it in `FAKEREALM`: the script says what it must do.
 - `tools/measure 10` makes the table above again, in about three minutes.
 

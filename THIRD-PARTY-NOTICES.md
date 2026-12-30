@@ -5,3 +5,4 @@
 - **[Recast Navigation](https://github.com/recastnavigation/recastnavigation)'s Detour**, zlib licence, as WrathPlus has it. In `src/nav/native`, with its `License.txt`.
 - **[skrifa](https://github.com/googlefonts/fontations) 0.40**, MIT or Apache-2.0, copyright 2019 Colin Rothfels. `src/ui/hint.blood`, which runs the programs in TrueType fonts, is ported from it.
 - **[Lua](https://www.lua.org) 5.1.5**, MIT, with WrathPlus's changes and ours. In `src/luavm/native/lua`, with its `LICENSE`; `src/luavm/native/PATCHES.md` lists our changes.
+- **[wgpu-native](https://github.com/gfx-rs/wgpu-native) v29.0.1.1**, MIT or Apache-2.0, with the [WebGPU headers](https://github.com/webgpu-native/webgpu-headers), BSD-3-Clause, copyright 2019-2023 the WebGPU native developers. `tools/gfx-fetch` brings them; they are linked into the programs that draw and are not kept here.

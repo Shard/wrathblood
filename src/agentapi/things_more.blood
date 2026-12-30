@@ -18,6 +18,8 @@ fn things_heard(news: game.News, mut c: game.Call, mut m: Mind) {
                 for i in 0u64..c.game.play.loot.rows.len() { let _ = has_template(mut c, c.game.play.loot.rows[i].item) }
             },
             .Shop(.Opened) => for i in 0u64..c.game.play.shop.wares.len() { let _ = has_template(mut c, c.game.play.shop.wares[i].item) },
+            // The game's own mail window asks for the list as it opens. Without one we do.
+            .Letters(.Opened) => { let _ = c.game.play.letters.list(c.now, mut c.kit.tx) },
             .Letters(.Changed) => {
                 m.things.papers_due = true
                 for i in 0u64..c.game.play.letters.all.len() {
@@ -229,25 +231,51 @@ priv fn fold_sums(mut all: Vec<i32>) {
     }
 }
 
-/// What the item in a link gives. `.Err` when it is an heirloom, `.Ok(.None)` while it isn't known.
-priv fn sums_of(mut c: game.Call, link: [u8]) -> Result<Option<ItemSums>, bool> {
+/// What the item in a link gives. `.Ok(.None)` while it isn't known, and `.Err` for an heirloom without the
+/// tables that say how it grows.
+priv fn sums_of(mut c: game.Call, goods: Goods, link: [u8]) -> Result<Option<ItemSums>, bool> {
     let from: u64 = 0
     while from + 5 <= link.len() && link[from..from + 5] != b"item:" { from += 1 }
     if from + 5 > link.len() { return .Ok(.None) }
     let id = read_digits(link[from + 5..])
     if id < 1 || id > 0x7fff_ffff || !has_template(mut c, id.to_u32()) { return .Ok(.None) }
     let .Some(t) = template_of(c, id.to_u32()) else { return .Ok(.None) }
-    if t.scaling != 0 { return .Err(true) }
     let s = ItemSums { dps: 0.0, all: Vec.with_capacity(SUMS) }
     for _ in 0u64..SUMS { s.all.push(0) }
+    if t.scaling != 0 {
+        if goods.heirlooms.growths.is_empty() { return .Err(true) }
+        let named = item_field(link, 8)
+        let level = if named > 0 && named <= 0xffff_ffff { named.to_u32() } else { 0u32 }
+        if goods.heirlooms.at(t.scaling, t.scaling_mask, level, c.see.level(c.see.me()), t.level) is .Ok(grown) {
+            let .Some(g) = grown else { return .Ok(.Some(s)) }
+            for k in 0u64..10 { if g.kinds[k] > 0 { add_stat(mut s.all, g.kinds[k].to_u32(), g.stats[k]) } }
+            if g.armor is .Some(n) { s.all[0] = n } else { add_guard(mut s.all, t) }
+            if g.dps is .Some(n) { s.dps = n } else { s.dps = hits(t) }
+            s.all[56] += g.spell_power
+            fold_sums(mut s.all)
+            return .Ok(.Some(s))
+        }
+    }
     for i in 0u64..std.num.min(t.stat_count.to_u64(), 10) { add_stat(mut s.all, t.stats[i].kind, t.stats[i].value) }
-    s.all[0] = std.num.min(t.armor, 0x7fff_ffffu32).to_i32()
-    for i in 0u64..6 { s.all[i + 1] = t.resistances[i] }
+    add_guard(mut s.all, t)
     for x in t.sockets { for k in 0u64..4 { if x.color & (1u32 << k.to_u32()) != 0 { s.all[69 + k] += 1 } } }
     s.all[60] = std.num.min(t.block, 0x7fff_ffffu32).to_i32()
-    if t.delay_ms != 0 { for x in t.damage { s.dps += (x.min + x.max) * 0.5 / (t.delay_ms.to_f32() * 0.001) } }
+    s.dps = hits(t)
     fold_sums(mut s.all)
     .Ok(.Some(s))
+}
+
+/// Armor and the resistances of a template.
+priv fn add_guard(mut all: Vec<i32>, t: proto.items.Template) {
+    all[0] = std.num.min(t.armor, 0x7fff_ffffu32).to_i32()
+    for i in 0u64..6 { all[i + 1] = t.resistances[i] }
+}
+
+/// The damage that a template does in a second.
+priv fn hits(t: proto.items.Template) -> f32 {
+    let sum: f32 = 0.0
+    if t.delay_ms != 0 { for x in t.damage { sum += (x.min + x.max) * 0.5 / (t.delay_ms.to_f32() * 0.001) } }
+    sum
 }
 
 priv fn stat_word(kind: u64) -> str {
@@ -286,23 +314,23 @@ priv fn push_sums(vm: luavm.Vm, s: ItemSums, at: i32) -> i32 needs { luavm.Lua }
     1
 }
 
-const NO_HEIRLOOMS: str = "GetItemStats: wrathblood can't work out the numbers of an heirloom"
+const NO_HEIRLOOMS: str = "GetItemStats: the files that say how heirlooms grow aren't loaded"
 
 /// GetItemStats(link [, table]) -> table with the numbers by the names of their texts. Nothing until the
 /// item is known. Like WrathPlus's it leaves out what an enchantment, a suffix or a spell adds.
-fn get_item_stats(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_item_stats(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let link = vm.bytes(1)
     if link is .None || !(vm.kind(2) is .None || vm.kind(2) is .Nil || vm.kind(2) is .Table) { return vm.fail("Usage: GetItemStats(itemLink[, statTable])") }
-    let .Ok(found) = sums_of(mut c, (link ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Ok(found) = sums_of(mut c, goods, (link ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
     let .Some(s) = found else { return 0 }
     push_sums(vm, s, 2)
 }
 
-fn get_item_stat_delta(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_item_stat_delta(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let (a, b) = (vm.bytes(1), vm.bytes(2))
     if a is .None || b is .None || !(vm.kind(3) is .None || vm.kind(3) is .Nil || vm.kind(3) is .Table) { return vm.fail("Usage: GetItemStatSummary(itemLink1, itemLink2[, statTable])") }
-    let .Ok(one) = sums_of(mut c, (a ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
-    let .Ok(two) = sums_of(mut c, (b ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Ok(one) = sums_of(mut c, goods, (a ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
+    let .Ok(two) = sums_of(mut c, goods, (b ?? std.bytes.Bytes.new()).view_of()) else { return vm.fail(NO_HEIRLOOMS) }
     let .Some(x) = one else { return 0 }
     let .Some(y) = two else { return 0 }
     push_sums(vm, less(x, y), 3)
