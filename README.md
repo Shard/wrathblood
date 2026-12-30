@@ -155,7 +155,7 @@ What nobody has tried:
 
 - **Hundreds of playing characters for hours.** The longest run was 64 for twenty minutes. A thousand have played for less than a minute at a time.
 - **A real screen and real speakers.** The window was tested hidden, with orders in place of mouse and keys, and the sound went into files.
-- **Servers other than one leyline** on the same machine. It is young itself. The group finder has only met a made-up server.
+- **Servers other than one leyline** on the same machine. It is young itself. The group finder has brought one group of five into the Deadmines there, and nobody has tried its raid browser on a real server.
 - **Linux,** and high levels: agents have played by themselves up to level 3. Dungeons, raids, battlegrounds and arenas have their functions and windows, but no group has gone through one.
 
 What is missing:
