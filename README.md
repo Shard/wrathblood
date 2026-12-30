@@ -163,7 +163,7 @@ What is missing:
 - **Warden.** A session ends when the server asks for it, because we have no answer.
 - **Server names.** Addresses must be numbers, because looking a name up would hold up every session of a thread.
 - **A crash ends its whole process,** and with it the up to 250 sessions there. They log in again after a second or two.
-- **Some functions that Lua can call in WrathPlus:** tickets to game masters and the pages of help, and aiming and seats in vehicles, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
+- **Some functions that Lua can call in WrathPlus:** tickets to game masters and the pages of help, most of all. Their window opens, is empty and says that no ticket can be written. Some thirty others raise an error with their name, such as complaints about a letter or a line of chat. Without the interface they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
 - **Some answers differ from WrathPlus's.** `GetQuestResetTime()` counts to 6 o'clock by the realm's clock and not by what the server says. Of 712 functions called with 60 different sets of arguments each, 89% of the answers were the same, and 23 functions still raise an error now and then where WrathPlus answers.
 - **Some of the sounds:** there are none on Linux, the introduction films and their narrator are missing, and every river sounds as if it stood still.
 - **Speech bubbles,** and `$` words in what creatures say about others.

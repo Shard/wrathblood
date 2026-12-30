@@ -1,9 +1,14 @@
 /// Battlegrounds, arenas and their teams, and the raids we are bound to, for the game's own windows.
 ///
 /// From wrathplus-ui/src/script/{battlefield_queue,battlefield_score,battlefield_positions,wrath_arena,
-/// wrath_saved_instances}.rs and wrathplus-app-ui/src/ui_battlefield.rs.
+/// wrath_saved_instances,wrath_static_popup,wrath_unit_popup}.rs, unit/wrath_queries.rs and wrathplus-app-ui/src/
+/// ui_battlefield.rs.
 ///
-/// Left out: the pictures of the vehicles of Wintergrasp on the map. How the members of an arena team are sorted is in
+/// - `GetInstanceLockTimeRemaining` counts all bosses before the dead ones, as the game's StaticPopup.lua reads it.
+///   WrathPlus has them the other way round.
+///
+/// Left out: the pictures of the vehicles of Wintergrasp on the map, and what the server answers to a report, which
+/// WrathPlus doesn't read either. How the members of an arena team are sorted is in
 /// front_charters_teams.blood.
 namespace agentapi
 
@@ -35,6 +40,7 @@ pub enum BattleFn {
     GetNumBattlefieldPositions, GetBattlefieldPosition, GetNumBattlefieldFlagPositions, GetBattlefieldFlagPosition, RequestBattlefieldPositions,
     GetWorldPVPQueueStatus, BattlefieldMgrQueueRequest, BattlefieldMgrExitRequest, BattlefieldMgrEntryInviteResponse, BattlefieldMgrQueueInviteResponse,
     GetNumSavedInstances, GetSavedInstanceInfo, SetSavedInstanceExtend,
+    GetInstanceLockTimeRemaining, GetInstanceLockTimeRemainingEncounter, RespondInstanceLock, ReportPlayerIsPVPAFK, PlayerIsPVPInactive,
     ArenaTeamRoster, GetArenaTeam, IsArenaTeamCaptain, IsInArenaTeam, GetNumArenaTeamMembers, GetArenaTeamRosterInfo, GetArenaTeamRosterSelection,
     SetArenaTeamRosterSelection, SetArenaTeamRosterShowOffline, GetArenaTeamRosterShowOffline, AcceptArenaTeam, DeclineArenaTeam, ArenaTeamLeave,
     ArenaTeamDisband, ArenaTeamInviteByName, ArenaTeamUninviteByName, ArenaTeamSetLeaderByName,
@@ -49,6 +55,11 @@ fn BattleFn.doc(f: BattleFn) -> str {
         .AcceptBattlefieldPort => "AcceptBattlefieldPort(index, accept)",
         .GetBattlefieldScore => "GetBattlefieldScore(index) -> name, killingBlows, honorableKills, deaths, honor, faction, 0, race, class, CLASS, damage, healing",
         .GetSavedInstanceInfo => "GetSavedInstanceInfo(index) -> name, id, seconds, difficulty, locked, extended, idHigh, isRaid, maxPlayers, difficultyName",
+        .GetInstanceLockTimeRemaining => "GetInstanceLockTimeRemaining() -> seconds until we are bound to this instance, extended, bosses, dead",
+        .GetInstanceLockTimeRemainingEncounter => "GetInstanceLockTimeRemainingEncounter(index) -> name, icon, isDead of a boss of it",
+        .RespondInstanceLock => "RespondInstanceLock(accept): stays and is bound, or leaves",
+        .ReportPlayerIsPVPAFK => "ReportPlayerIsPVPAFK(unit or name): says that somebody of our group stands idle in a battle",
+        .PlayerIsPVPInactive => "PlayerIsPVPInactive(unit or name) -> true | false: he was reported as idle",
         .GetArenaTeam => "GetArenaTeam(team) -> name, size, rating, weekPlayed, weekWins, seasonPlayed, seasonWins, playerPlayed, seasonPlayerPlayed, rank, playerRating, colors ...",
         _ => "${name_of(f)}: see the game's PVPFrame.lua, WorldStateFrame.lua and RaidFrame.lua",
     }
@@ -353,9 +364,9 @@ fn BattleFn.call(f: BattleFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: l
                 vm.push_bool(b.extended)
                 vm.push((b.id >> 32).to_f64())
                 vm.push_bool(raid)
-                let words = if raid { ["RAID_DIFFICULTY1", "RAID_DIFFICULTY2", "RAID_DIFFICULTY3", "RAID_DIFFICULTY4"] } else { ["DUNGEON_DIFFICULTY1", "DUNGEON_DIFFICULTY2", "", ""] }
+                let word = difficulty_word(raid, b.difficulty)
                 vm.push(if raid { if b.difficulty % 2 == 1 { 25.0 } else { 10.0 } } else { 5.0 })
-                if b.difficulty < 4 && !words[b.difficulty.to_u64()].is_empty() { push_word(vm, words[b.difficulty.to_u64()]) } else { vm.push_text("") }
+                if word.is_empty() { vm.push_text("") } else { push_word(vm, word) }
                 return 10
             }
             vm.push_nil()
@@ -372,14 +383,71 @@ fn BattleFn.call(f: BattleFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: l
         },
         .SetSavedInstanceExtend => {
             if n is .None || vm.kind(2) != .Bool { return vm.fail("Usage: SetSavedInstanceExtend(index, extend)") }
-            if x >= 1.0 && x < 1000.0 { refused(c.game.play.instances.extend(x.to_u64() - 1, vm.truth(2), mut c.kit.tx), mut m, goods, c.now) }
+            if x >= 1.0 && x < 1000.0 { extend_lock(x.to_u64() - 1, vm.truth(2), mut c, mut m, goods) }
             0
+        },
+        .GetInstanceLockTimeRemaining => {
+            let (seconds, extended, all, dead) = if c.game.play.instances.lock(c.now) is .Some((ms, w)) {
+                let (all, dead) = count_bosses(c, c.game.map, c.game.play.instances.here().0.to_u32(), w.bosses)
+                (ms / 1000, w.extended, all, dead)
+            } else { (0u64, false, 0u32, 0u32) }
+            vm.push(seconds.to_f64())
+            vm.push_bool(extended)
+            vm.push(all.to_f64())
+            vm.push(dead.to_f64())
+            4
+        },
+        .GetInstanceLockTimeRemainingEncounter => {
+            let .Some(index) = whole_at(vm, 1) else { return vm.fail("Usage: GetInstanceLockTimeRemainingEncounter(encounterIndex)") }
+            let lock = c.game.play.instances.lock(c.now)
+            let place: Option<(u32, u32)> = if lock is .Some(_) { .Some((c.game.map, c.game.play.instances.here().0.to_u32())) } else { .None }
+            push_boss(c, vm, place, index, if lock is .Some((_, w)) { w.bosses } else { 0 })
+        },
+        .RespondInstanceLock => {
+            let _ = c.game.play.instances.answer_warning(vm.truth(1), c.now, mut c.kit.tx)
+            0
+        },
+        .ReportPlayerIsPVPAFK => {
+            let .Some(name) = vm.text(1) else { return vm.fail("Usage: ReportPlayerIsPVPAFK(\"unit\")") }
+            let who = unit(c, m, name)
+            if who != c.see.me() && c.game.play.party.has(who) { play.send_guid(mut c.kit.tx, wire.CMSG_REPORT_PVP_AFK, who) }
+            0
+        },
+        .PlayerIsPVPInactive => {
+            let who = if vm.text(1) is .Some(name) { unit(c, m, name) } else { 0u64 }
+            vm.push_bool(who != 0 && c.game.play.auras.find(who, INACTIVE, c.now) is .Some(_))
+            1
         },
         _ => {
             if n is .None && !(f is .AcceptArenaTeam || f is .DeclineArenaTeam || f is .SetArenaTeamRosterShowOffline || f is .GetArenaTeamRosterShowOffline || f is .IsInArenaTeam) { return vm.fail("Usage: ${name_of(f)}(team)") }
             arena_call(f, team, mut c, mut m, vm)
         },
     }
+}
+
+/// The aura of whom enough others reported.
+const INACTIVE: u32 = 43681
+
+/// Keeps a raid past its reset, or no longer, and says so.
+priv fn extend_lock(row: u64, on: bool, mut c: game.Call, mut m: Mind, goods: Goods) {
+    let lock: Option<proto.instances.Bound> = .None
+    let n = 0u64
+    c.game.play.instances.each(c.now, { b =>
+        if n == row { lock = .Some(b) }
+        n += 1
+    })
+    let no = c.game.play.instances.extend(row, on, mut c.kit.tx)
+    refused(no, mut m, goods, c.now)
+    if no is .None && lock is .Some(b) && c.see.tables.data.map(b.map) is .Some(x) {
+        let word = difficulty_word(x.instance_type() == 2, b.difficulty)
+        let full = if word.is_empty() { copy_bytes(x.name()) } else { fill_text(goods.text("DUNGEON_NAME_WITH_DIFFICULTY"), [.Text(x.name()), .Text(goods.text(word))]) }
+        m.chat_line("SYSTEM", if on { "RAID_INSTANCE_LOCK_EXTENDED" } else { "RAID_INSTANCE_LOCK_NOT_EXTENDED" }, [.Text(full.view_of())], c.now)
+    }
+}
+
+/// The global text for how hard a raid or a dungeon is, "" for what there isn't.
+priv fn difficulty_word(raid: bool, difficulty: u32) -> str {
+    if difficulty >= (if raid { 4 } else { 2 }) { "" } else if raid { "RAID_DIFFICULTY${difficulty + 1}" } else { "DUNGEON_DIFFICULTY${difficulty + 1}" }
 }
 
 /// The kind of battle whose list we have, or else the one asked for last.

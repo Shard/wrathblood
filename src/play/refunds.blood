@@ -1,0 +1,112 @@
+/// What can be sold back for all that it cost: things bought with honour, tokens or arena points, for two hours
+/// of play.
+///
+/// From wrathplus-app-ui/src/ui_native/wrath_item_refunds.rs. Who carries such an item asks for its price once.
+/// Differences: nothing is asked ahead for a session without windows, whose Lua asks when it looks; and what the
+/// server says to a refund is told (`Refunded`), which WrathPlus leaves out.
+///
+/// The server says when the thing was bought, on the clock of the whole time we have played this character. WrathPlus takes that
+/// for the time since then, and so offers nothing to whoever has played for two hours. Here that clock is asked for too.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum RefundNote {
+    /// What an item cost is known now.
+    Known { item: u64 },
+    /// It went back, and what was paid for it is ours again: the next notes say what.
+    Refunded { item: u64 },
+    PointsBack { copper: u32, honor: u32, arena: u32 },
+    TokensBack { entry: u32, count: u32 },
+    /// It stays with us.
+    Refused { item: u64, error: u32 },
+}
+
+/// In ITEM_FIELD_FLAGS: it can be given back.
+const REFUNDABLE: u32 = 0x1000
+const REFUND_SECONDS: u32 = 7200
+
+/// More such things than bags have places. What comes past it isn't kept.
+const MOST_REFUNDS: u64 = 256
+
+priv struct Refund {
+    item: u64,
+    /// What SMSG_PLAYED_TIME would have said when we bought it.
+    bought_s: Option<u32> = .None,
+    /// Until when it goes back. 0 while the server hasn't said it.
+    until_ms: u64 = 0,
+    cost: proto.items.Cost,
+}
+
+pub struct Refunds { priv rows: Vec<Refund> }
+
+pub fn Refunds.new() -> Refunds { Refunds { rows: [] } }
+
+const NO_COST: proto.items.Cost = proto.items.Cost { money: 0, honor: 0, arena: 0, items: [(0, 0); 5] }
+
+pub fn See.refundable(s: See, item: u64) -> bool { item != 0 && s.field(item, fields.ITEM_FLAGS) & REFUNDABLE != 0 }
+
+/// Asks what an item cost, unless it can't go back or was asked for before.
+pub fn Refunds.ask(mut r: Refunds, item: u64, see: See, mut tx: std.bytes.Bytes) {
+    if !see.refundable(item) || r.rows.len() >= MOST_REFUNDS || r.rows.find_index({ x => x.item == item }) is .Some(_) { return }
+    r.rows.push(Refund { item, cost: NO_COST })
+    send_guid(mut tx, wire.CMSG_ITEM_REFUND_INFO, item)
+}
+
+/// Asks it for all that we carry and wear.
+pub fn Refunds.ask_all(mut r: Refunds, see: See, mut tx: std.bytes.Bytes) {
+    see.each_item(.OnUs, { _, item =>
+        r.ask(item, see, mut tx)
+        true
+    })
+    // What we no longer have.
+    if !r.rows.is_empty() { r.rows.retain({ x => see.known(x.item) }) }
+}
+
+/// What it cost, and for how many seconds it can still go back.
+pub fn Refunds.of(r: Refunds, item: u64, now_ms: u64, see: See) -> Option<(proto.items.Cost, u32)> {
+    if !see.refundable(item) { return .None }
+    let i = r.rows.find_index({ x => x.item == item })?
+    let left = (r.rows[i].until_ms.saturating_sub(now_ms) / 1000).to_u32()
+    if left == 0 { .None } else { .Some((r.rows[i].cost, left)) }
+}
+
+/// Gives it back.
+pub fn Refunds.give_back(_r: Refunds, item: u64, mut tx: std.bytes.Bytes) { send_guid(mut tx, wire.CMSG_ITEM_REFUND, item) }
+
+/// SMSG_PLAYED_TIME, which `Progress` reads too.
+fn Refunds.played(mut r: Refunds, body: [u8], now_ms: u64, mut notes: Notes) {
+    let .Some(t) = proto.progress.read_played(body) else { return }
+    for x in mut r.rows {
+        let .Some(bought) = x.bought_s else { continue }
+        if x.until_ms == 0 { notes.add(.Refunds(.Known { item: x.item })) }
+        x.until_ms = later(now_ms, REFUND_SECONDS.saturating_sub(t.total.saturating_sub(bought)).to_u64() * 1000)
+    }
+}
+
+pub fn Refunds.packet(mut r: Refunds, op: u16, body: [u8], mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_ITEM_REFUND_INFO_RESPONSE => {
+            let .Some(f) = proto.items.read_refundable(body) else { return notes.spoiled() }
+            if r.rows.find_index({ x => x.item == f.item }) is .Some(i) {
+                r.rows[i].bought_s = .Some(f.bought_s)
+                r.rows[i].cost = f.cost
+            } else if r.rows.len() < MOST_REFUNDS { r.rows.push(Refund { item: f.item, bought_s: .Some(f.bought_s), cost: f.cost }) }
+            ask_played(false, mut notes.tx)
+        },
+        wire.SMSG_ITEM_REFUND_RESULT => {
+            let .Some(f) = proto.items.read_refunded(body) else { return notes.spoiled() }
+            let .Some(cost) = f.cost else {
+                notes.add(.Refunds(.Refused { item: f.item, error: f.error }))
+                return true
+            }
+            r.rows.retain({ x => x.item != f.item })
+            notes.add(.Refunds(.Refunded { item: f.item }))
+            if cost.money != 0 || cost.honor != 0 || cost.arena != 0 { notes.add(.Refunds(.PointsBack { copper: cost.money, honor: cost.honor, arena: cost.arena })) }
+            for (entry, count) in cost.items { if entry != 0 && count != 0 { notes.add(.Refunds(.TokensBack { entry, count })) } }
+        },
+        _ => { return false },
+    }
+    true
+}
+
+pub fn Refunds.heap(r: Refunds) -> u64 { r.rows.cap() * std.mem.size_of<Refund>() }

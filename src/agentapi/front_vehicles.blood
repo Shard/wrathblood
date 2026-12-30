@@ -1,0 +1,287 @@
+/// Vehicles: their seats, who sits in them, changing seats and putting somebody out, aiming, the picture of the seats,
+/// and the bar of whoever steers somebody else.
+///
+/// From wrathplus-ui/src/script/{wrath_vehicle,wrath_vehicle_power,wrath_game_queries,wrath_raid_units,
+/// wrath_static_popup}.rs and wrathplus-app-ui/src/{ui_vehicle,ui_raid_vehicles}.rs. `play.Vehicles` has the seats and
+/// the orders.
+///
+/// - The keys that raise and lower the aim do it for as long as they are held, at the speed that the vehicle's row
+///   has for it. In WrathPlus they do nothing.
+/// - The angle goes to the server, with the movement of a vehicle whose row allows it. WrathPlus tells it only from
+///   the air or the water.
+/// - VEHICLE_ANGLE_UPDATE, and the rest of the UNIT_ENTERED_VEHICLE that the windows read, aren't in WrathPlus. What
+///   the fourth and fifth value of that event are isn't known: no stock window reads them.
+/// - Whoever rides a mammoth has its seats, also those that he doesn't sit in.
+///
+/// Left out: what the strength of a shot is good for. `VehicleAimSetNormPower` keeps it, and no cast tells it.
+namespace agentapi
+
+@derive(Copy, Show, bind.Pack)
+pub enum VehicleFn {
+    UnitVehicleSkin, UnitVehicleSeatCount, UnitVehicleSeatInfo, UnitSwitchToVehicleSeat, CanEjectPassengerFromSeat, EjectPassengerFromSeat,
+    GetVehicleUIIndicator, GetVehicleUIIndicatorSeat, IsUsingVehicleControls, UnitTargetsVehicleInRaidUI, UnitIsControlling,
+    IsVehicleAimAngleAdjustable, IsVehicleAimPowerAdjustable, VehicleAimGetAngle, VehicleAimGetNormAngle, VehicleAimRequestAngle,
+    VehicleAimRequestNormAngle, VehicleAimIncrement, VehicleAimDecrement, VehicleAimUpStart, VehicleAimUpStop, VehicleAimDownStart,
+    VehicleAimDownStop, VehicleAimGetNormPower, VehicleAimSetNormPower, GetNumBattlefieldVehicles, GetBattlefieldVehicleInfo,
+    GetPossessInfo, IsPossessBarVisible,
+}
+
+fn VehicleFn.doc(f: VehicleFn) -> str {
+    match f {
+        .UnitVehicleSkin => "UnitVehicleSkin(unit) -> \"Natural\" | \"Mechanical\"",
+        .UnitVehicleSeatCount => "UnitVehicleSeatCount(unit) -> how many seats its vehicle has",
+        .UnitVehicleSeatInfo => "UnitVehicleSeatInfo(unit, seatIndex) -> \"None\" | \"Root\" | \"Child\", who sits there, nil, canBeThrownOut, canSwitch",
+        .UnitSwitchToVehicleSeat => "UnitSwitchToVehicleSeat(\"player\", seatIndex)",
+        .CanEjectPassengerFromSeat => "CanEjectPassengerFromSeat(seatIndex) -> true | false",
+        .EjectPassengerFromSeat => "EjectPassengerFromSeat(seatIndex): throws out who sits there",
+        .GetVehicleUIIndicator => "GetVehicleUIIndicator(indicatorID) -> texture, seats",
+        .GetVehicleUIIndicatorSeat => "GetVehicleUIIndicatorSeat(indicatorID, indicatorSeatIndex) -> seat, x, y",
+        .IsUsingVehicleControls => "IsUsingVehicleControls() -> 1 | nil",
+        .UnitTargetsVehicleInRaidUI => "UnitTargetsVehicleInRaidUI(unit) -> true | false",
+        .UnitIsControlling => "UnitIsControlling(unit) -> 1 | nil: it has a charmed or summoned one",
+        .IsVehicleAimAngleAdjustable => "IsVehicleAimAngleAdjustable() -> 1 | nil",
+        .IsVehicleAimPowerAdjustable => "IsVehicleAimPowerAdjustable() -> 1 | nil",
+        .VehicleAimGetAngle => "VehicleAimGetAngle() -> radians, above 0 is up",
+        .VehicleAimGetNormAngle => "VehicleAimGetNormAngle() -> 0 for as low as it goes, 1 for as high",
+        .VehicleAimRequestAngle => "VehicleAimRequestAngle(radians)",
+        .VehicleAimRequestNormAngle => "VehicleAimRequestNormAngle(0 .. 1)",
+        .VehicleAimIncrement => "VehicleAimIncrement([radians]): higher, by 0.1 if nothing is said",
+        .VehicleAimDecrement => "VehicleAimDecrement([radians]): lower, by 0.1 if nothing is said",
+        .VehicleAimUpStart => "VehicleAimUpStart(): higher until VehicleAimUpStop()",
+        .VehicleAimUpStop => "VehicleAimUpStop()",
+        .VehicleAimDownStart => "VehicleAimDownStart(): lower until VehicleAimDownStop()",
+        .VehicleAimDownStop => "VehicleAimDownStop()",
+        .VehicleAimGetNormPower => "VehicleAimGetNormPower() -> what VehicleAimSetNormPower set, 0 at first",
+        .VehicleAimSetNormPower => "VehicleAimSetNormPower(0 .. 1)",
+        .GetNumBattlefieldVehicles => "GetNumBattlefieldVehicles() -> how many vehicles are in view, 40 at most",
+        .GetBattlefieldVehicleInfo => "GetBattlefieldVehicleInfo(index) -> x, y, name, possessed, kind, facing, isOurs, isAlive",
+        .GetPossessInfo => "GetPossessInfo(index) -> texture, name, enabled: 1 is the spell by which you steer somebody, 2 its cancel",
+        .IsPossessBarVisible => "IsPossessBarVisible() -> true | false",
+    }
+}
+
+/// The step of `VehicleAimIncrement`.
+const AIM_STEP: f64 = 0.1
+/// The row of SpellIcon with the picture that ends a possession.
+const CANCEL_ICON: u32 = 0x2b5
+/// As many vehicles as the game lists.
+const MOST_LISTED: u64 = 40
+/// What a vehicle is on the map, if its row says that it has a picture there.
+const ON_MAP: [str; 5] = ["Drive", "Fly", "Idle", "Airship Horde", "Airship Alliance"]
+
+fn VehicleFn.call(f: VehicleFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    match f {
+        .UnitVehicleSkin => {
+            let .Some(skin) = skin_of(c, who_at(c, m, vm, 1) ?? 0) else { return 0 }
+            vm.push_text(skin)
+            1
+        },
+        .UnitVehicleSeatCount => number(vm, flat_seats(c, who_at(c, m, vm, 1) ?? 0).len().to_f64()),
+        .UnitVehicleSeatInfo => {
+            let (who, n) = (who_at(c, m, vm, 1) ?? 0, near_index(vm, 2) ?? 0)
+            let .Some(s) = seat_at(c, who, n) else { return 0 }
+            vm.push_text(if !s.flags.steers() { "None" } else if s.vehicle == c.game.play.vehicles.whole(who, c.see) { "Root" } else { "Child" })
+            if s.rider != 0 { push_unit_name(mut c, vm, s.rider) } else { vm.push_nil() }
+            vm.push_nil()
+            vm.push_bool(s.flags.ejects())
+            vm.push_bool(s.flags.switches())
+            5
+        },
+        .UnitSwitchToVehicleSeat => {
+            let who = who_at(c, m, vm, 1) ?? 0
+            if who == 0 || who != c.see.me() { return 0 }
+            let .Some(s) = seat_at(c, who, near_index(vm, 2) ?? 0) else { return 0 }
+            if s.rider == 0 && s.flags.switches() { let _ = c.game.play.vehicles.switch_seat(s.vehicle, s.seat, c.now, c.see, mut c.kit.tx) }
+            0
+        },
+        .CanEjectPassengerFromSeat => {
+            let .Some(n) = near_index(vm, 1) else { return usage(vm, "CanEjectPassengerFromSeat(seatIndex)") }
+            let yes = false
+            if seat_at(c, c.see.me(), n) is .Some(s) {
+                yes = s.rider != 0 && s.rider != c.see.me() && s.flags.ejects() && c.game.play.vehicles.leads(c.game.play.vehicles.whole(c.see.me(), c.see), c.see)
+            }
+            vm.push_bool(yes)
+            1
+        },
+        .EjectPassengerFromSeat => {
+            let .Some(n) = near_index(vm, 1) else { return usage(vm, "EjectPassengerFromSeat(seatIndex)") }
+            if seat_at(c, c.see.me(), n) is .Some(s) && s.rider != 0 { let _ = c.game.play.vehicles.eject(s.rider, c.see, mut c.kit.tx) }
+            0
+        },
+        .GetVehicleUIIndicator => {
+            let .Some(id) = near_index(vm, 1) else { return usage(vm, "GetVehicleUIIndicator(indicatorID)") }
+            let .Some(texture) = goods.carriage(id) else { return 0 }
+            vm.push_bytes(texture)
+            vm.push(goods.seat_spots(id).len().to_f64())
+            2
+        },
+        .GetVehicleUIIndicatorSeat => {
+            let (.Some(id), .Some(n)) = (near_index(vm, 1), near_index(vm, 2)) else { return usage(vm, "GetVehicleUIIndicatorSeat(indicatorID, indicatorSeatIndex)") }
+            let spots = goods.seat_spots(id)
+            if n < 1 || n.to_u64() > spots.len() { return 0 }
+            let s = spots[n.to_u64() - 1]
+            for x in [s.seat.to_f64(), s.x.to_f64(), s.y.to_f64()] { vm.push(x) }
+            3
+        },
+        .IsUsingVehicleControls => flag(vm, c.game.play.vehicles.seat_flags(c.see) is .Some(x) && x.has_controls()),
+        .UnitTargetsVehicleInRaidUI => {
+            vm.push_bool(flags_of(c, who_at(c, m, vm, 1) ?? 0) is .Some(x) && x.more & 0x8 != 0)
+            1
+        },
+        .UnitIsControlling => {
+            let who = who_at(c, m, vm, 1) ?? 0
+            flag(vm, who != 0 && (c.see.guid(who, fields.UNIT_CHARM) != 0 || c.see.guid(who, fields.UNIT_SUMMON) != 0))
+        },
+        .IsVehicleAimAngleAdjustable => flag(vm, guns(c) is .Some(s) && s.angle),
+        .IsVehicleAimPowerAdjustable => flag(vm, guns(c) is .Some(s) && s.power),
+        .VehicleAimGetAngle => number(vm, if guns(c) is .Some(_) { c.game.play.vehicles.pitch.to_f64() } else { 0.0 }),
+        .VehicleAimGetNormAngle => number(vm, if guns(c) is .Some(s) { s.part(c.game.play.vehicles.pitch).to_f64() } else { 0.0 }),
+        .VehicleAimRequestAngle | .VehicleAimRequestNormAngle => {
+            let (.Some(n), .Some(s)) = (vm.num(1), guns(c)) else { return 0 }
+            if s.angle { let _ = c.aim_at(if f is .VehicleAimRequestNormAngle { s.low + (s.high - s.low) * n.to_f32() } else { n.to_f32() }) }
+            0
+        },
+        .VehicleAimIncrement | .VehicleAimDecrement => {
+            let by = vm.num(1) ?? AIM_STEP
+            let _ = c.aim_at(c.game.play.vehicles.pitch + (if f is .VehicleAimIncrement { by } else { -by }).to_f32())
+            0
+        },
+        // With windows these four are ui's, which knows what is held: input_steer.blood.
+        .VehicleAimUpStart => { let _ = c.press(motion.keys.PITCH_UP, true); 0 },
+        .VehicleAimUpStop => { let _ = c.press(motion.keys.PITCH_UP, false); 0 },
+        .VehicleAimDownStart => { let _ = c.press(motion.keys.PITCH_DOWN, true); 0 },
+        .VehicleAimDownStop => { let _ = c.press(motion.keys.PITCH_DOWN, false); 0 },
+        .VehicleAimGetNormPower => number(vm, if m.agents.front.is_empty() { 0.0 } else { m.agents.front[0].power.to_f64() }),
+        .VehicleAimSetNormPower => {
+            let .Some(n) = vm.num(1) else { return 0 }
+            m.need_front()
+            m.agents.front[0].power = if n.is_nan() || n > 1.0 { 1.0 } else if n < 0.0 { 0.0 } else { n.to_f32() }
+            0
+        },
+        .GetNumBattlefieldVehicles => number(vm, listed_vehicles(c).len().to_f64()),
+        .GetBattlefieldVehicleInfo => battlefield_vehicle(mut c, mut m, goods, vm),
+        .GetPossessInfo => possess_info(c, vm),
+        .IsPossessBarVisible => { vm.push_bool(possessing(c) != 0); 1 },
+    }
+}
+
+/// A number rounded to a whole one, a half to the even one.
+priv fn near_index(vm: luavm.Vm, at: i32) -> Option<i64> needs { luavm.Lua } { .Some(near_number(vm.num(at)?).to_i64()) }
+
+/// Every seat of the vehicle that a unit rides in, or is, in the game's order.
+priv fn flat_seats(c: game.Call, who: u64) -> Vec<play.SeatView> {
+    let all: Vec<play.SeatView> = []
+    let v = c.game.play.vehicles
+    let whole = if who == 0 { 0u64 } else { v.whole(who, c.see) }
+    if whole != 0 { v.each_seat(whole, c.see, { s => all.push(s) }) }
+    all
+}
+
+/// One of them, counted from 1.
+priv fn seat_at(c: game.Call, who: u64, n: i64) -> Option<play.SeatView> {
+    let all = flat_seats(c, who)
+    if n < 1 || n.to_u64() > all.len() { .None } else { .Some(all[n.to_u64() - 1]) }
+}
+
+/// The row of `VehicleSeat` that somebody sits in, also of a member of our group who is far away.
+priv fn seat_row(c: game.Call, who: u64) -> Option<gamedata.Row> {
+    if who == 0 { return .None }
+    let v = c.game.play.vehicles
+    let id = 0u32
+    if (if who == c.see.me() { v.mine(c.see) } else { v.seat_of(who) }) is .Some(s) { id = c.see.tables.seat_id(s.id, s.seat) }
+    else if !c.see.known(who) && c.game.play.party.record(who) is .Some(r) { id = r.seat }
+    if id == 0 { .None } else { c.see.tables.table(.VehicleSeats).find(id) }
+}
+
+priv fn flags_of(c: game.Call, who: u64) -> Option<play.SeatFlags> {
+    let r = seat_row(c, who)?
+    .Some(play.SeatFlags { word: r.u32(1), more: r.u32(45) })
+}
+
+/// How the bar of somebody's seat looks.
+priv fn skin_of(c: game.Call, who: u64) -> Option<str> { .Some(match seat_row(c, who)?.u32(44) { 0 => "Natural", 1 => "Mechanical", _ => "" }) }
+
+/// What we aim with: the vehicle that our seat steers, or what we ride ourselves.
+priv fn guns(c: game.Call) -> Option<play.Sights> {
+    let v = c.game.play.vehicles
+    let unit = if v.drives(c.see) { v.steers } else { c.see.me() }
+    c.see.tables.sights(v.id_of(unit))
+}
+
+/// The angle as a part of what the vehicle can do, for the slider beside its bar. `.None` when nothing is aimed.
+fn aim_shown(c: game.Call) -> Option<f32> {
+    if c.game.play.vehicles.steers == 0 { return .None }
+    let s = guns(c)?
+    if s.angle { .Some(s.part(c.game.play.vehicles.pitch)) } else { .None }
+}
+
+/// What UNIT_ENTERED_VEHICLE says after the unit: whether the seat has a bar, how that looks, whether it steers, the
+/// vehicle, and which picture its seats have.
+fn Mind.put_boarding(mut m: Mind, who: u64, vehicle: u64, c: game.Call) {
+    let f = flags_of(c, who) ?? play.SeatFlags { word: 0, more: 0 }
+    let v = c.game.play.vehicles
+    m.events.bool(f.has_bar())
+    m.events.str(skin_of(c, who) ?? "")
+    m.events.bool(f.steers())
+    m.events.guid(vehicle)
+    m.events.int(c.see.tables.seat_picture(v.id_of(v.root(vehicle))).to_i64())
+}
+
+/// Somebody else took a seat or left it.
+fn Mind.tell_boards(mut m: Mind, unit: u64, vehicle: u64, c: game.Call) {
+    for token in tokens_of(c, m, unit) {
+        m.events.add(if vehicle != 0 { "UNIT_ENTERED_VEHICLE" } else { "UNIT_EXITED_VEHICLE" }, c.now)
+        m.events.str(token)
+        if vehicle != 0 { m.put_boarding(unit, vehicle, c) }
+    }
+}
+
+// --- On the map -----------------------------------------------------------------------------------
+
+/// The vehicles in view, by their GUIDs.
+priv fn listed_vehicles(c: game.Call) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let v = c.game.play.vehicles
+    v.each_vehicle({ g => if c.see.known(g) { all.push(g) } })
+    all.sort()
+    all.truncate(MOST_LISTED)
+    all
+}
+
+priv fn battlefield_vehicle(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = near_index(vm, 1) else { return usage(vm, "GetBattlefieldVehicleInfo(index)") }
+    let all = listed_vehicles(c)
+    if n < 1 || n.to_u64() > all.len() { return 0 }
+    let who = all[n.to_u64() - 1]
+    let .Some(p) = c.see.objects.position(who) else { return 0 }
+    m.need_front()
+    let .Some(at) = goods.atlas.place(m.agents.front[0].map.shown, c.game.map, p.x, p.y) else { return 0 }
+    vm.push(at.0.to_f64())
+    vm.push(at.1.to_f64())
+    push_unit_name(mut c, vm, who)
+    vm.push_bool(c.see.unit_flags(who) & 0x0100_0000 != 0)
+    if c.see.tables.table(.Vehicles).find(c.game.play.vehicles.id_of(who)) is .Some(r) && r.u32(1) & 0x1000_0000 != 0 && r.u32(34) < 5 { vm.push_text(ON_MAP[r.u32(34).to_u64()]) } else { vm.push_nil() }
+    vm.push(p.facing.to_f64())
+    vm.push_bool(c.game.play.vehicles.mine(c.see) is .Some(s) && s.vehicle == who)
+    vm.push_bool(c.see.field(who, fields.UNIT_HEALTH) != 0)
+    8
+}
+
+// --- Somebody else's bar ----------------------------------------------------------------------------
+
+priv fn possess_info(c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let n = vm.num(1) ?? 0.0
+    if n == 0.0 || n.is_nan() { return usage(vm, "GetPossessInfo(index)") }
+    let slot = whole(.Some(n)) ?? 0
+    let id = if slot == 1 || slot == 2 { possessing(c) } else { 0 }
+    let .Some(s) = c.see.spell(id) else {
+        for _ in 0u32..3 { vm.push_nil() }
+        return 3
+    }
+    let icon = if slot == 2 { CANCEL_ICON } else if s.active_icon() != 0 { s.active_icon() } else { s.icon() }
+    if c.see.tables.table(.SpellIcons).find(icon) is .Some(r) { vm.push_bytes(r.text(1)) } else { vm.push_nil() }
+    vm.push_bytes(s.name())
+    // Some can't be ended.
+    vm.push_bool(slot == 1 || s.attributes(0) & 0x8000_0000 == 0)
+    3
+}

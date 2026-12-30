@@ -10,16 +10,19 @@ namespace play
 
 @derive(Copy, Eq, Show)
 pub enum PartyNote {
-    /// The game says this. An `_S` in it is the name of `who`, or `Party.named` when that is 0.
+    /// The game says this. An `_S` in it is the name of `who`.
     Says { line: Say, who: u64 },
-    /// `Party.named` invites us. PARTY_INVITE_REQUEST, and PARTY_INVITE_CANCEL when it is over.
-    Invited, InviteOver,
+    /// The same of somebody whom only his name is told of: `Party.said` has it by its number.
+    SaysName { line: Say, name: u32 },
+    /// Somebody invites us. PARTY_INVITE_REQUEST, and PARTY_INVITE_CANCEL when it is over.
+    Invited { name: u32 },
+    InviteOver,
     /// Somebody sat down in our party, or we did: a chime.
     Chime,
     /// The dungeon finder's part of a list: LFG_UPDATE and PARTY_LFG_RESTRICTED.
     Finder, FinderRestricts,
-    /// VOTE_KICK_REASON_NEEDED: whom we want to put out is `Party.named`, and the others want to know why.
-    KickReason,
+    /// VOTE_KICK_REASON_NEEDED: the others want to know why we want to put him out.
+    KickReason { name: u32 },
     /// The dungeon finder's group can't put somebody out now. `why` is the server's number, from 20 to 30.
     KickRefused { why: u32, seconds: u32 },
     BecameRaid,
@@ -100,9 +103,9 @@ pub struct Party {
     /// The others, as the server lists them.
     pub members: Vec<PartyMember>,
     pub loot: proto.group.Loot,
-    /// The name in the last packet that had one: who invites us, who said no, who leads now.
-    pub named: str,
-    /// `named` when somebody invites us and we haven't answered.
+    /// Names of the last packets that had one: who invites us, who said no, who leads now.
+    pub said: Said,
+    /// Who invites us, while we haven't answered.
     pub inviter: str,
     priv records: Vec<PartyRecord>,
     /// Whom each mark is on, from the star to the skull. Empty while there is none.
@@ -121,7 +124,7 @@ const NO_LOOT: proto.group.Loot = proto.group.Loot { method: 0, master: 0, thres
 
 pub fn Party.new() -> Party {
     Party {
-        kind: 0, subgroup: 0, flags: 0, roles: 0, finder_entry: 0, leader: 0, members: [], loot: NO_LOOT, named: "", inviter: "",
+        kind: 0, subgroup: 0, flags: 0, roles: 0, finder_entry: 0, leader: 0, members: [], loot: NO_LOOT, said: Said.new(), inviter: "",
         records: [], marks: [], emptied: false, checking: false, real: (false, false), finder_state: 0,
     }
 }
@@ -225,17 +228,16 @@ pub fn Party.packet(mut p: Party, op: u16, body: [u8], now_ms: u64, mut notes: N
         },
         wire.SMSG_GROUP_INVITE => {
             let .Some(i) = proto.group.invitation(body) else { return notes.spoiled() }
-            p.named = std.text.from_utf8_lossy(i.from)
+            let name = p.said.keep(i.from, now_ms)
+            notes.add(.Party(.SaysName { line: if i.free { .InvitedToGroup } else { .InvitedWhileGrouped }, name }))
             if i.free {
-                p.inviter = p.named.clone()
-                notes.says(.InvitedToGroup, 0)
-                notes.add(.Party(.Invited))
-            } else { notes.says(.InvitedWhileGrouped, 0) }
+                p.inviter = std.text.from_utf8_lossy(i.from)
+                notes.add(.Party(.Invited { name }))
+            }
         },
         wire.SMSG_GROUP_DECLINE => {
             let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
-            p.named = std.text.from_utf8_lossy(name)
-            notes.says(.DeclinedGroup, 0)
+            notes.add(.Party(.SaysName { line: .DeclinedGroup, name: p.said.keep(name, now_ms) }))
         },
         wire.SMSG_GROUP_UNINVITE => {
             notes.says(.Uninvited, 0)
@@ -247,16 +249,14 @@ pub fn Party.packet(mut p: Party, op: u16, body: [u8], now_ms: u64, mut notes: N
         },
         wire.SMSG_GROUP_SET_LEADER => {
             let .Some(name) = proto.npc.only_text(body) else { return notes.spoiled() }
-            p.named = std.text.from_utf8_lossy(name)
             let ours = shared.player(see.me()) is .Some(me) && me.name == name
-            notes.says(if ours { .NewLeaderYou } else { .NewLeader }, 0)
+            if ours { notes.says(.NewLeaderYou, 0) } else { notes.add(.Party(.SaysName { line: .NewLeader, name: p.said.keep(name, now_ms) })) }
         },
         wire.SMSG_PARTY_COMMAND_RESULT => {
             let .Some(o) = proto.group.outcome(body) else { return notes.spoiled() }
-            p.named = std.text.from_utf8_lossy(o.who)
             if o.result == proto.group.RESULT_OK && o.asked == proto.group.ASKED_LEAVE { p.empty(mut notes) }
-            if outcome_line(o) is .Some(line) { notes.says(line, 0) }
-            if o.result == proto.group.RESULT_REASON_NEEDED { notes.add(.Party(.KickReason)) } else if o.result >= 20u32 && o.result <= 30u32 { notes.add(.Party(.KickRefused { why: o.result, seconds: o.value })) }
+            if outcome_line(o) is .Some(line) { if line.names_someone() { notes.add(.Party(.SaysName { line, name: p.said.keep(o.who, now_ms) })) } else { notes.says(line, 0) } }
+            if o.result == proto.group.RESULT_REASON_NEEDED { notes.add(.Party(.KickReason { name: p.said.keep(o.who, now_ms) })) } else if o.result >= 20u32 && o.result <= 30u32 { notes.add(.Party(.KickRefused { why: o.result, seconds: o.value })) }
         },
         wire.MSG_RAID_TARGET_UPDATE => {
             let .Some(i) = proto.group.icons(body) else { return notes.spoiled() }
@@ -400,10 +400,11 @@ priv fn Party.list(mut p: Party, g: proto.group.Roster, now_ms: u64, mut notes: 
 /// Forgets the group.
 priv fn Party.clear(mut p: Party, mut notes: Notes) {
     if p.checking { notes.add(.Party(.ReadyOver)) }
-    let named = std.mem.take(mut p.named)
+    let said = Said.new()
+    std.mem.swap(mut said, mut p.said)
     let real = p.real
     p = Party.new()
-    p.named = move named
+    p.said = move said
     p.real = real
 }
 
@@ -644,7 +645,7 @@ pub fn Party.roll(_p: Party, low: u32, high: u32, mut tx: std.bytes.Bytes) {
 
 /// Bytes on the heap, to account for a session's memory.
 pub fn Party.heap(p: Party) -> u64 {
-    let n = p.members.cap() * std.mem.size_of<PartyMember>() + p.records.cap() * std.mem.size_of<PartyRecord>() + p.marks.cap() * 8
+    let n = p.members.cap() * std.mem.size_of<PartyMember>() + p.records.cap() * std.mem.size_of<PartyRecord>() + p.marks.cap() * 8 + p.said.heap()
     for r in p.records {
         n = n + r.auras.cap() * std.mem.size_of<proto.group.Aura>()
         for x in r.pet { n = n + std.mem.size_of<PartyPet>() + x.auras.cap() * std.mem.size_of<proto.group.Aura>() }

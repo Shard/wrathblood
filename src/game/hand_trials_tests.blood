@@ -469,3 +469,104 @@ test "between two packets others see him where he is, on level ground and in the
     assert e.bad == 0
 }
 
+
+/// Steers TANK, of vehicle `id`, on land. Vehicle 1 has a gun from -0.5 to 0.75 that its keys move by 0.5 in a second,
+/// 2 has one that can't aim level, and 3 has none.
+priv fn drive(t: play.Tables, country: Country, id: u32) -> (Rig, Crew) from { t, country } {
+    let (r, crew) = (rig(), Crew.on(t, country))
+    ready(mut r, mut crew)
+    r.create(mut crew, TANK, [30.0, 0.0, 0.0], [(fields.UNIT_HEALTH, 100)])
+    let kind = std.bytes.Bytes.new()
+    wire.put_packed(mut kind, TANK)
+    kind.push_u32_le(id)
+    assert r.feed(mut crew, wire.SMSG_PLAYER_VEHICLE_DATA, kind)
+    let grant = std.bytes.Bytes.new()
+    wire.put_packed(mut grant, TANK)
+    grant.push_byte(1u8)
+    assert r.feed(mut crew, wire.SMSG_CLIENT_CONTROL_UPDATE, grant)
+    r.wait(mut crew, 200)
+    let _ = r.said()
+    (r, crew)
+}
+
+priv fn aimed(crew: Crew) -> f32 { crew.mates.game(0)[0].play.vehicles.pitch }
+
+priv fn gun_tables() -> play.Tables {
+    let t = no_tables()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x4342_4457u32)
+    for x in [3u32, 40, 160, 1] { b.push_u32_le(x) }
+    for (id, flags, rate, low, high) in [(1u32, 0x450u32, 0.5f32, -0.5f32, 0.75f32), (2u32, 0x450u32, 0.5f32, 0.25f32, 0.75f32), (3u32, 0u32, 0.0f32, 0.0f32, 0.0f32)] {
+        for w in [id, flags, 0u32, rate.to_bits(), low.to_bits(), high.to_bits()] { b.push_u32_le(w) }
+        for _ in 6u32..40 { b.push_u32_le(0) }
+    }
+    b.push_byte(0)
+    let assert .Ok(_) = try t.load(.Vehicles, b.view_of().to_vec())
+    t
+}
+
+test "the gun of a vehicle goes up and down by key, by mouse and to an angle, and the server hears of it" {
+    let t = gun_tables()
+    let country = Country.new()
+    defer Country.close(move country)
+    let (r, crew) = drive(t, country, 1)
+    assert body_of(crew).more == proto.movement.ALWAYS_PITCH
+    // To an angle, at once, and no further than it goes.
+    assert r.lend(mut crew, { mut c => c.aim_at(0.25) == .Some(0.25f32) })
+    let i = r.pose(wire.MSG_MOVE_SET_PITCH)
+    assert i.pitch == 0.25f32 && i.more == proto.movement.ALWAYS_PITCH && r.said() == ["MSG_MOVE_SET_PITCH"]
+    assert r.lend(mut crew, { mut c => c.aim_at(9.0) == .Some(0.75f32) && c.aim_at(std.f32.NAN) is .None })
+    let _ = r.said()
+    // By key: a second is half a radian.
+    key(mut r, mut crew, motion.keys.PITCH_DOWN, true)
+    r.wait(mut crew, 1_000)
+    assert close_to(aimed(crew), 0.25, 0.06) && close_to(body_of(crew).pitch, aimed(crew), 0.001)
+    key(mut r, mut crew, motion.keys.PITCH_DOWN, false)
+    r.wait(mut crew, 200)
+    let sent = r.said()
+    assert sent.contains("MSG_MOVE_START_PITCH_DOWN") && sent.contains("MSG_MOVE_STOP_PITCH")
+    let stays = aimed(crew)
+    r.wait(mut crew, 1_000)
+    assert aimed(crew) == stays && r.said().is_empty()
+    // Both keys are none.
+    key(mut r, mut crew, motion.keys.PITCH_DOWN | motion.keys.PITCH_UP, true)
+    r.wait(mut crew, 1_000)
+    assert aimed(crew) == stays
+    key(mut r, mut crew, motion.keys.PITCH_DOWN, false)
+    r.wait(mut crew, 3_000)
+    assert aimed(crew) == 0.75f32
+    key(mut r, mut crew, motion.keys.PITCH_UP, false)
+    r.wait(mut crew, 100)
+    let _ = r.said()
+    // By mouse, as a swimmer's nose.
+    assert r.lend(mut crew, { mut c => let _ = c.steer(motion.keys.LOOK, .Some([0.0, -0.3])); true })
+    r.wait(mut crew, 100)
+    assert close_to(aimed(crew), -0.3, 0.001) && close_to(r.pose(wire.MSG_MOVE_SET_PITCH).pitch, -0.3, 0.001)
+    // On the way it keeps its angle, and every packet has it.
+    let _ = r.lend(mut crew, { mut c => let _ = c.steer(0, .None); true })
+    key(mut r, mut crew, motion.keys.AHEAD, true)
+    r.wait(mut crew, 700)
+    assert close_to(r.pose(wire.MSG_MOVE_HEARTBEAT).pitch, -0.3, 0.001) && r.at(crew)[0] > 32.0
+}
+
+test "a gun that can't aim level starts at its lowest, and what has no gun has no angle" {
+    let t = gun_tables()
+    let country = Country.new()
+    defer Country.close(move country)
+    let (r, crew) = drive(t, country, 2)
+    assert crew.mates.game(0)[0].play.vehicles.pitch == 0.25f32 && body_of(crew).pitch == 0.25f32
+    let land = Country.new()
+    defer Country.close(move land)
+    let (s, other) = drive(t, land, 3)
+    assert body_of(other).more == 0u16 && s.lend(mut other, { mut c => c.aim_at(0.5) is .None })
+    key(mut s, mut other, motion.keys.PITCH_UP, true)
+    s.wait(mut other, 1_000)
+    assert body_of(other).pitch == 0.0f32 && !s.said().contains("MSG_MOVE_START_PITCH_UP")
+    // Our own body has none again, once we are back in it.
+    let back = std.bytes.Bytes.new()
+    wire.put_packed(mut back, ME)
+    back.push_byte(1u8)
+    assert r.feed(mut crew, wire.SMSG_CLIENT_CONTROL_UPDATE, back)
+    r.wait(mut crew, 300)
+    assert body_of(crew).more == 0u16 && body_of(crew).pitch == 0.0f32 && r.lend(mut crew, { mut c => c.aim_at(0.5) is .None })
+}

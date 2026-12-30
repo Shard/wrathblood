@@ -3,8 +3,11 @@
 /// From wrathplus-app-net/src/net/wrath_vehicle.rs, wrathplus-app-ui/src/ui_vehicle.rs,
 /// wrathplus-ui/src/script/wrath_vehicle.rs, wrathplus-formats/src/vehicles.rs and the claims in
 /// wrathplus-app-world/src/player/wire_in.rs. A vehicle's action bar is the pet's bar, see `Pets`.
-/// Left out: steering itself, which belongs to whoever moves our body, the list of vehicles on a
-/// battlefield, and the pictures of seats.
+/// Left out: steering itself, which belongs to whoever moves our body.
+///
+/// - Whoever rides a mammoth is a vehicle himself, with seats of his own: they are shown, and he may throw their
+///   passengers out. WrathPlus knows seats only of those who sit in one.
+/// - Others who take a seat are news too, for their frames in the group.
 ///
 /// Nothing is held until a vehicle comes into view or we steer something.
 namespace play
@@ -16,6 +19,11 @@ pub enum VehicleNote {
     Seated { vehicle: u64, seat: i8 },
     /// Somebody got on or off our vehicle. VEHICLE_PASSENGERS_CHANGED.
     Passengers,
+    /// Another player took a seat, or left it when `vehicle` is 0.
+    Boards { unit: u64, vehicle: u64 },
+    /// What we ride has seats for others from now on, or no longer when `id` is 0. PLAYER_GAINS_VEHICLE_DATA and
+    /// PLAYER_LOSES_VEHICLE_DATA.
+    Carries { id: u32 },
     /// We steer `unit` from now on, or ourselves again when it is 0.
     Steers { unit: u64 },
     /// We can't get on what we clicked.
@@ -33,6 +41,8 @@ priv struct Seating {
     seat: i8,
     /// It is a vehicle, whether or not we know which.
     carries: bool,
+    /// It was said that it sits there. Only of ourselves.
+    told: bool,
 }
 
 pub struct Vehicles {
@@ -86,6 +96,9 @@ pub fn Vehicles.drives(v: Vehicles, see: See) -> bool { v.steers != 0 && v.mine(
 /// The unit that we possess, which is no vehicle of ours, or 0.
 pub fn Vehicles.possessed(v: Vehicles, see: See) -> u64 { if v.drives(see) { 0 } else { v.steers } }
 
+/// Every unit that is a vehicle of a kind we know.
+pub fn Vehicles.each_vehicle(v: Vehicles, on: |u64| -> ()) { for x in v.all { if x.id != 0 { on(x.unit) } } }
+
 /// Everyone who sits in a vehicle, and in which seat.
 pub fn Vehicles.each_rider(v: Vehicles, vehicle: u64, on: |u64, i8| -> ()) {
     for x in v.all { if x.on == vehicle && vehicle != 0 { on(x.unit, x.seat) } }
@@ -97,6 +110,13 @@ pub fn Vehicles.root(v: Vehicles, vehicle: u64) -> u64 {
     // Nobody can lead us round in a circle.
     for _i in 0u32..8u32 { if v.seat_of(at) is .Some(s) { at = s.vehicle } }
     at
+}
+
+/// The vehicle whose seats are to be shown for a unit: the outermost of those it sits in, or itself. 0 for one on foot.
+pub fn Vehicles.whole(v: Vehicles, unit: u64, see: See) -> u64 {
+    if unit == see.me() && v.mine(see) is .Some(s) { return v.root(s.vehicle) }
+    if v.seat_of(unit) is .Some(s) { return v.root(s.vehicle) }
+    if v.id_of(unit) != 0 { unit } else { 0 }
 }
 
 /// One of the seats that a vehicle and those it carries have together.
@@ -116,17 +136,27 @@ pub fn SeatFlags.leaves(f: SeatFlags) -> bool { f.word & 0x0200_0000 != 0 }
 pub fn SeatFlags.switches(f: SeatFlags) -> bool { f.word & 0x0400_0000 != 0 }
 /// It has a bar of its own instead of ours.
 pub fn SeatFlags.has_bar(f: SeatFlags) -> bool { f.word & 0x2000_0000 != 0 }
+/// It has the keys of a vehicle: `IsUsingVehicleControls`.
+pub fn SeatFlags.has_controls(f: SeatFlags) -> bool { f.word & 0x0080_0000 != 0 }
 /// Whoever steers can throw out who sits there.
 pub fn SeatFlags.ejects(f: SeatFlags) -> bool { f.more & 0x20 != 0 }
 
 /// What a seat of a kind of vehicle allows, `.None` for one that it doesn't have.
 pub fn Tables.seat(t: Tables, vehicle: u32, seat: i8) -> Option<SeatFlags> {
-    if seat < 0 || seat > 7 { return .None }
-    let id = t.table(.Vehicles).find(vehicle)?.u32(6 + seat.to_u64())
+    let id = t.seat_id(vehicle, seat)
     if id == 0 { return .None }
     let r = t.table(.VehicleSeats).find(id)?
     .Some(SeatFlags { word: r.u32(1), more: r.u32(45) })
 }
+
+/// The row of `VehicleSeat` of a seat, or 0.
+pub fn Tables.seat_id(t: Tables, vehicle: u32, seat: i8) -> u32 {
+    if seat < 0 || seat > 7 { return 0 }
+    if t.table(.Vehicles).find(vehicle) is .Some(r) { r.u32(6 + seat.to_u64()) } else { 0 }
+}
+
+/// The row of `VehicleUIIndicator` with the picture of a vehicle's seats, or 0.
+pub fn Tables.seat_picture(t: Tables, vehicle: u32) -> u32 { if t.table(.Vehicles).find(vehicle) is .Some(r) { r.u32(36) } else { 0 } }
 
 /// Every seat of a vehicle in the order in which the game counts them: what sits in a seat and is a
 /// vehicle itself stands for its own seats.
@@ -147,7 +177,7 @@ priv fn Vehicles.seats_below(v: Vehicles, vehicle: u64, depth: u32, see: See, on
 priv fn Vehicles.row(mut v: Vehicles, unit: u64) -> Option<u64> {
     if v.all.find_index({ x => x.unit == unit }) is .Some(i) { return .Some(i) }
     if v.all.len() >= MAX_SEATED { return .None }
-    v.all.push(Seating { unit, on: 0, id: 0, seat: -1, carries: false })
+    v.all.push(Seating { unit, on: 0, id: 0, seat: -1, carries: false, told: false })
     .Some(v.all.len() - 1)
 }
 
@@ -167,11 +197,31 @@ pub fn Vehicles.takes_seat(mut v: Vehicles, unit: u64, vehicle: u64, seat: i8, s
     if was is .Some(w) && w.vehicle == vehicle && w.seat == seat { return }
     let ours = if v.mine(see) is .Some(m) { m.vehicle } else { 0 }
     let .Some(i) = v.row(unit) else { return }
+    let was_told = v.all[i].told
+    v.all[i].told = false
     v.all[i].on = vehicle
     v.all[i].seat = if vehicle == 0 { -1i8 } else { seat }
     v.drop_empty()
-    if unit == see.me() { notes.add(.Vehicles(.Seated { vehicle, seat: if vehicle == 0 { -1i8 } else { seat } })) }
-    else if ours != 0 && (vehicle == ours || was is .Some(old) && old.vehicle == ours) { notes.add(.Vehicles(.Passengers)) }
+    if unit == see.me() {
+        // Servers put us into a vehicle before they show it to us. That is told once it is there: see `settle`.
+        if vehicle != 0 { v.tell_seat(see, mut notes) }
+        else if was_told { notes.add(.Vehicles(.Seated { vehicle: 0, seat: -1 })) }
+    }
+    else {
+        if ours == 0 && v.id_of(see.me()) != 0 { ours = see.me() }
+        if ours != 0 && (vehicle == ours || was is .Some(old) && old.vehicle == ours) { notes.add(.Vehicles(.Passengers)) }
+        if see.is_player(unit) && (was is .None || was is .Some(old) && old.vehicle != vehicle || vehicle == 0) { notes.add(.Vehicles(.Boards { unit, vehicle })) }
+    }
+}
+
+/// Says in which seat we are, once the vehicle is in view.
+priv fn Vehicles.tell_seat(mut v: Vehicles, see: See, mut notes: Notes) {
+    let me = see.me()
+    let .Some(i) = v.all.find_index({ x => x.unit == me }) else { return }
+    let x = v.all[i]
+    if x.on == 0 || x.told || !(see.known(x.on) || v.find(x.on) is .Some(_)) { return }
+    v.all[i].told = true
+    notes.add(.Vehicles(.Seated { vehicle: x.on, seat: x.seat }))
 }
 
 /// A unit set out along a path of the server's: that is how somebody gets on or off. For every
@@ -198,16 +248,20 @@ fn Vehicles.settle(mut v: Vehicles, op: u16, body: [u8], see: See, mut notes: No
     if !v.all.is_empty() {
         let mine = v.mine(see)
         let count = v.all.len()
-        v.all.retain({ x => x.unit == see.me() || see.known(x.unit) })
-        // Whoever sat in one that is gone sits nowhere.
-        for i in 0u64..v.all.len() { if v.all[i].on != 0 && !see.known(v.all[i].on) { v.all[i].on = 0 } }
+        let gone = [x.unit for x in v.all if x.unit != see.me() && !see.known(x.unit)]
+        let told = v.find(see.me()) is .Some(x) && x.told
+        v.all.retain({ x => !gone.contains(x.unit) })
+        // Whoever sat in one that is gone sits nowhere. One that hasn't come yet is waited for.
+        for i in 0u64..v.all.len() { if gone.contains(v.all[i].on) { v.all[i].on = 0; v.all[i].told = false } }
         v.drop_empty()
-        if mine is .Some(m) && m.seat >= 0 && v.seat_of(see.me()) is .None { notes.add(.Vehicles(.Seated { vehicle: 0, seat: -1 })) }
+        if mine is .Some(m) && m.seat >= 0 && told && v.seat_of(see.me()) is .None { notes.add(.Vehicles(.Seated { vehicle: 0, seat: -1 })) }
         else if mine is .Some(_) && v.all.len() != count { notes.add(.Vehicles(.Passengers)) }
     }
-    if op == wire.SMSG_DESTROY_OBJECT || body.len() < SHORTEST_CREATE { return }
+    if op == wire.SMSG_DESTROY_OBJECT || body.len() < SHORTEST_CREATE { return v.tell_seat(see, mut notes) }
     let anew = v.mine(see) is .Some(_)
     see.objects.each(.Unit, { guid => if wire.kind_of(guid) is .Some(k) && k == .Vehicle && !v.carries(guid) { anew = true } })
+    // Some servers give vehicles the GUIDs of creatures.
+    see.objects.each_vehicle({ guid => if !v.carries(guid) { anew = true } })
     if !anew { return }
     let seen: Vec<proto.vehicles.Sight> = []
     let _ = if op == wire.SMSG_COMPRESSED_UPDATE_OBJECT { proto.vehicles.sights_packed(body, { s => seen.push(s) }) } else { proto.vehicles.sights(body, { s => seen.push(s) }) }
@@ -221,6 +275,8 @@ fn Vehicles.settle(mut v: Vehicles, op: u16, body: [u8], see: See, mut notes: No
     see.objects.each(.Unit, { guid =>
         if wire.kind_of(guid) is .Some(k) && k == .Vehicle && !v.carries(guid) && v.row(guid) is .Some(i) { v.all[i].carries = true }
     })
+    see.objects.each_vehicle({ guid => if !v.carries(guid) && v.row(guid) is .Some(i) { v.all[i].carries = true } })
+    v.tell_seat(see, mut notes)
 }
 
 priv fn Vehicles.carries(v: Vehicles, unit: u64) -> bool { v.find(unit) is .Some(x) && x.carries }
@@ -229,6 +285,7 @@ pub fn Vehicles.packet(mut v: Vehicles, op: u16, body: [u8], stand: Stand, now_m
     match op {
         wire.SMSG_PLAYER_VEHICLE_DATA => {
             let .Some((player, id)) = proto.authority.vehicle(body) else { return notes.spoiled() }
+            if player == see.me() && v.id_of(player) != id { notes.add(.Vehicles(.Carries { id })) }
             v.is_vehicle(player, id)
         },
         wire.SMSG_CLIENT_CONTROL_UPDATE => {
@@ -298,6 +355,12 @@ priv fn Vehicles.my_flags(v: Vehicles, see: See) -> Option<SeatFlags> {
     .Some(see.tables.seat(s.id, s.seat) ?? SeatFlags { word: 0xffff_ffff, more: 0 })
 }
 
+/// What the seat allows that we sit in, `.None` for one that we don't know, or while we steer something else.
+pub fn Vehicles.seat_flags(v: Vehicles, see: See) -> Option<SeatFlags> {
+    let s = v.mine(see)?
+    if v.possessed(see) != 0 { .None } else { see.tables.seat(s.id, s.seat) }
+}
+
 /// Whether we may leave, and whether we may change our seat.
 pub fn Vehicles.may(v: Vehicles, see: See) -> (bool, bool) { if v.my_flags(see) is .Some(f) { (f.leaves(), f.switches()) } else { (false, false) } }
 
@@ -363,12 +426,17 @@ pub fn Vehicles.switch_seat(v: Vehicles, vehicle: u64, seat: u8, now_ms: u64, se
     .None
 }
 
+/// Whether we steer this vehicle and nothing carries it, or are it ourselves.
+pub fn Vehicles.leads(v: Vehicles, vehicle: u64, see: See) -> bool {
+    if v.steers == 0 { return vehicle == see.me() && v.mine(see) is .None && v.id_of(vehicle) != 0 }
+    v.drives(see) && v.steers == vehicle && v.root(vehicle) == vehicle
+}
+
 /// Throws somebody out of the vehicle that we steer.
 pub fn Vehicles.eject(v: Vehicles, passenger: u64, see: See, mut tx: std.bytes.Bytes) -> Option<VehicleRefusal> {
-    if v.mine(see) is .None { return .Some(.OnFoot) }
+    if v.whole(see.me(), see) == 0 { return .Some(.OnFoot) }
     let .Some(s) = v.seat_of(passenger) else { return .Some(.NoSuchSeat) }
-    let drives = v.drives(see) && v.root(v.steers) == v.steers && v.root(s.vehicle) == v.steers
-    if !drives || !(see.tables.seat(s.id, s.seat) is .Some(f) && f.ejects()) { return .Some(.NotAllowed) }
+    if !v.leads(v.root(s.vehicle), see) || !(see.tables.seat(s.id, s.seat) is .Some(f) && f.ejects()) { return .Some(.NotAllowed) }
     send_guid(mut tx, wire.CMSG_CONTROLLER_EJECT_PASSENGER, passenger)
     .None
 }
@@ -402,27 +470,31 @@ priv fn See.reach_beyond(s: See, unit: u64) -> f32 {
 // --- Aiming -------------------------------------------------------------------------------------
 
 /// How a kind of vehicle aims: the lowest and the highest angle in radians, whether we can choose
-/// it, and whether we can choose how hard it shoots.
+/// it, and whether we can choose how hard it shoots. `nods` says that its movement carries the angle also on the
+/// ground, and `rate` how fast a held key changes it, in radians a second.
 @derive(Copy)
-pub struct Sights { pub low: f32, pub high: f32, pub angle: bool, pub power: bool }
+pub struct Sights { pub low: f32, pub high: f32, pub angle: bool, pub power: bool, pub nods: bool = false, pub rate: f32 = 0.0 }
 
 pub fn Tables.sights(t: Tables, vehicle: u32) -> Option<Sights> {
     let r = t.table(.Vehicles).find(vehicle)?
     let flags = r.u32(1)
     let (low, high) = if flags & 0x40 != 0 { (r.f32(4), r.f32(5)) } else { (-1.5707964f32, 1.5707964f32) }
-    .Some(Sights { low, high, angle: flags & 0x400 != 0, power: flags & 0x800 != 0 })
+    let rate = r.f32(3)
+    if !(rate > 0.0 && rate < 100.0) { rate = std.f32.PI }
+    .Some(Sights { low, high, angle: flags & 0x400 != 0, power: flags & 0x800 != 0, nods: flags & 0x10 != 0, rate })
 }
 
 /// Raises or lowers the aim of the vehicle that we steer to this angle, or as near as it goes. The
-/// new angle, `.None` when it has none. There is no packet for it: the angle goes out with the
-/// vehicle's movement.
+/// new angle, `.None` when it has none. The angle goes out with the vehicle's movement, if that carries one.
 pub fn Vehicles.aim(mut v: Vehicles, pitch: f32, see: See) -> Option<f32> {
     if !v.drives(see) || !pitch.is_finite() { return .None }
     let s = see.tables.sights(v.id_of(v.steers))?
-    if !s.angle { return .None }
-    v.pitch = if pitch < s.low { s.low } else if s.high <= pitch { s.high } else { pitch }
+    if !s.angle && !s.nods { return .None }
+    v.pitch = s.within(pitch)
     .Some(v.pitch)
 }
+
+pub fn Sights.within(s: Sights, pitch: f32) -> f32 { if !(pitch >= s.low) { s.low } else if s.high <= pitch { s.high } else { pitch } }
 
 /// The angle as a part of what the vehicle can do, from 0 to 1.
 pub fn Sights.part(s: Sights, pitch: f32) -> f32 { if (s.high - s.low).abs() <= 0.0001 { 0.0 } else { (pitch - s.low) / (s.high - s.low) } }

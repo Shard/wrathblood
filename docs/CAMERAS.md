@@ -40,6 +40,7 @@ api -X DELETE localhost:17990/cameras/gate
 
 - **What it looks at** is one of `look` (a client), `place` or `eye` (with `map`), `recording` (with `at` and `speed`) and `wall` (a list, or `"*"` for all). `yaw`, `pitch`, `distance`, `size`, `fps`, `pipe` and `window` say how. All of them are in [spec.blood](../src/cameras/spec.blood), and all requests in [control.blood](../src/cameras/control.blood).
 - **An answer also says how the camera is.** `waits` says why there is no picture, or that the client's host stands still. `plays` says where a recording is, and `damaged` that a part of the file is missing.
+- **Of a client in no world there is no picture.** Its own port says so at once, and `/cameras/NAME/picture` after 2.5 seconds, since it may be on its way from one map to another.
 - **Two hosts may each have an `alice`.** The second is called `alice.2` here. `/sessions` has its own name in `called` and its host in `host`.
 
 ## Through a client's own port
