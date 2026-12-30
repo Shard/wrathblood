@@ -27,7 +27,8 @@
 /* What a step wants done with the function it pushed. */
 enum { HOW_EVENT = 1,    /* the event's own arguments follow, and `event' is one of the globals */
        HOW_PLAIN = 2,    /* no widget and no globals: just call it */
-       HOW_RESULT = 4 }; /* leave its first result for the next step, nil if it failed */
+       HOW_RESULT = 4,   /* leave its first result for the next step, nil if it failed */
+       HOW_MORE = 8 };   /* there is no function yet, but more to do: only see whether there is time */
 
 struct lv_part {
   uint32_t base;         /* the steps above this many are the ones to run */
@@ -35,6 +36,10 @@ struct lv_part {
   uint32_t how;
   uint32_t shelved;      /* the last place of the shelf ever used */
   uint32_t free;         /* the first free place, each of which holds the next */
+  uint32_t at, handle;   /* the place and the widget of the function to call next, 0 when it isn't a widget's */
+  uint32_t failed;       /* a handler that had a budget of its own ended for want of it, 1, or of memory, 2 */
+  uint32_t nsource;      /* the file it is from: a copy, since its function may be gone by then */
+  char source[128];
   TString *this_, *event, *arg[NARGS];
 };
 
@@ -381,6 +386,7 @@ void lv_ui_call (uint64_t h, uint32_t at, uint32_t handle, uint32_t class, uint3
   lv_ui_kept(h, at);
   if (handle) lv_ui_push(h, handle, class);
   VM(h)->part->how = how;
+  VM(h)->part->at = at; VM(h)->part->handle = handle;
 }
 void lv_ui_how (uint64_t h, uint32_t how) { VM(h)->part->how = how; }
 
@@ -388,6 +394,16 @@ void lv_ui_how (uint64_t h, uint32_t how) { VM(h)->part->how = how; }
 void lv_ui_remove (uint64_t h, int32_t i) {
   lua_State *L = VM(h)->cur;
   if (i > 0 && i <= lua_gettop(L)) lua_remove(L, i);
+}
+
+/* What the last LV_UI_FAILED is about: 1 the budget, 2 memory, and nothing the second time. */
+uint32_t lv_ui_failed (uint64_t h) { uint32_t why = VM(h)->part->failed; VM(h)->part->failed = 0; return why; }
+uint64_t lv_ui_failed_at (uint64_t h) { return (uint64_t)VM(h)->part->at << 32 | VM(h)->part->handle; }
+uint64_t lv_ui_failed_in (uint64_t h, uint8_t *to, size_t cap) {
+  struct lv_part *p = VM(h)->part;
+  size_t n = p->nsource < cap ? p->nsource : cap;
+  memcpy(to, p->source, n);
+  return n;
 }
 
 double lv_ui_now (uint64_t h) { return VM(h)->now; }
@@ -419,6 +435,17 @@ static TString *arg_name (lua_State *L, lv_vm *v, int i) {
   return luaS_new(L, name);
 }
 
+/* The handler at stack index f ended for want of its budget or of memory. No string is made of it: there may be
+   no memory for one. */
+static void note_failed (lua_State *L, lv_vm *v, int f, uint32_t why) {
+  const TValue *o = L->base + (f - 1);
+  const TString *s = ttisfunction(o) && !clvalue(o)->c.isC ? clvalue(o)->l.p->source : NULL;
+  size_t n = s == NULL ? 0 : s->tsv.len < sizeof v->part->source ? s->tsv.len : sizeof v->part->source;
+  if (n) memcpy(v->part->source, getstr(s), n);
+  v->part->nsource = (uint32_t)n;
+  v->part->failed = why;
+}
+
 /* Call the function at stack index f with what is above it. A widget's handler also gets its
    arguments as the globals this, event and arg1.., which are put back after it. An error is told to
    the seterrorhandler function, kept for the host, and ends only this handler. In an event or a tick
@@ -447,6 +474,8 @@ static void call (lua_State *L, lv_vm *v, int f, int how) {
     lv_record(L, v);
     if (keep) lua_pushnil(L);
     if (v->stop == LV_BUDGET && alone) v->ran_out = 1;
+    if (alone && v->stop == LV_BUDGET) note_failed(L, v, f, 1);
+    else if (alone && status == LUA_ERRMEM) note_failed(L, v, f, 2);
   }
   if (!(how & HOW_PLAIN)) {
     set_raw(L, v->part->this_, saved);
@@ -467,22 +496,33 @@ static void drive (lua_State *L, lv_vm *v, uint32_t base, int nargs) {
   int top = lua_gettop(L), n, i, how, was = (int)v->part->how;
   luaL_checkstack(L, LUA_MINSTACK, "handlers");
   for (;;) {
-    /* All handlers of one event or tick together have eight budgets. The rest is dropped, but what
+    /* All handlers of one event or tick together have two budgets. The rest is dropped, but what
        the interface itself has to do for it is done. */
-    int spent = v->each_handler && v->depth == 0 && v->total / LV_WHOLE >= v->limit;
+    int spent = v->each_handler && v->depth == 0 && v->total / LV_WHOLE_UI >= v->limit;
+    uint32_t at, handle;
     v->part->base = base;
-    v->part->how = 0;
+    v->part->how = v->part->at = v->part->handle = 0;
     n = lv_ask(L, spent ? LV_UI_CUT : LV_UI_STEP);
-    if (n == 0) break;
-    if (spent) { v->ran_out = 1; break; }
     how = (int)v->part->how;
+    if (n == 0 && !spent && (how & HOW_MORE)) {
+      if (!(v->each_handler && v->depth == 0)) lv_charge(L, 0);
+      else if (v->spent > v->limit) lv_settle(v);
+      continue;
+    }
+    if (spent) { v->ran_out = 1; break; }
+    if (n == 0) break;
     n = lua_gettop(L) - n;  /* below the function: at most the last one's result */
     while (n > top) { lua_remove(L, top + 1); n--; }
     if (how & HOW_EVENT) {
       luaL_checkstack(L, nargs + 2, "event");
       for (i = 1; i <= nargs; i++) lua_pushvalue(L, i);
     }
+    at = v->part->at; handle = v->part->handle;
     call(L, v, top + 1, how);
+    if (v->part->failed) {
+      v->part->at = at; v->part->handle = handle;
+      lv_ask(L, LV_UI_FAILED);
+    }
   }
   v->part->how = was;
   lua_settop(L, top);

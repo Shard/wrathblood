@@ -24,7 +24,8 @@
 
 #define LV_STEP 10000             /* VM instructions between two looks at the budget */
 #define LV_NS 25                  /* and the most time one of them may stand for, some five times the usual */
-#define LV_WHOLE 8                /* budgets all handlers of one event or tick have together */
+#define LV_WHOLE 2                /* budgets all handlers of one event or tick have together, */
+#define LV_WHOLE_UI 8             /* and those of the game's own interface, where hundreds of frames wait */
 #define LV_REPLY_MAX (4u << 20)   /* bytes of one reply, and of what one run may print */
 #define LV_REPLY_WORK (8u << 20)  /* and the steps to write it: a slot looked at is one */
 #define LV_ERRORS_MAX 32          /* handler errors kept until the host reads them */
@@ -41,12 +42,12 @@ enum { LV_OK = 0, LV_ERROR = 1, LV_BUSY = 2, LV_BUDGET = 3, LV_LOST = 4, LV_CLOS
 
 /* And for a state with an interface: see widgets.c. */
 enum { LV_UI_STEP = 0x7ffffff0, LV_UI_CUT, LV_UI_EVENT, LV_UI_RAISED, LV_UI_TICK, LV_UI_NAME, LV_UI_TAKE,
-       LV_UI_NEXT, LV_UI_LINES };
+       LV_UI_NEXT, LV_UI_LINES, LV_UI_FAILED };
 
 /* Slots of the registry's array part. */
 enum {
   LV_GLOBALS = 1, LV_GLOBAL_META, LV_TRACEBACK, LV_HEARD, LV_NEXT, LV_IPAIRS, LV_PRINT, LV_OLD_PRINT,
-  LV_ERROR_HANDLER, LV_ERRORS, LV_FRAMES, LV_PRIVATE, LV_EVENTS, LV_KIND_METAS, LV_RAISED, LV_PROXIES,
+  LV_ERROR_HANDLER, LV_ERRORS, LV_FRAMES, LV_PRIVATE, LV_EVENTS, LV_KIND_METAS, LV_RAISED, LV_PROXIES, LV_SYNTAX,
   LV_LIB_TABLES  /* and one more for each library */
 };
 

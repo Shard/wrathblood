@@ -126,6 +126,46 @@ static int do_names (lua_State *L) {
   return 0;
 }
 
+struct texts { builder *b; const uint8_t *p; size_t n; };
+
+/* Globals that are texts: the length of a name and of its text, four bytes each, and then both. One that is
+   there already stays, and of two with one name the later one counts, as if a file had set them in turn. */
+static int do_texts (lua_State *L) {
+  struct texts *a = lua_touserdata(L, 1);
+  builder *b = a->b;
+  size_t at = 0;
+  uint32_t from = b->n, i;
+  lua_newtable(L);                   /* 2: names that are taken, by the number of their entry */
+  for (i = 0; i < from; i++) {
+    if (b->entries[i].in != LV_IN_GLOBALS) continue;
+    lua_pushlstring(L, getstr(b->entries[i].name), b->entries[i].name->tsv.len);
+    lua_pushnumber(L, i);
+    lua_rawset(L, 2);
+  }
+  while (at + 8 <= a->n) {
+    uint32_t name, text;
+    lv_entry *e;
+    memcpy(&name, a->p + at, 4); memcpy(&text, a->p + at + 4, 4);
+    at += 8;
+    if (name > a->n - at || text > a->n - at - name) return luaL_error(L, "bad texts");
+    lua_pushlstring(L, (const char *)a->p + at, name);
+    lua_pushvalue(L, -1);
+    lua_rawget(L, 2);
+    if (lua_isnil(L, -1)) {
+      e = add(b, L, LV_IN_GLOBALS, (const char *)a->p + at, name);
+      e->kind = LV_TEXT;
+      lua_pushvalue(L, -2);
+      lua_pushnumber(L, b->n - 1);
+      lua_rawset(L, 2);
+    }
+    else e = (uint32_t)lua_tonumber(L, -1) >= from ? &b->entries[(uint32_t)lua_tonumber(L, -1)] : NULL;
+    if (e) { TString *t = keep(b, L, (const char *)a->p + at + name, text); b->entries[e - b->entries].text = t; }
+    lua_settop(L, 2);
+    at += (size_t)name + text;
+  }
+  return 0;
+}
+
 static void override (lua_State *L, const lv_fn *f) {
   for (; f->name; f++) {
     if (f->fn) lua_pushcfunction(L, f->fn); else lua_pushnil(L);
@@ -406,6 +446,12 @@ int32_t lv_image_names (uint64_t h, const uint8_t *p, size_t n) {
   builder *b = (builder *)(uintptr_t)h;
   struct names a = {b, (const char *)p, n};
   return run(b, do_names, &a);
+}
+
+int32_t lv_image_texts (uint64_t h, const uint8_t *p, size_t n) {
+  builder *b = (builder *)(uintptr_t)h;
+  struct texts a = {b, p, n};
+  return run(b, do_texts, &a);
 }
 
 int32_t lv_image_chunk (uint64_t h, const uint8_t *name, size_t nname, const uint8_t *global, size_t nglobal,

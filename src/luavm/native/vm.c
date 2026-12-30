@@ -285,6 +285,18 @@ int lv_load_text (lua_State *L, const char *head, const char *src, size_t n, con
   return lua_load(L, read_piece, &p, name);
 }
 
+/* A module that couldn't be read fails at run time, but what is wrong with it is its syntax. */
+static int is_syntax (lua_State *L, const char *said, size_t n) {
+  size_t k = 0;
+  const char *s;
+  int yes;
+  lv_slot(L, LV_SYNTAX);
+  s = lua_isstring(L, -1) ? lua_tolstring(L, -1, &k) : NULL;
+  yes = s != NULL && k <= n && memcmp(s, said, k) == 0;
+  lua_pop(L, 1);
+  return yes;
+}
+
 static const char *status_word (int status) {
   switch (status) {
     case LUA_ERRSYNTAX: return "syntax error: ";
@@ -342,7 +354,10 @@ static int write_reply (lv_vm *v, int status, int with_output) {
       else if (lua_isstring(L, -1)) s = lua_tolstring(L, -1, &n);
       if (s == NULL) s = "nil", n = 3;
       { lv_buf t = {0};
-        if (!retry) lv_buf_add(&t, status_word(status), strlen(status_word(status)));
+        if (!retry) {
+          const char *w = status_word(is_syntax(L, s, n) ? LUA_ERRSYNTAX : status);
+          lv_buf_add(&t, w, strlen(w));
+        }
         lv_buf_add(&t, s, n);
         lv_json_text(b, t.p, t.n);
         if (t.over) b->over = 1;
@@ -518,6 +533,14 @@ int32_t lv_run_held (uint64_t h, uint32_t what, const uint8_t *src, size_t n, ui
 uint64_t lv_used (uint64_t h) { return VM(h)->used + sizeof(lv_vm); }
 uint64_t lv_peak (uint64_t h) { return VM(h)->peak; }
 uint64_t lv_spent_by (uint64_t h) { return VM(h)->total; }
+/* Visible frames that want to hear of each tick. */
+uint32_t lv_updates (uint64_t h) {
+  lv_vm *v = VM(h);
+  uint32_t i, n = 0;
+  if (v->ui) return v->nframes;
+  for (i = 0; i < v->nframes; i++) n += v->frames[i].visible && v->frames[i].on_update;
+  return n;
+}
 void lv_set_cap (uint64_t h, uint64_t max) { VM(h)->max = max; }
 void lv_set_clock (uint64_t h, double now, int64_t epoch) { VM(h)->now = now; VM(h)->epoch = epoch; }
 double lv_now (uint64_t h) { return VM(h)->now; }

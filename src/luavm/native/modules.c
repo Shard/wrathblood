@@ -59,6 +59,13 @@ static void ask_host (lua_State *L, uint32_t id, int nargs, int nresults) {
   lua_call(L, nargs, nresults);
 }
 
+/* Raise why a module can't be read, and remember it: the reply calls it a syntax error and not one of running. */
+static void unreadable (lua_State *L) {
+  lua_pushvalue(L, -1);
+  lv_set_slot(L, LV_SYNTAX);
+  lua_error(L);
+}
+
 /* Push the module's chunk, not yet run. */
 static void chunk (lua_State *L, const char *name) {
   const lv_image *g = lv_of(L)->image;
@@ -70,7 +77,7 @@ static void chunk (lua_State *L, const char *name) {
     if (strcmp(getstr(c->name), name) != 0) continue;
     if (c->code) { lv_push_code(L, c->code); return; }
     lua_pushfstring(L, "@agent/%s.lua", name);
-    if (lv_load_text(L, "", getstr(c->source), c->source->tsv.len, lua_tostring(L, -1)) != 0) lua_error(L);
+    if (lv_load_text(L, "", getstr(c->source), c->source->tsv.len, lua_tostring(L, -1)) != 0) unreadable(L);
     return;
   }
   lua_pushstring(L, name);
@@ -79,7 +86,7 @@ static void chunk (lua_State *L, const char *name) {
     luaL_error(L, "require: module %s not found (%s)", name, lua_isstring(L, -1) ? lua_tostring(L, -1) : "no such module");
   text = lua_tolstring(L, -2, &n);
   lua_pushfstring(L, "@agent/%s.lua", name);
-  if (lv_load_text(L, "", text, n, lua_tostring(L, -1)) != 0) lua_error(L);
+  if (lv_load_text(L, "", text, n, lua_tostring(L, -1)) != 0) unreadable(L);
 }
 
 /* Push the module of that name, running it if it isn't there. */

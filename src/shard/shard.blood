@@ -33,6 +33,10 @@ pub struct Config {
     /// most that all of them together may take beyond that: one packet can be 8 MiB, and a server can
     /// start one for each session. Past it, the session that holds the most loses its connection.
     pub max_unfinished: u64 = 67_108_864,
+    /// The most that what all sessions see may take together. One may see 8,192 objects, 12 MB if all are
+    /// players and more with long paths, and a hostile server could fill the machine through many sessions.
+    /// Past it, the session that holds the most loses its connection.
+    pub max_objects_bytes: u64 = 1_073_741_824,
 }
 
 /// What went wrong with a session's last connection, beyond what the session itself can say.
@@ -49,6 +53,8 @@ pub enum Trouble {
     NotReading,
     /// It held more of an unfinished packet than any other when the shard came to `Config.max_unfinished`.
     TooMuch,
+    /// It saw more than any other when the shard came to `Config.max_objects_bytes`.
+    TooManyObjects,
     Io { kind: std.sys.IoKind },
 }
 
@@ -71,10 +77,13 @@ priv linear struct Slot {
     phase: Phase,
     /// Holds a place in the limiter.
     flying: bool,
-    /// How it was last counted in `Shard.in_world`, `Shard.over` and `Shard.unfinished`.
+    /// Counts its dials, and whatever ended one. A wish with an old number is for nobody.
+    dials: u32,
+    /// How it was last counted in `Shard.in_world`, `Shard.over`, `Shard.unfinished` and `Shard.seen`.
     there: bool,
     over: bool,
     unfinished: u64,
+    seen: u64,
     trouble: Trouble,
     /// Its stage when it was last counted, and whether `Shard.moved` has it.
     stage: session.Stage,
@@ -99,7 +108,7 @@ priv enum News {
 
 /// A dial that waits for its turn.
 @derive(Copy)
-priv struct Wish { slot: u32, to: std.sys.SocketAddr }
+priv struct Wish { slot: u32, dial: u32, to: std.sys.SocketAddr }
 
 pub linear struct Shard {
     config: Config,
@@ -123,6 +132,7 @@ pub linear struct Shard {
     in_world: u32,
     over: u32,
     unfinished: u64,
+    seen: u64,
     sends: u64,
     reads: u64,
 }
@@ -141,7 +151,7 @@ pub fn Shard.open(config: Config) -> Shard needs { std.sys.Poll } fails { std.sy
     Shard {
         config, poller: move poller, events: Vec.with_capacity(std.sys.Poll.batch_capacity()), slots: Vec.new_linear(), free: [], guests: [], moved: [],
         timers: std.sys.TimerHeap.new(), wishes: std.VecDeque.new(), buf: std.bytes.Bytes.with_capacity(config.read_bytes),
-        out: session.Out.new(), now_ms: 0, flying: 0, in_world: 0, over: 0, unfinished: 0, sends: 0, reads: 0,
+        out: session.Out.new(), now_ms: 0, flying: 0, in_world: 0, over: 0, unfinished: 0, seen: 0, sends: 0, reads: 0,
     }
 }
 
@@ -167,7 +177,7 @@ pub fn Shard.add(mut s: Shard, move login: session.Login) -> u64 {
     } else {
         s.slots.push_linear(Slot {
             session: move one, fd: .None, unsent: std.bytes.Bytes.new(), phase: .Idle,
-            flying: false, there: false, over: false, unfinished: 0, trouble: .None, stage: .Waiting, moved: false,
+            flying: false, dials: 0, there: false, over: false, unfinished: 0, seen: 0, trouble: .None, stage: .Waiting, moved: false,
         })
     }
     s.timers.set(i, .Some(0))
@@ -186,9 +196,11 @@ pub fn Shard.remove<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ea
     if s.slots[i].there { s.in_world = s.in_world - 1 }
     if s.slots[i].over { s.over = s.over - 1 }
     s.unfinished = s.unfinished - s.slots[i].unfinished
+    s.seen = s.seen - s.slots[i].seen
     s.slots[i].there = false
     s.slots[i].over = false
     s.slots[i].unfinished = 0
+    s.slots[i].seen = 0
     s.slots[i].stage = .Waiting
     s.free.push(i)
 }
@@ -372,7 +384,8 @@ priv fn Shard.read<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear
             }
             s.settle(i, limit, mut ear)
             // Once is enough: what this session just took on is less than the largest one holds.
-            if s.unfinished > s.config.max_unfinished { s.shed(limit, mut ear) }
+            if s.unfinished > s.config.max_unfinished { s.shed(.TooMuch, limit, mut ear) }
+            if s.seen > s.config.max_objects_bytes { s.shed(.TooManyObjects, limit, mut ear) }
         },
         .Err(e) => {
             // Nothing had arrived.
@@ -410,12 +423,19 @@ priv fn Shard.lose<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear
     s.settle(i, limit, mut ear)
 }
 
-/// Ends the connection that holds the most of an unfinished packet. The one that has just grown may
-/// be a good one, with a server that has nothing to do with the others'.
-priv fn Shard.shed<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+/// Ends the connection that holds the most of an unfinished packet, or sees the most. The one that has just
+/// grown may be a good one, with a server that has nothing to do with the others'.
+priv fn Shard.shed<E: session.Ear>(mut s: Shard, why: Trouble, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
     let most: u64 = 0
-    for i in 1u64..s.len() { if s.slots[i].unfinished > s.slots[most].unfinished { most = i } }
-    s.slots[most].trouble = .TooMuch
+    let weight: u64 = 0
+    for i in 0u64..s.len() {
+        let has = if why is .TooMuch { s.slots[i].unfinished } else { s.slots[i].seen }
+        if has > weight {
+            most = i
+            weight = has
+        }
+    }
+    s.slots[most].trouble = why
     s.lose(most, limit, mut ear)
 }
 
@@ -440,7 +460,7 @@ fn Shard.settle<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E
                 match place(host, port, s.config.reach) {
                     .Ok(to) => {
                         s.slots[i].phase = .Waiting
-                        s.wishes.push_back(Wish { slot: i.to_u32(), to })
+                        s.wishes.push_back(Wish { slot: i.to_u32(), dial: s.slots[i].dials, to })
                         break
                     },
                     .Err(t) => s.slots[i].trouble = t,
@@ -479,6 +499,9 @@ priv fn Shard.count<E: session.Ear>(mut s: Shard, i: u64, mut ear: E) {
     let unfinished = std.u64.saturating_sub(s.slots[i].session.view().unfinished(), s.config.read_bytes)
     s.unfinished = s.unfinished - s.slots[i].unfinished + unfinished
     s.slots[i].unfinished = unfinished
+    let seen = s.slots[i].session.view().world.objects.held()
+    s.seen = s.seen - s.slots[i].seen + seen
+    s.slots[i].seen = seen
 }
 
 /// Sends what the session wrote. False when the connection is beyond use.
@@ -549,6 +572,7 @@ priv fn Shard.hang_up(mut s: Shard, i: u64, limit: Limiter) needs { std.sys.Net,
     }
     s.slots[i].unsent = std.bytes.Bytes.new()
     s.slots[i].phase = .Idle
+    s.slots[i].dials = s.slots[i].dials.wrapping_add(1)
 }
 
 /// The dial is no longer in flight.
@@ -565,8 +589,8 @@ priv fn Shard.start_dials<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear:
         if !limit.enter() { return }
         let .Some(w) = s.wishes.pop_front() else { return limit.leave() }
         let i = w.slot.to_u64()
-        // The session was logged out meanwhile.
-        if !(s.slots[i].phase is .Waiting) {
+        // The session was logged out meanwhile, and its place may have gone to another, who waits for his own.
+        if !(s.slots[i].phase is .Waiting) || s.slots[i].dials != w.dial {
             limit.leave()
             continue
         }

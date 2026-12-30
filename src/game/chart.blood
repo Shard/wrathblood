@@ -1,0 +1,173 @@
+/// Which area a place is in, for all who don't have the land around them: agents that walk on the navigation
+/// mesh, fly, or stand. A tile of the land takes 1 to 17 MB with its buildings. A sheet of this chart takes
+/// 1 to 40 KB, and the whole process has each sheet once.
+///
+/// From wrathplus-world/src/world_point.rs and wrathplus-app-core/src/area.rs. Those look for the floor under
+/// us and take the area of its room, or else the one of the ground. Here a room is the box round it. Left out:
+///
+/// - Rooms with an area of their own in a building that has another, such as the Forlorn Cavern in Ironforge.
+///   18 of the 2606 buildings in WMOAreaTable.dbc have such rooms, and all but Undercity's are places inside the
+///   right zone. Their numbers are only in the files of the rooms.
+/// - Names of buildings that are no area, such as the Lion's Pride Inn.
+///
+/// It has the roofs of all other buildings too, as boxes round their rooms, for `Call.has_roof`.
+///
+/// Whoever has the game's own interface has the land too, and finds all of it: see `Call.look_around`.
+namespace game
+
+/// A building. Its area is 0 unless it is one by itself, such as Ironforge under its mountain.
+struct Hall { area: u32, at: [f32; 3], sin: f32, cos: f32, rooms: Vec<Den> }
+
+/// The box round a room. `lit`: with the light of day, as a cave's mouth is. That is no roof over us.
+@derive(Copy)
+struct Den { box: [f32; 6], lit: bool }
+
+/// What is known of one tile.
+pub struct Sheet {
+    /// The area of each chunk, row by row from the north-west, or empty without any ground.
+    plots: Vec<u32>,
+    halls: Vec<Hall>,
+}
+
+/// The sheets of a process. They stay: a whole continent takes less than 3 MB.
+struct Chart { sheets: Map<u64, Sheet>, asked: Vec<ground.TileName> }
+
+fn Chart.new() -> Chart { Chart { sheets: Map.new(), asked: [] } }
+
+priv fn sheet_key(n: ground.TileName) -> u64 { (n.map.to_u64() << 16) | (n.x << 8 | n.y).to_u64() }
+
+/// The tile of a place, and the chunk in it.
+priv fn chunk_of(x: f32, y: f32) -> (u32, u32, u64) {
+    let (tx, ty) = ground.tile_of(x, y)
+    (tx, ty, step_of(x, ty) * 16 + step_of(y, tx))
+}
+priv fn step_of(at: f32, tile: u32) -> u64 { std.num.min(((32.0 - tile.to_f32()) * ground.TILE - at).max(0.0) / ground.CHUNK, 15.0).to_u64() }
+
+/// The area of a place, 0 for none, and whether a building gives it. `.None` while its sheet is on the way.
+fn Chart.area(mut c: Chart, map: u32, at: [f32; 3], mut wanted: Vec<ground.TileName>) -> Option<(u32, bool)> {
+    let (tx, ty, chunk) = chunk_of(at[0], at[1])
+    let name = ground.TileName { map, x: tx, y: ty }
+    if c.sheets.get_view(sheet_key(name)) is .Some(s) { return .Some(s.area(chunk, at)) }
+    if !c.asked.contains(name) {
+        c.asked.push(name)
+        wanted.push(name)
+    }
+    .None
+}
+
+fn Chart.bring(mut c: Chart, name: ground.TileName, move s: Sheet) {
+    c.asked.retain({ a => a != name })
+    let _ = c.sheets.insert(sheet_key(name), move s)
+}
+
+/// Feet are on the floor, and the box of a room begins there.
+const STEP: f32 = 0.5
+
+fn Sheet.area(s: Sheet, chunk: u64, at: [f32; 3]) -> (u32, bool) {
+    for h in s.halls { if h.area != 0 && h.has(at, true) { return (h.area, true) } }
+    (if chunk < s.plots.len() { s.plots[chunk] } else { 0 }, false)
+}
+
+/// Whether a roof is over a place. `.None` while its sheet is on the way.
+fn Chart.has_roof(mut c: Chart, map: u32, at: [f32; 3], mut wanted: Vec<ground.TileName>) -> Option<bool> {
+    let _ = c.area(map, at, mut wanted)?
+    let (tx, ty) = ground.tile_of(at[0], at[1])
+    let s = c.sheets.get_view(sheet_key(ground.TileName { map, x: tx, y: ty }))?
+    .Some(s.halls.any({ h => h.has(at, false) }))
+}
+
+fn Hall.has(h: Hall, at: [f32; 3], lit: bool) -> bool {
+    let (dx, dy, z) = (at[0] - h.at[0], at[1] - h.at[1], at[2] - h.at[2])
+    let (x, y) = (dx * h.cos + dy * h.sin, dy * h.cos - dx * h.sin)
+    h.rooms.any({ d => (lit || !d.lit) && x >= d.box[0] && x <= d.box[3] && y >= d.box[1] && y <= d.box[4] && z >= d.box[2] - STEP && z <= d.box[5] })
+}
+
+/// Reads one sheet from the client's files. `folder` is the map's. `read` puts a file into a buffer, or says
+/// that there is none. A tile without a file is an empty sheet, and a map that is one building is that one.
+pub fn read_sheet(name: ground.TileName, folder: str, rooms: ground.RoomAreas, read: |str, mut Vec<u8>| -> bool) -> Sheet {
+    let s = Sheet { plots: [], halls: [] }
+    let (b, file): (Vec<u8>, Vec<u8>) = ([], [])
+    if read(ground.tile_file(folder, name.x, name.y), mut b) {
+        let a: Option<ground.Adt> = try ground.Adt.read(b)
+        let .Some(a) = move a else { return s }
+        s.plots = Vec.filled<u32>(256, 0)
+        for i in 0u64..a.chunk_count() { if a.chunk(i) is .Some(c) && c.x < 16 && c.y < 16 { s.plots[(c.y * 16 + c.x).to_u64()] = c.area } }
+        for i in 0u64..a.wmo_count() { if a.wmo(i) is .Some(p) { s.add_hall(p, rooms, mut file, read) } }
+        return s
+    }
+    b.clear()
+    if read(ground.map_file(folder, "wdt"), mut b) {
+        let w: Option<ground.Wdt> = try ground.Wdt.read(b)
+        if w is .Some(w) && w.building() is .Some(p) { s.add_hall(p, rooms, mut file, read) }
+    }
+    s
+}
+
+/// Adds a building that has rooms. If the ground under it says the same area already, it is only a roof.
+priv fn Sheet.add_hall(mut s: Sheet, p: ground.Placement, rooms: ground.RoomAreas, mut b: Vec<u8>, read: |str, mut Vec<u8>| -> bool) {
+    b.clear()
+    if !read(std.text.from_utf8_lossy(p.name), mut b) { return }
+    let root: Option<ground.WmoRoot> = try ground.WmoRoot.read(b)
+    let .Some(r) = root else { return }
+    let area = rooms.of(ground.Inside { placement: p.id, building: r.id, name_set: p.name_set.to_u32(), room: 0, flags: 0, area: 0xffff_ffff })
+    if !s.plots.is_empty() && !s.plots.any({ x => x != area }) { area = 0 }
+    // The file's middle angle is the one round the upright axis. No building of build 12340 that is an area leans.
+    let turn = (p.turn[1] - 180.0) * std.f32.PI / 180.0
+    let h = Hall { area, at: p.at, sin: turn.sin(), cos: turn.cos(), rooms: [] }
+    for i in 0u64..r.groups {
+        // A street or a roof isn't indoors.
+        let flags = group_flags(b, i)
+        if flags & 0x8 != 0 { continue }
+        if r.group_box(i) is .Some((lo, hi)) { h.rooms.push(Den { box: [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]], lit: flags & 0x40 != 0 }) }
+    }
+    if !h.rooms.is_empty() { s.halls.push(move h) }
+}
+
+/// The flags of a group in a building's root file: MOGI has 32 bytes for each. All bits when it isn't there.
+priv fn group_flags(b: [u8], i: u64) -> u32 {
+    let r = std.bytes.Reader.new(b)
+    while true {
+        let .Some(tag) = r.u32_le() else { break }
+        let .Some(size) = r.u32_le() else { break }
+        if tag == 0x4d4f_4749 {
+            if i * 32 + 4 > size.to_u64() || r.skip(i * 32) is .None { break }
+            return r.u32_le() ?? 0xffff_ffff
+        }
+        if r.skip(size.to_u64()) is .None { break }
+    }
+    0xffff_ffff
+}
+
+// ---- where a character is ----
+
+/// Looks up our area when we are in another chunk than before, or 8 yards higher or lower. The server names it
+/// only now and then, and leyline's realm only at a login.
+@overflow(wrap)
+fn Game.find_area(mut g: Game, land: Option<view Country>, t: play.Tables, mut k: Kit) {
+    if g.sees_land || !g.is_here() { return }
+    let .Some(l) = land else { return }
+    let at = [g.play.stand.x, g.play.stand.y, g.play.stand.z]
+    let (tx, ty, chunk) = chunk_of(at[0], at[1])
+    let spot = 1 + ((tx << 18) | (ty << 12) | (chunk.to_u32() << 4) | ((at[2] / 8.0).to_i32().to_u32() & 0xf))
+    if spot == g.spot { return }
+    let found: Option<(u32, bool)> = .None
+    let map = g.map
+    l.with_chart { mut c, mut wanted => found = c.area(map, at, mut wanted) }
+    let .Some((area, housed)) = found else { return }
+    g.spot = spot
+    // An instance without areas on its ground is one as a whole.
+    if area == 0 { area = if t.data.map(map) is .Some(m) { m.row.u32(22) } else { 0 } }
+    let _ = g.arrive_in(area, housed, t, mut k)
+}
+
+/// We are in this area now, and it wasn't the server who said so.
+fn Game.arrive_in(mut g: Game, area: u32, housed: bool, t: play.Tables, mut k: Kit) -> bool {
+    let .Some(zone) = t.data.zone_of(area) else { return false }
+    g.charted = true
+    if area == g.area && zone.id() == g.zone { return false }
+    g.area = area
+    g.zone = zone.id()
+    g.housed = housed
+    k.news.push((g.who, .Zone { zone: g.zone, area }))
+    true
+}

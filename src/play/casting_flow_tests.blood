@@ -43,12 +43,12 @@ test "a cast bar runs, slides back when hit, and ends" {
     put_foe(mut r.o, FOE, 5.0)
     assert r.pick(FOE) && r.cast(FIRE, .Selected) == .Sent
     assert r.got(wire.SMSG_SPELL_START, start_body(ME, 1, FIRE, 3500))
-    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: FIRE, start: 100_000, end: 103_500, channel: false })
+    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: FIRE, start: 100_000, end: 103_500, count: 1u8, channel: false })
     // Two seconds more than the cast itself, and then we stop waiting.
     assert r.p.casting.busy(r.now + 5499) == FIRE && r.p.casting.busy(r.now + 5500) == 0
     r.now += 1000
     assert r.got(wire.SMSG_SPELL_DELAYED, caster_time(ME, 500))
-    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: FIRE, start: 100_500, end: 104_000, channel: false })
+    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: FIRE, start: 100_500, end: 104_000, count: 1u8, channel: false })
     assert r.p.casting.busy(105_999) == FIRE
     r.now = 104_000
     assert r.got(wire.SMSG_SPELL_GO, go_body(ME, 1, FIRE, [FOE]))
@@ -60,13 +60,14 @@ test "the bars of others are kept, and of nobody twice" {
     assert r.got(wire.SMSG_SPELL_START, start_body(FOE, 0, FIRE, 3500))
     assert r.got(wire.SMSG_SPELL_START, start_body(FOE, 0, 5143, 2000))
     assert r.p.casting.bar(FOE, r.now) is .Some(b) && b.spell == 5143
-    // The failure of another spell leaves it.
+    // The failure of another spell leaves it, and so does that of another cast of the same one.
     let b = std.bytes.Bytes.new()
     wire.put_packed(mut b, FOE)
     b.push_byte(0u8)
     b.push_u32_le(FIRE)
     b.push_byte(40u8)
-    assert r.got(wire.SMSG_SPELL_FAILED_OTHER, b.view_of()) && r.notes.list.is_empty()
+    assert r.got(wire.SMSG_SPELL_FAILED_OTHER, b.view_of()) && r.notes.list == [Note.Casting(.Failed { unit: FOE, spell: FIRE, count: 0u8, reason: 40u8, bar: false })]
+    assert r.got(wire.SMSG_SPELL_GO, go_body(FOE, 9, 5143, []))
     assert r.p.casting.bar(FOE, r.now) is .Some(_)
     // One that ran out is over without a word.
     assert r.p.casting.bar(FOE, r.now + 2000) is .None
@@ -89,7 +90,7 @@ test "a channel is known until the server ends it" {
     r.now += 1000
     assert r.got(wire.MSG_CHANNEL_UPDATE, caster_time(ME, 2000))
     // It ends two seconds from now and is still five long.
-    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: 5143, start: 98_000, end: 103_000, channel: true })
+    assert r.p.casting.bar(ME, r.now) == .Some(Bar { spell: 5143, start: 98_000, end: 103_000, count: 0u8, channel: true })
     assert r.got(wire.MSG_CHANNEL_UPDATE, caster_time(ME, 0))
     assert r.p.casting.channels(r.now) == 0 && r.p.casting.bar(ME, r.now) is .None
 }
@@ -101,8 +102,13 @@ test "moving breaks a cast, but not one that may move, nor a strike" {
     assert r.got(wire.SMSG_SPELL_START, start_body(ME, 1, FIRE, 3500))
     r.tx.clear()
     r.p.moved(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.notes, mut r.tx)
-    assert sent(r.tx) == [wire.CMSG_CANCEL_CAST] && r.p.casting.busy(r.now) == 0 && r.p.casting.bar(ME, r.now) is .None
-    // Nobody waits for an item's cast after 1.5 seconds, and the bar still breaks.
+    assert sent(r.tx) == [wire.CMSG_CANCEL_CAST] && r.p.casting.busy(r.now) == 0
+    // The bar waits for the server's word, and moving on asks no second time.
+    assert r.p.casting.bar(ME, r.now) is .Some(_)
+    r.tx.clear()
+    r.p.moved(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.notes, mut r.tx)
+    assert r.tx.len() == 0
+    // Nobody waits for an item's cast after 1.5 seconds, and it still breaks.
     assert r.got(wire.SMSG_SPELL_START, start_body(ME, 0, FIRE, 3500))
     r.tx.clear()
     r.p.moved(r.now, See { who: 1, objects: r.o, tables: r.t }, mut r.notes, mut r.tx)
@@ -139,6 +145,23 @@ test "a refused cast gives the global cooldown back" {
     assert r.p.cooldowns.of(FIRE, 0, 0, r.now, r.see()).left_ms == 0 && r.p.casting.busy(r.now) == 0
 }
 
+/// Of a cast that is broken off the server speaks three times: SMSG_CAST_FAILED to us, SMSG_SPELL_FAILURE to all and
+/// SMSG_SPELL_FAILED_OTHER to others, and to us too. The recorded order is WrathPlus's.
+test "a broken cast ends its bar once, by its number" {
+    let assert .Some(r) = flow()
+    put_foe(mut r.o, FOE, 5.0)
+    assert r.pick(FOE) && r.cast(FIRE, .Selected) == .Sent && r.notes.list.contains(.Casting(.Sent { spell: FIRE, target: FOE }))
+    assert r.got(wire.SMSG_SPELL_START, start_body(ME, 1, FIRE, 3500)) && r.notes.list.contains(.Casting(.Started { unit: ME, spell: FIRE, count: 1u8, channel: false }))
+    let told: [u8] = [1u8, 133, 0, 0, 0, 0x28]
+    assert r.got(wire.SMSG_CAST_FAILED, told) && r.p.casting.bar(ME, r.now) is .Some(_) && !r.notes.list.any({ n => n is .Casting(.Failed { .. }) })
+    let b = std.bytes.Bytes.new()
+    wire.put_packed(mut b, ME)
+    b.push_bytes(told)
+    assert r.got(wire.SMSG_SPELL_FAILURE, b.view_of()) && r.p.casting.bar(ME, r.now) is .None
+    assert r.notes.list == [Note.Casting(.Failed { unit: ME, spell: FIRE, count: 1u8, reason: 0x28, bar: true })]
+    assert r.got(wire.SMSG_SPELL_FAILED_OTHER, b.view_of()) && r.notes.list == [Note.Casting(.Failed { unit: ME, spell: FIRE, count: 1u8, reason: 0x28, bar: false })]
+}
+
 test "runes come back by the clock" {
     let assert .Some(r) = rig(6, [])
     change(mut r.o, ME, [(fields.PLAYER_RUNE_REGEN1, bits(0.1)), (fields.PLAYER_RUNE_REGEN1 + 1, bits(0.1)), (fields.PLAYER_RUNE_REGEN1 + 2, bits(0.1))])
@@ -168,4 +191,22 @@ test "no cast packet traps" {
     ] {
         hammer(body, op.to_u64() * 77 + 1, { x => let _ = r.got(op, x) })
     }
+}
+
+priv fn times_told(n: Notes) -> u64 {
+    let k: u64 = 0
+    for x in n.list { if x is .Cooldowns(_) { k += 1 } }
+    k
+}
+
+test "a cooldown is told once, and not when the server confirms what we know" {
+    let assert .Some(r) = flow()
+    put_foe(mut r.o, FOE, 5.0)
+    r.notes.clear()
+    assert r.pick(FOE) && r.cast(FIRE, .Selected) == .Sent && times_told(r.notes) == 1
+    r.notes.clear()
+    assert r.got(wire.SMSG_SPELL_START, start_body(ME, 1, FIRE, 3500))
+    r.now += 3500
+    // Fireball has no cooldown of its own.
+    assert r.got(wire.SMSG_SPELL_GO, go_body(ME, 1, FIRE, [FOE])) && times_told(r.notes) == 0
 }

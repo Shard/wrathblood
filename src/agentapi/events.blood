@@ -10,13 +10,19 @@ priv enum Arg {
     Value { at: u32 },
     /// The time of day at which it happened, in seconds since 1970.
     Clock,
+    /// The path of an item's picture, by the number of how it looks.
+    Icon(u32),
 }
 
 @derive(Copy)
 priv struct Head { from: u32, to: u32, args: u32, end: u32, at_ms: u64, quiet: bool, unlogged: bool }
 
 /// Events in order. `add` begins one, and the calls after it give its arguments.
-pub struct Events { heads: Vec<Head> = [], args: Vec<Arg> = [], text: Vec<u8> = [], values: Vec<port.Value> = [], ahead_ms: i64 = 0 }
+pub struct Events {
+    heads: Vec<Head> = [], args: Vec<Arg> = [], text: Vec<u8> = [], values: Vec<port.Value> = [], ahead_ms: i64 = 0,
+    /// How many at the front are in the log already, and wait only for Lua.
+    logged: u64 = 0,
+}
 
 pub fn Events.is_empty(e: Events) -> bool { e.heads.is_empty() }
 pub fn Events.len(e: Events) -> u64 { e.heads.len() }
@@ -27,6 +33,53 @@ pub fn Events.clear(mut e: Events) {
     e.args.clear()
     e.text.clear()
     e.values.clear()
+    e.logged = 0
+}
+
+/// Puts behind them those of `o` from the `from`th on. The log has had these, so what only it gets is left out.
+fn Events.wait(mut e: Events, o: Events, from: u64) {
+    for i in from..o.heads.len() {
+        let h = o.heads[i]
+        if h.quiet { continue }
+        e.take(h, o, { a => if a is .Value { .. } { Arg.Nil } else { a } })
+    }
+    e.logged = e.heads.len()
+}
+
+/// Puts all of `o` behind them.
+fn Events.join(mut e: Events, move o: Events) {
+    let by = e.values.len().to_u32()
+    for h in o.heads { e.take(h, o, { a => if a is .Value { at } { Arg.Value { at: at + by } } else { a } }) }
+    for v in move o.values { e.values.push(move v) }
+}
+
+/// Lets the last ones go that are more than `most`, and says how many. The log gets them all the same.
+fn Events.trim(mut e: Events, most: u64, goods: Goods, mut log: port.Batch) -> u64 {
+    if e.len() <= most { return 0 }
+    let gone = e.len() - most
+    for i in std.num.max(most, e.logged)..e.len() { if !e.mute(i, goods) { e.log(i, goods, mut log) } }
+    e.heads.truncate(most)
+    e.logged = std.num.min(e.logged, most)
+    gone
+}
+
+priv fn Events.take(mut e: Events, h: Head, o: Events, on: Arg -> Arg) {
+    e.begin("", h.at_ms, h.quiet)
+    let k = e.heads.len() - 1
+    e.text.push_bytes(o.text[h.from.to_u64()..h.to.to_u64()])
+    e.heads[k].to = e.text.len().to_u32()
+    e.heads[k].unlogged = h.unlogged
+    for i in h.args..h.end {
+        match on(o.args[i.to_u64()]) {
+            .Text { from, to } => e.bytes(o.text[from.to_u64()..to.to_u64()]),
+            .Say { from, to, fills } => {
+                let at = e.text.len().to_u32()
+                e.text.push_bytes(o.text[from.to_u64()..to.to_u64()])
+                e.arg(.Say { from: at, to: e.text.len().to_u32(), fills })
+            },
+            x => e.arg(x),
+        }
+    }
 }
 
 /// Begins an event that happened at `at_ms`.
@@ -53,6 +106,9 @@ priv fn Events.arg(mut e: Events, a: Arg) {
     e.args.push(a)
     e.heads[e.heads.len() - 1].end = e.args.len().to_u32()
 }
+
+/// The picture of an item, which is looked up when the event is told.
+fn Events.icon(mut e: Events, display: u32) { e.arg(.Icon(display)) }
 
 pub fn Events.nil(mut e: Events) { e.arg(.Nil) }
 pub fn Events.bool(mut e: Events, x: bool) { e.arg(.Bool(x)) }
@@ -146,7 +202,25 @@ priv fn Events.said(e: Events, i: u64, goods: Goods) -> std.bytes.Bytes {
     }
     // Without the word that belongs there, the client leaves it out.
     while with.len() < 4 { with.push(.Text(b"")) }
-    fill_text(text, with)
+    plural(fill_text(text, with))
+}
+
+/// `2 |4player:players; total` as it is shown: the first word after a 1, else the second.
+fn plural(move text: std.bytes.Bytes) -> std.bytes.Bytes {
+    let s = text.view_of()
+    let at = std.bytes.find_byte(s, 0, s.len(), 0x7cu8)
+    if at + 1 >= s.len() || s[at + 1] != 0x34u8 { return text }
+    let (colon, end) = (std.bytes.find_byte(s, at, s.len(), 0x3au8), std.bytes.find_byte(s, at, s.len(), 0x3bu8))
+    if colon > end || end >= s.len() { return text }
+    // The number before it.
+    let i = at
+    while i > 0 && !std.text.is_ascii_digit(s[i - 1]) { i -= 1 }
+    let one = i > 0 && s[i - 1] == 0x31u8 && (i == 1 || !std.text.is_ascii_digit(s[i - 2]))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s[..at])
+    out.push_bytes(if one { s[at + 2..colon] } else { s[colon + 1..end] })
+    out.push_bytes(s[end + 1..])
+    out
 }
 
 /// How many entries the argument at `i` takes.
@@ -166,11 +240,31 @@ fn Events.push(e: Events, i: u64, goods: Goods, vm: luavm.Vm) -> u32 needs { lua
             .Guid(x) => push_guid(vm, x),
             .Text { from, to } => vm.push_bytes(e.text[from.to_u64()..to.to_u64()]),
             .Say { .. } => vm.push_bytes(e.said(at, goods).view_of()),
+            .Icon(x) => push_icon(vm, goods, x),
         }
         at += e.args[at].long()
         n += 1
     }
     n
+}
+
+/// Those that WrathPlus tells inside the call that causes them (its `fire_event_into`). The others wait for the end
+/// of the running code there too.
+const AT_ONCE: [str; 12] = [
+    "CVAR_UPDATE", "SPELLS_CHANGED", "ACTIONBAR_PAGE_CHANGED", "LFG_ROLE_UPDATE", "UPDATE_CHAT_COLOR", "UPDATE_CHAT_COLOR_NAME_BY_CLASS",
+    "UPDATE_CHAT_WINDOWS", "CLOSE_INBOX_ITEM", "CALENDAR_ACTION_PENDING", "CALENDAR_OPEN_EVENT", "CALENDAR_UPDATE_ERROR", "CALENDAR_UPDATE_INVITE_LIST",
+]
+
+/// Raises those of `AT_ONCE` that came since there were `from` events. The log gets them as always.
+fn Events.raise_from(mut e: Events, from: u64, goods: Goods, vm: luavm.Vm) needs { luavm.Lua } {
+    for i in from..e.heads.len() {
+        if e.heads[i].quiet { continue }
+        let name = std.text.from_utf8_lossy(e.name(i))
+        if !AT_ONCE.any({ x => x == name }) { continue }
+        e.heads[i].quiet = true
+        let n = e.push(i, goods, vm)
+        vm.raise(name, n)
+    }
 }
 
 /// Writes event `i` into the log's batch.
@@ -188,6 +282,7 @@ fn Events.log(e: Events, i: u64, goods: Goods, mut log: port.Batch) {
             .Guid(x) => log.guid(x),
             .Text { from, to } => log.text(e.text[from.to_u64()..to.to_u64()]),
             .Say { .. } => log.text(e.said(at, goods).view_of()),
+            .Icon(x) => if icon_path(goods, x) is .Some(p) { log.text(p.view_of()) } else { log.nil() },
             .Value { at: v } => log.value(e.values[v.to_u64()]),
         }
         at += e.args[at].long()

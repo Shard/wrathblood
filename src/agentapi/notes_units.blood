@@ -5,8 +5,8 @@
 /// frame. So does this, ten times a second at most, with a number for each event instead of a snapshot:
 /// a token that names somebody takes 112 bytes, and one that names nobody takes none.
 ///
-/// Left out: the transitions of raid members, UNIT_ATTACK for weapon skills, and the bank's slots, which
-/// come as BAG_UPDATE of the bank's bags alone. Which skills are announced is judged by their category,
+/// Left out: the transitions of raid members, and UNIT_ATTACK for weapon skills. What only windows need, such as
+/// the bank's places, is in notes_front.blood. Which skills are announced is judged by their category,
 /// not by SkillRaceClassInfo.dbc.
 namespace agentapi
 
@@ -42,7 +42,8 @@ const SLOW_EVENTS: [str; 9] = [
 struct MyLook {
     known: bool = false,
     quick: [u32; 9] = [0; 9],
-    slow_known: bool = false,
+    /// How often we have looked at the slow things, up to `SETTLED`.
+    slow_looks: u8 = 0,
     slow: [u32; 9] = [0; 9],
     /// How worn the things on us are.
     wear: u32 = 0,
@@ -53,15 +54,38 @@ struct MyLook {
     /// Our shape or stance, and the row of buttons that goes with it.
     form: u8 = 0,
     bar: u8 = 0,
+    /// What lies in the bank and which bags are there, once we stood before it. It changes nowhere else.
+    bank: Vec<u32> = [],
+    /// The spell of the mount under us, and our small companion.
+    mount: u32 = 0,
+    critter: u64 = 0,
+    /// How near our corpse is, as a ghost: 0, or `AT_IT` and those after it.
+    corpse: u8 = 0,
+}
+
+/// The bank's places, and the bags in it.
+const BANK_PLACES: u64 = 28
+const BANK_BAGS: u64 = 7
+
+fn bank_look(see: play.See) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(BANK_PLACES + BANK_BAGS)
+    for i in 0u16..(BANK_PLACES + BANK_BAGS).to_u16() {
+        // The words of the bags follow those of the places.
+        let item = see.guid(see.me(), fields.PLAYER_BANK_SLOT1 + i * 2)
+        out.push(if item == 0 { 0u32 } else { mix(mix((item & 0xffff_ffff).to_u32(), 1), mix_item(see, item)) })
+    }
+    out
 }
 
 const LOOK_MS: u64 = 90
 const SLOW_LOOK_MS: u64 = 500
+/// After so many of them the server has told all that we had when we came.
+const SETTLED: u8 = 4
 
 @overflow(wrap)
 fn mix(h: u32, x: u32) -> u32 { (h ^ x) * 16_777_619 }
 
-priv fn mix_fields(see: play.See, who: u64, from: u16, count: u16) -> u32 {
+fn mix_fields(see: play.See, who: u64, from: u16, count: u16) -> u32 {
     let h: u32 = 2_166_136_261
     for i in 0u16..count { h = mix(h, see.field(who, from + i)) }
     h
@@ -89,7 +113,10 @@ fn Mind.look(mut m: Mind, mut c: game.Call) {
     let login = m.agents.entering && !m.agents.mine.known
     m.look_at_me(c)
     m.look_at_units(c)
+    // With windows these are looked at below, by `look_for_windows`.
+    if !m.setting.windows { m.look_at_corpse(c) }
     if m.agents.entering {
+        if !login { m.events.add("SPELLS_CHANGED", c.now) }
         m.events.add("UNIT_COMBO_POINTS", c.now)
         m.events.str("player")
         m.events.add("CURRENCY_DISPLAY_UPDATE", c.now)
@@ -104,6 +131,7 @@ fn Mind.look(mut m: Mind, mut c: game.Call) {
             m.events.add(e, c.now)
         }
     }
+    if !m.setting.windows { m.look_at_ring(c) }
     // A warrior's stance comes some packets after he does.
     let form = (c.see.form(c.see.me()) & 0xff).to_u8()
     let bar = (bonus_bar(c) & 0xff).to_u8()
@@ -111,8 +139,10 @@ fn Mind.look(mut m: Mind, mut c: game.Call) {
     if bar != m.agents.mine.bar && !m.agents.entering { m.events.add("UPDATE_BONUS_ACTIONBAR", c.now) }
     m.agents.mine.form = form
     m.agents.mine.bar = bar
+    if m.agents.entering && c.see.tables.data.map(c.game.map) is .Some(x) && (x.instance_type() == 3 || x.instance_type() == 4) { m.events.add("PLAYER_ENTERING_BATTLEGROUND", c.now) }
     if m.agents.entering { for e in ["UPDATE_BONUS_ACTIONBAR", "ACTIONBAR_UPDATE_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, c.now) } }
     m.agents.entering = false
+    m.look_for_windows(mut c)
 }
 
 /// Our own numbers: experience, rest, money, level, combat.
@@ -145,13 +175,14 @@ priv fn Mind.look_at_me(mut m: Mind, c: game.Call) {
     if old[2] != now[2] { m.events.add("PLAYER_UPDATE_RESTING", at) }
     if old[3] != now[3] { m.events.add("PLAYTIME_CHANGED", at) }
     if old[4] != now[4] {
-        let gained = if m.agents.gained_level == now[4] { m.agents.gained_health } else { 0i32 }
+        let told = m.agents.gained_level == now[4]
+        let gains: [i32; 6] = if told && !m.agents.front.is_empty() { m.agents.front[0].gains } else { [0i32; 6] }
         m.events.add("PLAYER_LEVEL_UP", at)
         m.events.int(now[4].to_i64())
-        m.events.int(gained.to_i64())
-        m.events.int(0)
+        m.events.int(if told { m.agents.gained_health.to_i64() } else { 0i64 })
+        m.events.int(gains[0].to_i64())
         m.events.int(if now[4] >= 10 { 1i64 } else { 0i64 })
-        for _ in 0..5 { m.events.int(0) }
+        for i in 1u64..6 { m.events.int(gains[i].to_i64()) }
     }
     if old[5] != now[5] { m.events.add(if now[5] != 0 { "PLAYER_REGEN_DISABLED" } else { "PLAYER_REGEN_ENABLED" }, at) }
     if old[7] != now[7] {
@@ -160,8 +191,11 @@ priv fn Mind.look_at_me(mut m: Mind, c: game.Call) {
     }
     if old[8] != now[8] {
         m.events.add("CHARACTER_POINTS_CHANGED", at)
-        m.events.int((now[8] & 0xffff).to_i64() - (old[8] & 0xffff).to_i64())
-        m.events.int((now[8] >> 16).to_i64() - (old[8] >> 16).to_i64())
+        // Leyline tells our points a moment after we ourselves are there. They aren't won then, and the chat would
+        // say that we have new professions.
+        let new = m.agents.mine.slow_looks < SETTLED
+        m.events.int(if new { 0i64 } else { (now[8] & 0xffff).to_i64() - (old[8] & 0xffff).to_i64() })
+        m.events.int(if new { 0i64 } else { (now[8] >> 16).to_i64() - (old[8] >> 16).to_i64() })
     }
 }
 
@@ -184,11 +218,11 @@ priv fn Mind.look_slowly(mut m: Mind, c: game.Call) {
         mix_fields(see, me, fields.UNIT_RANGED_ATTACK_POWER, 3),
         mix(mix_fields(see, me, fields.UNIT_MINRANGEDDAMAGE, 2), see.field(me, fields.UNIT_RANGEDATTACKTIME)),
         gear,
-        mix(mix_fields(see, me, fields.PLAYER_COMBAT_RATING1, 25), mix_fields(see, me, fields.PLAYER_BLOCK_PERCENTAGE, 15)),
+        mix(mix_fields(see, me, fields.PLAYER_COMBAT_RATING1, 25), mix(see.field(me, fields.PLAYER_SHIELD_BLOCK), see.field(me, fields.PLAYER_MOD_TARGET_RESISTANCE))),
     ]
     let old = m.agents.mine.slow
-    let first = !m.agents.mine.slow_known
-    m.agents.mine.slow_known = true
+    let first = m.agents.mine.slow_looks == 0
+    m.agents.mine.slow_looks = std.num.min(m.agents.mine.slow_looks + 1, SETTLED)
     m.agents.mine.slow = now
     let worn = first || m.agents.mine.wear != wear
     m.agents.mine.wear = wear
@@ -232,11 +266,65 @@ priv fn Mind.look_slowly(mut m: Mind, c: game.Call) {
         m.events.add(if h == 0 { "BAG_CLOSED" } else { "BAG_UPDATE" }, at)
         m.events.int(if i == 5 { -2i64 } else { i.to_i64() })
     }
+    if !m.agents.mine.bank.is_empty() {
+        let bank = bank_look(see)
+        for i in 0u64..bank.len() {
+            if bank[i] == m.agents.mine.bank[i] { continue }
+            m.events.add("PLAYERBANKSLOTS_CHANGED", at)
+            m.events.int(i.to_i64() + 1)
+        }
+        m.agents.mine.bank = move bank
+    }
+    if !m.setting.windows { m.look_at_companions(first, c) }
     m.look_at_skills(first, c)
 }
 
+/// COMPANION_UPDATE, when a mount or a small companion comes or goes. ui_companions.rs.
+priv fn Mind.look_at_companions(mut m: Mind, first: bool, c: game.Call) {
+    let (see, me) = (c.see, c.see.me())
+    let critter = see.guid(me, fields.UNIT_CRITTER)
+    let mount: u32 = 0
+    if see.field(me, fields.UNIT_MOUNT_DISPLAY_ID) != 0 {
+        c.game.play.auras.each(me, c.now, { a => if mount == 0 && see.spell(a.spell) is .Some(s) && companion_kind(c, s) is .Some(1) { mount = a.spell } })
+    }
+    let old = (m.agents.mine.critter, m.agents.mine.mount)
+    m.agents.mine.critter = critter
+    m.agents.mine.mount = mount
+    if first { return }
+    if old.0 != critter {
+        m.events.add("COMPANION_UPDATE", c.now)
+        m.events.str("CRITTER")
+    }
+    if old.1 != mount {
+        m.events.add("COMPANION_UPDATE", c.now)
+        m.events.str("MOUNT")
+    }
+}
+
+/// CORPSE_IN_RANGE and its kin, for a ghost. ui_death.rs: the corpse's map may be the one of the door that
+/// leads to it.
+priv fn Mind.look_at_corpse(mut m: Mind, c: game.Call) {
+    let was = m.agents.mine.corpse
+    let now: u8 = 0
+    if c.see.is_ghost(c.see.me()) && c.game.is_here() && c.game.play.death.corpse is .Some(x) {
+        let far = play.apart(c.game.play.stand.pose(), world.Pose { x: x.x, y: x.y, z: x.z, facing: 0.0 })
+        now = if x.map != c.game.map.to_i32() || far > play.CORPSE_REACH { FAR_FROM_IT } else if x.map == x.real_map.to_i32() { AT_IT } else { AT_ITS_DOOR }
+    }
+    if now == was { return }
+    m.agents.mine.corpse = now
+    match now {
+        AT_IT => m.events.add("CORPSE_IN_RANGE", c.now),
+        AT_ITS_DOOR => m.events.add("CORPSE_IN_INSTANCE", c.now),
+        _ => if was != 0 { m.events.add("CORPSE_OUT_OF_RANGE", c.now) },
+    }
+}
+
+const AT_IT: u8 = 1
+const AT_ITS_DOOR: u8 = 2
+const FAR_FROM_IT: u8 = 3
+
 /// What bags and dolls show of an item.
-priv fn mix_item(see: play.See, item: u64) -> u32 {
+fn mix_item(see: play.See, item: u64) -> u32 {
     let h = mix(see.entry(item), see.field(item, fields.ITEM_STACK_COUNT))
     h = mix(h, see.field(item, fields.ITEM_FLAGS))
     h = mix(h, see.field(item, fields.ITEM_DURABILITY))
@@ -281,7 +369,7 @@ priv fn Mind.look_at_skills(mut m: Mind, first: bool, c: game.Call) {
 }
 
 /// Whom each watched token names now.
-priv fn watched_unit(c: game.Call, m: Mind, token: u64) -> u64 {
+fn watched_unit(c: game.Call, m: Mind, token: u64) -> u64 {
     match token {
         0 => c.see.me(),
         1 => pet_guid(c, c.see.me()),

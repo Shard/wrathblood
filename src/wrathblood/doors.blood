@@ -13,6 +13,9 @@ priv linear struct Door {
 priv linear struct Sock {
     fd: Option<std.os.Fd>,
     conn: u64,
+    /// Whose door it came through, and its place in the order of all that came.
+    room: u64,
+    came: u64,
     /// What the client hasn't taken yet.
     unsent: std.bytes.Bytes,
     /// Close it once that is out.
@@ -34,7 +37,19 @@ linear struct Doors {
     called: bool,
     /// What happened to sockets that aren't ours but the cameras'.
     others: Vec<std.sys.PollEvent>,
+    came: u64 = 0,
+    /// Those that haven't taken their last answer yet, until when they may: the time, the socket and its `came`.
+    leaving: std.VecDeque<(u64, u64, u64)> = std.VecDeque.new(),
 }
+
+/// How long a client may take for its last answer.
+const LAST_MS: u64 = 30_000
+
+/// The most that answers nobody has read yet may take at one door. One answer can have 4 MB, and a port
+/// takes 64 connections. Past it the oldest of those that don't read are closed.
+const UNREAD_MAX: u64 = 8_388_608
+/// The same for the fleet's door of a worker, which serves all its sessions.
+const FLEET_UNREAD_MAX: u64 = 67_108_864
 
 /// The number of the one socket that isn't a door's.
 const LINK: u64 = 1 << 40
@@ -90,7 +105,11 @@ fn Doors.close(move d: Doors) needs { std.sys.Net } {
 }
 
 /// When it wants a turn without any event.
-fn Doors.due(d: Doors) -> Option<u64> { if d.shut.is_empty() { .None } else { .Some(d.again_ms) } }
+fn Doors.due(d: Doors) -> Option<u64> {
+    let last = if d.leaving.get(0) is .Some(x) { x.0 } else { std.u64.MAX }
+    let at = if d.shut.is_empty() { last } else { std.num.min(last, d.again_ms) }
+    if at == std.u64.MAX { .None } else { .Some(at) }
+}
 
 /// Hands the hub what has come in.
 fn Doors.serve(mut d: Doors, mut s: shard.Shard, mut h: port.Hub, x: port.Index, now_ms: u64, mut out: port.Out) needs { std.sys.Net, std.sys.Poll } {
@@ -99,6 +118,11 @@ fn Doors.serve(mut d: Doors, mut s: shard.Shard, mut h: port.Hub, x: port.Index,
             let bad = if d.doors[i].fd is .Some(fd) { (try s.watch_guest(fd, i * 2)) is .Err(_) } else { false }
             if bad { d.shut_for_now(i, now_ms) }
         }
+    }
+    while true {
+        let late = if d.leaving.get(0) is .Some(x) { x.0 <= now_ms } else { false }
+        if !late { break }
+        if d.leaving.pop_front() is .Some((_, k, came)) && d.socks[k].came == came { d.end(mut s, k, mut h) }
     }
     for e in s.take_guests() {
         if e.token.raw == LINK {
@@ -141,15 +165,18 @@ priv fn Doors.welcome(mut d: Doors, mut s: shard.Shard, i: u64, mut h: port.Hub,
             continue()
         }
         let k = d.free_socks.try_pop() ?? d.socks.len_linear()
+        d.came += 1
         let _ = try std.sys.Net.set_nonblocking(fd, true)
         if (try s.watch_guest(fd, k * 2 + 1)) is .Err(_) {
             h.lost(conn)
             d.free_socks.push(k)
-            if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .None, conn: 0, unsent: std.bytes.Bytes.new(), ending: false }) }
+            if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .None, conn: 0, room: 0, came: 0, unsent: std.bytes.Bytes.new(), ending: false }) }
             std.sys.Net.close_quiet(move fd)
             continue()
         }
-        if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .Some(move fd), conn, unsent: std.bytes.Bytes.new(), ending: false }) } else {
+        if k == d.socks.len_linear() { d.socks.push_linear(Sock { fd: .Some(move fd), conn, room: d.doors[i].room, came: d.came, unsent: std.bytes.Bytes.new(), ending: false }) } else {
+            d.socks[k].room = d.doors[i].room
+            d.socks[k].came = d.came
             d.socks[k].conn = conn
             d.socks[k].ending = false
             if std.mem.replace(mut d.socks[k].fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
@@ -207,7 +234,26 @@ fn Doors.send(mut d: Doors, mut s: shard.Shard, was: port.Out, mut h: port.Hub, 
         if taken < w.to {
             d.socks[i].unsent.push_bytes(was.tx.view_of()[taken..w.to])
             if d.socks[i].fd is .Some(fd) { let _ = try s.guest_sends(fd, i * 2 + 1, true) }
+            if d.socks[i].ending { d.leaving.push_back((now_ms + LAST_MS, i, d.socks[i].came)) }
+            d.relieve(mut s, d.socks[i].room, mut h)
         } else { d.all_out(mut s, i, mut h, x, now_ms, mut out) }
+    }
+}
+
+/// Closes connections of a door until what waits at it is within bounds, the oldest first.
+priv fn Doors.relieve(mut d: Doors, mut s: shard.Shard, room: u64, mut h: port.Hub) needs { std.sys.Net, std.sys.Poll } {
+    let most = if room == port.FLEET { FLEET_UNREAD_MAX } else { UNREAD_MAX }
+    while true {
+        let sum: u64 = 0
+        let oldest: Option<u64> = .None
+        for k in 0u64..d.socks.len_linear() {
+            if d.socks[k].room != room || d.socks[k].unsent.is_empty() { continue() }
+            sum += d.socks[k].unsent.len()
+            if oldest is .Some(o) && d.socks[o].came < d.socks[k].came { continue() }
+            oldest = .Some(k)
+        }
+        if sum <= most { return }
+        if oldest is .Some(k) { d.end(mut s, k, mut h) } else { return }
     }
 }
 

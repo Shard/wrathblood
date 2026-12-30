@@ -1,0 +1,345 @@
+/// Events that only windows wait for: buttons that light up or grey out, the bank's places, what the vendor
+/// would sell back, glyphs, companions, titles, and the numbers that float over us in a fight.
+///
+/// Only a session with an interface has them. They are found by comparing, at most eleven times a second, as in
+/// notes_units.blood.
+///
+/// From wrathplus-app-ui: ui_action/state.rs, ui_shapeshift.rs, ui_runes.rs, ui_glyphs.rs, ui_items/{feed,currency}.rs,
+/// ui_titles.rs, ui_companions.rs, ui_party.rs, ui_death.rs, ui_worldstate.rs, ui_duel.rs and
+/// combat_log/{mod,text}.rs, and wrathplus-app-world/src/combat_text/center.rs.
+///
+/// - WrathPlus tells the floating numbers in the words of 1.12 (`SPELL_RESISTED`, `MANA`) and as text. The window
+///   of 3.3.5a knows `SPELL_RESIST` and `ENERGIZE`, and compares numbers. Here it gets what it knows.
+/// - UNIT_PORTRAIT_UPDATE, UNIT_MODEL_CHANGED, UNIT_TARGET and PLAYER_EQUIPMENT_CHANGED are not in WrathPlus. Addons
+///   wait for them, and portraits for the first two.
+///
+/// Left out: SPELL_ACTIVE and SPELL_CAST over our head, which no packet says.
+namespace agentapi
+
+/// How far we stand from our body.
+@derive(Copy, Eq)
+priv enum FromCorpse { Alive, Far, Near, NearDoor }
+
+/// What the windows heard of last.
+struct WindowLook {
+    known: bool = false,
+    usable: u32 = 0,
+    lit: u32 = 0,
+    repeat: u32 = 0,
+    stances: u32 = 0,
+    castable: u32 = 0,
+    hidden: bool = false,
+    no_xp: bool = false,
+    pvp: bool = false,
+    level: u32 = 0,
+    pet_power: u32 = 0,
+    runes: [u8; 6] = [0; 6],
+    glyphs: [u32; 6] = [0; 6],
+    set: u8 = 0,
+    /// The bank's 28 places and seven bags, and how many of those are bought.
+    vault: [u32; 35] = [0; 35],
+    bought: u32 = 0,
+    sold: u32 = 0,
+    titles: [u32; 3] = [0; 3],
+    coins: u32 = 0,
+    /// The creature at our heels, and the spell of what we ride.
+    out: [u32; 2] = [0; 2],
+    party: [u64; 4] = [0; 4],
+    seen: [bool; 4] = [false; 4],
+    /// Whom the watched tokens name, and what they look like.
+    who: [u64; 13] = [0; 13],
+    looks: [u32; 13] = [0; 13],
+    /// Whom they look at in their turn.
+    aims: [u64; 13] = [0; 13],
+    /// The items on us.
+    worn: [u64; 19] = [0; 19],
+    corpse: FromCorpse = .Alive,
+    /// The spirit guide who is about to raise us with the others.
+    guide: u64 = 0,
+    /// When the rows with a clock are told again.
+    clock_at: u64 = 0,
+    /// The seconds before a duel: how many are left, and when the next one is said.
+    count: u32 = 0,
+    count_at: u64 = 0,
+}
+
+const SECOND: u64 = 1_000
+/// How near a spirit guide one waits, in yards.
+const GUIDE_REACH: f32 = 20.0
+
+priv fn Mind.with_number(mut m: Mind, event: str, n: i64, at: u64) {
+    m.events.add(event, at)
+    m.events.int(n)
+}
+
+priv fn Mind.with_text(mut m: Mind, event: str, t: str, at: u64) {
+    m.events.add(event, at)
+    m.events.str(t)
+}
+
+/// Compares all of it. Called from `Mind.look`, in the world.
+fn Mind.look_for_windows(mut m: Mind, mut c: game.Call) {
+    // An agent's session has a mind for windows too once he asks for a map, and nobody who waits for these.
+    if !m.setting.windows || m.agents.front.is_empty() { return }
+    let was = std.mem.replace(mut m.agents.front[0].seen, WindowLook {})
+    let now = window_look(mut c, m, was)
+    if was.known { m.tell_windows(was, mut now, c) }
+    m.agents.front[0].seen = now
+}
+
+priv fn window_look(mut c: game.Call, m: Mind, was: WindowLook) -> WindowLook {
+    let me = c.see.me()
+    let w = WindowLook { known: true, repeat: c.game.play.casting.repeat, level: c.see.level(me), runes: c.game.play.casting.rune_kinds }
+    for i in 0u8..144 {
+        let .Some(b) = c.game.play.actions.get(i) else { continue }
+        let (yes, poor) = button_usable(mut c, m, b)
+        w.usable = mix(w.usable, (i.to_u32() << 2) | (if yes { 1u32 } else { 0 }) | (if poor { 2u32 } else { 0 }))
+        if face_of(m, b) is .Of(x) && button_lit(c, x) { w.lit = mix(w.lit, i.to_u32() + 1) }
+    }
+    // From here on nothing is asked for any more.
+    let (see, at) = (c.see, c.now)
+    for id in stance_bar(c) {
+        w.stances = mix(w.stances, id)
+        if see.spell(id) is .Some(s) && c.game.play.usable(s, see, c.kit.shared).0 { w.castable = mix(w.castable, id) }
+    }
+    w.hidden = (see.field(me, fields.UNIT_BYTES1) >> 16) & 0x2 != 0
+    w.no_xp = see.field(me, fields.PLAYER_FLAGS) & 0x200_0000 != 0
+    w.pvp = see.field(me, fields.PLAYER_FLAGS) & 0x200 != 0
+    w.pet_power = see.field(me, fields.PLAYER_PET_SPELL_POWER)
+    for i in 0u16..6 { w.glyphs[i.to_u64()] = see.field(me, fields.PLAYER_GLYPHS1 + i) }
+    w.set = if c.game.play.progress.talent_list(false) is .Some(t) { t.active } else { was.set }
+    for i in 0u16..35 {
+        let item = see.guid(me, fields.PLAYER_BANK_SLOT1 + i * 2)
+        if item != 0 { w.vault[i.to_u64()] = mix(mix_item(see, item), (item & 0xffff_ffff).to_u32()) | 1 }
+    }
+    w.bought = bank_bags(c)
+    w.sold = mix(mix_fields(see, me, fields.PLAYER_VENDORBUYBACK_SLOT1, 24), mix_fields(see, me, fields.PLAYER_BUYBACK_PRICE1, 12))
+    for i in 0u16..3 { w.titles[i.to_u64()] = mix_fields(see, me, fields.PLAYER_KNOWN_TITLES + i * 2, 2) }
+    w.coins = mix_fields(see, me, fields.PLAYER_KNOWN_CURRENCIES, 2)
+    w.out[0] = see.entry(see.guid(me, fields.UNIT_CRITTER))
+    c.game.play.auras.each(me, at, { a => if see.spell(a.spell) is .Some(s) && s.effect(0) is .Some(e) && e.aura() == 78 { w.out[1] = a.spell } })
+    if c.game.play.party.grouped() {
+        for i in 0u64..4 {
+            if c.game.play.party.slot(i) is .Some(g) {
+                w.party[i] = g
+                w.seen[i] = see.is_unit(g)
+            }
+        }
+    }
+    for i in 0u64..13 {
+        let who = watched_unit(c, m, i)
+        if who != 0 {
+            w.who[i] = who
+            w.looks[i] = see.field(who, fields.UNIT_DISPLAY_ID)
+            w.aims[i] = see.guid(who, fields.UNIT_TARGET)
+        }
+    }
+    for i in 0u16..19 { w.worn[i.to_u64()] = see.guid(me, fields.PLAYER_INV_SLOT_HEAD + i * 2) }
+    w.corpse = from_corpse(c)
+    w.guide = if was.guide != 0 && c.game.play.death.life == .Ghost && see.objects.position(was.guide) is .Some(p) && play.apart(c.game.play.stand.pose(), p) <= GUIDE_REACH { was.guide } else { 0u64 }
+    w.clock_at = was.clock_at
+    w.count = was.count
+    w.count_at = was.count_at
+    w
+}
+
+/// WrathPlus's `CorpseRange`: a ghost within reach of the body, or of the door to where it lies.
+priv fn from_corpse(c: game.Call) -> FromCorpse {
+    if c.game.play.death.life != .Ghost { return .Alive }
+    let .Some(body) = c.game.play.death.corpse else { return .Far }
+    let here = c.game.play.stand.pose()
+    if body.map != c.game.map.to_i32() || motion.distance([here.x, here.y, here.z], [body.x, body.y, body.z]) > play.CORPSE_REACH { return .Far }
+    if body.real_map.to_i32() == body.map { .Near } else { .NearDoor }
+}
+
+priv fn Mind.tell_windows(mut m: Mind, was: WindowLook, mut now: WindowLook, c: game.Call) {
+    let at = c.now
+    let castable = was.castable != now.castable
+    if was.usable != now.usable { for e in ["ACTIONBAR_UPDATE_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, at) } }
+    if was.lit != now.lit || was.repeat != now.repeat { for e in ["ACTIONBAR_UPDATE_STATE", "CURRENT_SPELL_CAST_CHANGED"] { m.events.add(e, at) } }
+    if (was.repeat != 0) != (now.repeat != 0) { m.events.add(if now.repeat != 0 { "START_AUTOREPEAT_SPELL" } else { "STOP_AUTOREPEAT_SPELL" }, at) }
+    if was.stances != now.stances { m.events.add("UPDATE_SHAPESHIFT_FORMS", at) }
+    else if castable { for e in ["UPDATE_SHAPESHIFT_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, at) } }
+    if was.hidden != now.hidden { m.events.add("UPDATE_STEALTH", at) }
+    if was.no_xp != now.no_xp { m.events.add(if now.no_xp { "DISABLE_XP_GAIN" } else { "ENABLE_XP_GAIN" }, at) }
+    if was.pvp != now.pvp {
+        // ui_unit.rs, `pvp_announcement`.
+        m.info_line(if now.pvp { "ERR_PVP_TOGGLE_ON" } else { "ERR_PVP_TOGGLE_OFF" }, [], at)
+        m.chat_line("SYSTEM", if now.pvp { "PVP_TOGGLE_ON_VERBOSE" } else { "PVP_TOGGLE_OFF_VERBOSE" }, [], at)
+    }
+    if was.level != now.level { m.events.add("PVPQUEUE_ANYWHERE_UPDATE_AVAILABLE", at) }
+    if was.pet_power != now.pet_power { m.events.add("PET_SPELL_POWER_UPDATE", at) }
+    for i in 0u64..6 {
+        if was.runes[i] != now.runes[i] { m.with_number("RUNE_TYPE_UPDATE", i.to_i64() + 1, at) }
+        let (a, b) = (was.glyphs[i], now.glyphs[i])
+        if a != b { m.with_number(if a == 0 { "GLYPH_ADDED" } else if b == 0 { "GLYPH_REMOVED" } else { "GLYPH_UPDATED" }, i.to_i64() + 1, at) }
+    }
+    if was.set != now.set {
+        m.with_number("ACTIVE_TALENT_GROUP_CHANGED", now.set.to_i64() + 1, at)
+        m.events.int(was.set.to_i64() + 1)
+    }
+    for i in 0u64..35 { if was.vault[i] != now.vault[i] { m.with_number("PLAYERBANKSLOTS_CHANGED", i.to_i64() + 1, at) } }
+    if was.bought != now.bought { m.events.add("PLAYERBANKBAGSLOTS_CHANGED", at) }
+    if was.sold != now.sold && c.game.play.shop.vendor != 0 { m.with_text("MERCHANT_UPDATE", agents_name(c, c.game.play.shop.vendor), at) }
+    for i in 0u64..3 { if was.titles[i] != now.titles[i] { m.with_text("KNOWN_TITLES_UPDATE", "player", at) } }
+    if was.coins != now.coins { m.events.add("KNOWN_CURRENCY_TYPES_UPDATE", at) }
+    for i in 0u64..2 { if was.out[i] != now.out[i] { m.with_text("COMPANION_UPDATE", if i == 0 { "CRITTER" } else { "MOUNT" }, at) } }
+    for i in 0u64..4 {
+        if was.party[i] == now.party[i] && was.seen[i] != now.seen[i] { m.with_text(if now.seen[i] { "PARTY_MEMBER_ENABLE" } else { "PARTY_MEMBER_DISABLE" }, "${i + 1}", at) }
+    }
+    for i in 0u64..13 {
+        // The client says it of others only: we know whom we look at.
+        if i != 0 && was.who[i] == now.who[i] && was.aims[i] != now.aims[i] { m.with_text("UNIT_TARGET", WATCHED[i], at) }
+        if was.who[i] == now.who[i] && was.looks[i] != now.looks[i] && now.looks[i] != 0 { for e in ["UNIT_PORTRAIT_UPDATE", "UNIT_MODEL_CHANGED"] { m.with_text(e, WATCHED[i], at) } }
+    }
+    for i in 0u64..19 {
+        if was.worn[i] != now.worn[i] {
+            m.with_number("PLAYER_EQUIPMENT_CHANGED", i.to_i64() + 1, at)
+            m.events.bool(now.worn[i] != 0)
+        }
+    }
+    if was.guide != 0 && now.guide == 0 { m.events.add("AREA_SPIRIT_HEALER_OUT_OF_RANGE", at) }
+    if was.corpse != now.corpse {
+        match now.corpse {
+            .Near => m.events.add("CORPSE_IN_RANGE", at),
+            .NearDoor => m.events.add("CORPSE_IN_INSTANCE", at),
+            _ => if was.corpse == .Near || was.corpse == .NearDoor { m.events.add("CORPSE_OUT_OF_RANGE", at) },
+        }
+    }
+    if at >= now.clock_at {
+        now.clock_at = at.saturating_add(SECOND)
+        let ticks = false
+        c.game.play.scores.each(c.see, { r => if r.kind == play.SCORE_TIMER { ticks = true } })
+        if ticks { m.events.add("WORLD_STATE_UI_TIMER_UPDATE", at) }
+    }
+    if now.count > 0 && at >= now.count_at {
+        m.chat_line("SYSTEM", "DUEL_COUNTDOWN", [.Num(now.count.to_i64())], at)
+        now.count -= 1
+        now.count_at = now.count_at.saturating_add(SECOND)
+    }
+}
+
+/// The duel's own events, for everybody, and its lines. The seconds before it are counted here one by one when
+/// there is an interface. Without one the first is enough.
+fn Mind.tell_duel(mut m: Mind, n: play.DuelNote, last: bool, mut c: game.Call) -> bool {
+    let at = c.now
+    match n {
+        .Asked { by } => return m.with_npc("DUEL_REQUESTED", by, last, mut c),
+        .WeAsked => m.line("ERR_DUEL_REQUESTED", [], at),
+        .Away { on } => m.events.add(if on { "DUEL_OUTOFBOUNDS" } else { "DUEL_INBOUNDS" }, at),
+        .Countdown { seconds } => {
+            m.chat_line("SYSTEM", "DUEL_COUNTDOWN", [.Num(seconds.to_i64())], at)
+            if m.setting.windows && !m.agents.front.is_empty() {
+                m.agents.front[0].seen.count = seconds.saturating_sub(1)
+                m.agents.front[0].seen.count_at = at.saturating_add(SECOND)
+            }
+        },
+        .Over { began } => {
+            if !m.agents.front.is_empty() { m.agents.front[0].seen.count = 0 }
+            m.events.add("DUEL_FINISHED", at)
+            if !began { m.info_line("ERR_DUEL_CANCELLED", [], at) }
+        },
+        .Won => if c.game.play.duels.last() is .Some(o) {
+            m.chat_line("SYSTEM", if o.fled { "DUEL_WINNER_RETREAT" } else { "DUEL_WINNER_KNOCKOUT" }, [.Text(std.bytes.of_str(o.winner)), .Text(std.bytes.of_str(o.loser))], at)
+        },
+    }
+    true
+}
+
+/// What a spell more or less means for the windows: the tab of the book that it is in, our companions, and a
+/// shaman's bar of totems. From ui_spellbook.rs, ui_companions.rs and ui_totems.rs.
+fn Mind.tell_learned(mut m: Mind, spell: u32, more: bool, c: game.Call) {
+    let .Some(s) = c.see.spell(spell) else { return }
+    if companion_kind(c, s) is .Some(_) { m.events.add(if more { "COMPANION_LEARNED" } else { "COMPANION_UNLEARNED" }, c.now) }
+    if c.see.class(c.see.me()) == 7 && s.effect(0) is .Some(e) && e.kind() == 28 { m.events.add("UPDATE_MULTI_CAST_ACTIONBAR", c.now) }
+    if !more { return }
+    open_book(mut m, c)
+    if m.units.book.spells.find_index({ w => w & SPELL_BITS == spell }) is .Some(at) {
+        for i in 0u64..m.units.book.tabs.len() {
+            let t = m.units.book.tabs[i]
+            if at.to_u32() >= t.from && at.to_u32() < t.from + t.count { m.with_number("LEARNED_SPELL_IN_TAB", i.to_i64() + 1, c.now) }
+        }
+    }
+}
+
+// --- What a blow looks like ---------------------------------------------------------------------
+
+/// UNIT_COMBAT, by which a portrait shakes and shows its number: `melee_feedback`, `spell_feedback` and
+/// `miss_action` of WrathPlus. An amount of 0 comes with the word for why.
+fn Mind.tell_hurt(mut m: Mind, b: game.Blow, c: game.Call) {
+    let (word, flag, amount, school) = match b.kind {
+        .Swing | .Spell | .Periodic | .Split => {
+            let flag = if b.n[0] == 0 { if b.n[5] > 0 { "ABSORB" } else if b.n[3] > 0 { "RESIST" } else if b.n[4] > 0 { "BLOCK" } else { return } }
+                else if b.marks & game.CRITICAL != 0u8 { "CRITICAL" } else if b.marks & game.GLANCING != 0u8 { "GLANCING" }
+                else if b.marks & game.CRUSHING != 0u8 { "CRUSHING" } else { "" }
+            ("WOUND", flag, b.n[0], if b.kind == .Swing { 0u32 } else { b.n[2] })
+        },
+        // What is absorbed or resisted as a whole still hits.
+        .SwingMissed => if b.n[0] == 10 { ("WOUND", "ABSORB", 0u32, 0u32) } else if b.n[0] == 2 { ("WOUND", "RESIST", 0u32, 0u32) } else { (miss_word(b.n[0]), "", 0u32, 0u32) },
+        .SpellMissed | .ShieldMissed | .PeriodicMissed => (miss_word(b.n[0]), "", 0u32, 0u32),
+        .Heal | .PeriodicHeal => ("HEAL", if b.marks & game.CRITICAL != 0u8 { "CRITICAL" } else { "" }, b.n[0], 0u32),
+        _ => return,
+    }
+    for token in tokens_of(c, m, b.to) {
+        if token == "target" || token == "focus" { continue }
+        m.with_text("UNIT_COMBAT", token, c.now)
+        m.events.str(word)
+        m.events.str(flag)
+        m.events.int(amount.to_i64())
+        m.events.int(school.to_i64())
+    }
+}
+
+/// COMBAT_TEXT_UPDATE: what floats over our head when it happens to us. The words are those of
+/// Blizzard_CombatText.lua.
+fn Mind.tell_floating(mut m: Mind, b: game.Blow, mut c: game.Call) {
+    if !m.setting.windows || b.to != c.see.me() { return }
+    let crit = b.marks & game.CRITICAL != 0u8
+    let (much, kind) = (b.n[0], b.n[1])
+    match b.kind {
+        .Swing | .Periodic | .World => m.float_hurt("", b, crit && b.kind == .Swing, c.now),
+        .Spell => m.float_hurt("SPELL_", b, crit, c.now),
+        .Split => m.float("SPLIT_DAMAGE", .Some(much), c.now),
+        .SwingMissed => m.float(miss_word(b.n[0]), .None, c.now),
+        .SpellMissed | .ShieldMissed | .PeriodicMissed => m.float("SPELL_${miss_word(b.n[0])}", .None, c.now),
+        .Heal | .PeriodicHeal => {
+            let taken = b.n[2]
+            let word = if b.kind == .PeriodicHeal { "PERIODIC_HEAL" } else if crit { "HEAL_CRIT" } else { "HEAL" }
+            m.with_text("COMBAT_TEXT_UPDATE", if taken > 0 { "${word}_ABSORB" } else { word }, c.now)
+            m.events.str(agents_name(c, b.by))
+            m.events.int(much.to_i64())
+            if taken > 0 { m.events.int(taken.to_i64()) }
+        },
+        .Energize | .PeriodicEnergize => {
+            // Rage and runic power come as tenths.
+            let word = power_word(kind)
+            if word.is_empty() { return }
+            m.float(if b.kind == .Energize { "ENERGIZE" } else { "PERIODIC_ENERGIZE" }, .Some(if kind == 1 || kind == 6 { much / 10 } else { much }), c.now)
+            m.events.str(word)
+        },
+        .AuraApplied | .AuraRemoved => if c.see.spell(b.spell) is .Some(s) {
+            let harm = if b.marks & game.HARMFUL != 0u8 { "_HARMFUL" } else { "" }
+            m.with_text("COMBAT_TEXT_UPDATE", if b.kind == .AuraApplied { "SPELL_AURA_START$harm" } else { "SPELL_AURA_END$harm" }, c.now)
+            m.events.bytes(s.name())
+        },
+        _ => (),
+    }
+}
+
+/// One line: its kind, and a number.
+priv fn Mind.float(mut m: Mind, word: str, much: Option<u32>, at: u64) {
+    m.with_text("COMBAT_TEXT_UPDATE", word, at)
+    if much is .Some(n) { m.events.int(n.to_i64()) }
+}
+
+/// A number that hurts. What was resisted, blocked or absorbed of it comes behind it, the first of the three.
+priv fn Mind.float_hurt(mut m: Mind, kind: str, b: game.Blow, crit: bool, at: u64) {
+    let much = b.n[0]
+    let (word, part) = if b.n[3] > 0 { ("RESIST", b.n[3]) } else if b.n[4] > 0 { ("BLOCK", b.n[4]) } else if b.n[5] > 0 { ("ABSORB", b.n[5]) } else { ("", 0u32) }
+    if word.is_empty() {
+        if much > 0 { m.float(if crit { "${kind}DAMAGE_CRIT" } else { "${kind}DAMAGE" }, .Some(much), at) }
+        return
+    }
+    m.float("$kind$word", if much > 0 { .Some(much) } else { .None }, at)
+    if much > 0 { m.events.int(part.to_i64()) }
+}

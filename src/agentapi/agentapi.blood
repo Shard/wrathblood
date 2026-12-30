@@ -19,7 +19,7 @@
 /// - `c.game`: the character. `c.game.play` has what it owns, knows and can do, and `c.game.play.stand` where it is.
 /// - `c.see`: the objects in view and the client's tables, with `play`'s questions about units.
 /// - `c.kit.shared`: names and templates. `c.ask(..)` asks the server for one that isn't there.
-/// - `c.now`: the time in milliseconds. `GetTime()` is the same in seconds.
+/// - `c.now`: the time in milliseconds. `GetTime()` counts from the start of the session: see `lua_time`.
 /// - `c.go`, `c.interact`, `c.send` and the other orders of `game.Call`, and `c.wants` for the session.
 /// - `m`: what only Lua's side has to remember, such as which line of the quest log is selected.
 ///
@@ -42,6 +42,8 @@ pub struct Setting {
     pub routes: bool = false,
     /// Whether the game's own windows are loaded too. Then they do what windows.blood does without them.
     pub windows: bool = false,
+    /// When the session began, on the clock of `c.now`. `GetTime()` counts from there.
+    pub begun_ms: u64 = 0,
 }
 
 /// What Lua's side remembers between two calls. Each family keeps its part in its own file.
@@ -59,8 +61,13 @@ pub struct Mind {
 /// One session's Lua.
 pub struct Agent { pub vm: luavm.Vm, pub mind: Mind, ticked_ms: u64 }
 
-/// More events than this at once, and somebody answers his own events forever.
-const MOST_EVENTS: u32 = 4_096
+/// More events than this at once, and somebody answers his own events forever. Also how many may wait for Lua
+/// that has no time for them. Those that are too many are in the log, and Lua never hears of them.
+const MOST_EVENTS: u64 = 4_096
+
+/// Budgets that one call of `deliver` has. The events that are left then wait for the next one, so a session
+/// can't hold up the others for longer, however many events it has and however slow its handlers are.
+const DELIVERY: u64 = 2
 
 /// A state that may hold `cap` bytes. Close it. `seed` is for `math.random`.
 pub fn Agent.new(image: luavm.Image, cap: u64, seed: u64, now_ms: u64) -> Option<Agent> needs { luavm.Lua } {
@@ -94,7 +101,8 @@ pub fn Agent.run(mut a: Agent, names: Names, mut c: game.Call, job: luavm.Job, t
 /// when Lua asks, so that `require` finds a file as it is now and nobody keeps its text.
 pub fn Agent.run_with(mut a: Agent, names: Names, mut c: game.Call, job: luavm.Job, text: [u8], budget: u64, unix: i64, modules: |luavm.Vm, u32| -> i32) -> luavm.Outcome needs { luavm.Lua } {
     let vm = a.vm
-    vm.clock(c.now.to_f64() / 1000.0, unix)
+    a.mind.no_macro_runs()
+    vm.clock(c.now.saturating_sub(a.mind.setting.begun_ms).to_f64() / 1000.0, unix)
     vm.run(job, text, budget, { v: luavm.Vm, id: u32 => if names.has(id) { names.call(id, mut c, mut a.mind, v) } else { modules(v, id) } })
 }
 
@@ -127,28 +135,51 @@ priv fn is_a_close(name: [u8]) -> bool {
     n.ends_with("_CLOSED") || n == "QUEST_FINISHED" || n == "TRADE_SKILL_CLOSE"
 }
 
-/// `deliver` for a host with module files. Says whether any handler used up its budget.
+/// `deliver` for a host with module files. Says whether any handler used up its budget, or all together theirs.
 pub fn Agent.deliver_with(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, mut log: port.Batch, modules: |luavm.Vm, u32| -> i32) -> bool needs { luavm.Lua } {
-    let told: u32 = 0
-    let spent = false
     if unix != 0 { a.mind.agents.epoch_ms = unix * 1000 - c.now.to_i64() }
     a.mind.units.learn_time(c.now, unix, a.awake())
     a.mind.look(mut c)
     things_due(mut c, mut a.mind, names.goods)
     windows_settle(mut c, mut a.mind)
     if a.awake() { land_due(mut c, mut a.mind) }
+    let spent = a.hand_out(names, mut c, budget, unix, mut log, modules)
+    windows_pick(mut c, mut a.mind, names.goods)
+    spent
+}
+
+/// Only the events that are there already, and of those as many as `DELIVERY` budgets allow. `deliver_with` looks first what has changed in the world, and that is
+/// too early while an interface loads: its windows want to hear of a login before anything else.
+pub fn Agent.hand_out(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, mut log: port.Batch, modules: |luavm.Vm, u32| -> i32) -> bool needs { luavm.Lua } {
+    let told: u64 = 0
+    let used: u64 = 0
+    let spent = false
     while !a.mind.events.is_empty() && told < MOST_EVENTS {
         let now = std.mem.replace(mut a.mind.events, Events {})
         now.ahead_ms = a.mind.units.ahead_ms
+        for i in now.logged..now.len() { if !now.mute(i, names.goods) { now.log(i, names.goods, mut log) } }
+        if !a.awake() { now.clear() }
         for i in 0u64..now.len() {
-            if now.mute(i, names.goods) { continue }
-            now.log(i, names.goods, mut log)
-            if now.quiet(i) || !a.awake() { continue }
+            if now.quiet(i) || now.mute(i, names.goods) { continue }
+            if used >= budget.saturating_mul(DELIVERY) {
+                // The rest waits, and what the handlers caused comes after it.
+                let rest = Events {}
+                rest.wait(now, i)
+                rest.join(std.mem.replace(mut a.mind.events, Events {}))
+                if rest.len() > MOST_EVENTS {
+                    let lost = rest.trim(MOST_EVENTS, names.goods, mut log)
+                    log.event("AGENT_EVENTS_DROPPED", c.now)
+                    log.int(lost.to_i64())
+                }
+                a.mind.events = move rest
+                return true
+            }
             let name = now.name(i).to_vec()
             let _ = now.push(i, names.goods, a.vm)
-            if !a.mind.agents.front.is_empty() { a.mind.agents.front[0].closing = is_a_close(name) }
+            if a.mind.setting.windows && !a.mind.agents.front.is_empty() { a.mind.agents.front[0].closing = is_a_close(name) }
             if a.run_with(names, mut c, .Event, name, budget, unix, modules) is .Budget { spent = true }
-            if !a.mind.agents.front.is_empty() { a.mind.agents.front[0].closing = false }
+            if a.mind.setting.windows && !a.mind.agents.front.is_empty() { a.mind.agents.front[0].closing = false }
+            used += a.vm.spent()
             told += 1
         }
         // Its memory serves the next ones, unless it is that of a login, which has ten times as many.
@@ -157,7 +188,6 @@ pub fn Agent.deliver_with(mut a: Agent, names: Names, mut c: game.Call, budget: 
             a.mind.events = move now
         }
     }
-    windows_pick(mut c, mut a.mind, names.goods)
     spent
 }
 
@@ -173,8 +203,9 @@ pub fn Agent.tick(mut a: Agent, names: Names, mut c: game.Call, budget: u64, uni
 /// `tick` for a host with module files.
 pub fn Agent.tick_with(mut a: Agent, names: Names, mut c: game.Call, budget: u64, unix: i64, modules: |luavm.Vm, u32| -> i32) -> luavm.Outcome needs { luavm.Lua } {
     let vm = a.vm
+    a.mind.no_macro_runs()
     let elapsed = c.now.saturating_sub(a.ticked_ms)
     a.ticked_ms = c.now
-    vm.clock((c.now - elapsed).to_f64() / 1000.0, unix)
+    vm.clock((c.now - elapsed).saturating_sub(a.mind.setting.begun_ms).to_f64() / 1000.0, unix)
     vm.tick(elapsed.to_f64() / 1000.0, unix, budget, { v: luavm.Vm, id: u32 => if names.has(id) { names.call(id, mut c, mut a.mind, v) } else { modules(v, id) } })
 }

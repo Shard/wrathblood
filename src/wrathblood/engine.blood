@@ -27,7 +27,8 @@ fn turn(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: 
     let wait = longest_ns
     let due = std.num.min(desk.due() ?? std.u64.MAX, seats.ticks.next() ?? std.u64.MAX)
     if due != std.u64.MAX { wait = std.num.min(wait, std.u64.saturating_sub(due.saturating_mul(1_000_000), std.sys.Clock.now())) }
-    if !crew.crew.mates.kit.news.is_empty() || !desk.asks.is_empty() || !desk.looks.is_empty() || s.any_moved() { wait = 0 }
+    if !crew.crew.mates.kit.news.is_empty() || !desk.looks.is_empty() || s.any_moved() { wait = 0 }
+    if !desk.asks.is_empty() { wait = std.num.min(wait, seats.first_ask(desk, now_ms()) * 1_000_000) }
     s.step_for(w.limit, wait, mut crew)?
 
     while w.flown.try_recv() is .Ok(a) {
@@ -55,7 +56,7 @@ fn turn(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: 
     w.spade.turn(mut crew)
     let wishes = crew.take_wishes()
     for q in move wishes { fetch(q, mut crew, mut seats, w) }
-    serve_asks(mut s, mut crew, mut seats, mut desk, w)
+    desk.flush(mut s, w.gear.index, now_ms())
     keep_reels(mut crew, mut seats)
     desk.tell_cameras(mut s, mut crew, now_ms())
     moved
@@ -87,9 +88,10 @@ priv fn arrive(i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Se
     if !seats.has(i) { return }
     let stage = s.session(i).stage()
     desk.hub.screen(seats.at(i).room, screen_of(stage))
+    // The one that was asked for goes in, once. After a logout its player chooses. An unattended session
+    // goes in by itself, as does any after a lost connection, and doesn't stop here.
+    if stage is .Entering | .InWorld { seats.list[i][0].character = "" }
     if !(stage is .Choosing) || seats.at(i).character.is_empty() { return }
-    // The one that was asked for goes in, once. After a logout its player chooses. After a lost
-    // connection the session goes in again by itself and doesn't stop here.
     let name = std.mem.take(mut seats.list[i][0].character)
     seats.lend(i, mut s, mut crew, w.limit, { mut c, _, _ =>
         for x in c.session.roster() {
@@ -101,21 +103,48 @@ priv fn arrive(i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Se
     })
 }
 
-/// Answers what clients want to know, until nobody asks.
+/// How long one round of questions may last before the rest of the turn has its time.
+const ROUND_MS: u64 = 20
+
+/// How long until a question that waits may be answered.
+priv fn Seats.first_ask(t: Seats, desk: Desk, now_ms: u64) -> u64 {
+    let first = std.u64.MAX
+    for k in 0u64..desk.asks.len() {
+        let .Some(a) = desk.asks.get(k) else { break }
+        let i = t.by_room.lookup(a.session) ?? std.u64.MAX
+        if !t.rests(i, now_ms) { return 0 }
+        first = std.num.min(first, t.at(i).rests_ms - now_ms)
+    }
+    first
+}
+
+/// Answers what clients want to know, for a while. Where there are several sessions each has one answer a
+/// round, so that none who sends many requests ahead keeps the others waiting: neither their clients nor
+/// their characters. The rest stays in the queue, in its order.
 fn serve_asks(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let from = now_ms()
+    seats.round += 1
+    let later: Vec<port.Ask> = []
     while true {
         desk.flush(mut s, w.gear.index, now_ms())
         if desk.looks.pop_front() is .Some(x) {
             desk.sit(x, mut crew, seats, now_ms())
             continue()
         }
-        let .Some(a) = desk.asks.pop_front() else { return }
+        if now_ms() - from >= ROUND_MS { break }
+        let .Some(a) = desk.asks.pop_front() else { break }
         let i = seats.by_room.lookup(a.session) ?? std.u64.MAX
+        if seats.has(i) && seats.by_room.len() > 1 && (seats.at(i).round == seats.round || seats.rests(i, now_ms())) {
+            later.push(a)
+            continue()
+        }
+        if seats.has(i) { seats.list[i][0].round = seats.round }
         let r = if seats.has(i) { reply(a.what, i, mut s, mut crew, mut seats, w) } else { port.Reply.Gone }
         desk.hub.answer(w.gear.index, a.ticket, r, now_ms(), mut desk.out)
         if seats.has(i) { post(i, mut seats, mut desk) }
     }
+    while later.try_pop() is .Some(a) { desk.asks.push_front(a) }
 }
 
 priv fn reply(what: port.What, i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, w: Turning) -> port.Reply
@@ -169,6 +198,8 @@ struct Newcomer {
     /// Whether it gets the game's own interface, and where its player's settings are. Needs a `Gear` with
     /// a `Stock`.
     front: Option<str> = .None,
+    /// Whether its Lua waits until somebody asks for it: see seats.blood.
+    asleep: bool = false,
 }
 
 /// Adds a session: its room at the hub, its own port, and its place in the shard. Returns its number.
@@ -179,7 +210,8 @@ fn admit(move n: Newcomer, mut s: shard.Shard, mut seats: Seats, mut desk: Desk,
     let found = try desk.doors.open(mut s, port.FLEET, n.port)
     let (door, own) = match found { .Ok(x) => x, .Err(e) => fail Refused { why: "can't open port ${n.port}: ${e.kind}" } }
     member.port = own
-    let room = match desk.hub.add(member, now_ms()) {
+    let begun = now_ms()
+    let room = match desk.hub.add(member, begun) {
         .Ok(room) => room,
         .Err(why) => {
             desk.doors.close_door(mut s, door)
@@ -193,7 +225,7 @@ fn admit(move n: Newcomer, mut s: shard.Shard, mut seats: Seats, mut desk: Desk,
     let i = s.add(n.login)
     let one = Seat {
         name: n.name, room, door: .Some(door), port: own, realm, folder: n.folder, contract: n.contract, character: n.character,
-        agent: [], front: move fronts, news: [], dropped: 0, pace: PACE, leaving: false,
+        agent: [], front: move fronts, news: [], dropped: 0, pace: PACE, leaving: false, asleep: n.asleep, begun_ms: begun,
     }
     one.agent.push(one.fresh())
     seats.sit(i, one)

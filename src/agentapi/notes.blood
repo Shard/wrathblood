@@ -11,10 +11,10 @@
 /// - notes_people.blood: chat, friends, parties, guilds, battles and dungeons.
 /// - notes_lines.blood: where the client shows a line, and how it words a refused cast.
 ///
+/// - notes_front.blood: what only the game's own windows wait for, and duels.
 /// - units_log.blood of family (a): the combat log.
 ///
-/// Left out, since nobody asks for them without an interface: COMBAT_TEXT_UPDATE, the
-/// tutorial, the calendar, the barber, sockets and GM tickets.
+/// Left out: the tutorial, the barber and GM tickets.
 namespace agentapi
 
 /// A note that waits for a name which the server was asked for.
@@ -47,7 +47,7 @@ fn tell(news: game.News, mut c: game.Call, mut m: Mind) {
         .Left => m.left_map(at),
         .Zone { zone, .. } => {
             // An interface hears of it from `look_at_place`, which knows the names of buildings.
-            if m.agents.front.is_empty() { m.events.add(if zone != m.agents.zone { "ZONE_CHANGED_NEW_AREA" } else { "ZONE_CHANGED" }, at) }
+            if !m.setting.windows { m.events.add(if zone != m.agents.zone { "ZONE_CHANGED_NEW_AREA" } else if c.game.housed { "ZONE_CHANGED_INDOORS" } else { "ZONE_CHANGED" }, at) }
             m.agents.zone = zone
         },
         .Control { ours } => m.events.add(if ours { "PLAYER_CONTROL_GAINED" } else { "PLAYER_CONTROL_LOST" }, at),
@@ -57,8 +57,10 @@ fn tell(news: game.News, mut c: game.Call, mut m: Mind) {
             .DeadTarget => "ERR_ATTACK_DEAD",
             .CantAttack => "ERR_INVALID_ATTACK_TARGET",
         }, [], at),
-        // A film is over before it began, and the client says nothing of the rest.
-        .Cinematic { .. } | .Moving { .. } | .Jumped | .Landed | .Displaced | .Trigger { .. } => (),
+        // A film is over as soon as it began: see `game`.
+        .Cinematic { .. } => for e in ["CINEMATIC_START", "CINEMATIC_STOP"] { m.events.add(e, at) },
+        // The client says nothing of the rest.
+        .Moving { .. } | .Jumped | .Landed | .Displaced | .Trigger { .. } => (),
     }
 }
 
@@ -156,7 +158,7 @@ fn name_for(guid: u64, last: bool, mut c: game.Call) -> Option<str> {
 }
 
 /// Names of whoever we deal with, for GOSSIP_SHOW and its kin: WrathPlus sends it along.
-priv fn Mind.with_npc(mut m: Mind, event: str, npc: u64, last: bool, mut c: game.Call) -> bool {
+fn Mind.with_npc(mut m: Mind, event: str, npc: u64, last: bool, mut c: game.Call) -> bool {
     let .Some(name) = name_for(npc, last, mut c) else { return false }
     m.events.add(event, c.now)
     m.events.str(name)
@@ -172,7 +174,9 @@ priv fn Mind.tell_play(mut m: Mind, n: play.Note, last: bool, mut c: game.Call) 
         .Spells(x) => return m.tell_spells(x, mut c),
         .Casting(x) => m.tell_casting(x, mut c),
         .Cooldowns(.Changed) => {
-            for e in ["ACTIONBAR_UPDATE_COOLDOWN", "UPDATE_SHAPESHIFT_COOLDOWN", "SPELL_UPDATE_COOLDOWN", "BAG_UPDATE_COOLDOWN"] { m.events.add(e, at) }
+            m.events.add("ACTIONBAR_UPDATE_COOLDOWN", at)
+            if !stance_bar(c).is_empty() { m.events.add("UPDATE_SHAPESHIFT_COOLDOWN", at) }
+            for e in ["SPELL_UPDATE_COOLDOWN", "BAG_UPDATE_COOLDOWN"] { m.events.add(e, at) }
         },
         .Auras(.Changed { unit }) => {
             m.for_tokens("UNIT_AURA", unit, c)
@@ -234,6 +238,10 @@ priv fn Mind.tell_play(mut m: Mind, n: play.Note, last: bool, mut c: game.Call) 
             .Changed => return m.with_npc("TRAINER_UPDATE", c.game.play.training.trainer, last, mut c),
             .Closed => m.events.add("TRAINER_CLOSED", at),
             .Learned { .. } | .Refused { .. } => (),
+            .Unlearns { copper } => {
+                m.events.add("CONFIRM_TALENT_WIPE", at)
+                m.events.int(copper.to_i64())
+            },
         },
         .Flights(x) => match x {
             .Says(s) => m.line(s.key(), [], at),
@@ -257,16 +265,14 @@ priv fn Mind.tell_spells(mut m: Mind, n: play.SpellNote, mut c: game.Call) -> bo
         .Book => {
             for e in ["SPELLS_CHANGED", "UPDATE_SHAPESHIFT_FORMS"] { m.events.add(e, at) }
         },
-        .Learned { spell, say } => {
+        .Learned { spell, say } | .Replaced { new: spell, say, .. } => {
             m.events.add("SPELLS_CHANGED", at)
+            m.tell_learned(spell, true, c)
             m.say_learned(spell, say, c)
-        },
-        .Replaced { new, say, .. } => {
-            m.events.add("SPELLS_CHANGED", at)
-            m.say_learned(new, say, c)
         },
         .Removed { spell } => {
             m.events.add("SPELLS_CHANGED", at)
+            m.tell_learned(spell, false, c)
             if c.see.spell(spell) is .Some(s) && s.attributes(0) & 0x80 == 0 { m.line("ERR_SPELL_UNLEARNED_S", [.Text(spell_link(s).view_of())], at) }
         },
         .Modifiers => for e in ["ACTIONBAR_UPDATE_USABLE", "SPELL_UPDATE_USABLE"] { m.events.add(e, at) },
@@ -290,7 +296,15 @@ priv fn Mind.say_learned(mut m: Mind, spell: u32, say: play.Learn, c: game.Call)
         .Ability => "ERR_LEARN_ABILITY_S",
         .Spell => "ERR_LEARN_SPELL_S",
     }
-    if c.see.spell(spell) is .Some(s) { m.line(key, [.Text(spell_link(s).view_of())], c.now) }
+    let .Some(s) = c.see.spell(spell) else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.name())
+    if !(say is .Recipe) && !s.rank().is_empty() {
+        b.push_str(" (")
+        b.push_bytes(s.rank())
+        b.push_str(")")
+    }
+    m.line(key, [.Text(b.view_of())], c.now)
 }
 
 /// Whether the client shows a cast of `unit`. unit_cast.rs, `shown`.
@@ -301,18 +315,21 @@ fn cast_shows(s: gamedata.Spell, ours: bool, channel: bool) -> bool {
     s.attributes(0) & 0x180 == 0 && s.attributes(4) & 0x1 == 0 && !(channel && s.attributes(3) & 0x2000 != 0)
 }
 
-/// One event of a cast for each token of the unit: `(token, spell, rank, count)`.
-priv fn Mind.cast_event(mut m: Mind, event: str, unit: u64, spell: u32, channel: bool, c: game.Call) {
-    let .Some(s) = c.see.spell(spell) else { return }
-    if !cast_shows(s, unit == c.see.me(), channel) { return }
+/// One event of a cast for each token of the unit: `(token, spell, rank, count)`. How a cast ended is told of
+/// those too that no bar shows.
+priv fn Mind.cast_event(mut m: Mind, event: str, unit: u64, spell: u32, count: u8, c: game.Call) {
     for token in tokens_of(c, m, unit) {
         m.events.add(event, c.now)
         m.events.str(token)
+        let .Some(s) = c.see.spell(spell) else { continue }
         m.events.bytes(s.name())
         m.events.bytes(s.rank())
-        m.events.int(0)
+        m.events.int(count.to_i64())
     }
 }
+
+/// Whether the client shows this cast of this unit, so that its bar has events.
+priv fn has_bar(c: game.Call, unit: u64, spell: u32, channel: bool) -> bool { if c.see.spell(spell) is .Some(s) { cast_shows(s, unit == c.see.me(), channel) } else { false } }
 
 /// The event for a cast without effect.
 fn failed_event(reason: u8) -> str {
@@ -326,27 +343,29 @@ fn failed_event(reason: u8) -> str {
 priv fn Mind.tell_casting(mut m: Mind, n: play.CastNote, mut c: game.Call) {
     let at = c.now
     match n {
-        .Started { unit, spell, channel } => m.cast_event(if channel { "UNIT_SPELLCAST_CHANNEL_START" } else { "UNIT_SPELLCAST_START" }, unit, spell, channel, c),
-        .Moved { unit } => if c.game.play.casting.bar(unit, at) is .Some(b) {
-            m.cast_event(if b.channel { "UNIT_SPELLCAST_CHANNEL_UPDATE" } else { "UNIT_SPELLCAST_DELAYED" }, unit, b.spell, b.channel, c)
+        .Sent { spell, target } => if c.see.spell(spell) is .Some(s) {
+            m.events.add("UNIT_SPELLCAST_SENT", at)
+            m.events.str("player")
+            m.events.bytes(s.name())
+            m.events.bytes(s.rank())
+            m.events.str(name_for(target, true, mut c) ?? "")
         },
-        .Done { unit, spell, bar } => {
-            m.cast_event("UNIT_SPELLCAST_SUCCEEDED", unit, spell, false, c)
-            if bar { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c) }
+        .Started { unit, spell, count, channel } => if has_bar(c, unit, spell, channel) { m.cast_event(if channel { "UNIT_SPELLCAST_CHANNEL_START" } else { "UNIT_SPELLCAST_START" }, unit, spell, count, c) },
+        .Moved { unit } => if c.game.play.casting.bar(unit, at) is .Some(b) && has_bar(c, unit, b.spell, b.channel) {
+            m.cast_event(if b.channel { "UNIT_SPELLCAST_CHANNEL_UPDATE" } else { "UNIT_SPELLCAST_DELAYED" }, unit, b.spell, b.count, c)
         },
-        .Failed { unit, spell, reason, bar } => {
-            m.cast_event(failed_event(reason), unit, spell, false, c)
-            if bar { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c) }
+        .Done { unit, spell, count, bar } => {
+            m.cast_event("UNIT_SPELLCAST_SUCCEEDED", unit, spell, count, c)
+            if bar && has_bar(c, unit, spell, false) { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, count, c) }
         },
-        .Stopped { unit, spell } => m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, false, c),
-        .ChannelEnd { unit } => for token in tokens_of(c, m, unit) {
-            m.events.add("UNIT_SPELLCAST_CHANNEL_STOP", at)
-            m.events.str(token)
+        .Failed { unit, spell, count, reason, bar } => {
+            m.cast_event(failed_event(reason), unit, spell, count, c)
+            if bar && has_bar(c, unit, spell, false) { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, count, c) }
         },
-        .Refused { spell, reason, first } => {
-            m.cast_event(failed_event(reason), c.see.me(), spell, false, c)
-            m.cast_refused(spell, reason, first, mut c)
-        },
+        .Stopped { unit, spell, count } => if has_bar(c, unit, spell, false) { m.cast_event("UNIT_SPELLCAST_STOP", unit, spell, count, c) },
+        .ChannelEnd { unit, spell } => if has_bar(c, unit, spell, true) { m.cast_event("UNIT_SPELLCAST_CHANNEL_STOP", unit, spell, 0, c) },
+        // Only the red line. A cast that had begun has its events from the server's other word.
+        .Refused { spell, reason, first } => m.cast_refused(spell, reason, first, mut c),
         .Totem { slot, .. } => {
             m.events.add("PLAYER_TOTEM_UPDATE", at)
             m.events.int(slot.to_i64() + 1)
@@ -414,12 +433,19 @@ priv fn Mind.tell_bags(mut m: Mind, n: play.BagNote, last: bool, mut c: game.Cal
     let at = c.now
     match n {
         .Unlocked(where) => lock_told(mut m, where, at),
-        .Got { item, count, made, shown, .. } => {
-            if !shown { return true }
-            let link = link_to(mut c, item, 0, 0)
+        .Got { item, count, made, given, shown, bag, slot, roll, unique, .. } => {
+            let link = link_to(mut c, item, roll, unique)
             if link is .None && !last { return false }
+            // The picture that flies into the button of the bag. ui_loot/mod.rs, `push_container`: the button of
+            // a bag has the number of its place, and the keys are -2.
+            if template_of(c, item) is .Some(t) {
+                m.events.add("ITEM_PUSH", at)
+                m.events.int(if bag != 255u8 { bag.to_i64() + 1 } else if slot >= 81 && slot <= 112 { -2i64 } else { 0i64 })
+                m.events.icon(t.display)
+            }
+            if !shown { return true }
             let b = std.bytes.Bytes.new()
-            b.push_str(if made { "You create: " } else { "You receive loot: " })
+            b.push_str(if made { "You create: " } else if given { "You receive item: " } else { "You receive loot: " })
             if link is .Some(l) { b.push_bytes(l.view_of()) } else { b.push_str("item $item") }
             if count > 1 { b.push_str("x$count") }
             b.push_str(".")
@@ -431,11 +457,21 @@ priv fn Mind.tell_bags(mut m: Mind, n: play.BagNote, last: bool, mut c: game.Cal
             m.line(bag_error(reason), [.Num(need)], at)
         },
         .Read { .. } => (),
-        .Bank { .. } => m.events.add("BANKFRAME_OPENED", at),
+        .Bank { .. } => {
+            // From here on its places are watched.
+            if !m.setting.windows { m.agents.mine.bank = bank_look(c.see) }
+            m.events.add("BANKFRAME_OPENED", at)
+        },
         .OutfitWorn { error } => if error != 0u8 { m.line(bag_error(error), [.Num(0)], at) },
         .Outfits => m.events.add("EQUIPMENT_SETS_CHANGED", at),
     }
     true
+}
+
+/// The button of the bag that an item went into: 20 to 23 for the four bags, -2 for the keys and 0 for the
+/// backpack. ui_loot, `push_container`.
+fn pushed_into(bag: u8, slot: u32) -> i64 {
+    if bag != 255u8 { bag.to_i64() + 1 } else if slot >= 81 && slot <= 112 { -2 } else { 0 }
 }
 
 /// `1 Gold, 2 Silver, 3 Copper`, as lines of money say it.
@@ -481,8 +517,7 @@ priv fn Mind.tell_loot(mut m: Mind, n: play.LootNote, last: bool, mut c: game.Ca
             10 => "ERR_LOOT_PLAYER_NOT_FOUND", 11 => "ERR_PLAY_TIME_EXCEEDED", 12 => "ERR_LOOT_MASTER_INV_FULL",
             13 => "ERR_LOOT_MASTER_UNIQUE_ITEM", 14 => "ERR_LOOT_MASTER_OTHER", 16 => "ERR_NOT_WHILE_SHAPESHIFTED", _ => "ERR_LOOT_DIDNT_KILL",
         }, [], at),
-        .Taken { slot, .. } => {
-            let row = c.game.play.loot.rows.find_index({ r => r.slot == slot }) ?? 0
+        .Taken { row, .. } => {
             m.events.add("LOOT_SLOT_CLEARED", at)
             m.events.int(row.to_i64() + 1 + coins)
         },
@@ -540,20 +575,6 @@ priv fn Mind.tell_combat(mut m: Mind, n: play.CombatNote, c: game.Call) {
     let at = c.now
     match n {
         .Attacking { victim } => m.events.add(if victim != 0 { "PLAYER_ENTER_COMBAT" } else { "PLAYER_LEAVE_COMBAT" }, at),
-        .Swing { victim, damage, hit, .. } => {
-            let crit = hit & proto.combat.HIT_CRITICAL != 0u32
-            let flags = if crit { "CRITICAL" } else if hit & proto.combat.HIT_CRUSHING != 0u32 { "CRUSHING" }
-                else if hit & proto.combat.HIT_GLANCING != 0u32 { "GLANCING" } else { "" }
-            for token in tokens_of(c, m, victim) {
-                if !(token == "player" || token == "pet" || token.starts_with("party") || token.starts_with("raid")) { continue }
-                m.events.add("UNIT_COMBAT", at)
-                m.events.str(token)
-                m.events.str(if hit & proto.combat.HIT_MISS != 0u32 { "MISS" } else { "WOUND" })
-                m.events.str(flags)
-                m.events.int(damage.to_i64())
-                m.events.int(0)
-            }
-        },
         .Combo { .. } => {
             m.events.add("UNIT_COMBO_POINTS", at)
             m.events.str("player")
@@ -562,8 +583,8 @@ priv fn Mind.tell_combat(mut m: Mind, n: play.CombatNote, c: game.Call) {
             m.events.add("UNIT_THREAT_SITUATION_UPDATE", at)
             m.events.add("UNIT_THREAT_LIST_UPDATE", at)
         },
-        // The combat log says it: `Mind.struck`.
-        .Killed { .. } => (),
+        // The combat log says them: `Mind.struck`.
+        .Swing { .. } | .Killed { .. } => (),
         .Trouble(_) | .AttackedBy { .. } | .LeftAlone { .. } => (),
     }
 }
@@ -587,6 +608,7 @@ priv fn Mind.tell_death(mut m: Mind, n: play.DeathNote, last: bool, mut c: game.
         },
         .GearWorn => m.chat_line("COMBAT_MISC_INFO", "DURABILITYDAMAGE_DEATH", [], at),
         .Summon { .. } => m.events.add("CONFIRM_SUMMON", at),
+        .NoSummon => m.events.add("CANCEL_SUMMON", at),
         .Corpse { .. } | .Reclaim { .. } => (),
     }
     true
@@ -605,9 +627,10 @@ priv fn Mind.tell_progress(mut m: Mind, n: play.ProgressNote, last: bool, mut c:
             } else { m.chat_line("COMBAT_XP_GAIN", "COMBATLOG_XPGAIN_FIRSTPERSON", [.Text(who), .Num(total.to_i64())], at) }
         },
         // PLAYER_LEVEL_UP comes with the field, in notes_units.blood.
-        .Level { level, health } => {
+        .Level { level, health, mana, stats } => {
             m.agents.gained_level = level
             m.agents.gained_health = health
+            if !m.agents.front.is_empty() { m.agents.front[0].gains = [mana, stats[0], stats[1], stats[2], stats[3], stats[4]] }
         },
         .Found { area, xp } => if c.see.tables.data.area(area) is .Some(a) {
             m.info_line("ERR_ZONE_EXPLORED", [.Text(a.name())], at)
@@ -695,9 +718,12 @@ priv fn Mind.tell_pets(mut m: Mind, n: play.PetNote, c: game.Call) {
 priv fn Mind.tell_vehicles(mut m: Mind, n: play.VehicleNote, c: game.Call) {
     let at = c.now
     match n {
-        .Seated { vehicle, .. } => {
-            m.events.add(if vehicle != 0 { "UNIT_ENTERED_VEHICLE" } else { "UNIT_EXITED_VEHICLE" }, at)
+        // Both of a pair at once: we hear of it when we sit. Whether there is a bar for it tells the main bar what
+        // to show.
+        .Seated { vehicle, .. } => for e in (if vehicle != 0 { ["UNIT_ENTERING_VEHICLE", "UNIT_ENTERED_VEHICLE"] } else { ["UNIT_EXITING_VEHICLE", "UNIT_EXITED_VEHICLE"] }) {
+            m.events.add(e, at)
             m.events.str("player")
+            if vehicle != 0 { m.events.bool(vehicle_is(c, c.see.me(), .HasBar)) }
         },
         .Passengers => m.events.add("VEHICLE_PASSENGERS_CHANGED", at),
         .NoSeat => m.line("ERR_VEHICLE_SEAT_FULL", [], at),
@@ -864,7 +890,10 @@ priv fn Mind.tell_letters(mut m: Mind, n: play.LetterNote, at: u64) {
     match n {
         .Says(s) => m.line(s.key(), [], at),
         .BagsRefuse { why } => m.line(bag_error(std.num.min(why, 255u32).to_u8()), [.Num(0)], at),
-        .Opened => m.events.add("MAIL_SHOW", at),
+        .Opened => {
+            m.fresh_letter(true, at)
+            m.events.add("MAIL_SHOW", at)
+        },
         .Closed => {
             m.fresh_letter(false, at)
             m.events.add("MAIL_CLOSED", at)

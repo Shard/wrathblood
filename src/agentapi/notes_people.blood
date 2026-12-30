@@ -17,7 +17,7 @@ fn Mind.tell_people(mut m: Mind, n: play.Note, last: bool, mut c: game.Call) -> 
             .Says { line, who } => return m.line_about(line.key(), who, line.names_someone(), last, mut c),
             .Friends => m.events.add("FRIENDLIST_UPDATE", at),
             .Ignored => m.events.add("IGNORELIST_UPDATE", at),
-            .Found { .. } => m.events.add("WHO_LIST_UPDATE", at),
+            .Found { in_chat } => if in_chat { m.tell_found(c) } else { m.events.add("WHO_LIST_UPDATE", at) },
         },
         .Party(x) => return m.tell_party(x, last, mut c),
         .Trading(x) => return m.tell_trade(x, last, mut c),
@@ -56,6 +56,7 @@ fn Mind.tell_people(mut m: Mind, n: play.Note, last: bool, mut c: game.Call) -> 
         .Battles(x) => return m.tell_battles(x, last, mut c),
         .Finder(x) => return m.tell_finder(x, last, mut c),
         .Instances(x) => m.tell_instances(x, c),
+        .Duels(x) => return m.tell_duel(x, last, mut c),
         _ => (),
     }
     true
@@ -125,6 +126,24 @@ priv fn Mind.chat_args(mut m: Mind, who: [u8], tongue: str, channel: [u8], slot:
     if guid is .Some(g) { m.events.guid(g) } else { m.events.str("") }
 }
 
+/// Up to three people that /who found, as lines, unless `SetWhoToUI` keeps them for a window.
+/// ui_social/feed.rs, `who_lines`.
+priv fn Mind.tell_found(mut m: Mind, c: game.Call) {
+    let .Some(f) = c.game.play.friends.found() else { return }
+    let rows = f.all
+    while rows.next() is .Some(x) {
+        let data: view gamedata.Data = c.see.tables.data
+        let race: [u8] = if data.race(x.race) is .Some(r) { r.name() } else { b"" }
+        let class: [u8] = if data.class(x.class) is .Some(r) { r.name() } else { b"" }
+        let place: [u8] = if data.area(x.zone) is .Some(a) { a.name() } else { b"" }
+        let with: Vec<Fill> = [.Text(x.name), .Text(x.name), .Num(x.level.to_i64()), .Text(race), .Text(class)]
+        if !x.guild.is_empty() { with.push(.Text(x.guild)) }
+        with.push(.Text(place))
+        m.chat_line("SYSTEM", if x.guild.is_empty() { "WHO_LIST_FORMAT" } else { "WHO_LIST_GUILD_FORMAT" }, with, c.now)
+    }
+    m.chat_line("SYSTEM", "WHO_NUM_RESULTS", [.Num(f.total.to_i64())], c.now)
+}
+
 priv fn Mind.tell_chat(mut m: Mind, n: play.ChatNote, c: game.Call) {
     let at = c.now
     match n {
@@ -157,14 +176,18 @@ priv fn Mind.tell_heard(mut m: Mind, k: play.Kept, c: game.Call) {
             let kind = play.kind_name(l.kind)
             if kind.is_empty() { return }
             m.events.add("CHAT_MSG_$kind", at)
-            if l.achievement != 0 { m.events.bytes(achievement_words(c, l.text, l.achievement).view_of()) } else { m.events.bytes(l.text) }
+            if l.achievement != 0 { m.events.bytes(achievement_words(c, l.text, l.achievement, l.sender).view_of()) } else { m.events.bytes(l.text) }
             let to = if !l.to_name.is_empty() { l.to_name } else if shared.player(l.to) is .Some(p) { p.name } else { b"" }
             let row = if k.slot > 0u8 && k.slot.to_u64() <= c.game.play.chat.slots.len() { c.game.play.chat.slots[k.slot.to_u64() - 1].id } else { 0u32 }
             m.chat_args(play.speaker(l, shared), language_name(l.language), l.channel, k.slot, row, to,
                 match l.tag { 1 => "AFK", 2 => "DND", 4 => "GM", _ => "" }, k.number, .Some(l.sender))
         },
         .Channel(n) => {
-            let away = n.what == proto.channel.YOU_LEFT && k.slot > 0u8
+            // A channel of the game that has another name in this place kept its number, and that the old name goes
+            // is nothing to tell: `rename_slot` of ui_chat/edit.rs.
+            if n.what == proto.channel.YOU_LEFT && k.slot == 0u8 { return }
+            // One that we left by hand is gone from its number.
+            let away = n.what == proto.channel.YOU_LEFT && k.slot > 0u8 && k.slot.to_u64() <= c.game.play.chat.slots.len() && !c.game.play.chat.slots[k.slot.to_u64() - 1].name.is_empty()
             let word = notice_word(n.what, k.changed, away)
             let who = if shared.player(n.who) is .Some(p) { p.name } else { n.name }
             let by = if shared.player(n.by) is .Some(p) { p.name } else { b"" }
@@ -260,15 +283,21 @@ fn same_bytes(a: [u8], b: [u8]) -> bool {
     true
 }
 
-/// `$a` in a line about an achievement is its name.
-priv fn achievement_words(c: game.Call, text: [u8], id: u32) -> std.bytes.Bytes {
+/// `$a` in a line about an achievement is its link, as of whoever earned it today with all its parts.
+/// ui_chat/native_message.rs, `expand_achievement`.
+fn achievement_words(c: game.Call, text: [u8], id: u32, who: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
+    let (month, day, year) = if c.kit.shared.time(c.now) is .Some(t) { (t.month.to_u32(), t.day.to_u32(), t.year.to_u32() % 100) } else { (1u32, 1u32, 0u32) }
     let i: u64 = 0
     while i < text.len() {
         if text[i] == 0x24u8 && i + 1 < text.len() && text[i + 1] | 0x20u8 == 0x61u8 {
-            b.push_str("[")
-            if c.see.tables.table(.Achievements).find(id) is .Some(r) { b.push_bytes(r.local(4)) }
-            b.push_str("]")
+            if c.see.tables.table(.Achievements).find(id) is .Some(r) {
+                b.push_str("|cffffff00|Hachievement:$id:${guid_text(who)[2..]}:1:$month:$day:$year")
+                for _ in 0..4 { b.push_str(":4294967295") }
+                b.push_str("|h[")
+                b.push_bytes(r.local(4))
+                b.push_str("]|h|r")
+            }
             i += 2
         } else {
             b.push_byte(text[i])
@@ -512,7 +541,10 @@ priv fn Mind.tell_battles(mut m: Mind, n: play.BattleNote, last: bool, mut c: ga
         .SaysWho { line, player } => return m.line_about(line.key(), player, true, last, mut c),
         .SaysBattle { line, kind } => if c.see.tables.table(.Battlegrounds).find(kind) is .Some(r) { m.line(line.key(), [.Text(r.local(11))], at) },
         .SaysSize { line, size } => m.line(line.key(), [.Num(size.to_i64()), .Num(size.to_i64())], at),
-        .Rise { .. } => m.events.add("AREA_SPIRIT_HEALER_IN_RANGE", at),
+        .Rise { healer, .. } => {
+            m.events.add("AREA_SPIRIT_HEALER_IN_RANGE", at)
+            if !m.agents.front.is_empty() { m.agents.front[0].seen.guide = healer }
+        },
         .Destroyed { unit } => for token in tokens_of(c, m, unit) {
             m.events.add("ARENA_OPPONENT_UPDATE", at)
             m.events.str(token)
@@ -573,7 +605,8 @@ priv fn Mind.tell_finder(mut m: Mind, n: play.FinderNote, last: bool, mut c: gam
             for bit in [2u8, 4u8, 8u8] { m.events.bool(roles & bit != 0u8) }
         },
         .Proposed => m.events.add("LFG_PROPOSAL_SHOW", at),
-        .ProposalChanged | .ProposalMade => m.events.add("LFG_PROPOSAL_UPDATE", at),
+        .ProposalChanged => m.events.add("LFG_PROPOSAL_UPDATE", at),
+        .ProposalMade => for e in ["LFG_PROPOSAL_UPDATE", "LFG_PROPOSAL_SUCCEEDED"] { m.events.add(e, at) },
         .ProposalFailed => m.events.add("LFG_PROPOSAL_FAILED", at),
         .Vote => m.events.add("LFG_BOOT_PROPOSAL_UPDATE", at),
         .Reward => m.events.add("LFG_COMPLETION_REWARD", at),

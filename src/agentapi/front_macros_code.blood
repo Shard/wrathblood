@@ -1,0 +1,293 @@
+/// The Lua side of macros: the options in brackets, which spell a macro shows, and running one.
+///
+/// From wrathplus-ui/src/script/{wrath_macro_options,wrath_macro_reader,wrath_secure}.rs and
+/// wrathplus-app-ui/src/ui_macro/run.rs. All of it asks Lua: for the words of the slash commands, which are globals
+/// of the language's files, for `QueryCastSequence`, which is the chat window's, and for the state of the game in
+/// the same words as an addon does. So it is Lua, and is compiled once for the process like the game's own files.
+///
+/// Left out: that small letters of other scripts than Latin are the same as capitals in slash commands.
+///
+/// Other than in WrathPlus, a macro runs at once: when `UseAction` comes back, its lines have run, as in the game.
+namespace agentapi
+
+/// Runs before the game's own files, in a state whose image has `Names.add_front`.
+pub const MACRO_CODE: str = """
+    local G = _G
+    local number, unread, read, bind, due, on_button, enter, line, leave, unknown = MacroNumber, MacroUnread, MacroRead, MacroBind, MacroDue, MacroOnButton, MacroEnter, MacroLine, MacroLeave, MacroOption
+    MacroNumber, MacroUnread, MacroRead, MacroBind, MacroDue, MacroOnButton, MacroEnter, MacroLine, MacroLeave, MacroOption = nil
+
+    local function trim(s) return (s:gsub("^ +", ""):gsub(" +$$", "")) end
+    local function digits(s) return tonumber(s:match("^%d+")) or 0 end
+    local function same(a, b) return a:lower() == b:lower() end
+
+    -- ---- the options in brackets ----
+
+    -- What a yes or no is held against: [combat:0] is [nocombat].
+    local function state(on, args)
+        if args[1] then return (on and 1 or 0) == digits(args[1]) end
+        return on and true or false
+    end
+    local function any_number(n, args) for i = 1, #args do if digits(args[i]) == n then return true end end return false end
+    local function any_text(s, args) if s then for i = 1, #args do if same(args[i], s) then return true end end end return false end
+    local function grouped(unit, kind, most)
+        for i = 1, most do if UnitIsUnit(unit, kind .. i) or UnitIsUnit(unit, kind .. "pet" .. i) then return true end end
+        return false
+    end
+    local function modified(args)
+        if #args == 0 then return IsModifiedClick() and true or false end
+        for i = 1, #args do if IsModifiedClick(args[i]) then return true end end
+        return false
+    end
+    local function button(args)
+        local click, run = GetMouseButtonClicked(), GetRunningMacroButton()
+        if click == "" then click = nil end
+        if not click and not run then click = "LeftButton" end
+        for i = 1, #args do
+            local a = args[i]
+            if a:find("^%d") then a = digits(a) a = a == 1 and "LeftButton" or a == 2 and "RightButton" or a == 3 and "MiddleButton" or "Button" .. a end
+            if click and same(click, a) or run and same(run, a) then return true end
+        end
+        return false
+    end
+    local function stance(args)
+        local form = GetShapeshiftForm() or 0
+        if #args == 0 then return form ~= 0 end
+        return any_number(form, args)
+    end
+    local function worn(args) for i = 1, #args do if args[i] ~= "" and IsEquippedItemType(args[i]) then return true end end return false end
+    local HOLDS = {
+        combat = function(args) return state(UnitAffectingCombat("player") or UnitAffectingCombat("pet"), args) end,
+        exists = function(args, unit) return state(UnitExists(unit), args) end,
+        help = function(args, unit) return state(UnitCanAssist("player", unit), args) end,
+        harm = function(args, unit) return state(UnitCanAttack("player", unit), args) end,
+        party = function(args, unit) return state(grouped(unit, "party", 4), args) end,
+        raid = function(args, unit) return state(grouped(unit, "party", 4) or grouped(unit, "raid", 40), args) end,
+        dead = function(args, unit) return state(UnitIsDeadOrGhost(unit), args) end,
+        flyable = function(args) return state(IsFlyableArea(), args) end,
+        indoors = function(args) return state(IsIndoors(), args) end,
+        outdoors = function(args) return state(IsOutdoors(), args) end,
+        swimming = function(args) return state(IsSwimming(), args) end,
+        flying = function(args) return state(IsFlying(), args) end,
+        mounted = function(args) return state(IsMounted(), args) end,
+        stealth = function(args) return state(IsStealthed(), args) end,
+        -- The last of its words counts.
+        group = function(args)
+            local party, raid = GetNumPartyMembers() > 0, GetNumRaidMembers() > 0
+            if #args == 0 then return party or raid end
+            for i = #args, 1, -1 do if args[i] == "party" then return party elseif args[i] == "raid" then return raid end end
+            return false
+        end,
+        stance = stance, form = stance,
+        pet = function(args) return UnitExists("pet") and (#args == 0 or any_text(UnitName("pet"), args) or any_text(UnitCreatureFamily("pet"), args)) and true or false end,
+        modifier = modified, mod = modified,
+        button = button, btn = button,
+        actionbar = function(args) return any_number(GetActionBarPage(), args) end,
+        bonusbar = function(args) return any_number(GetBonusBarOffset(), args) end,
+        equipped = worn, worn = worn,
+        channeling = function(args) local spell = UnitChannelInfo("player") return spell ~= nil and (#args == 0 or any_text(spell, args)) end,
+        spec = function(args) return any_number(GetActiveTalentGroup() or 0, args) end,
+        vehicleui = function() return UnitHasVehicleUI("player") and true or false end,
+        unithasvehicleui = function(args, unit) return UnitHasVehicleUI(unit) and true or false end,
+        cursor = function(args)
+            local kind = GetCursorInfo()
+            if not kind then return false end
+            return #args == 0 or any_text(kind == "companion" and "spell" or kind, args)
+        end,
+    }
+    HOLDS.bar = HOLDS.actionbar
+
+    local function condition(token)
+        local no = #token > 2 and token:sub(1, 2) == "no"
+        if no then token = token:sub(3) end
+        local name, rest = token:match("^([^:]*):(.*)$$")
+        name = trim(name or token)
+        local holds, args = HOLDS[name], {}
+        if not holds then
+            -- Whatever it means, it holds, and the player hears of it once.
+            unknown(name)
+        elseif rest and rest ~= "" then
+            for a in (rest .. "/"):gmatch("([^/]*)/") do args[#args + 1] = trim(a) end
+        end
+        return { no = no, holds = holds, args = args }
+    end
+
+    -- A group is read once, however often it's asked: addons ask with every frame.
+    local groups, kept = {}, 0
+    local function group_of(body)
+        local g = groups[body]
+        if g then return g end
+        g = {}
+        for token in (body .. ","):gmatch("([^,]*),") do
+            token = trim(token)
+            local unit = token:match("^target=(.*)$$") or token:match("^@(.*)$$")
+            if unit then g.unit = trim(unit) elseif token ~= "" then g[#g + 1] = condition(token) end
+        end
+        if g.unit == "" then g.unit = nil end
+        if kept >= 1000 then groups, kept = {}, 0 end
+        groups[body], kept = g, kept + 1
+        return g
+    end
+
+    local function holds(g)
+        local unit = g.unit or "target"
+        for i = 1, #g do
+            local c = g[i]
+            if c.holds then if c.holds(c.args, unit) == c.no then return false end elseif c.no then return false end
+        end
+        return true
+    end
+
+    local function parse(options)
+        local at, last, grouped, held = 1, #options, false, nil
+        while true do
+            local stop = options:find("[%[;]", at) or last + 1
+            if options:sub(stop, stop) == "[" then
+                local close = options:find("]", stop, true) or last + 1
+                if not held then
+                    local g = group_of(trim(options:sub(stop + 1, close - 1)))
+                    if holds(g) then held = g end
+                end
+                at, grouped = close + 1, true
+            else
+                if held or not grouped then return trim(options:sub(at, stop - 1)), held and held.unit end
+                if stop > last then return end
+                at, grouped = stop + 1, false
+            end
+        end
+    end
+
+    function SecureCmdOptionParse(options)
+        if type(options) == "number" then options = tostring(options) end
+        if type(options) ~= "string" then error('Usage: SecureCmdOptionParse("options")', 2) end
+        return parse(options)
+    end
+
+    -- ---- what a macro shows ----
+
+    local COMMANDS = { { "SLASH_CAST", "cast" }, { "SLASH_CASTRANDOM", "random" }, { "SLASH_CASTSEQUENCE", "sequence" }, { "SLASH_USE", "cast" }, { "SLASH_USERANDOM", "random" }, { "SLASH_EQUIP", "equip" }, { "SLASH_EQUIP_TO_SLOT", "slot" } }
+    local function command(word)
+        for _, c in ipairs(COMMANDS) do
+            for i = 1, 9 do
+                local alias = G[c[1] .. i]
+                if not alias or alias == "" then break end
+                if same(alias, word) then return c[2] end
+            end
+        end
+    end
+
+    local records = {}
+    local function read_body(id, body)
+        local r, tip, lively = {}, false, false
+        for s in (body .. "\\n"):gmatch("([^\\n]*)\\n") do
+            s = trim(s)
+            local word, arg = s:match("^([^ ]*) *(.*)$$")
+            local first, kind = word:sub(1, 1), nil
+            if first == "/" then kind = command(word)
+            elseif word:sub(1, 5) == "#show" then kind = "show" tip = tip or word:sub(1, 12) == "#showtooltip" end
+            if kind and arg ~= "" then
+                if arg == "none" then break end
+                local rest = kind == "slot" and arg:gsub("^%d+", ""):gsub("^ +", "") or arg
+                lively = lively or kind == "sequence" or arg:sub(1, 1) == "[" or rest:find("^%d") ~= nil
+                r[#r + 1] = { kind, arg }
+                -- One that is always the same comes to something, so nothing after it counts.
+                if kind == "show" or not lively then break end
+            end
+        end
+        records[id] = r
+        read(id, tip, lively)
+    end
+
+    local function pick(r)
+        for i = 1, #r do
+            local kind, text, unit = r[i][1], r[i][2], nil
+            if text:sub(1, 1) == "[" then text, unit = parse(text) end
+            if text and text ~= "" then
+                if kind == "random" then text = trim(text:match("^[^,]*"))
+                elseif kind == "sequence" then
+                    local ok, _, item, spell = pcall(QueryCastSequence, text)
+                    local step = ok and (item or spell)
+                    if step then text = trim(tostring(step)) end
+                elseif kind == "slot" then text = text:gsub("^%d+", ""):gsub("^ +", "") end
+                return kind, text, unit
+            end
+        end
+    end
+
+    -- An item by where it is: "13" is worn, "24" the first in the backpack, and "2 5" in the second bag. "0 1" is
+    -- the first in the backpack too, counted on from what is worn as the game does it.
+    local function flat(n)
+        if n >= 1 and n <= 23 then return GetInventoryItemID("player", n) elseif n >= 24 and n <= 39 then return GetContainerItemID(0, n - 23) end
+    end
+    local function held(word)
+        local a, b = word:match("^([^ ]*) *(.*)$$")
+        a = digits(a)
+        if b == "" then return flat(a) elseif a == 0 then return flat(digits(b) + 23) end
+        if a <= 4 and digits(b) >= 1 and digits(b) <= GetContainerNumSlots(a) then return GetContainerItemID(a, digits(b)) end
+    end
+
+    -- Says to the game what a macro shows now.
+    local function look(id)
+        local r = records[id]
+        if not r then return end
+        local kind, word, unit = pick(r)
+        if not kind then return bind(id) end
+        if word:find("^%d") then return bind(id, held(word) or -1, nil, nil, unit) end
+        return bind(id, nil, word, kind == "equip" or kind == "slot", unit)
+    end
+    local function look_at(id, ...) if id then look(id) return look_at(...) end end
+
+    local watch = CreateFrame("Frame")
+    watch:Hide()
+    local function settle() if due() then watch:Show() else watch:Hide() end end
+    local function read_new()
+        for i = 1, 100 do
+            local id, body = unread()
+            if not id then break end
+            read_body(id, body)
+            look(id)
+        end
+        settle()
+    end
+    watch:SetScript("OnUpdate", function() look_at(due()) end)
+    watch:SetScript("OnEvent", function(self, event)
+        if event == "UPDATE_MACROS" then read_new()
+        elseif event == "ACTIONBAR_SLOT_CHANGED" then settle()
+        else look_at(due(true)) end
+    end)
+    for _, event in ipairs({ "UPDATE_MACROS", "ACTIONBAR_SLOT_CHANGED", "SPELLS_CHANGED", "BAG_UPDATE", "UNIT_INVENTORY_CHANGED" }) do watch:RegisterEvent(event) end
+
+    local info = GetMacroInfo
+    function GetMacroInfo(which)
+        local id, _, lively = number(which)
+        -- Nobody looks after one that is on no bar.
+        if lively then look(id) end
+        return info(which)
+    end
+
+    -- ---- running one ----
+
+    local function run(id, body, button)
+        if not enter(id, button) then return end
+        for s in body:gmatch("[^\\r\\n]+") do
+            s = s:match("^%s*(.-)%s*$$")
+            if s ~= "" and not line(s) then break end
+        end
+        leave()
+    end
+    local function button_of(b) if type(b) == "string" or type(b) == "number" then return tostring(b) end end
+
+    function RunMacro(which, button)
+        local id, body = number(which)
+        if id then run(id, body, button_of(button)) end
+    end
+    function RunMacroText(text, button)
+        if type(text) ~= "string" then error('Usage: RunMacroText("text" [, "button"])', 2) end
+        run(0, text:sub(1, 1023), button_of(button))
+    end
+    local use = UseAction
+    function UseAction(slot, unit, button)
+        local id, body = on_button(slot)
+        if not id or GetCursorInfo() then return use(slot, unit, button) end
+        if body then run(id, body, button_of(button)) end
+    end
+    """

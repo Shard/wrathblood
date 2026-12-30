@@ -1,0 +1,644 @@
+/// Macros: what the player has written down, which spell or item each one shows, and the running of one.
+///
+/// Only sessions with an interface have them. An agent runs Lua and needs none, and his functions of these names
+/// go on saying so: see `UnitsFn.missing`. Macros are the client's own, and the server knows only their numbers on
+/// the action bars.
+///
+/// From wrathplus-ui/src/script/{macros,wrath_macro_api,wrath_macro_icon,wrath_macro_icons,tooltip_macro}.rs,
+/// wrathplus-app-ui/src/ui_macro/{mod,store}.rs, ui_action/macro_slot.rs and wrathplus-formats/src/macro_icons.rs.
+/// What needs Lua's own functions, the options in brackets, reading a macro and running it, is Lua and stands in
+/// front_macros_code.blood. The functions here whose names begin with `Macro` are for that code and nobody else:
+/// it takes them out of `_G`.
+///
+/// Other than in WrathPlus: deleting a macro clears its buttons, and `StopMacro` stops the running macro, where
+/// WrathPlus does nothing in both cases.
+namespace agentapi
+
+const MOST_SHARED: u64 = 36
+const MOST_OWN: u64 = 18
+/// The numbers of a character's own macros begin here. On a button they are of the kind `play.BUTTON_OWN_MACRO`.
+const OWN_MACROS: u32 = 0x100_0000
+const MOST_NAME: u64 = 63
+const MOST_BODY: u64 = 255
+/// Macros that run each other. The game has no such limit, and its stack ends somewhere too.
+const MOST_RUNNING: u64 = 10
+
+const QUESTION_MARK: str = "INV_Misc_QuestionMark"
+const ICON_FOLDER: str = "Interface\\Icons\\"
+
+struct Macro {
+    /// Stays the same when macros change places, and is what buttons, the cursor and the file have.
+    id: u32,
+    name: str,
+    /// A name in the folder of icons, or a whole path. Empty for none.
+    icon: str,
+    body: str,
+    /// What it shows: a spell, 0 for none and -1 for one that we don't have. `item` goes before it.
+    spell: i32 = 0,
+    item: u32 = 0,
+    /// The unit that its brackets named when it was looked at last.
+    target: u64 = 0,
+    /// It begins with #showtooltip.
+    tip: bool = false,
+    /// What it shows may change at any time: it is looked at again and again while it's on a bar.
+    lively: bool = false,
+    /// The Lua side has read its present text.
+    read: bool = false,
+}
+
+/// `id` is 0 for a text that is no macro.
+struct Running { id: u32, button: Option<str>, stopped: bool = false }
+
+struct MacroMind {
+    shared: Vec<Macro> = [],
+    own: Vec<Macro> = [],
+    /// The highest number given out in each list.
+    last: [u32; 2] = [0, OWN_MACROS],
+    /// The file of each list is to be written.
+    changed: [bool; 2] = [false, false],
+    running: Vec<Running> = [],
+}
+
+/// The macro that a button holds.
+fn macro_on(b: play.Button) -> Option<u32> {
+    match b.kind { play.BUTTON_MACRO => .Some(b.id), play.BUTTON_OWN_MACRO => .Some(b.id | OWN_MACROS), _ => .None }
+}
+fn macro_button(id: u32) -> play.Button { play.Button { kind: if id >= OWN_MACROS { play.BUTTON_OWN_MACRO } else { play.BUTTON_MACRO }, id: id & 0x00ff_ffff } }
+
+/// What Lua calls it: 1 to 36 are the account's and 37 to 54 the character's, by name. 0 for one that is gone.
+priv fn MacroMind.index_of(x: MacroMind, id: u32) -> u32 {
+    for i in 0u64..x.shared.len() { if x.shared[i].id == id { return i.to_u32() + 1 } }
+    for i in 0u64..x.own.len() { if x.own[i].id == id { return i.to_u32() + 37 } }
+    0
+}
+
+priv fn MacroMind.at(x: MacroMind, index: i64) -> u32 {
+    if index >= 1 && index <= x.shared.len().to_i64() { return x.shared[(index - 1).to_u64()].id }
+    if index >= 37 && index - 37 < x.own.len().to_i64() { return x.own[(index - 37).to_u64()].id }
+    0
+}
+
+/// The macro with this number, in a list of none or one.
+fn MacroMind.look(x: MacroMind, id: u32) -> [Macro] from { x } {
+    let n = x.index_of(id).to_u64()
+    if n == 0 { x.shared.view_of()[0..0] } else if n < 37 { x.shared.view_of()[n - 1..n] } else { x.own.view_of()[n - 37..n - 36] }
+}
+
+priv fn MacroMind.edit(mut x: MacroMind, id: u32, on: |mut Macro| -> ()) {
+    let n = x.index_of(id).to_u64()
+    if n == 0 { return }
+    if n < 37 { on(mut x.shared[n - 1]) } else { on(mut x.own[n - 37]) }
+}
+
+priv fn sort_macros(mut all: Vec<Macro>) { all.sort_by({ (a: Macro, b: Macro) -> std.Ordering => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }) }
+
+priv fn first_letters(s: str, most: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let (n, end) = (0u64, 0u64)
+    while end < b.len() {
+        if b[end] & 0xc0u8 != 0x80u8 { n += 1; if n > most { break } }
+        end += 1
+    }
+    std.text.from_utf8_lossy(b[..end])
+}
+
+/// The first bytes of a text, without half a letter at their end.
+priv fn first_bytes(s: str, most: u64) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() <= most { return s.clone() }
+    let n = most
+    while n > 0 && b[n] & 0xc0u8 == 0x80u8 { n -= 1 }
+    std.text.from_utf8_lossy(b[..n])
+}
+
+/// The lists have changed. The game tells it inside the call that did it, and front_macros_code.blood reads the new
+/// text then.
+priv fn macros_told(mut m: Mind, vm: luavm.Vm, own: bool, now: u64) needs { luavm.Lua } {
+    m.agents.front[0].macros.changed[if own { 1 } else { 0 }] = true
+    m.events.add_quiet("UPDATE_MACROS", now)
+    vm.raise("UPDATE_MACROS")
+}
+
+/// The buttons that show it are to be drawn anew.
+priv fn macro_buttons_told(c: game.Call, mut m: Mind, id: u32) {
+    for i in 0u8..144 {
+        if !(c.game.play.actions.get(i) is .Some(b) && macro_on(b) == .Some(id)) { continue }
+        m.events.add("ACTIONBAR_SLOT_CHANGED", c.now)
+        m.events.int(i.to_i64() + 1)
+    }
+}
+
+// --- What a button with a macro does -------------------------------------------------------------
+
+/// What an action button stands for, looked through its macro.
+@derive(Copy, Eq)
+enum Face {
+    Of(play.Button),
+    /// A macro that casts nothing: it can be pressed as long as it exists.
+    Bare,
+    /// A macro whose spell or item we don't have, or that is gone.
+    Dead,
+}
+
+fn face_of(m: Mind, b: play.Button) -> Face {
+    let .Some(id) = macro_on(b) else { return .Of(b) }
+    // An agent's bars may hold a macro too, of whoever played his character before.
+    if m.agents.front.is_empty() { return .Bare }
+    for x in m.agents.front[0].macros.look(id) {
+        if x.item != 0 { return .Of(play.Button { kind: play.BUTTON_ITEM, id: x.item }) }
+        if x.spell > 0 { return .Of(play.Button { kind: play.BUTTON_SPELL, id: x.spell.to_u32() }) }
+        return if x.spell == 0 { .Bare } else { .Dead }
+    }
+    .Dead
+}
+
+/// The unit that a macro's brackets name, for its range. 0 for none.
+fn macro_target(m: Mind, b: play.Button) -> u64 {
+    let .Some(id) = macro_on(b) else { return 0 }
+    if m.agents.front.is_empty() { return 0 }
+    for x in m.agents.front[0].macros.look(id) { return x.target }
+    0
+}
+
+priv fn push_icon_path(vm: luavm.Vm, icon: str) needs { luavm.Lua } {
+    if icon.is_empty() { vm.push_nil() } else if icon.contains("\\") || icon.contains("/") { vm.push_text(icon) } else { vm.push_text("$ICON_FOLDER$icon") }
+}
+
+/// The icon of a macro. Only a question mark gives way to what the macro casts, and on a bar the weapon does,
+/// for a macro that begins to attack or to shoot.
+fn put_macro_icon(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, id: u32, on_bar: bool) needs { luavm.Lua } {
+    if m.agents.front.is_empty() { vm.push_nil(); return }
+    for x in m.agents.front[0].macros.look(id) {
+        let asks = std.text.eq_ignore_ascii_case(x.icon, QUESTION_MARK)
+        if asks && x.item != 0 {
+            if c.ask(.Item, x.item.to_u64(), 0) && c.kit.shared.item(x.item) is .Some(t) {
+                put_item_icon(goods, vm, t.display)
+                if vm.kind(-1) != .Nil { return }
+                vm.pop(1)
+            }
+        } else if x.item == 0 && x.spell > 0 {
+            let spell = x.spell.to_u32()
+            if asks || (on_bar && c.see.spell(spell) is .Some(s) && (is_attack(s) || play.repeats(s))) {
+                put_spell_icon(mut c, goods, vm, spell)
+                if vm.kind(-1) != .Nil { return }
+                vm.pop(1)
+            }
+        }
+        push_icon_path(vm, x.icon)
+        return
+    }
+    vm.push_nil()
+}
+
+/// `GetActionText`: a macro's name.
+fn put_macro_name(m: Mind, vm: luavm.Vm, id: u32) needs { luavm.Lua } {
+    if !m.agents.front.is_empty() { for x in m.agents.front[0].macros.look(id) { vm.push_text(x.name); return } }
+    vm.push_nil()
+}
+
+/// `GetActionInfo` and `GetCursorInfo`: `"macro", index`
+fn put_macro_info(m: Mind, vm: luavm.Vm, id: u32) -> i32 needs { luavm.Lua } {
+    vm.push_text("macro")
+    vm.push(if m.agents.front.is_empty() { (id & 0x00ff_ffff).to_f64() } else { m.agents.front[0].macros.index_of(id).to_f64() })
+    2
+}
+
+/// `GameTooltip:SetAction` for a macro: its name, or under #showtooltip what it casts, and then whether that may
+/// change while the mouse rests on it.
+fn tip_macro(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, id: u32) -> i32 needs { luavm.Lua } {
+    if m.agents.front.is_empty() { return 0 }
+    for x in m.agents.front[0].macros.look(id) {
+        if !x.tip || (x.item == 0 && x.spell == 0) {
+            ui.push_tip(vm, [ui.TipLine { left: x.name.clone() }])
+            return 1
+        }
+        let again: [Back; 1] = [if x.lively { .One } else { .Nil }]
+        if x.item != 0 { return tip_kind(mut c, goods, vm, x.item, again) }
+        if x.spell < 0 { return tip_empty(vm, again) }
+        return tip_spell(mut c, goods, vm, x.spell.to_u32(), "", .Action, again)
+    }
+    0
+}
+
+// --- The icons to choose from --------------------------------------------------------------------
+
+/// Which of the archives' files are icons for macros: those of spells and those of items, each list with the
+/// question mark first and then by name.
+fn Atlas.take_icons(mut a: Atlas, names: [str]) {
+    let (spells, items): (Vec<str>, Vec<str>) = ([], [])
+    for given in names {
+        let n = given.clone()
+        if n.len() <= 16 || !std.text.eq_ignore_ascii_case(n[..16].clone().replace("/", "\\"), ICON_FOLDER) { continue }
+        let rest = n[16..].clone()
+        // Only the last dot begins what kind of file it is: the game has an "Ability_Druid_Mangle.tga.blp".
+        let .Ok(dot) = try rest.rfind(".") else { continue }
+        let kind = std.text.ascii_lower_str(rest[dot..].clone())
+        if dot == 0 || rest.contains("\\") || rest.contains("/") || !(kind == ".blp" || kind == ".tga") { continue }
+        let name = rest[..dot].clone()
+        let small = std.text.ascii_lower_str(name)
+        if small.starts_with("spell_") || small.starts_with("ability_") { spells.push(name.clone()) } else if small.starts_with("inv_") && small != "inv_misc_questionmark" { items.push(name.clone()) }
+    }
+    a.spell_icons = in_order(mut spells)
+    a.item_icons = in_order(mut items)
+}
+
+priv fn in_order(mut all: Vec<str>) -> Vec<str> {
+    all.sort_by({ (a: str, b: str) -> std.Ordering => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) })
+    let out: Vec<str> = [QUESTION_MARK.clone()]
+    for n in all { if !std.text.eq_ignore_ascii_case(out[out.len() - 1], n) { out.push(n.clone()) } }
+    out
+}
+
+/// The icon at a place of a list from 1 on, or an empty text.
+priv fn icon_at(list: [str], n: Option<f64>) -> str {
+    let i = if n is .Some(x) { near_number(x) } else { 0 }
+    if i >= 1 && i.to_u64() <= list.len() { list[i.to_u64() - 1].clone() } else { "" }
+}
+
+priv fn icon_info(vm: luavm.Vm, list: [str], f: str) -> i32 needs { luavm.Lua } {
+    if vm.num(1) is .None { return usage(vm, "$f(index)") }
+    let name = icon_at(list, vm.num(1))
+    if name.is_empty() { vm.push_text("") } else { push_icon_path(vm, name) }
+    1
+}
+
+// --- The file ------------------------------------------------------------------------------------
+
+/// `macros-cache.txt`, one for the account and one for the character, as the game writes it: a line
+/// `MACRO number "name" icon`, the macro's own lines, and `END`.
+priv fn read_macros(text: str, own: bool) -> Vec<Macro> {
+    let out: Vec<Macro> = []
+    let head: Option<Macro> = .None
+    let body: Vec<str> = []
+    for whole in text.lines() {
+        let line = if whole.ends_with("\r") { whole[..whole.len() - 1].clone() } else { whole.clone() }
+        let word = line.trim()
+        let starts = word.starts_with("MACRO ")
+        if !starts && word != "END" { body.push(move line); continue }
+        // The next one ends it too, so that a file cut short keeps its last.
+        if std.mem.replace(mut head, .None) is .Some(x) { keep_macro(mut out, move x, body) }
+        body.clear()
+        if starts { head = macro_head(word[6..], own) }
+    }
+    if move head is .Some(x) { keep_macro(mut out, move x, body) }
+    sort_macros(mut out)
+    out
+}
+
+priv fn keep_macro(mut out: Vec<Macro>, move x: Macro, body: Vec<str>) {
+    if x.id & 0x00ff_ffff == 0 || x.name.is_empty() || out.len() >= MOST_SHARED || out.any({ o => o.id == x.id }) { return }
+    x.body = first_letters(std.text.join(body, "\n"), MOST_BODY)
+    out.push(move x)
+}
+
+/// `number "name" icon`. A name may have quotes in it, so it goes on to the last.
+priv fn macro_head(rest: str, own: bool) -> Option<Macro> {
+    let a = (try rest.find("\"")).ok()?
+    let b = (try rest.rfind("\"")).ok()?
+    if b <= a { return .None }
+    let n: Option<u32> = (try std.num.parse_u32(rest[..a].trim())).ok()
+    let id = n?
+    if id > 0x01ff_ffff { return .None }
+    // Files that count a character's own from 1 have been seen.
+    let id = if own { id | OWN_MACROS } else { id }
+    if !own && id >= OWN_MACROS { return .None }
+    let (name, icon) = (rest[a + 1..b].clone(), rest[b + 1..].trim().clone())
+    .Some(Macro { id, name: first_bytes(name, MOST_NAME), icon: without_folder(icon), body: "" })
+}
+
+priv fn without_folder(path: str) -> str { if path.len() > 16 && std.text.eq_ignore_ascii_case(path[..16], ICON_FOLDER) { path[16..].clone() } else { path.clone() } }
+
+/// What the player has written down, from the two files. Before the interface loads.
+pub fn Mind.give_macros(mut m: Mind, shared: str, own: str) {
+    m.need_front()
+    let x = MacroMind { shared: read_macros(shared, false), own: read_macros(own, true) }
+    for k in x.shared { x.last[0] = std.num.max(x.last[0], k.id) }
+    for k in x.own { x.last[1] = std.num.max(x.last[1], k.id) }
+    m.agents.front[0].macros = move x
+}
+
+/// The text of one of the two files if a macro in it has changed since the last call.
+pub fn Mind.take_macros(mut m: Mind, own: bool) -> Option<str> {
+    let i: u64 = if own { 1 } else { 0 }
+    if m.agents.front.is_empty() || !m.agents.front[0].macros.changed[i] { return .None }
+    m.agents.front[0].macros.changed[i] = false
+    let out = std.bytes.Bytes.new()
+    for x in if own { m.agents.front[0].macros.own.view_of() } else { m.agents.front[0].macros.shared.view_of() } {
+        out.push_str("MACRO ${x.id} \"${x.name}\" ${x.icon}\n")
+        if !x.body.is_empty() { out.push_str(x.body); out.push_str("\n") }
+        out.push_str("END\n")
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// Nothing runs any more: the host calls Lua anew. A run that failed may have left a macro behind.
+fn Mind.no_macro_runs(mut m: Mind) { if !m.agents.front.is_empty() && !m.agents.front[0].macros.running.is_empty() { m.agents.front[0].macros.running.clear() } }
+
+// --- The functions -------------------------------------------------------------------------------
+
+@derive(Copy, Show, bind.Pack)
+pub enum MacroFn {
+    GetNumMacros, GetMacroInfo, GetMacroIndexByName, CreateMacro, EditMacro, DeleteMacro, PickupMacro, GetMacroBody, GetMacroItem,
+    GetMacroSpell, SetMacroItem, SetMacroSpell, GetRunningMacro, GetRunningMacroButton, CursorHasMacro, StopMacro,
+    GetNumMacroIcons, GetMacroIconInfo, GetNumMacroItemIcons, GetMacroItemIconInfo,
+    // For front_macros_code.blood.
+    MacroNumber, MacroUnread, MacroRead, MacroBind, MacroDue, MacroOnButton, MacroEnter, MacroLine, MacroLeave, MacroOption,
+}
+
+fn MacroFn.doc(f: MacroFn) -> str {
+    match f {
+        .GetNumMacros => "GetNumMacros() -> the account's, the character's",
+        .GetMacroInfo => "GetMacroInfo(index or \"name\") -> name, icon, body",
+        .GetMacroIndexByName => "GetMacroIndexByName(\"name\") -> index, or 0",
+        .CreateMacro => "CreateMacro(\"name\", icon, \"body\" [, perCharacter]) -> index",
+        .EditMacro => "EditMacro(index or \"name\", \"name\", icon, \"body\") -> index. What is nil stays as it is",
+        .DeleteMacro => "DeleteMacro(index or \"name\")",
+        .PickupMacro => "PickupMacro(index or \"name\"): puts it onto the cursor",
+        .GetMacroBody => "GetMacroBody(index or \"name\") -> body",
+        .GetMacroItem => "GetMacroItem(index or \"name\") -> name and link of the item that it shows",
+        .GetMacroSpell => "GetMacroSpell(index or \"name\") -> name and rank of the spell that it shows",
+        .SetMacroItem => "SetMacroItem(macro, item [, target]) -> 1 for an item that we have",
+        .SetMacroSpell => "SetMacroSpell(macro, spell [, target]) -> 1 for a spell that we have",
+        .GetRunningMacro => "GetRunningMacro() -> index of the macro that runs now",
+        .GetRunningMacroButton => "GetRunningMacroButton() -> the mouse button that it was started with",
+        .CursorHasMacro => "CursorHasMacro() -> 1 or nil",
+        .StopMacro => "StopMacro(): the lines after this one aren't run",
+        .GetNumMacroIcons => "GetNumMacroIcons() -> number",
+        .GetMacroIconInfo => "GetMacroIconInfo(index) -> path of an icon",
+        .GetNumMacroItemIcons => "GetNumMacroItemIcons() -> number",
+        .GetMacroItemIconInfo => "GetMacroItemIconInfo(index) -> path of an icon",
+        _ => "for the interface's own code",
+    }
+}
+
+/// The macro that argument 1 names: by its place, or else by its name. 0 for none.
+priv fn macro_arg(m: Mind, vm: luavm.Vm) -> u32 needs { luavm.Lua } {
+    if m.agents.front.is_empty() { return 0 }
+    if vm.num(1) is .Some(n) { return m.agents.front[0].macros.at(near_number(n).to_i64()) }
+    if vm.text(1) is .Some(name) { return m.agents.front[0].macros.at(macro_by_name(m, name).to_i64()) }
+    0
+}
+
+priv fn macro_by_name(m: Mind, name: str) -> u32 {
+    let x = m.agents.front[0].macros
+    for k in x.shared { if std.text.eq_ignore_ascii_case(k.name, name) { return x.index_of(k.id) } }
+    for k in x.own { if std.text.eq_ignore_ascii_case(k.name, name) { return x.index_of(k.id) } }
+    0
+}
+
+fn MacroFn.call(f: MacroFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    match f {
+        .GetNumMacros => {
+            vm.push(m.agents.front[0].macros.shared.len().to_f64())
+            vm.push(m.agents.front[0].macros.own.len().to_f64())
+            2
+        },
+        .GetMacroInfo => {
+            let id = macro_arg(m, vm)
+            if id == 0 { return 0 }
+            put_macro_name(m, vm, id)
+            put_macro_icon(mut c, m, goods, vm, id, false)
+            for x in m.agents.front[0].macros.look(id) { vm.push_text(x.body) }
+            3
+        },
+        .GetMacroIndexByName => {
+            let .Some(name) = vm.text(1) else { return usage(vm, "GetMacroIndexByName(name)") }
+            number(vm, macro_by_name(m, name).to_f64())
+        },
+        .CreateMacro => create_macro(c, mut m, goods, vm),
+        .EditMacro => edit_macro(c, mut m, goods, vm),
+        .DeleteMacro => {
+            let id = macro_arg(m, vm)
+            if id == 0 { return 0 }
+            m.agents.front[0].macros.shared.retain({ x => x.id != id })
+            m.agents.front[0].macros.own.retain({ x => x.id != id })
+            macros_told(mut m, vm, id >= OWN_MACROS, c.now)
+            for i in 0u8..144 { if c.game.play.actions.get(i) is .Some(b) && macro_on(b) == .Some(id) { let _ = c.game.play.actions.set(i, .None, mut c.kit.notes, mut c.kit.tx) } }
+            0
+        },
+        .PickupMacro => {
+            let id = macro_arg(m, vm)
+            if id != 0 && m.things.held is .Nothing { hold(mut m, .Macro(id), c.now) }
+            0
+        },
+        .GetMacroBody => {
+            let id = macro_arg(m, vm)
+            for x in m.agents.front[0].macros.look(id) { vm.push_text(x.body); return 1 }
+            0
+        },
+        .GetMacroSpell => {
+            let id = macro_arg(m, vm)
+            for x in m.agents.front[0].macros.look(id) {
+                let s: Option<gamedata.Spell> = if x.spell > 0 { c.see.spell(x.spell.to_u32()) } else { .None }
+                if s is .Some(k) { vm.push_bytes(k.name()); vm.push_bytes(k.rank()) } else { vm.push_nil(); vm.push_nil() }
+                return 2
+            }
+            0
+        },
+        .GetMacroItem => {
+            let id = macro_arg(m, vm)
+            let item: u32 = 0
+            for x in m.agents.front[0].macros.look(id) { item = x.item }
+            if item == 0 || !has_template(mut c, item) { return 0 }
+            // One that we have tells its own name, which a random ending may be a part of.
+            let have = if c.see.find_item(item, .OnUs) is .Some((_, guid)) { link_of(mut c, guid) } else { plain_link(mut c, item, LinkWords {}, c.see.level(c.see.me())) }
+            let .Some(link) = have else { return 0 }
+            vm.push_text(name_in_link(std.text.from_utf8_lossy(link)))
+            vm.push_bytes(link)
+            2
+        },
+        .SetMacroSpell | .SetMacroItem => set_macro(f, c, mut m, vm),
+        .GetRunningMacro => {
+            let run = m.agents.front[0].macros.running
+            if run.is_empty() || run[run.len() - 1].id == 0 { vm.push_nil(); return 1 }
+            number(vm, m.agents.front[0].macros.index_of(run[run.len() - 1].id).to_f64())
+        },
+        .GetRunningMacroButton => {
+            let run = m.agents.front[0].macros.running
+            if !run.is_empty() && run[run.len() - 1].button is .Some(b) { vm.push_text(b) } else { vm.push_nil() }
+            1
+        },
+        .CursorHasMacro => flag(vm, m.things.held is .Macro(_)),
+        .StopMacro => {
+            let n = m.agents.front[0].macros.running.len()
+            if n > 0 { m.agents.front[0].macros.running[n - 1].stopped = true }
+            0
+        },
+        .GetNumMacroIcons => number(vm, goods.atlas.spell_icons.len().to_f64()),
+        .GetNumMacroItemIcons => number(vm, goods.atlas.item_icons.len().to_f64()),
+        .GetMacroIconInfo => icon_info(vm, goods.atlas.spell_icons, "GetMacroIconInfo"),
+        .GetMacroItemIconInfo => icon_info(vm, goods.atlas.item_icons, "GetMacroItemIconInfo"),
+        .MacroNumber => {
+            let id = macro_arg(m, vm)
+            for x in m.agents.front[0].macros.look(id) {
+                vm.push(id.to_f64())
+                vm.push_text(x.body)
+                vm.push_bool(x.lively)
+                return 3
+            }
+            0
+        },
+        .MacroUnread => {
+            // One at a time, so that nothing of ours is lent out while Lua reads it.
+            for list in [m.agents.front[0].macros.shared.view_of(), m.agents.front[0].macros.own.view_of()] {
+                for x in list { if !x.read { vm.push(x.id.to_f64()); vm.push_text(x.body); return 2 } }
+            }
+            0
+        },
+        .MacroRead => {
+            let (tip, lively) = (vm.truth(2), vm.truth(3))
+            m.agents.front[0].macros.edit(id_at(vm), { mut x => x.tip = tip; x.lively = lively; x.read = true })
+            0
+        },
+        .MacroBind => {
+            let id = id_at(vm)
+            let (spell, item) = found_by(c, mut m, vm)
+            let unit = unit_at(c, m, vm, 5)
+            flag(vm, bind_macro(c, mut m, id, spell, item, unit, false))
+        },
+        .MacroDue => {
+            // Those on a bar that are to be looked at now: all that may change, or all whose spell we don't have.
+            let missing = vm.truth(1)
+            let seen: Vec<u32> = []
+            for i in 0u8..144 {
+                let .Some(b) = c.game.play.actions.get(i) else { continue }
+                let .Some(id) = macro_on(b) else { continue }
+                if seen.contains(id) || seen.len() >= MOST_SHARED + MOST_OWN { continue }
+                for x in m.agents.front[0].macros.look(id) { if if missing { x.spell < 0 } else { x.lively } { seen.push(id) } }
+            }
+            for id in seen { vm.push(id.to_f64()) }
+            seen.len().to_i32()
+        },
+        .MacroOnButton => {
+            let .Some(n) = whole(vm.num(1)) else { return 0 }
+            let .Some(b) = button_at(c, n) else { return 0 }
+            let .Some(id) = macro_on(b) else { return 0 }
+            vm.push(id.to_f64())
+            for x in m.agents.front[0].macros.look(id) { vm.push_text(x.body); return 2 }
+            1
+        },
+        .MacroEnter => {
+            if m.agents.front[0].macros.running.len() >= MOST_RUNNING { vm.push_bool(false); return 1 }
+            m.agents.front[0].macros.running.push(Running { id: id_at(vm), button: vm.text(2) })
+            vm.push_bool(true)
+            1
+        },
+        .MacroLine => {
+            // It is heard as soon as we return, before Lua goes on.
+            let run = m.agents.front[0].macros.running
+            if run.is_empty() || run[run.len() - 1].stopped { vm.push_bool(false); return 1 }
+            vm.push_copy(1)
+            vm.raise("EXECUTE_CHAT_LINE", 1)
+            vm.push_bool(true)
+            1
+        },
+        .MacroLeave => {
+            let _ = m.agents.front[0].macros.running.try_pop()
+            0
+        },
+        .MacroOption => {
+            if vm.bytes(1) is .Some(b) { m.line("ERR_UNKNOWN_MACRO_OPTION_S", [.Text(b)], c.now) }
+            0
+        },
+    }
+}
+
+/// The number of a macro at argument 1, 0 for none.
+priv fn id_at(vm: luavm.Vm) -> u32 needs { luavm.Lua } { let n = whole(vm.num(1)) ?? 0; if n < 0 { 0 } else { n.to_u32() } }
+
+priv fn name_in_link(link: str) -> str {
+    let .Ok(a) = try link.find("|h[") else { return "" }
+    let .Ok(b) = try link.rfind("]|h") else { return "" }
+    if b < a + 3 { "" } else { link[a + 3..b].clone() }
+}
+
+priv fn create_macro(c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(name) = vm.text(1) else { return usage(vm, "CreateMacro(name, iconIndex, body, perCharacter)") }
+    if vm.num(2) is .None { return usage(vm, "CreateMacro(name, iconIndex, body, perCharacter)") }
+    if name.is_empty() { return vm.fail("CreateMacro() failed, no name specified") }
+    let own = switch(vm, 4, false)
+    let list: u64 = if own { 1 } else { 0 }
+    let there = if own { m.agents.front[0].macros.own.len() } else { m.agents.front[0].macros.shared.len() }
+    // The game says 36 for both.
+    if there >= (if own { MOST_OWN } else { MOST_SHARED }) { return vm.fail("CreateMacro() failed, already have 36 macros") }
+    let id = m.agents.front[0].macros.last[list] + 1
+    if id & 0x00ff_ffff == 0 { return vm.fail("CreateMacro() failed, already have 36 macros") }
+    m.agents.front[0].macros.last[list] = id
+    let x = Macro { id, name: first_bytes(name, MOST_NAME), icon: icon_at(goods.atlas.spell_icons, vm.num(2)), body: first_letters(vm.text(3) ?? "", MOST_BODY) }
+    if own { m.agents.front[0].macros.own.push(move x); sort_macros(mut m.agents.front[0].macros.own) }
+    else { m.agents.front[0].macros.shared.push(move x); sort_macros(mut m.agents.front[0].macros.shared) }
+    macros_told(mut m, vm, own, c.now)
+    number(vm, m.agents.front[0].macros.index_of(id).to_f64())
+}
+
+priv fn edit_macro(c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let id = macro_arg(m, vm)
+    if id == 0 { return number(vm, 0.0) }
+    let name = vm.text(2)
+    let icon = icon_at(goods.atlas.spell_icons, vm.num(3))
+    let body = vm.text(4)
+    m.agents.front[0].macros.edit(id, { mut x =>
+        if name is .Some(n) { x.name = first_bytes(n, MOST_NAME) }
+        if !icon.is_empty() { x.icon = icon.clone() }
+        if body is .Some(b) {
+            x.body = first_letters(b, MOST_BODY)
+            x.read = false
+        }
+    })
+    if id >= OWN_MACROS { sort_macros(mut m.agents.front[0].macros.own) } else { sort_macros(mut m.agents.front[0].macros.shared) }
+    macros_told(mut m, vm, id >= OWN_MACROS, c.now)
+    macro_buttons_told(c, mut m, id)
+    number(vm, m.agents.front[0].macros.index_of(id).to_f64())
+}
+
+/// `MacroBind(number, item, "word", itemsOnly, "unit")`: an item by its number, or what the word means; -1 is
+/// an item that isn't there, and with neither the macro shows nothing.
+priv fn found_by(c: game.Call, mut m: Mind, vm: luavm.Vm) -> (i32, u32) needs { luavm.Lua } {
+    if whole(vm.num(2)) is .Some(n) { return if n > 0 { (0, n.to_u32()) } else { (-1, 0) } }
+    let .Some(word) = vm.bytes(3) else { return (0, 0) }
+    let item = item_word(c, word)
+    if item != 0 { return (0, item) }
+    if vm.truth(4) { return (-1, 0) }
+    open_book(mut m, c)
+    if by_text(c, m, word) is .Some((spell, _)) { (spell.to_i32(), 0) } else { (-1, 0) }
+}
+
+/// An item by a link or its name.
+priv fn item_word(c: game.Call, word: [u8]) -> u32 { if after_item(word) is .Some(_) { item_field(word, 0).to_u32() } else { item_named(c, word) } }
+
+/// True when that is something else than it showed.
+priv fn bind_macro(c: game.Call, mut m: Mind, id: u32, spell: i32, item: u32, target: u64, still: bool) -> bool {
+    let moved = false
+    m.agents.front[0].macros.edit(id, { mut x =>
+        moved = x.spell != spell || x.item != item || x.target != target
+        x.spell = spell
+        x.item = item
+        x.target = target
+        if still { x.lively = false }
+    })
+    if moved { macro_buttons_told(c, mut m, id) }
+    moved
+}
+
+/// `SetMacroSpell` and `SetMacroItem`: it shows that until its text is changed.
+priv fn set_macro(f: MacroFn, c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(word) = vm.bytes(2) else { return usage(vm, if f is .SetMacroItem { "SetMacroItem(macro, item [,target])" } else { "SetMacroSpell(macro, spell [,target])" }) }
+    let id = macro_arg(m, vm)
+    if id == 0 { return 0 }
+    let target = unit_at(c, m, vm, 3)
+    if f is .SetMacroItem {
+        let item = item_arg(c, vm, 2)
+        // One that shows nothing goes on doing so for an item that isn't there.
+        let bare = false
+        for x in m.agents.front[0].macros.look(id) { bare = x.spell <= 0 && x.item == item && x.target == target }
+        if bare { m.agents.front[0].macros.edit(id, { mut x => x.lively = false }) }
+        else { let _ = bind_macro(c, mut m, id, if item != 0 { 0 } else { -1 }, item, target, true) }
+        return flag(vm, item != 0)
+    }
+    open_book(mut m, c)
+    let found = by_text(c, m, word)
+    let spell = if found is .Some((s, _)) { s.to_i32() } else { -1 }
+    let _ = bind_macro(c, mut m, id, spell, 0, target, true)
+    flag(vm, spell > 0)
+}

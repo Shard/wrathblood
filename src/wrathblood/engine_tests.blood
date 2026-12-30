@@ -48,8 +48,30 @@ priv fn ask(port: u16, token: str, what: str, body: str, mut h: Host, mut s: sha
     (status ?? 0, if head == 0 { "" } else { all[head + 4..].clone() })
 }
 
+/// The number that follows `what` in a text.
+priv fn number_after(text: str, what: str) -> f64 {
+    let .Ok(at) = try text.find(what) else { return -1000.0 }
+    let from = at + what.len()
+    let to = from
+    let b = bytes_of(text)
+    while to < b.len() && (b[to] >= 0x30 && b[to] <= 0x39 || b[to] == 0x2e) { to += 1 }
+    (try std.num.parse_f64(text[from..to])).ok() ?? -1000.0
+}
+
+/// How many ticks a session has in `ms`.
+priv fn ticks_in(i: u64, ms: u64, mut h: Host, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning) -> u32
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sim.ClockCtrl, luavm.Lua } fails { std.sys.IoError } {
+    let n: u32 = 0
+    let last = seats.at(i).agent[0].ticked_ms
+    for _k in 0u64..ms / 5 {
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 5)?
+        if seats.at(i).agent[0].ticked_ms != last { n += 1; last = seats.at(i).agent[0].ticked_ms }
+    }
+    n
+}
+
 const AUTOEXEC: str = """
-    ticks, logins = 0, 0
+    ticks, logins, named = 0, 0, UnitName('player')
     local f = CreateFrame('Frame')
     f:RegisterEvent('PLAYER_ENTERING_WORLD')
     f:SetScript('OnEvent', function() logins = logins + 1 error('late') end)
@@ -116,6 +138,12 @@ test "a session from its login to its end, asked at its own port" {
         // `autoexec` ran at the login and hears what happened then. Its frame moves ten times a second.
         let (_, body) = ask(p1, TOKEN, "POST /lua", "local n = ticks ticks = 0 return n > 20 and n < 40, logins", mut h, mut s, mut crew, mut seats, mut desk, w)?
         assert body == "{\"ok\":true,\"output\":[],\"values\":[true,1]}"
+        // It knew who it is, from the list of characters, and its clock is that of /status and /events.
+        let (_, body) = ask(p1, TOKEN, "POST /lua", "return named, GetTime()", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        let (_, about) = ask(p1, TOKEN, "GET /status", "", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.starts_with("{\"ok\":true,\"output\":[],\"values\":[\"Bench\",") && about.contains("\"name\":\"Bench\"")
+        let gap = number_after(about, "\"time\":") - number_after(body, "\"Bench\",")
+        assert gap >= 0.0 && gap < 0.5
         // Its modules are files that only its own Lua finds.
         let (code, _) = ask(p1, TOKEN, "PUT /files/a.b", "return 'mine'", mut h, mut s, mut crew, mut seats, mut desk, w)?
         assert code == 200 && list_modules("/home/one") == ["a.b", "autoexec"] && list_modules("/home/two").is_empty()
@@ -146,6 +174,58 @@ test "a session from its login to its end, asked at its own port" {
         assert s.session(two).stage() is .InWorld
         let (_, body) = ask(p2, OTHER, "POST /lua", "return marker", mut h, mut s, mut crew, mut seats, mut desk, w)?
         assert body.contains("\"values\":[null]")
+
+        // Who sends many requests ahead has one answer a turn, and the other's ticks and requests come between.
+        {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(p1), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let one_ask = "POST /lua HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $TOKEN\r\nContent-Length: 33\r\n\r\nserved = (served or 0) + 1 return"
+            let all = ""
+            for _i in 0u32..100u32 { all.push(one_ask) }
+            let _ = std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(bytes_of(all)), 0)?
+            let most = 0u64
+            let before = seats.at(one).round
+            for _i in 0u32..30u32 {
+                let _ = turn(mut s, mut crew, mut seats, mut desk, w, 0)?
+                std.sim.ClockCtrl.advance(10_000)
+                most = std.num.max(most, desk.asks.len())
+            }
+            assert seats.at(one).round > before + 10 && most == 1
+            let (_, body) = ask(p2, OTHER, "POST /lua", "return 1", mut h, mut s, mut crew, mut seats, mut desk, w)?
+            assert body.contains("[1]")
+            pass(mut h, mut s, mut crew, mut seats, mut desk, w, 1_000)?
+            // Whoever has just used much time waits while others are there.
+            seats.list[one][0].rests_ms = now_ms() + 2_000
+            let _ = std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(bytes_of(one_ask)), 0)?
+            pass(mut h, mut s, mut crew, mut seats, mut desk, w, 1_900)?
+            assert desk.asks.len() == 1
+            pass(mut h, mut s, mut crew, mut seats, mut desk, w, 200)?
+            assert desk.asks.is_empty()
+            let (_, body) = ask(p1, TOKEN, "POST /lua", "return served", mut h, mut s, mut crew, mut seats, mut desk, w)?
+            assert body.contains("[101]")
+        }
+
+        // The library is there from the login on. While nothing happens it has two ticks a second, and ten
+        // when somebody asks.
+        let third = newcomer("three", TOKEN, "")
+        third.character = "bench"
+        third.login.character = "bench"
+        let three = admit(third, mut s, mut seats, mut desk, gear)?
+        let fourth = newcomer("four", TOKEN, "bench")
+        fourth.asleep = true
+        let four = admit(fourth, mut s, mut seats, mut desk, gear)?
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 5_000)?
+        assert s.session(three).stage() is .InWorld && s.session(four).stage() is .InWorld
+        assert seats.at(three).agent[0].awake() && !seats.at(four).agent[0].awake()
+        assert seats.at(three).calm && ticks_in(three, 5_000, mut h, mut s, mut crew, mut seats, mut desk, w)? <= 11
+        let (_, body) = ask(seats.at(three).port, TOKEN, "POST /lua", "return 1", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert body.contains("[1]") && !seats.at(three).calm && ticks_in(three, 2_000, mut h, mut s, mut crew, mut seats, mut desk, w)? >= 19
+        // One with frames of its own keeps the quick ones.
+        let _ = ask(seats.at(four).port, TOKEN, "POST /lua", "CreateFrame('Frame'):SetScript('OnUpdate', function() end)", mut h, mut s, mut crew, mut seats, mut desk, w)?
+        assert seats.at(four).agent[0].awake()
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, 6_000)?
+        assert ticks_in(four, 2_000, mut h, mut s, mut crew, mut seats, mut desk, w)? >= 19 && seats.at(three).calm
+        for i in [three, four] { dismiss(i, mut s, mut crew, mut seats, mut desk, w) }
 
         // A frame that never ends is stopped each time, and comes less and less often.
         let _ = ask(p1, TOKEN, "POST /lua", "ticks = 0 spin = true", mut h, mut s, mut crew, mut seats, mut desk, w)?

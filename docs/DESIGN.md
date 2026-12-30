@@ -26,11 +26,14 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `port` | The control port that agents speak, as in WrathPlus, and the relay before many processes | yes |
 | `wp` | WrathPlus's Lua library for agents, word for word | yes |
 | `models`, `gfx`, `scene`, `viewer` | Drawing. No headless program depends on these | C |
+| `ui` | The game's own interface of one session: widgets, layout, text, XML, addons, mouse and keys, with the Lua that Blizzard wrote for it | yes |
+| `paint` | Draws that interface: pictures, letters, portraits, the minimap and the pointer | C |
 | `view` | What one session sees, as messages for a camera, and the smooth movement in between | yes |
 | `record` | Packet recordings and playing them, and the socket at which a host lets cameras in | no |
 | `feed` | Pictures on their way out: JPEG, PNG, MJPEG streams and plain frames | no |
 | `cameras` | The program that draws clients, places and recordings. No headless program depends on it | C |
 | `wrathblood` | The program | no |
+| `desktop` | The program with a window, for playing by hand. No headless program depends on it | C |
 
 ## Who owns what
 
@@ -68,12 +71,25 @@ The same parts serve all of these, and each pays only for what it uses.
 | Use | What runs |
 |---|---|
 | Agents, by the hundred | `wrathblood host`: no pictures, no interface |
-| Playing by hand | `wrathblood play --window`: one session, drawn in the same process on every frame, with the game's own interface |
+| Playing by hand | `wrathblood-desktop`: one session, drawn in the same process on every frame, with the game's own interface |
 | Watching or streaming agents | `wrathblood-cameras` beside a host |
 | Recording agents | A packet recording, which is small and needs no graphics card, drawn later from any angle. Or a camera's pictures, piped into an encoder |
 | Watching a fight between players | A camera on the players that are ours, or on a character of its own that stands there |
 
 We offer simple outputs and leave the rest to the programs that use them. No video encoder, no overlays, no accounts for streaming sites.
+
+## The interface
+
+Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the pictures and the fonts are read from his install, and his addons from `AddOns` in his folder. What we have written is what lies under them: widgets, events and some 2,500 functions and methods. `wrathblood-desktop` draws it, and `wrathblood play --interface` runs the same without a picture, for agents that want an addon and for tests.
+
+- **Who has none pays nothing.** The interface of a session is a list that is empty for agents. They keep the light frames of `luavm`, and nobody looks for events that only windows wait for.
+- **What comes from files is there once** (`ui.Stock`): the files read, their Lua compiled into the image that all Lua states share, the fonts, and how large each picture is. An XML handler becomes a function only when it first runs. A second session with an interface adds about 12 MB and 40 ms.
+- **Nothing in `ui` calls Lua.** A function that wants a handler to run writes that down, and a loop in `luavm` runs what is written before the Lua line after the call goes on. So `f:Hide()` has run every `OnHide` when it returns, as in the game, and no handler can change something that is just being walked. When a handler has ended, everything is looked up again.
+- **The game's functions are those of the agents** (`agentapi`), so a fix helps both. The files called `front_*` have what only windows need. Windows hear of most things because somebody compares them with the last look, ten times a second: that way nothing has to know who listens.
+- **It is drawn into a layer that stays.** A picture in which nothing of it changes costs one call. Else only what changed is made anew (`paint`).
+- **A bad addon harms only itself.** Each handler has a budget. An error ends that call alone, as in the game. A handler that never ends is switched off the third time, and an addon that fills Lua's memory is switched off and the interface loads again without it. Both tell the player its name.
+- **What isn't there says so.** A function that we haven't written raises an error with the reason (`agentapi/absent.blood`), and a test compares the events that Blizzard's files wait for with those we send and has a list of the rest with reasons (`agentapi/notes_names_tests.blood`).
+- **What the player sets is kept** as the game does it, under `WTF` in his folder: settings, key bindings, macros, the chat windows and what addons save.
 
 ## Cameras
 

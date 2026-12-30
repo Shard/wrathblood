@@ -6,8 +6,10 @@
 /// answer back the same way. The worker's hub checks the token. `/sessions` is the host's own.
 ///
 /// It is as pure as the hub, and works like it: after every call do what is in `RelayOut`, then clear
-/// it. A client's connection is a line here. It has one connection to a worker at a time, which stays
-/// open for its next request.
+/// it. Once a line's bytes are all with the kernel, call `Relay.sent`: a client that sends many requests
+/// ahead has its next one read only then, so that one who never reads has one answer waiting and no more.
+/// A client's connection is a line here. It has one connection to a worker at a time, which stays open for
+/// its next request.
 namespace port
 
 /// What the relay wants done, in this order.
@@ -55,6 +57,8 @@ priv enum Way {
     Taking,
     /// The host has it.
     Ordered,
+    /// Its answer is on its way to the client.
+    Sending,
 }
 
 /// Where a worker's answer is.
@@ -82,9 +86,17 @@ priv struct Line {
     mute: bool,
     /// The connection ends with this answer.
     last: bool,
+    /// It has shown a token that opens something.
+    known: bool,
+    /// Its place in the order of all lines.
+    came: u64,
 }
 
 pub struct Relay {
+    /// The most lines at a time. The host lowers it when it may open fewer files.
+    pub most: u32 = FLEET_CONNS,
+    came: u64 = 0,
+    live: u32 = 0,
     operator: str,
     lanes: Map<str, u32>,
     lines: Vec<Line>,
@@ -121,22 +133,48 @@ priv fn Relay.id(r: Relay, i: u64) -> u64 { (r.lines[i].gen.to_u64() << 32) | i 
 priv fn fresh(gen: u32) -> Line {
     Line {
         gen, live: true, way: .Head, inbox: [], search: Search.new(), body: Framing.length(0), held: [], lane: .None,
-        reading: .Done, early: [], left: 0, begun: false, mute: false, last: false,
+        reading: .Done, early: [], left: 0, begun: false, mute: false, last: false, known: false, came: 0,
     }
 }
 
-/// A client has connected. `.None` when there are too many.
-pub fn Relay.open(mut r: Relay, now_ms: u64) -> Option<u64> {
+/// A client has connected. When there are too many, the oldest that never showed a token makes room, or
+/// anybody could lock the operator out by holding connections. `.None` when all have shown one.
+pub fn Relay.open(mut r: Relay, now_ms: u64, mut out: RelayOut) -> Option<u64> {
+    if r.live >= r.most && !r.make_room(mut out) { return .None }
+    r.live += 1
+    r.came += 1
     let i = r.lines.len()
     if r.free.try_pop() is .Some(old) {
         i = old.to_u64()
         r.lines[i] = fresh(r.lines[i].gen.wrapping_add(1))
     } else {
-        if i >= FLEET_CONNS.to_u64() { return .None }
         r.lines.push(fresh(1))
     }
+    r.lines[i].came = r.came
     r.arm(i, now_ms, IDLE)
     .Some(r.id(i))
+}
+
+/// Ends the oldest line that hasn't shown a token. False when all have.
+priv fn Relay.make_room(mut r: Relay, mut out: RelayOut) -> bool {
+    let oldest: Option<u64> = .None
+    for i in 0u64..r.lines.len() {
+        if !r.lines[i].live || r.lines[i].known { continue() }
+        if oldest is .Some(o) && r.lines[o].came < r.lines[i].came { continue() }
+        oldest = .Some(i)
+    }
+    let .Some(i) = oldest else { return false }
+    r.shut(i, mut out)
+    true
+}
+
+/// All bytes that a line had are with the kernel.
+pub fn Relay.sent(mut r: Relay, line: u64, now_ms: u64, mut out: RelayOut) {
+    let .Some(i) = r.line(line) else { return }
+    if !(r.lines[i].way is .Sending) { return }
+    r.lines[i].way = .Head
+    r.arm(i, now_ms, IDLE)
+    r.resume(line, now_ms, mut out)
 }
 
 priv fn Relay.arm(mut r: Relay, i: u64, now_ms: u64, wait: u64) { r.timers.set(i, .Some(std.u64.saturating_add(now_ms, wait))) }
@@ -149,6 +187,7 @@ priv fn Relay.end(mut r: Relay, i: u64, mut out: RelayOut) {
     let gen = r.lines[i].gen
     r.lines[i] = fresh(gen)
     r.lines[i].live = false
+    r.live -= 1
     r.timers.set(i, .None)
     r.free.push(i.to_u32())
 }
@@ -158,7 +197,7 @@ pub fn Relay.due(r: Relay) -> Option<u64> { r.timers.next() }
 pub fn Relay.timer(mut r: Relay, now_ms: u64, mut out: RelayOut) {
     while r.timers.pop_due(now_ms) is .Some(i) {
         if !r.lines[i].live { continue() }
-        if (r.lines[i].way is .Head && r.lines[i].inbox.is_empty()) || r.lines[i].begun {
+        if (r.lines[i].way is .Head && r.lines[i].inbox.is_empty()) || r.lines[i].way is .Sending || r.lines[i].begun {
             r.shut(i, mut out)
         } else if r.lines[i].way is .Head | .Taking | .Passing {
             r.lines[i].last = true
@@ -199,6 +238,11 @@ priv fn Relay.go_on(mut r: Relay, i: u64, line: u64, move d: Vec<u8>, now_ms: u6
 priv fn Relay.step(mut r: Relay, i: u64, d: [u8], mut at: u64, now_ms: u64, mut out: RelayOut) -> bool {
     match r.lines[i].way {
         .Waiting | .Ordered => false,
+        .Sending => {
+            // What is left of a body that nobody wanted.
+            while r.lines[i].body.next(d, mut at) is .Data { .. } {}
+            false
+        },
         .Passing => {
             let from = at
             let end = r.lines[i].body.next(d, mut at)
@@ -280,6 +324,7 @@ priv fn Relay.request(mut r: Relay, i: u64, h: Head, raw: [u8], now_ms: u64, mut
     r.lines[i].begun = false
     let path = h.path.of(raw)
     let operator = bearer(h.auth.of(raw), r.operator)
+    if operator { r.lines[i].known = true }
     if path.starts_with(b"/s/") {
         let end = std.bytes.find_byte(path, 3, path.len(), '/')
         let name = std.text.from_utf8_lossy(path[3..end])
@@ -342,7 +387,6 @@ pub fn Relay.answer(mut r: Relay, line: u64, status: u16, body: [u8], now_ms: u6
     let .Some(i) = r.line(line) else { return }
     if !(r.lines[i].way is .Ordered) { return }
     r.reply(i, status, body, now_ms, mut out)
-    r.resume(line, now_ms, mut out)
 }
 
 /// Goes on with what the client had sent ahead.
@@ -380,9 +424,9 @@ priv fn Relay.reply(mut r: Relay, i: u64, status: u16, body: [u8], now_ms: u64, 
     if !r.lines[i].mute { out.tx.push_bytes(body) }
     out.moves.push(.Reply { line: r.id(i), from, to: out.tx.len(), close: last })
     if last { return r.end(i, mut out) }
-    r.lines[i].way = .Head
+    r.lines[i].way = .Sending
     r.lines[i].held = []
-    r.arm(i, now_ms, IDLE)
+    r.arm(i, now_ms, TAKE)
 }
 
 priv fn Relay.broken(mut r: Relay, i: u64, why: Broken, now_ms: u64, mut out: RelayOut) {
@@ -424,6 +468,8 @@ pub fn Relay.heard(mut r: Relay, line: u64, data: [u8], now_ms: u64, mut out: Re
                         r.say(i, early[..next], mut out)
                         // Below 200 the worker is only ready for the body. Its answer is still to come.
                         if status >= 200 {
+                            // The worker's hub has looked at the token.
+                            if status != 401 { r.lines[i].known = true }
                             r.lines[i].begun = true
                             if close { r.lines[i].last = true }
                             r.lines[i].left = if r.lines[i].mute { 0 } else { length }
@@ -439,7 +485,6 @@ pub fn Relay.heard(mut r: Relay, line: u64, data: [u8], now_ms: u64, mut out: Re
         }
     }
     r.settle(i, now_ms, mut out)
-    r.resume(line, now_ms, mut out)
 }
 
 /// The status, the length and whether the connection ends, from an answer's head.
@@ -469,17 +514,16 @@ priv fn Relay.settle(mut r: Relay, i: u64, now_ms: u64, mut out: RelayOut) {
     // An answer that came before the end of the body, such as a refusal, may be the last word.
     if r.lines[i].last { return r.shut(i, mut out) }
     if !(r.lines[i].way is .Waiting) { return }
-    r.lines[i].way = .Head
+    r.lines[i].way = .Sending
     r.lines[i].begun = false
-    r.arm(i, now_ms, IDLE)
+    r.arm(i, now_ms, TAKE)
 }
 
 /// The connection to the worker has ended, or can't be made.
 pub fn Relay.cut_off(mut r: Relay, line: u64, now_ms: u64, mut out: RelayOut) {
     let .Some(i) = r.line(line) else { return }
     r.lines[i].lane = .None
-    if r.lines[i].way is .Head | .Taking | .Ordered { return }
+    if r.lines[i].way is .Head | .Taking | .Ordered | .Sending { return }
     if r.lines[i].begun { return r.shut(i, mut out) }
     r.fail(i, 503, NO_WORKER, now_ms, mut out)
-    r.resume(line, now_ms, mut out)
 }

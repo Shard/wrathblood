@@ -3,8 +3,10 @@
 /// From wrathplus-ui/src/script/{action,action_bar_toggles}.rs and wrathplus-app-ui/src/ui_action/{state,feed}.rs.
 /// The bars are the server's, as `play.Actions` has them.
 ///
-/// Left out: macros and equipment sets, whose buttons say that they are there and nothing more, and
-/// moving the buttons of a pet.
+/// A macro's button is what the macro shows: `face_of` in front_macros.blood. Without an interface nobody has
+/// macros, and such a button says that it is there and nothing more.
+///
+/// Left out: equipment sets, whose buttons do the same, and moving the buttons of a pet.
 namespace agentapi
 
 /// The button in slot argument 1, counted from 1.
@@ -34,17 +36,19 @@ priv fn use_spell(c: game.Call, item: u32) -> u32 {
 @derive(Copy, Eq)
 enum ActionAsk { Has, Attack, Current, Repeats, HasRange, Equipped, Consumable, Stackable }
 
-fn action_question(mut c: game.Call, vm: luavm.Vm, f: str, ask: ActionAsk) -> i32 needs { luavm.Lua } {
+fn action_question(mut c: game.Call, m: Mind, vm: luavm.Vm, f: str, ask: ActionAsk) -> i32 needs { luavm.Lua } {
     let .Some(n) = whole(vm.num(1)) else { return usage(vm, "$f(slot)") }
     if n < 0 && ask != .Stackable { return usage(vm, "$f(slot)") }
-    let .Some(b) = button_at(c, n) else { return flag(vm, false) }
+    let .Some(held) = button_at(c, n) else { return flag(vm, false) }
+    if ask == .Has { return flag(vm, true) }
+    let .Of(b) = face_of(m, held) else { return flag(vm, false) }
     let id = b.id
     let is_spell = b.kind == play.BUTTON_SPELL
     let s: Option<gamedata.Spell> = if is_spell { c.see.spell(id) } else { .None }
     flag(vm, match ask {
         .Has => true,
         .Attack => s is .Some(x) && is_attack(x),
-        .Current => s is .Some(x) && (is_current(c, id) && (c.game.play.casting.repeat != id || is_attack(x)) || (c.see.form(c.see.me()) != 0 && form_of(x) == c.see.form(c.see.me()))),
+        .Current => button_lit(c, b),
         .Repeats => is_spell && c.game.play.casting.repeat == id,
         .HasRange => s is .Some(x) && has_range(c, x),
         .Equipped => b.kind == play.BUTTON_ITEM && c.see.find_item(id, .Worn) is .Some(_),
@@ -83,18 +87,18 @@ fn get_action_info(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { l
             vm.push(b.id.to_f64())
             2
         },
-        _ => {
-            vm.push_text("macro")
-            vm.push(b.id.to_f64())
-            2
-        },
+        _ => put_macro_info(m, vm, macro_on(b) ?? b.id),
     }
 }
 
-fn get_action_texture(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_action_texture(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "GetActionTexture(slot)") }
     let .Some(b) = button_at(c, n) else {
         vm.push_nil()
+        return 1
+    }
+    if macro_on(b) is .Some(id) {
+        put_macro_icon(mut c, m, goods, vm, id, true)
         return 1
     }
     if b.kind == play.BUTTON_SPELL {
@@ -109,52 +113,67 @@ fn get_action_texture(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs
     1
 }
 
-fn get_action_text(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_action_text(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "GetActionText(slot)") }
-    if button_at(c, n) is .Some(b) && b.kind == play.BUTTON_MACRO { return vm.fail("GetActionText: wrathblood has no macros, and slot $n holds one") }
-    vm.push_nil()
+    if button_at(c, n) is .Some(b) && macro_on(b) is .Some(id) {
+        if m.agents.front.is_empty() { return vm.fail("GetActionText: there are no macros without the interface, and slot $n holds one") }
+        put_macro_name(m, vm, id)
+    } else { vm.push_nil() }
     1
 }
 
 /// How many are left of what a button uses up.
-fn get_action_count(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_action_count(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "GetActionCount(slot)") }
-    let .Some(b) = button_at(c, n) else { return number(vm, 0.0) }
+    let .Some(held) = button_at(c, n) else { return number(vm, 0.0) }
+    let .Of(b) = face_of(m, held) else { return number(vm, 0.0) }
     if b.kind == play.BUTTON_SPELL { return number(vm, if c.see.spell(b.id) is .Some(s) { casts_carried(c, s).to_f64() } else { 0.0 }) }
     number(vm, if b.kind == play.BUTTON_ITEM { c.see.count_item(b.id, .Carried).to_f64() } else { 0.0 })
 }
 
 /// `IsUsableAction(slot) -> usable, lacks power`
-fn is_usable_action(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn is_usable_action(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "IsUsableAction(slot)") }
-    let (yes, poor) = (false, false)
-    if button_at(c, n) is .Some(b) {
-        let spell = button_spell(mut c, b)
-        if b.kind == play.BUTTON_MACRO { yes = true }
-        else if c.see.spell(spell) is .Some(s) && (b.kind == play.BUTTON_SPELL || c.see.find_item(b.id, .OnUs) is .Some(_)) {
-            let u = c.game.play.usable(s, c.see, c.kit.shared)
-            yes = u.0
-            poor = u.1
-        } else if b.kind == play.BUTTON_ITEM && spell == 0 { yes = c.see.find_item(b.id, .Worn) is .Some(_) || c.see.find_item(b.id, .OnUs) is .Some(_) }
-    }
+    let (yes, poor) = if button_at(c, n) is .Some(held) { button_usable(mut c, m, held) } else { (false, false) }
     put_flag(vm, yes)
     put_flag(vm, poor)
     2
 }
 
+/// Whether a button works now, and whether only power is missing.
+fn button_usable(mut c: game.Call, m: Mind, held: play.Button) -> (bool, bool) {
+    let face = face_of(m, held)
+    let .Of(b) = face else { return (face == .Bare, false) }
+    let spell = button_spell(mut c, b)
+    if c.see.spell(spell) is .Some(s) && (b.kind == play.BUTTON_SPELL || c.see.find_item(b.id, .OnUs) is .Some(_)) { return c.game.play.usable(s, c.see, c.kit.shared) }
+    (b.kind == play.BUTTON_ITEM && spell == 0 && (c.see.find_item(b.id, .Worn) is .Some(_) || c.see.find_item(b.id, .OnUs) is .Some(_)), false)
+}
+
+/// Whether a button is lit: its spell is under way, or gives the shape we are in.
+fn button_lit(c: game.Call, b: play.Button) -> bool {
+    if b.kind != play.BUTTON_SPELL { return false }
+    let .Some(s) = c.see.spell(b.id) else { return false }
+    let form = c.see.form(c.see.me())
+    (is_current(c, b.id) && (c.game.play.casting.repeat != b.id || is_attack(s))) || (form != 0 && form_of(s) == form)
+}
+
 /// `IsActionInRange(slot) -> 1 | 0`, nil without a target or a range
-fn is_action_in_range(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    if action_slot(vm) is .Some(n) && button_at(c, n) is .Some(b) && b.kind == play.BUTTON_SPELL && c.see.spell(b.id) is .Some(s) && has_range(c, s) {
-        if c.game.play.targets.now != 0 && fits_range(c, s, c.game.play.targets.now) is .Some(yes) { return number(vm, if yes { 1.0 } else { 0.0 }) }
+fn is_action_in_range(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if action_slot(vm) is .Some(n) && button_at(c, n) is .Some(held) && face_of(m, held) is .Of(b) && b.kind == play.BUTTON_SPELL && c.see.spell(b.id) is .Some(s) && has_range(c, s) {
+        // A macro may name another unit than our target.
+        let named = macro_target(m, held)
+        let whom = if named != 0 { named } else { c.game.play.targets.now }
+        if whom != 0 && fits_range(c, s, whom) is .Some(yes) { return number(vm, if yes { 1.0 } else { 0.0 }) }
     }
     vm.push_nil()
     1
 }
 
 /// `GetActionCooldown(slot) -> start, duration, enabled`
-fn get_action_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_action_cooldown(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = whole(vm.num(1)) else { return usage(vm, "GetActionCooldown(slot)") }
-    let .Some(b) = button_at(c, n) else {
+    let b = play.Button { kind: play.BUTTON_SET, id: 0 }
+    if button_at(c, n) is .Some(held) && face_of(m, held) is .Of(x) { b = x } else {
         for _ in 0u64..3u64 { vm.push(0.0) }
         return 3
     }
@@ -164,7 +183,7 @@ fn get_action_cooldown(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua 
     if b.kind == play.BUTTON_ITEM && spell != 0 && c.kit.shared.item(b.id) is .Some(t) {
         for s in t.spells { if s.id == spell && s.trigger == 0 { w = c.game.play.cooldowns.of(spell, b.id, s.category, c.now, c.see) } }
     }
-    put_wait(vm, w)
+    put_wait(c, vm, w)
     3
 }
 
@@ -176,11 +195,17 @@ fn get_action_autocast(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     2
 }
 
-/// `UseAction(slot[, unit[, button]])`. The unit "player" casts on ourselves.
+/// `UseAction(slot[, unit[, button]])`. The unit "player" casts on ourselves. What the cursor holds is put there
+/// instead.
 fn use_action(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "UseAction(slot)") }
+    if !(m.things.held is .Nothing) {
+        let _ = place_held(mut c, mut m, vm, n)
+        return 0
+    }
     let .Some(b) = button_at(c, n) else { return 0 }
-    if b.kind == play.BUTTON_MACRO { return vm.fail("UseAction: wrathblood has no macros, and slot $n holds one") }
+    // With an interface its Lua runs them: front_macros_code.blood.
+    if macro_on(b) is .Some(_) { return vm.fail("UseAction: there are no macros without the interface, and slot $n holds one") }
     if b.kind == play.BUTTON_SET { return vm.fail("UseAction: slot $n holds an equipment set, which it can't put on yet") }
     let aim: play.Aim = if vm.bytes(2) is .Some(t) && same_text(t, std.bytes.of_str("player")) { .Ourselves } else { .Selected }
     match c.game.play.press((n - 1).to_u8(), aim, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) {
@@ -196,7 +221,15 @@ fn use_action(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.
 /// `PickupSpell(slot, book | name[, rank]) -> true | false`: takes a spell from the book, if the cursor is empty.
 fn pickup_spell(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let x = match spell_arg(c, mut m, vm, true) { .Spell(x) => x, .Unknown => { return 0 }, .Wrong => { return vm.fail("PickupSpell(): Invalid spell slot") } }
-    if x.pet { return vm.fail("PickupSpell: wrathblood can't move spells of a pet yet") }
+    if x.pet {
+        // It is for the pet's bar only.
+        let word: u32 = 0
+        for b in c.game.play.pets.bar() { for w in b.spells { if w & 0x00ff_ffff == x.spell { word = w } } }
+        let free = m.things.held is .Nothing && x.spell != 0 && play.can_carry_word(word)
+        if free { hold(mut m, .Pet(word), c.now) }
+        vm.push_bool(free)
+        return 1
+    }
     let line: u32 = 1
     while line <= 1024 && book_spell(c, m, (line - 1).to_u64(), false) != x.spell { line += 1 }
     let free = m.things.held is .Nothing && x.spell != 0 && line <= 1024
@@ -228,9 +261,11 @@ priv fn place_held(mut c: game.Call, mut m: Mind, vm: luavm.Vm, n: i64) -> i32 n
         let was = button_at(c, n)
         if c.game.play.actions.set((n - 1).to_u8(), .Some(b), mut c.kit.notes, mut c.kit.tx) {
             done = true
-            // An item stays in its bag: the button only names it.
-            drop_held(mut m, c.now)
-            if was is .Some(x) { hold(mut m, .Action { button: n.to_u32(), kind: x.kind, id: x.id }, c.now) }
+            // An item stays in its bag: the button only names it. What was there takes its place at the cursor.
+            let before = m.things.held
+            m.things.held = if was is .Some(x) { .Action { button: n.to_u32(), kind: x.kind, id: x.id } } else { .Nothing }
+            cursor_told(mut m, c.now)
+            if before is .Item { at, .. } { lock_told(mut m, at, c.now) }
         }
     }
     vm.push_bool(done)
@@ -241,6 +276,7 @@ priv fn place_held(mut c: game.Call, mut m: Mind, vm: luavm.Vm, n: i64) -> i32 n
 priv fn held_button(mut c: game.Call, mut m: Mind) -> Option<play.Button> {
     match m.things.held {
         .Action { kind, id, .. } => .Some(play.Button { kind, id }),
+        .Macro(id) => .Some(macro_button(id)),
         .Spell { spell, .. } => {
             if c.see.spell(spell) is .Some(s) && s.attributes(0) & 0x40 != 0 {
                 m.line("ERR_PASSIVE_ABILITY", [], c.now)

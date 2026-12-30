@@ -1,0 +1,215 @@
+/// A session with an interface from its login to a reload and a second login, against the fake realm, on a
+/// simulated network and disk. The interface is a few lines of our own, so no game files are needed.
+namespace wrathblood
+
+/// Writes down what it hears. `seen` begins again with each Lua state, `Runs` doesn't: it is saved.
+const FRONT_LUA: str = """
+    seen = {}
+    RegisterForSave('Runs')
+    RegisterForSavePerCharacter('Mine')
+    named = tostring(UnitName('player')) .. ' ' .. tostring((UnitClass('player'))) .. ' ' .. tostring(IsLoggedIn())
+    local f = CreateFrame('Frame', 'Watcher')
+    f:RegisterAllEvents()
+    f:SetScript('OnEvent', function(_, e, a)
+        seen[#seen + 1] = e
+        if e == 'VARIABLES_LOADED' then Runs = (Runs or 0) + 1 atload = IsLoggedIn() end
+        if e == 'PLAYER_LOGIN' then atlogin = IsLoggedIn() end
+        if e == 'CHAT_MSG_SYSTEM' and a:find('addon') then said = a end
+        if e == 'PLAYER_LOGOUT' then Mine = table.concat(seen, ' ', #seen - 1) end
+    end)
+    f:SetScript('OnUpdate', function() if not seen.tick then seen.tick = #seen end end)
+    function place(e) for i, x in ipairs(seen) do if x == e then return i end end end
+    """
+
+/// Takes all the memory there is, a megabyte in each frame, and keeps it.
+const HOG_LUA: str = """
+    HogRuns = (HogRuns or 0) + 1
+    local hog
+    CreateFrame('Frame'):SetScript('OnUpdate', function() if greedy then greedy = greedy + 1 hog = { hog, string.rep('x', 1e6 + greedy) } end end)
+    """
+
+const FRONT_DISK: [(str, str); 8] = [
+    ("Interface/FrameXML/FrameXML.toc", "## Interface: 30300\nMain.lua\n"),
+    ("Interface/FrameXML/Main.lua", FRONT_LUA),
+    ("Interface/AddOns/Blizzard_MacroUI/Blizzard_MacroUI.toc", "## Interface: 30300\n## Secure: 1\n## LoadOnDemand: 1\nM.lua"),
+    ("Interface/AddOns/Blizzard_MacroUI/M.lua", ""),
+    ("Interface/AddOns/Zed/Zed.toc", "## Interface: 30300\nZ.lua"),
+    ("Interface/AddOns/Zed/Z.lua", ""),
+    ("Interface/AddOns/Hog/Hog.toc", "## Interface: 30300\n## SavedVariables: HogRuns\nHog.lua"),
+    ("Interface/AddOns/Hog/Hog.lua", HOG_LUA),
+]
+
+priv fn small_front(more: [str] = []) -> Loaded fails { gamedata.TableError } {
+    let l = ui.Library.new()
+    add_functions(mut l)
+    l.add_game()
+    l.add_addon("Zed")
+    for a in more { l.add_addon(a) }
+    while l.wants() is .Some(path) {
+        let found = false
+        for (name, text) in FRONT_DISK { if name == path { l.give(path, bytes_of(text)); found = true; break } }
+        if !found { l.none(path) }
+    }
+    // A table without a row: its 28 columns, and texts of one byte.
+    let table: [u8; 21] = [0u8; 21]
+    for (at, n) in [(0u64, 0x43424457u32), (8, 28), (12, 112), (16, 1)] { std.bytes.store_u32_le_slice(mut table, at, n) }
+    Loaded { stock: ui.Stock.new(move l), keys: "", rooms: ground.RoomAreas.read(table)? }
+}
+
+/// What a session with this interface answers: runs each code through its port, looks for the text in the answer
+/// and lets that many milliseconds go by. Its player's files are under /me. Returns what the interface
+/// complained of.
+priv fn through_steps(move loaded: Loaded, move names: agentapi.Names, tables: play.Tables, steps: [(str, str, u64)]) -> Vec<str>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sim.ClockCtrl, luavm.Lua } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all("/maps")?
+    let gear = Gear.new(move names, Limits { lua_bytes: 64 << 20, chunk: 3_000_000, handler: 3_000_000, log_bytes: 65_536 }, "/maps", [move loaded], false)?
+    defer gear.image.free()
+    let asked = std.sync.Channel.unbounded<game.Wish>()
+    defer std.sync.Channel.release(move asked)
+    let flown = std.sync.Channel.unbounded<Flown>()
+    defer std.sync.Channel.release(move flown)
+    let tiles = std.sync.Channel.unbounded<Dig>()
+    defer std.sync.Channel.release(move tiles)
+    let dug = std.sync.Channel.unbounded<Dug>()
+    defer std.sync.Channel.close_drain(move dug) { move d => Dug.drop(move d) }
+    let country = game.Country.new()
+    defer game.Country.close(move country)
+    let l = shard.Limiter.new(4)
+    let h = realm_up(realm.Script { units: 5 })?
+    defer { let _ = Host.close(move h) }
+    let s = shard.Shard.open(.{})?
+    defer s.close(l)
+    let crew = record.Taped.new(game.Crew.new(tables))
+    let seats = Seats.new(1)
+    let desk = Desk.new("operator-0123456789")?
+    defer desk.close()
+    let w = Turning { gear, limit: l, asked, flown, spade: Spade { country, asked: tiles, dug } }
+    let who = newcomer("me", TOKEN, "bench")
+    who.front = .Some("/me")
+    let i = admit(who, mut s, mut seats, mut desk, gear)?
+    let door = seats.at(i).port
+    pass(mut h, mut s, mut crew, mut seats, mut desk, w, 3_000)?
+    assert s.session(i).stage() is .InWorld && seats.at(i).front[0].up
+    for (code, want, ms) in steps {
+        let (_, body) = ask(door, TOKEN, "POST /lua", code, mut h, mut s, mut crew, mut seats, mut desk, w)?
+        if !body.contains(want) { let _ = dbg(body.clone()); assert body == want }
+        pass(mut h, mut s, mut crew, mut seats, mut desk, w, ms)?
+    }
+    assert s.session(i).stage() is .InWorld
+    let wrong = seats.complaints(i)
+    dismiss(i, mut s, mut crew, mut seats, mut desk, w)
+    wrong
+}
+
+test "an interface from its login over a reload to a second login" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Unix.Live, luavm.Lua } {
+        // What a character left behind while they all shared a folder.
+        assert keep_file("/me/WTF/Account/ME/Bench/_/AddOns.txt", "Zed: disabled\n")
+        let names = agentapi.Names.new()
+        names.add_front(agentapi.Atlas {})
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let wrong = through_steps(small_front()?, move names, play.Tables.new(move d), [
+            // The name is there from the first line on.
+            ("return named, atload, atlogin, IsLoggedIn(), Runs", r#"["Bench nil nil",null,1,1,1]"#, 0),
+            // Nothing of the game comes between the interface's own events and its first frame.
+            ("return place('VARIABLES_LOADED') < place('PLAYER_LOGIN'), place('PLAYER_LOGIN') < place('PLAYER_ENTERING_WORLD'), place('UNIT_HEALTH') == nil or place('UNIT_HEALTH') > place('PLAYER_ENTERING_WORLD'), seen.tick >= place('PLAYER_ENTERING_WORLD')", "[true,true,true,true]", 0),
+            // The server hides the game's own addons. The other one was switched off.
+            ("return GetNumAddOns(), (GetAddOnInfo(1)), IsAddOnLoaded('Zed')", r#"[1,"Zed",null"#, 0),
+            ("EnableAddOn('Zed') CreateMacro('Shared', 1, '/say a', nil) CreateMacro('Own', 1, '/say b', 1) ReloadUI() return seen ~= nil", "[true]", 1_000),
+            ("return Runs, Mine", r#"[2,"PLAYER_LEAVING_WORLD PLAYER_LOGOUT"]"#, 0),
+            ("return GetNumMacros(), (GetMacroInfo('Shared')), (select(3, GetMacroInfo('Own'))), (IsAddOnLoaded('Zed'))", r#"[1,"Shared","/say b",1]"#, 0),
+            ("return named, place('PLAYER_LOGIN') < place('PLAYER_ENTERING_WORLD')", r#"["Bench nil nil",true]"#, 0),
+        ])?
+        assert wrong == []
+        // The settings moved into a folder of the character's own.
+        assert is_folder("/me/WTF/Account/ME/Bench/Bench") && !is_folder("/me/WTF/Account/ME/Bench/_")
+        assert read_or("/me/WTF/Account/ME/macros-cache.txt").contains("/say a") && read_or("/me/WTF/Account/ME/Bench/Bench/macros-cache.txt").contains("/say b")
+    }
+}
+
+test "an addon that fills the memory is switched off, and the interface comes back without it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Unix.Live, luavm.Lua } {
+        let names = agentapi.Names.new()
+        names.add_front(agentapi.Atlas {})
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let wrong = through_steps(small_front(["Hog"])?, move names, play.Tables.new(move d), [
+            ("return HogRuns, IsAddOnLoaded('Hog'), IsAddOnLoaded('Zed'), Runs", "[1,1,1,1]", 0),
+            ("greedy = 1 return 1", "[1]", 8_000),
+            // What the others keep was written, and is read again.
+            ("return IsAddOnLoaded('Hog'), IsAddOnLoaded('Zed'), Runs, said", "[null,1,2,\"The addon Hog filled", 0),
+        ])?
+        assert wrong.any({ w => w.contains("The addon Hog filled the memory of the interface") })
+        assert read_or("/me/WTF/Account/ME/Bench/Bench/AddOns.txt").contains("Hog: disabled")
+    }
+}
+
+/// A bar that turns its page, a frame that comes with a target, and one that watches a unit, as addons have them.
+/// `SecureStateDriver.lua` reads them all in one go, so one mistake there stops all three.
+const DRIVERS: str = """
+    wrong = {} seterrorhandler(function(m) wrong[#wrong + 1] = tostring(m) end)
+    CreateFrame('Frame', 'Pages', UIParent, 'SecureHandlerStateTemplate')
+    Pages:SetAttribute('_onstate-page', "self:SetAttribute('mine', newstate)")
+    RegisterStateDriver(Pages, 'page', '[bar:2] two; [mod:shift] six; one')
+    CreateFrame('Frame', 'Seen', UIParent, 'SecureHandlerStateTemplate')
+    RegisterStateDriver(Seen, 'visibility', '[target=target,exists] show; hide')
+    CreateFrame('Button', 'Watched', UIParent, 'SecureUnitButtonTemplate')
+    Watched:SetAttribute('unit', 'target') RegisterUnitWatch(Watched)
+    function drivers() return Pages:GetAttribute('mine'), Seen:IsShown(), Watched:IsShown(), #wrong end
+    return 1
+    """
+
+/// The addon's font is as wide as the one it was copied from, and not as the one that stands in for a missing one.
+const WIDTHS: str = """
+    local t = CreateFrame('Frame'):CreateFontString()
+    local function wide(font) t:SetFont(font, 20) t:SetText('Wide words') return t:GetStringWidth() end
+    local own, narrow = wide([[Interface\\AddOns\\Own\\Fonts\\Own.ttf]]), wide([[Fonts\\ARIALN.TTF]])
+    return own == narrow, own ~= wide([[Fonts\\FRIZQT__.TTF]])
+    """
+
+/// With the client's own files. Say where they are, and it takes some seconds:
+/// WOW_DATA=.../Data blood test wrathblood --release --show-output.
+test "installed: state drivers and a unit watch in Blizzard's interface" {
+    let loaded: Vec<(Loaded, agentapi.Names, play.Tables)> = []
+    provide { std.sys.Host } {
+        let data = std.sys.Env.var("WOW_DATA") ?? ""
+        if data.is_empty() {
+            std.sys.Stdio.eprintln("skipped, WOW_DATA is not set")
+            return
+        }
+        let names = agentapi.Names.new()
+        let tables = load_tables(data, "enUS", mut names.goods)?
+        // An addon with a font of its own, for which the game's narrow one stands in.
+        let home = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wrathblood-front-test-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let c = open_chain(data, "enUS")?
+        defer archive.Chain.close(move c)
+        let u = archive.Unpacker.new()
+        let narrow = file_of(c, mut u, "", "Fonts\\ARIALN.TTF") ?? []
+        assert keep_file("$home/AddOns/Own/Fonts/Own.ttf", narrow) && keep_file("$home/AddOns/Own/Own.toc", "## Interface: 30300\nOwn.lua\n") && keep_file("$home/AddOns/Own/Own.lua", "OWN = 1")
+        // The first time it measures the pictures, the second time it reads what it wrote.
+        let kept = sizes_under(home, "enUS")
+        let first = load_stock(data, "enUS", addons_under(home), kept, .World, tables, mut names)?
+        assert first.stock.sizes.count() > 14_000 && std.sys.Fs.exists(kept)?
+        names = agentapi.Names.new()
+        tables = load_tables(data, "enUS", mut names.goods)?
+        let from = std.sys.Clock.now()
+        let stock = load_stock(data, "enUS", addons_under(home), kept, .World, tables, mut names)?
+        std.sys.Stdio.eprintln("the second time in ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+        assert stock.stock.sizes.count() == first.stock.sizes.count() && stock.stock.sizes.whole
+        loaded.push((move stock, move names, move tables))
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs, std.sys.Unix.Live, luavm.Lua } {
+        for (stock, names, tables) in move loaded {
+            let _ = through_steps(move stock, move names, tables, [
+                (DRIVERS, "[1]", 500),
+                ("return drivers()", r#"["one",null,null,0]"#, 0),
+                ("TargetUnit('player') ChangeActionBarPage(2) return 1", "[1]", 500),
+                ("return drivers()", r#"["two",1,1,0]"#, 0),
+                ("ClearTarget() ChangeActionBarPage(1) return 1", "[1]", 500),
+                ("return drivers()", r#"["one",null,null,0]"#, 0),
+                (WIDTHS, "[true,true]", 0),
+                ("return GetNumMacroIcons(), GetNumMacroItemIcons() > 4000", "[1104,true]", 0),
+            ])?
+        }
+    }
+}
