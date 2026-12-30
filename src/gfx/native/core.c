@@ -174,12 +174,58 @@ static void free_object(Gx *g, uint32_t kind, void *obj, WGPUTextureView view) {
     }
 }
 
+// Freeing a texture takes 15 microseconds, and a place that is left behind has 1,700 of them. So between
+// two frames no more than this are freed. The others wait, and each frame that is sent takes some along.
+// Who sends no frames would never get rid of them: from here on they are freed at once.
+#define MOST_WAITING 16384u
+
+// Whether it waits now.
+static bool put_off(Gx *g, uint32_t kind, void *obj, WGPUTextureView view) {
+    if (kind != GX_BUFFER && kind != GX_TEXTURE && kind != GX_GROUP) return false;
+    bool waits = false;
+    pthread_mutex_lock(g->lock);
+    if (g->freed < GX_AT_ONCE) g->freed++;
+    else if (g->waiting < MOST_WAITING) {
+        if (g->waiting == g->waiting_room) {
+            uint32_t room = g->waiting_room ? g->waiting_room * 2 : 256;
+            GxOld *more = realloc(g->old, room * sizeof *more);
+            if (more) { g->old = more; g->waiting_room = room; }
+        }
+        if (g->waiting < g->waiting_room) { g->old[g->waiting++] = (GxOld){ obj, view, kind }; waits = true; }
+    }
+    pthread_mutex_unlock(g->lock);
+    return waits;
+}
+
+// Frees up to `most` of those that wait.
+void gx_free_some(Gx *g, uint32_t most) {
+    pthread_mutex_lock(g->lock);
+    g->freed = 0;
+    pthread_mutex_unlock(g->lock);
+    for (uint32_t i = 0; i < most; i++) {
+        GxOld x = { 0 };
+        pthread_mutex_lock(g->lock);
+        if (g->waiting) { x = g->old[--g->waiting]; g->freed++; }
+        pthread_mutex_unlock(g->lock);
+        if (!x.obj) return;
+        free_object(g, x.kind, x.obj, x.view);
+    }
+}
+
+uint32_t gx_waiting(Gx *g) {
+    pthread_mutex_lock(g->lock);
+    uint32_t n = g->waiting;
+    pthread_mutex_unlock(g->lock);
+    return n;
+}
+
 // The card keeps what a submitted frame still reads, so this is safe right after submitting.
 void gx_release(Gx *g, uint64_t id) {
     gx_enter("release", NULL, 0);
     GxSlot was = { 0 };
+    uint32_t kind = (uint32_t)(id >> 56);
     void *obj = gx_drop(g, id, &was);
-    if (obj) free_object(g, (uint32_t)(id >> 56), obj, was.view);
+    if (obj && !put_off(g, kind, obj, was.view)) free_object(g, kind, obj, was.view);
 }
 
 int32_t gx_alive(Gx *g, uint64_t id) {
@@ -244,6 +290,8 @@ void gx_close(Gx *g) {
         uint64_t id = atomic_load(&at(g, i)->id);
         if (id) gx_release(g, id);
     }
+    if (g->lock) gx_free_some(g, UINT32_MAX);
+    free(g->old);
     if (g->loads) gx_loads_close(g);
     if (g->out) gx_out_close(g);
     if (g->queue) wgpuQueueRelease(g->queue);

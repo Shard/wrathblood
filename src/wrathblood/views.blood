@@ -1,0 +1,103 @@
+/// The way in for cameras: `wrathblood-cameras` is another program, and what it wants to see it gets here.
+///
+/// New: a WrathPlus client draws itself. A process has one socket for them, a file that only this user can
+/// open, and tells who may be watched and by what name. `/screenshot` and `/stream` of a session's port are
+/// answered with the cameras' help. While none are there this costs one look at an empty list each turn.
+namespace wrathblood
+
+/// What `--views` says for no socket at all.
+const NO_VIEWS: str = "none"
+
+/// How the owner gets pictures, for whoever asks a port for one while nobody draws.
+const DARK: str = "nobody draws this client now: start wrathblood-cameras, see docs/CAMERAS.md, or read /status, /nearby and /events instead"
+const UNSEEN: str = "the cameras have no picture of this client now: it may not be in a world yet"
+
+/// Who waits for a picture, by the door's ticket, and the session it is of.
+@derive(Copy)
+struct Sitter { ticket: u32, who: u64, whom: port.Ticket }
+
+/// Lets cameras in through a socket in `folder`: empty for this user's own, `none` for no socket. Without one
+/// everything else works as ever, so a failure is only a line for the log.
+fn Desk.let_cameras_in(mut d: Desk, folder: str, mut s: shard.Shard) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Process } {
+    if folder == NO_VIEWS { return .None }
+    let own: Option<str> = if folder.is_empty() { record.views_folder() } else { .Some(folder.clone()) }
+    let .Some(place) = own else { return .Some("cameras can't watch: neither XDG_RUNTIME_DIR nor TMPDIR names a folder, so give one with --views") }
+    let path = "$place/${std.sys.Process.pid()}.view"
+    match try record.Doorway.open(path, mut s) {
+        .Ok(way) => {
+            d.ways.push_linear(move way)
+            d.hub.offer()
+            .None
+        },
+        .Err(e) => .Some("cameras can't watch: $path: ${e.kind}"),
+    }
+}
+
+/// Tells the cameras of a session, under this name.
+fn Desk.present(d: Desk, i: u64, name: str, mut crew: record.Taped, seats: Seats, now_ms: u64) {
+    if d.ways.len_linear() == 0 || !seats.has(i) { return }
+    let .Some((token, contract, opened_ms)) = d.hub.pass(seats.at(i).room) else { return }
+    crew.door.admit(view.Guest { who: i.to_u32(), name: name.clone(), token, contract, opened_ms }, now_ms)
+}
+
+/// For a program with one session, which goes by its character's name. Call it after each turn: as long as
+/// it is the same character this does nothing.
+fn present_character(i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, limit: shard.Limiter) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
+    if desk.ways.len_linear() == 0 || !(s.session(i).stage() is .InWorld) || desk.shown == s.session(i).guid() { return }
+    let name: Option<str> = .None
+    let me: u64 = 0
+    seats.lend(i, mut s, mut crew, limit, { mut c, _, _ =>
+        me = c.see.me()
+        if me != 0 { name = name_of(mut c, me) }
+    })
+    // The realm is asked for the name, and may take a moment.
+    let .Some(called) = name else { return }
+    if called.is_empty() || me != s.session(i).guid() { return }
+    desk.present(i, called, mut crew, seats, now_ms())
+    desk.shown = me
+}
+
+/// Hears what cameras say, and hands out the pictures that have come.
+fn Desk.hear_cameras(mut d: Desk, mut s: shard.Shard, mut crew: record.Taped, now_ms: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let came = std.mem.take(mut d.doors.others)
+    for k in 0u64..d.ways.len_linear() { for e in came { let _ = d.ways[k].take(e, mut s, mut crew.door, now_ms) } }
+    for (ticket, got) in move crew.door.take_stills() {
+        let .Some(k) = d.sitters.find_index({ x => x.ticket == ticket }) else { continue }
+        let sitter = d.sitters[k]
+        let _ = try d.sitters.swap_remove(k)
+        let answer: port.Shown = match move got {
+            .Some(q) => .Still { mime: q.mime.clone(), bytes: q.bytes, frame: port.Frame { number: ticket, w: q.w, h: q.h, player: stands_at(crew, sitter.who, now_ms) } },
+            .None => .Unseen { why: UNSEEN },
+        }
+        d.hub.show(sitter.whom, move answer, now_ms, mut d.out)
+    }
+}
+
+/// Sends the cameras what there is for them.
+fn Desk.tell_cameras(mut d: Desk, mut s: shard.Shard, mut crew: record.Taped, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !crew.door.is_open() { return }
+    crew.tend(now_ms)
+    for k in 0u64..d.ways.len_linear() { d.ways[k].send(mut s, mut crew.door) }
+}
+
+/// Someone asks a session's port for a picture, or for where its stream is.
+fn Desk.sit(mut d: Desk, x: port.Look, mut crew: record.Taped, seats: Seats, now_ms: u64) {
+    let i = seats.by_room.lookup(x.session) ?? std.u64.MAX
+    if x.live {
+        let at: Option<str> = .None
+        // Before it has a name there is nothing to watch.
+        for g in crew.door.guests() { if g.who.to_u64() == i { at = crew.door.stream(g.name, x.query) } }
+        d.hub.show(x.ticket, if at is .Some(to) { .Live { at: to } } else { .Dark { why: DARK } }, now_ms, mut d.out)
+        return
+    }
+    let ticket: Option<u32> = if seats.has(i) { crew.door.still(i, x.query) } else { .None }
+    if ticket is .Some(t) { d.sitters.push(Sitter { ticket: t, who: i, whom: x.ticket }) } else { d.hub.show(x.ticket, .Dark { why: DARK }, now_ms, mut d.out) }
+}
+
+/// Where a character stands, for a picture's header.
+priv fn stands_at(crew: record.Taped, who: u64, now_ms: u64) -> Option<port.Place> {
+    let g = crew.crew.mates.game(who)
+    if g.is_empty() || !g[0].is_here() { return .None }
+    let i = g[0].body.at(now_ms)
+    .Some(port.Place { map: g[0].map, x: i.x, y: i.y, z: i.z, facing: i.facing, area: .None, zone: .None })
+}

@@ -450,6 +450,7 @@ uint64_t gx_submit(Gx *g, uint64_t frame) {
     bool drawn = !gx_failed();
     if (drawn) wgpuQueueSubmit(g->queue, 2 - first, c + first); else if (c[0]) wgpuQueueSubmit(g->queue, 1, c);
     uint64_t number = drawn || c[0] ? gx_sent(g) : 0;
+    gx_free_some(g, GX_AT_ONCE);
     if (chunk) gx_loads_took(g, chunk, number);
     for (int i = 0; i < 2; i++) if (c[i]) wgpuCommandBufferRelease(c[i]);
     if (!gx_failed()) {

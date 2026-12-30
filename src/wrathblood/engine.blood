@@ -22,12 +22,12 @@ fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// Waits until something happens, for `longest_ns` at most, and sees to all of it. Returns the sessions
 /// that have come to another stage.
-fn turn(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning, longest_ns: u64) -> Vec<u64>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } fails { std.sys.IoError } {
+fn turn(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning, longest_ns: u64) -> Vec<u64>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } fails { std.sys.IoError } {
     let wait = longest_ns
     let due = std.num.min(desk.due() ?? std.u64.MAX, seats.ticks.next() ?? std.u64.MAX)
     if due != std.u64.MAX { wait = std.num.min(wait, std.u64.saturating_sub(due.saturating_mul(1_000_000), std.sys.Clock.now())) }
-    if !crew.mates.kit.news.is_empty() || !desk.asks.is_empty() || s.any_moved() { wait = 0 }
+    if !crew.crew.mates.kit.news.is_empty() || !desk.asks.is_empty() || !desk.looks.is_empty() || s.any_moved() { wait = 0 }
     s.step_for(w.limit, wait, mut crew)?
 
     while w.flown.try_recv() is .Ok(a) {
@@ -37,6 +37,7 @@ fn turn(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Des
         if move next is .Some(q) { let _ = w.asked.try_send(q) }
     }
     desk.turn(mut s, w.gear.index, now_ms())
+    desk.hear_cameras(mut s, mut crew, now_ms())
     serve_asks(mut s, mut crew, mut seats, mut desk, w)
 
     let moved = s.take_moved()
@@ -55,11 +56,12 @@ fn turn(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Des
     let wishes = crew.take_wishes()
     for q in move wishes { fetch(q, mut crew, mut seats, w) }
     serve_asks(mut s, mut crew, mut seats, mut desk, w)
+    desk.tell_cameras(mut s, mut crew, now_ms())
     moved
 }
 
 /// Takes a question to the thread that knows the ways.
-priv fn fetch(move q: game.Wish, mut crew: game.Crew, mut seats: Seats, w: Turning) {
+priv fn fetch(move q: game.Wish, mut crew: record.Taped, mut seats: Seats, w: Turning) {
     if w.gear.mmaps.is_empty() {
         crew.answer(q.who, q.ticket, lost(q))
         return
@@ -79,7 +81,7 @@ priv fn post(i: u64, mut seats: Seats, mut desk: Desk) needs { std.sys.Clock } {
 }
 
 /// A session has come to another stage.
-priv fn arrive(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+priv fn arrive(i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } {
     if !seats.has(i) { return }
     let stage = s.session(i).stage()
@@ -99,10 +101,14 @@ priv fn arrive(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats
 }
 
 /// Answers what clients want to know, until nobody asks.
-fn serve_asks(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+fn serve_asks(mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
     while true {
         desk.flush(mut s, w.gear.index, now_ms())
+        if desk.looks.pop_front() is .Some(x) {
+            desk.sit(x, mut crew, seats, now_ms())
+            continue()
+        }
         let .Some(a) = desk.asks.pop_front() else { return }
         let i = seats.by_room.lookup(a.session) ?? std.u64.MAX
         let r = if seats.has(i) { reply(a.what, i, mut s, mut crew, mut seats, w) } else { port.Reply.Gone }
@@ -111,7 +117,7 @@ fn serve_asks(mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut des
     }
 }
 
-priv fn reply(what: port.What, i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, w: Turning) -> port.Reply
+priv fn reply(what: port.What, i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, w: Turning) -> port.Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
     let folder = seats.at(i).folder.clone()
     match what {
@@ -194,13 +200,14 @@ fn admit(move n: Newcomer, mut s: shard.Shard, mut seats: Seats, mut desk: Desk,
 }
 
 /// Ends a session's port and forgets the session. It hangs up if it is still there.
-fn dismiss(i: u64, mut s: shard.Shard, mut crew: game.Crew, mut seats: Seats, mut desk: Desk, w: Turning)
+fn dismiss(i: u64, mut s: shard.Shard, mut crew: record.Taped, mut seats: Seats, mut desk: Desk, w: Turning)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
     if !seats.has(i) { return }
     let room = seats.at(i).room
     if seats.at(i).door is .Some(door) { desk.doors.close_door(mut s, door) }
     seats.lower(i, w.gear, mut s, mut crew, w.limit)
     let _ = desk.hub.drop(room, now_ms(), mut desk.out)
+    crew.door.dismiss(i)
     s.remove(i, w.limit, mut crew)
     // What it still had to tell is nobody's.
     let news = crew.take_news()

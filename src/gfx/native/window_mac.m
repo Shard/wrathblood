@@ -217,6 +217,11 @@ uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, 
         if (id) {
             Window *x = &windows[id % WINDOWS];
             *x = (Window){ .id = id };
+            // Somebody waits for each picture. So this thread goes before those that load and before other
+            // programs' work, and the system doesn't let the program nap when its window is covered.
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            static CFTypeRef awake;
+            if (!awake) awake = CFBridgingRetain([NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical reason:@"a window is drawn"]);
             // The size is asked for in pixels; a window is made in points.
             CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
             NSRect r = NSMakeRect(0, 0, w / scale, h / scale);

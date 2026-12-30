@@ -1,0 +1,235 @@
+/// The window for gems: an item with sockets, the gems that are in it, and those laid into it that are not
+/// sent yet.
+///
+/// From wrathplus-ui/src/script/wrath_sockets.rs and wrathplus-app-ui/src/ui_native/wrath_sockets.rs.
+/// WrathPlus takes the new gems away when SMSG_SOCKET_GEMS_RESULT comes. Here they go as soon as the item has
+/// other gems than when we sent ours, or the gem is gone from our bags: the same news, without the packet.
+namespace agentapi
+
+/// Of a session.
+struct SocketMind {
+    /// The item in the window, 0 while it is shut, and the gems that we laid into it.
+    item: u64 = 0,
+    new: [u64; 3] = [0; 3],
+    /// What was in the item when we sent the gems.
+    sent: Option<[i32; 3]> = .None,
+    /// What Lua was told of last.
+    told: Option<SocketLook> = .None,
+}
+
+/// What can change while the window is open.
+@derive(Copy, Eq)
+struct SocketLook { item: u64, new: [u64; 3], enchants: [i32; 5], flags: u32, known: u32 }
+
+@derive(Copy, Show, bind.Pack)
+pub enum SocketFn {
+    SocketContainerItem, SocketInventoryItem, GetNumSockets, GetSocketTypes, GetSocketItemInfo, GetSocketItemRefundable,
+    GetSocketItemBoundTradeable, GetExistingSocketInfo, GetExistingSocketLink, GetNewSocketInfo, GetNewSocketLink, ClickSocketButton,
+    AcceptSockets, CloseSocketInfo, EndRefund, EndBoundTradeable,
+}
+
+/// Methods of the tooltip.
+@derive(Copy, Show, bind.Pack)
+enum SocketTipFn { GameTooltip_SetSocketedItem, GameTooltip_SetSocketGem, GameTooltip_SetExistingSocketGem }
+
+const GEM_META: u32 = 1
+/// Flags of an item: it can be given back, and it can still be traded although it is bound.
+const ITEM_TRADEABLE: u32 = 0x100
+const ITEM_REFUNDABLE: u32 = 0x1000
+
+fn SocketFn.doc(f: SocketFn) -> str {
+    match f {
+        .SocketContainerItem => "SocketContainerItem(bag, slot): opens the window for gems",
+        .SocketInventoryItem => "SocketInventoryItem(slot): opens the window for gems",
+        .GetNumSockets => "GetNumSockets() -> count",
+        .GetSocketTypes => "GetSocketTypes(index) -> \"Red\" | \"Yellow\" | \"Blue\" | \"Meta\" | \"Socket\"",
+        .GetSocketItemInfo => "GetSocketItemInfo() -> name, texture, quality",
+        .GetSocketItemRefundable => "GetSocketItemRefundable() -> 1 or nil",
+        .GetSocketItemBoundTradeable => "GetSocketItemBoundTradeable() -> 1 or nil",
+        .GetExistingSocketInfo => "GetExistingSocketInfo(index) -> name, texture, matches",
+        .GetExistingSocketLink => "GetExistingSocketLink(index) -> link",
+        .GetNewSocketInfo => "GetNewSocketInfo(index) -> name, texture, matches",
+        .GetNewSocketLink => "GetNewSocketLink(index) -> link",
+        .ClickSocketButton => "ClickSocketButton(index): lays the gem on the cursor into it, or takes the new one out",
+        .AcceptSockets => "AcceptSockets(): the gems go in for good",
+        .CloseSocketInfo => "CloseSocketInfo()",
+        .EndRefund => "EndRefund(2): goes on with the gems, and the item can't be given back any more",
+        .EndBoundTradeable => "EndBoundTradeable(\"gem\"): goes on with the gems, and the item can't be traded any more",
+    }
+}
+
+fn SocketTipFn.doc(f: SocketTipFn) -> str {
+    match f {
+        .GameTooltip_SetSocketedItem => "GameTooltip:SetSocketedItem()",
+        .GameTooltip_SetSocketGem => "GameTooltip:SetSocketGem(index): the new gem",
+        .GameTooltip_SetExistingSocketGem => "GameTooltip:SetExistingSocketGem(index)",
+    }
+}
+
+/// The colours of the sockets in the window, 0 for one that takes every gem.
+priv fn socket_colors(c: game.Call, m: Mind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let item = m.agents.front[0].socket.item
+    if item == 0 { return out }
+    let .Some(t) = template_of(c, c.see.entry(item)) else { return out }
+    for s in t.sockets { if s.color == 0 { break }; out.push(s.color) }
+    if enchant_in(c.see, item, 6) != 0 && out.len() < 3 { out.push(0) }
+    out
+}
+
+/// A gem's colours by its entry, 0 for what is no gem or isn't known yet.
+priv fn gem_colors(c: game.Call, goods: Goods, entry: u32) -> u32 {
+    let .Some(t) = template_of(c, entry) else { return 0 }
+    goods.atlas.gems.lookup(t.gem) ?? 0
+}
+
+priv fn gem_fits(socket: u32, gem: u32) -> bool { if socket == 0 { gem != 0 && gem & GEM_META == 0 } else { socket & gem != 0 } }
+
+fn gem_colors_of(rows: [u8]) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    with_rows(rows, 5, { r => let _ = out.insert(r.u32(0), r.u32(4)) })
+    out
+}
+
+/// The gem of a socket, by the first argument: its entry, 0 for none, and the socket's colour. `.None` for no
+/// number, the inner one for no such socket.
+priv fn gem_at(c: game.Call, m: Mind, vm: luavm.Vm, at: i32, new: bool) -> Option<Option<(u32, u32)>> needs { luavm.Lua } {
+    let n = cut_number(vm.num(at)?)
+    let colors = socket_colors(c, m)
+    if n < 1 || n.to_u64() > colors.len() { return .Some(.None) }
+    let i = (n - 1).to_u64()
+    let s = m.agents.front[0].socket
+    let entry = if new { if s.new[i] == 0 { 0u32 } else { c.see.entry(s.new[i]) } } else { gem_of(c.see.tables, enchant_in(c.see, s.item, (2 + i).to_u16())) }
+    .Some(.Some((entry, colors[i])))
+}
+
+/// Tells Lua when the window opens, changes and shuts.
+fn Mind.look_at_sockets(mut m: Mind, mut c: game.Call) {
+    if m.agents.front.is_empty() { return }
+    let s = m.agents.front[0].socket
+    if s.item == 0 {
+        if s.told is .Some(_) { m.agents.front[0].socket.told = .None; m.events.add("SOCKET_INFO_CLOSE", c.now) }
+        return
+    }
+    let entry = c.see.entry(s.item)
+    if entry == 0 {
+        m.agents.front[0].socket = SocketMind {}
+        if s.told is .Some(_) { m.events.add("SOCKET_INFO_CLOSE", c.now) }
+        return
+    }
+    let look = SocketLook { item: s.item, new: s.new, enchants: [0; 5], flags: c.see.field(s.item, fields.ITEM_FLAGS), known: 0 }
+    for i in 0u64..3 {
+        look.enchants[i] = enchant_in(c.see, s.item, (2 + i).to_u16())
+        let gone = look.new[i] != 0 && (c.see.entry(look.new[i]) == 0 || (s.sent is .Some(was) && was[i] != look.enchants[i]))
+        if gone { look.new[i] = 0 }
+        for (k, gem) in [(i, gem_of(c.see.tables, look.enchants[i])), (i + 3, if look.new[i] == 0 { 0u32 } else { c.see.entry(look.new[i]) })] {
+            if gem != 0 && has_template(mut c, gem) { look.known |= 1u32 << k.to_u32() }
+        }
+    }
+    look.enchants[3] = enchant_in(c.see, s.item, 0)
+    look.enchants[4] = enchant_in(c.see, s.item, 6)
+    if !has_template(mut c, entry) { return }
+    m.agents.front[0].socket.new = look.new
+    if look.new == [0u64; 3] { m.agents.front[0].socket.sent = .None }
+    if s.told is .Some(was) && was == look { return }
+    m.agents.front[0].socket.told = .Some(look)
+    m.events.add("SOCKET_INFO_UPDATE", c.now)
+}
+
+/// Sends the gems. The realm says nothing when it refuses them.
+priv fn send_gems(mut c: game.Call, mut m: Mind) {
+    let s = m.agents.front[0].socket
+    if s.item == 0 || s.new == [0u64; 3] { return }
+    let at = play.begin(mut c.kit.tx, wire.CMSG_SOCKET_GEMS)
+    proto.items.put_gems(mut c.kit.tx, s.item, s.new)
+    play.end(mut c.kit.tx, at)
+    let was = [0i32, 0, 0]
+    for i in 0u64..3 { was[i] = enchant_in(c.see, s.item, (2 + i).to_u16()) }
+    m.agents.front[0].socket.sent = .Some(was)
+}
+
+fn SocketFn.call(f: SocketFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    let item = m.agents.front[0].socket.item
+    let flags = if item == 0 { 0u32 } else { c.see.field(item, fields.ITEM_FLAGS) }
+    match f {
+        .SocketContainerItem | .SocketInventoryItem => {
+            let place: Option<play.At> = if f is .SocketContainerItem {
+                if vm.num(1) is .None || vm.num(2) is .None { return vm.fail("Usage: SocketContainerItem(index, slot)") }
+                bag_place(vm)
+            } else {
+                let .Some(n) = vm.num(1) else { return vm.fail("Usage: SocketInventoryItem(slot)") }
+                let slot = cut_number(n)
+                if slot >= 1 && slot <= 19 { .Some(play.At { bag: play.OURSELVES, slot: (slot - 1).to_u8() }) } else { .None }
+            }
+            let found = if place is .Some(at) { c.see.item_at(at) } else { 0u64 }
+            // One without sockets opens too, as in WrathPlus: Blizzard's code only offers it where there are some.
+            if found != 0 { m.agents.front[0].socket = SocketMind { item: found, told: m.agents.front[0].socket.told }; m.look_at_sockets(mut c) }
+            0
+        },
+        .GetNumSockets => { vm.push(socket_colors(c, m).len().to_f64()); 1 },
+        .GetSocketTypes => {
+            let .Some(n) = vm.num(1) else { return vm.fail("Usage: GetSocketTypes(index)") }
+            let colors = socket_colors(c, m)
+            let i = cut_number(n)
+            if i < 1 || i.to_u64() > colors.len() { return 0 }
+            vm.push_text(match colors[(i - 1).to_u64()] { 1 => "Meta", 2 => "Red", 4 => "Yellow", 8 => "Blue", _ => "Socket" })
+            1
+        },
+        .GetSocketItemInfo => {
+            if item != 0 && template_of(c, c.see.entry(item)) is .Some(t) { vm.push_bytes(t.name); push_icon(vm, goods, t.display); vm.push(t.quality.to_f64()) }
+            else { vm.push_nil(); vm.push_nil(); vm.push(0.0) }
+            3
+        },
+        .GetSocketItemRefundable => { push_flag(vm, flags & ITEM_REFUNDABLE != 0); 1 },
+        .GetSocketItemBoundTradeable => { push_flag(vm, flags & ITEM_TRADEABLE != 0); 1 },
+        .GetExistingSocketInfo | .GetNewSocketInfo => {
+            let .Some(found) = gem_at(c, m, vm, 1, f is .GetNewSocketInfo) else { return vm.fail("Usage: $f(index)") }
+            if found is .Some((gem, color)) && gem != 0 {
+                if has_template(mut c, gem) && template_of(c, gem) is .Some(t) { vm.push_bytes(t.name); push_icon(vm, goods, t.display) } else { vm.push_nil(); vm.push_nil() }
+                push_flag(vm, gem_fits(color, gem_colors(c, goods, gem)))
+            } else { vm.push_nil(); vm.push_nil(); vm.push_nil() }
+            3
+        },
+        .GetExistingSocketLink | .GetNewSocketLink => {
+            let .Some(found) = gem_at(c, m, vm, 1, f is .GetNewSocketLink) else { return vm.fail("Usage: $f(index)") }
+            if found is .Some((gem, _)) && gem != 0 && plain_link(mut c, gem, LinkWords {}, c.see.level(c.see.me())) is .Some(link) { vm.push_bytes(link); 1 } else { 0 }
+        },
+        .ClickSocketButton => {
+            let .Some(n) = vm.num(1) else { return vm.fail("Usage: ClickSocketButton(index)") }
+            let i = cut_number(n)
+            if i < 1 || i.to_u64() > socket_colors(c, m).len() { return 0 }
+            let gem: u64 = if m.things.held is .Item { item: held, .. } { held } else { 0 }
+            if gem != 0 { drop_held(mut m, c.now) }
+            // One gem fills one socket: laid into another it moves there.
+            let new = m.agents.front[0].socket.new
+            for k in 0u64..3 { if gem != 0 && new[k] == gem { new[k] = 0 } }
+            new[(i - 1).to_u64()] = gem
+            m.agents.front[0].socket.new = new
+            m.look_at_sockets(mut c)
+            0
+        },
+        .AcceptSockets => {
+            if m.agents.front[0].socket.new == [0u64; 3] { return 0 }
+            if flags & ITEM_REFUNDABLE != 0 { m.events.add("END_REFUND", c.now); m.events.int(2); return 0 }
+            if flags & ITEM_TRADEABLE != 0 { m.events.add("END_BOUND_TRADEABLE", c.now); m.events.str("gem"); return 0 }
+            send_gems(mut c, mut m)
+            0
+        },
+        .EndRefund => { if (vm.num(1) ?? 0.0) == 2.0 { send_gems(mut c, mut m) }; 0 },
+        .EndBoundTradeable => { if (vm.text(1) ?? "") == "gem" { send_gems(mut c, mut m) }; 0 },
+        // The window shut itself, so nobody is told.
+        .CloseSocketInfo => { m.agents.front[0].socket = SocketMind {}; 0 },
+    }
+}
+
+fn SocketTipFn.call(f: SocketTipFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    if f is .GameTooltip_SetSocketedItem {
+        let item = m.agents.front[0].socket.item
+        if item == 0 || link_of(mut c, item) is .None { return 0 }
+        return tip_kind(mut c, goods, vm, c.see.entry(item))
+    }
+    let .Some(found) = gem_at(c, m, vm, 2, f is .GameTooltip_SetSocketGem) else { return vm.fail("Usage: GameTooltip:${if f is .GameTooltip_SetSocketGem { "SetSocketGem" } else { "SetExistingSocketGem" }}(index)") }
+    if found is .Some((gem, _)) { tip_kind(mut c, goods, vm, gem) } else { 0 }
+}

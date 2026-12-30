@@ -38,6 +38,8 @@ typedef struct {
 // How far the card has come. It outlives the device, since callbacks may come late.
 typedef struct { _Atomic uint64_t done; atomic_int holders; } GxDone;
 typedef struct GxLoads GxLoads;
+// Released, but not freed yet.
+typedef struct { void *obj; WGPUTextureView view; uint32_t kind; } GxOld;
 
 typedef struct Gx {
     WGPUInstance instance;
@@ -54,6 +56,8 @@ typedef struct Gx {
     _Atomic(GxSlot *) blocks[GX_BLOCKS];
     uint32_t used, free;             // places ever used; the first free one, plus 1
     atomic_uint live[GX_KINDS];
+    GxOld *old;                      // see gx_release
+    uint32_t waiting, waiting_room, freed;   // how many wait; how many were freed since the last frame
     bool shared;                     // the program and the card see the same memory: see load.c
     _Atomic uint64_t sent;           // how often something was submitted
     GxDone *done;
@@ -77,6 +81,8 @@ void gx_frame_forget(Gx *g, void *frame);             // free a frame or a readb
 void gx_readback_forget(void *readback);
 
 // Call it right after each submit. Returns the submit's number, which gx_passed asks for.
+#define GX_AT_ONCE 48u              // how many released objects are freed between two frames
+void gx_free_some(Gx *g, uint32_t most);
 uint64_t gx_sent(Gx *g);
 int32_t gx_passed(Gx *g, uint64_t number, int32_t wait);
 
