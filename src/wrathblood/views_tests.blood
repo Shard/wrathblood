@@ -1,0 +1,198 @@
+/// Cameras at a program's socket, with real sockets: a `view.Line` plays the program that draws, and a client
+/// asks the session's own port. No game files are needed.
+namespace wrathblood
+
+/// All that one session needs to be played and watched.
+linear struct Studio { h: Host, s: shard.Shard, seats: Seats, desk: Desk, line: Option<std.os.Fd> }
+
+/// What the cameras have heard, in words, and the last question for a picture.
+struct Hears { l: view.Line, all: Vec<str>, ticket: u32, views: u32 }
+
+priv fn Hears.new() -> Hears { Hears { l: view.Line.new(5), all: [], ticket: 0, views: 0 } }
+
+/// Gives everybody a turn, for some 2 ms.
+priv fn Studio.pass(mut t: Studio, mut crew: record.Taped, w: Turning, mut c: Hears)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } fails { std.sys.IoError } {
+    t.h.step(0)?
+    let _ = turn(mut t.s, mut crew, mut t.seats, mut t.desk, w, 2_000_000)?
+    let Some(fd) = t.line else { return }
+    if !c.l.unsent().is_empty() { let n: Option<u64> = try std.sys.Net.send_vectored2(fd, c.l.unsent(), []); c.l.sent(n ?? 0) }
+    let b = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv_upto(fd, mut b, 65_536)
+    c.l.take(b)
+    while c.l.next() is .Some(x) {
+        match x {
+            .Guest { who, name, token, contract, .. } => c.all.push("guest $who $name $token $contract"),
+            .Parted(who) => c.all.push("parted $who"),
+            .Away(who) => c.all.push("away $who"),
+            .Still { ticket, who, query } => { c.ticket = ticket; c.all.push("still $who $query") },
+            .View { .. } => c.views += 1,
+            .Places(_) => (),
+        }
+    }
+    assert !c.l.is_broken
+}
+
+/// Asks a port, and answers the cameras' question with `picture`, unless there is none to answer with.
+priv fn Studio.ask(mut t: Studio, mut crew: record.Taped, w: Turning, mut c: Hears, port: u16, path: str, picture: Option<Option<[u8]>>) -> str
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, luavm.Lua } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = std.sys.Net.send_vectored2(fd, bytes_of("GET $path HTTP/1.1\r\nAuthorization: Bearer $TOKEN\r\nConnection: close\r\n\r\n"), [])?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    c.ticket = 0
+    for i in 0u32..2_000 {
+        match try std.sys.Net.recv_upto(fd, mut got, 65_536) { .Ok(0) => break, .Ok(_) => continue(), .Err(e) => if !(e.kind is .WouldBlock) { break } }
+        t.pass(mut crew, w, mut c)?
+        if c.ticket == 0 { continue() }
+        if picture is .Some(p) {
+            let s: Option<view.Still> = if p is .Some(d) { .Some(view.Still { mime: "image/png", w: 8, h: 4, bytes: d.to_vec() }) } else { .None }
+            // An answer to a question that nobody asked does nothing.
+            c.l.still(c.ticket.wrapping_add(1000), .None)
+            c.l.still(c.ticket, s)
+        } else { t.hang_up() }
+        c.ticket = 0
+    }
+    std.text.from_utf8_lossy(got)
+}
+
+priv fn Studio.call(mut t: Studio, path: str) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if std.mem.replace(mut t.line, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+}
+priv fn Studio.hang_up(mut t: Studio) needs { std.sys.Net } { if std.mem.replace(mut t.line, .None) is .Some(old) { std.sys.Net.close_quiet(move old) } }
+
+priv fn Studio.close(move t: Studio, l: shard.Limiter) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Studio { h, s, desk, line, .. } = move t
+    if move line is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    desk.close()
+    s.close(l)
+    let _ = Host.close(move h)
+}
+
+test "views: cameras come and go at a socket, and a session's own port shows what they draw" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemEnv, luavm.Lua } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wv${std.perf.now_ns() % 1_000_000}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let names = agentapi.Names.new()
+        let gear = Gear.new(move names, Limits { lua_bytes: 8 << 20, chunk: 3_000_000, handler: 60_000, log_bytes: 65_536 }, "")?
+        defer gear.image.free()
+        let asked = std.sync.Channel.unbounded<game.Wish>()
+        defer std.sync.Channel.release(move asked)
+        let flown = std.sync.Channel.unbounded<Flown>()
+        defer std.sync.Channel.release(move flown)
+        let tiles = std.sync.Channel.unbounded<Dig>()
+        defer std.sync.Channel.release(move tiles)
+        let dug = std.sync.Channel.unbounded<Dug>()
+        defer std.sync.Channel.close_drain(move dug) { move d => Dug.drop(move d) }
+        let country = game.Country.new()
+        defer game.Country.close(move country)
+        let l = shard.Limiter.new(4)
+        let t = Studio { h: Host.open(realm.Script { units: 5 }, 0, 0)?, s: shard.Shard.open(.{})?, seats: Seats.new(1), desk: Desk.new("")?, line: .None }
+        defer t.close(l)
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move d)
+        let crew = record.Taped.new(game.Crew.new(tables))
+        let w = Turning { gear, limit: l, asked, flown, spade: Spade { country, asked: tiles, dug } }
+        let logon = "127.0.0.1:${t.h.port()?}"
+        let one = Newcomer {
+            name: "one", token: TOKEN, port: 0, folder: "$dir/one", contract: .Some(.WrathBench), character: "bench",
+            login: session.Login { account: "one", password: "bench", realm: "", character: "bench", choose: true, seed: [5u8; 32], logon, unattended: true },
+        }
+        let i = admit(one, mut t.s, mut t.seats, mut t.desk, gear)?
+        let port = t.seats.at(i).port
+        let c = Hears.new()
+
+        // Without a socket the port says what it always said, and nobody is told of anybody.
+        assert t.desk.let_cameras_in("none", mut t.s) is .None && t.desk.ways.len_linear() == 0
+        t.desk.present(i, "one", mut crew, t.seats, now_ms())
+        assert crew.door.guests().is_empty()
+        assert t.ask(mut crew, w, mut c, port, "/screenshot", .None)?.contains("this client draws nothing")
+        // A folder that can't be one is no reason to stop.
+        std.sys.Fs.write("$dir/file", b"x")?
+        assert t.desk.let_cameras_in("$dir/file", mut t.s) is .Some(why) && why.contains("cameras can't watch")
+        assert t.desk.let_cameras_in("$dir/v", mut t.s) is .None
+        let path = "$dir/v/${std.sys.Process.pid()}.view"
+        t.desk.present(i, "one", mut crew, t.seats, now_ms())
+        for q in ["/screenshot", "/stream"] {
+            let got = t.ask(mut crew, w, mut c, port, q, .None)?
+            assert got.starts_with("HTTP/1.1 501 ") && got.contains("start wrathblood-cameras")
+        }
+
+        // They come, hear who is there with his token, and watch him once he is in the world.
+        t.call(path)?
+        c.l.watch(i.to_u32())
+        for _ in 0u32..2_000 { t.pass(mut crew, w, mut c)?; if c.views >= 3 { break } }
+        assert t.s.session(i).stage() is .InWorld && c.views >= 3
+        assert c.all == ["guest $i one $TOKEN wrathbench"]
+        c.all.clear()
+        let got = t.ask(mut crew, w, mut c, port, "/stream?fps=3", .None)?
+        assert got.starts_with("HTTP/1.1 307 ") && got.contains("\r\nLocation: http://127.0.0.1:5/s/one/stream?fps=3\r\n")
+        let got = t.ask(mut crew, w, mut c, port, "/screenshot?scale=0.5&format=png", .Some(.Some(b"a picture")))?
+        assert got.starts_with("HTTP/1.1 200 ") && got.ends_with("\r\n\r\na picture") && got.contains("\"width\":8}") && got.contains("\"map\":0,") && c.all == ["still $i scale=0.5&format=png"]
+        // They have none of him, and they go while he waits.
+        assert t.ask(mut crew, w, mut c, port, "/screenshot", .Some(.None))?.starts_with("HTTP/1.1 503 ")
+        assert t.ask(mut crew, w, mut c, port, "/screenshot", .None)?.starts_with("HTTP/1.1 503 ")
+        assert t.ask(mut crew, w, mut c, port, "/screenshot", .None)?.starts_with("HTTP/1.1 501 ")
+        assert t.desk.sitters.is_empty() && !crew.door.is_on(i)
+
+        // Nonsense at the socket: the caller is hung up on, and the session goes on.
+        t.call(path)?
+        let c = Hears.new()
+        if t.line is .Some(fd) { let _ = std.sys.Net.send_vectored2(fd, [255u8; 64], [])? }
+        let end = std.sys.Clock.now() + 2_000_000_000
+        for _ in 0u32..3 { t.h.step(0)?; let _ = turn(mut t.s, mut crew, mut t.seats, mut t.desk, w, 2_000_000)? }
+        while crew.door.is_open() && std.sys.Clock.now() < end { t.h.step(0)?; let _ = turn(mut t.s, mut crew, mut t.seats, mut t.desk, w, 2_000_000)? }
+        assert !crew.door.is_open() && t.s.session(i).stage() is .InWorld
+
+        // In a program of one session he goes by his character's name, and whoever ends is told of.
+        // This realm tells nobody's name, so it is told here. Until then he keeps the old one.
+        t.call(path)?
+        for _ in 0u32..50 {
+            present_character(i, mut t.s, mut crew, mut t.seats, mut t.desk, l)
+            t.pass(mut crew, w, mut c)?
+        }
+        assert c.all == ["guest $i one $TOKEN wrathbench"]
+        let b = std.bytes.Bytes.new()
+        wire.put_packed(mut b, t.s.session(i).guid())
+        b.push_byte(0)
+        b.push_str("Bench")
+        b.push_bytes([0u8, 0u8, 1u8, 0u8, 1u8, 0u8])
+        let tx = std.bytes.Bytes.new()
+        t.s.act(i, { mut one, now, mut _out => let _ = crew.hear(i, wire.SMSG_NAME_QUERY_RESPONSE, b, mut one.world, now, mut tx) })
+        for _ in 0u32..50 {
+            present_character(i, mut t.s, mut crew, mut t.seats, mut t.desk, l)
+            t.pass(mut crew, w, mut c)?
+        }
+        assert c.all == ["guest $i one $TOKEN wrathbench", "parted $i", "guest $i Bench $TOKEN wrathbench"]
+        c.all.clear()
+        dismiss(i, mut t.s, mut crew, mut t.seats, mut t.desk, w)
+        for _ in 0u32..50 { t.pass(mut crew, w, mut c)?; if !c.all.is_empty() { break } }
+        assert c.all == ["parted $i"]
+    }
+}
+
+test "views: a session is recorded into a new file, and a file that is there stays" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wr${std.perf.now_ns() % 1_000_000}"
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let assert .Some(d) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move d)
+        let crew = record.Taped.new(game.Crew.new(tables))
+        let seats = Seats.new(1)
+        let path = reel_of(dir, "one")
+        assert path.starts_with("$dir/one-") && path.ends_with(".azbwrpk")
+        let (bad, said) = record_into(3, path, mut crew)
+        assert !bad && said.contains("whispers") && crew.reels.is_on(3) && std.sys.Fs.exists(path)?
+        let (bad, _) = record_into(4, path, mut crew)
+        assert bad && !crew.reels.is_on(4)
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600 && (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+        crew.reels.stop(3)
+        keep_reels(mut crew, mut seats)
+        assert crew.reels.count() == 0 && seats.wrong.is_empty()
+    }
+}
