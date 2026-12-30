@@ -1,8 +1,8 @@
 # wrathblood
 
-A World of Warcraft 3.3.5a (build 12340) client in [Blood](https://blood-lang.org), ported from [WrathPlus](https://github.com/artivus-labs/wrathplus). WrathPlus runs one process for each client. wrathblood runs thousands in one, without a window.
+A World of Warcraft 3.3.5a (build 12340) client in [Blood](https://blood-lang.org), ported from [WrathPlus](https://github.com/artivus-labs/wrathplus). WrathPlus runs one process for each client. wrathblood runs hundreds that play in one, or thousands that only watch, without a window.
 
-**It is early.** A character logs in, walks, fights and does quests, and an agent plays it with Lua through the same control port as in WrathPlus. So far it has met fake realms and one real 3.3.5a server, all on the same machine.
+**It is early.** A character logs in, walks, swims, flies, fights and does quests. An agent plays it with Lua through the same control port as in WrathPlus, or a person plays it by hand in a window. So far it has met fake realms and one real 3.3.5a server, all on the same machine. [What doesn't work yet](#what-doesnt-work-yet) is at the end.
 
 ## Try it
 
@@ -51,9 +51,22 @@ ALICE_PASSWORD=.. out/wrathblood host --server 127.0.0.1:3724 --port 17980 --ros
 ```
 
 - Each session has a port of its own, and `/s/<name>/..` at the host's port. All ports are on 127.0.0.1 only.
+- Name the character. Such a session goes into the world by itself, also after a crash or when the realm refused it, and `GET /sessions` says why it isn't there yet. One without a character waits at the character screen.
 - `GET /sessions` lists them, `POST /sessions` starts another, and `DELETE /sessions/<name>` ends one. These take the token in `WOW_AGENT_TOKEN`, which also opens every session. Each session's own token opens only that one.
 - An agent's modules are in `sessions/<name>/Agent/scripts` under `--home`. One called `autoexec` runs whenever its character comes into the world.
-- Sessions are spread over processes, 250 in each. When a process crashes, the host starts it again and its sessions log back in, with the same ports and tokens. What their Lua kept in memory is lost.
+- WrathPlus's library runs from the login on: it fights back, releases the character when it dies and walks back to its body. `"asleep": true` leaves a session without Lua until somebody asks for it.
+- `"interface": true` gives a session the game's own windows and addons, as `play --interface` does. Without it an agent still has most of their functions and texts, and can ask whether a window or question is open, as with `StaticPopup1:IsShown()`.
+- Sessions are spread over processes, 250 in each, or 20 with the interface. When a process crashes or hangs, the host starts it again and its sessions log back in, with the same ports and tokens. What their Lua kept in memory is lost.
+
+## Play by hand
+
+`wrathblood-desktop` plays one character in a window, with the game's own interface from your `Data` folder and your addons.
+
+```sh
+tools/gfx-fetch                                               # once: the graphics library
+blood build desktop.main -o out/wrathblood-desktop
+MY_PASSWORD=.. out/wrathblood-desktop --server 127.0.0.1:3724 --account me --password-env MY_PASSWORD --character Alice
+```
 
 ## Watch them
 
@@ -69,45 +82,68 @@ out/wrathblood-cameras --look alice --window
 
 ## What a session costs
 
-30 units in view, 4 packets a second for each session, one thread, all sessions in the world with no packet misread:
+All of this was measured on 30 December 2026 on an M5 Ultra that was busy with other work, with release builds and the realm in a process of its own. Memory is resident memory. Socket buffers in the kernel are not in it.
+
+**Characters that play,** on a real realm, each new and by itself with WrathPlus's Lua library, until it has reached level 3, died and come back (`tools/play-realm`):
+
+| | Processor | Memory |
+|---|---|---|
+| One in `wrathblood play`, a warrior and a mage, two runs each | 0.004 to 0.005 of a core | 92 to 96 MiB |
+| Five in one process of `wrathblood host`, for ten minutes | 0.016 of a core together | 98 MiB, and up to 137 for a minute when somebody comes to new land |
+| One in WrathPlus, a warrior, nothing drawn, but with the game's interface, which it always loads | 0.68 of a core | 1,861 MiB |
+
+The driver asks each client for its character's state once a second, which is in these numbers.
+
+**Characters that stand in the world** in one process of `host`, on `tools/fakerealm`, with 30 units in view and 4 packets a second for each, every connection at its own time. Looked at for 20 seconds, 90 seconds after the start:
+
+| | One session | Many | One more session |
+|---|---|---|---|
+| With WrathPlus's library awake, as is usual | 108 MiB | 250: 188 MiB, 0.070 of a core | 330 KiB, 0.0003 of a core |
+| With `"asleep": true` | 107 MiB | 250: 118 MiB, 0.012 of a core | 45 KiB, 0.00005 of a core |
+| With `"interface": true` | 211 MiB | 20: 570 MiB, 0.027 of a core | 19 MiB, 0.001 of a core |
+
+The first row is the middle of three runs (0.065 to 0.075 of a core), the others are one run each. The first 100 MiB of a process are the game's tables, which all its sessions share. The host itself takes 6 MiB.
+
+**Sessions that only watch,** as `bench` runs them, keep a list of what is around them and nothing else: no items, spells, quests, chat or Lua. 30 units in view, 4 packets a second for each, one thread, no packet misread, one run of `tools/measure 10`:
 
 | Sessions | All in the world after | Processor time to get there | Processor, once there | Memory of the process |
 |---|---|---|---|---|
-| 500 | 0.07 s | 0.06 s | 0.008 of a core | 18 MiB |
-| 2,000 | 0.28 s | 0.26 s | 0.034 of a core | 59 MiB |
-| 5,000 | 0.79 s | 0.72 s | 0.085 of a core | 141 MiB |
+| 500 | 0.07 s | 0.07 s | 0.009 of a core | 19 MiB |
+| 2,000 | 0.27 s | 0.25 s | 0.033 of a core | 60 MiB |
+| 5,000 | 0.71 s | 0.65 s | 0.073 of a core | 142 MiB |
 
-With nothing in view and hardly a packet, 5,000 sessions take 0.003 of a core and 45 MiB. One more session adds 28 KiB with 30 units in view, or 8 KiB with none.
+With nothing in view and hardly a packet, 5,000 sessions take 0.003 of a core and 46 MiB. One more session adds 28 KiB with 30 units in view, or 8 KiB with none. This realm sends to all clients in the same moment, so one wake-up serves many sessions. On `tools/fakerealm`, where every connection keeps its own time, 2,000 sessions took 0.043 to 0.044 of a core in three runs.
 
-These are the middle values of three runs of `tools/measure 10` on an M5 Ultra that was busy with other work, with the realm in a process of its own. Memory is resident memory. Socket buffers in the kernel are not in it.
+What costs most is reading a socket, not what is in the packet.
 
-Some things make these numbers look good:
-
-- The fake realm sends to all clients in the same moment, so one wake-up serves many sessions. Against another fake realm, where every connection keeps its own time, 2,000 sessions took 0.044 to 0.064 of a core.
-- Half of the packets are monster moves. A session counts them but doesn't read them yet.
-- Most of what a real client keeps is still missing: items, spells, quests, chat.
-
-What costs most is reading a socket, not what is in the packet. Two packets that arrive together cost about half of what they cost apart.
-
-A session that is played costs more than these, which only watch. In `host`, a process begins at about 95 MB for the game's tables. Each played session adds about 50 KB with 30 units in view, and 240 KB more once an agent uses its Lua, most of it for WrathPlus's library. 250 sessions took 0.018 of a core, and 0.07 with Lua, whose frames run ten times a second.
-
-For comparison, the same load with WrathPlus's own protocol code, in a small test program without a window that has one thread for each session: 2,000 sessions took 2.0 and 2.3 cores in two runs, and 231 MiB. It keeps no list of objects, but reads more kinds of packets. It wasn't built for many sessions, so this says little about Rust and Blood.
-
-WrathPlus itself was measured on a real realm, with one new character that plays by itself up to level 3 with WrathPlus's Lua library, and nothing drawn (`tools/play-realm`): 0.67 to 0.72 of a core and 1,840 to 1,920 MiB. The same in `wrathblood play` took 0.004 to 0.005 of a core and 83 to 89 MiB, nearly all of that the game's tables. It got 14 to 19 packets a second and sent 2 to 4. Five characters in one process of `host` took 0.015 to 0.017 of a core and 93 to 100 MiB after ten minutes, all together. After five minutes they took 2 to 4 MiB more than one character. Lua takes 0.3 to 0.6 MiB for each. The driver asks each client for its character's state once a second, which is in these numbers.
+**When somebody misbehaves.** 20 sessions shared a process. While one client asked for endless loops, 60 at once, another session's request waited 0.25 s at most. With 50 handlers that never end it waited 0.02 s, and with a hostile realm at one of the sessions 0.02 s. A process that was stopped was noticed after 30 seconds and killed after 60, and all its sessions came back.
 
 ## Work on it
 
 - [AGENTS.md](AGENTS.md) has the rules, [docs/DESIGN.md](docs/DESIGN.md) the design.
 - `tools/gfx-fetch` brings the graphics library that the viewer and the cameras need. Run it once in a fresh copy; `tools/check` does so by itself. The client doesn't need it.
-- `tools/check` runs everything there is to check, in less than a minute. If you have a second fake realm to test against, name it in `FAKEREALM`: the script says what it must do.
-- `tools/measure 10` makes the table above again, in about three minutes.
+- `tools/check` runs everything there is to check, in three to four minutes. One part needs `tools/fakerealm`, a second realm and client in Rust that share no code with ours. `cargo build --release` in that folder makes it, and without it that part is skipped.
+- `tools/measure 10` makes the table of sessions that only watch again, in some minutes.
 - `tools/play-realm` lets new characters play by themselves on a real realm on this machine, with WrathPlus's own Lua library, up to level 3 and back from the dead, and then five at once for ten minutes. `tools/play-realm --help` says what it needs. Without `WB_REALM` it does nothing. With `--client` it plays the same with WrathPlus.
 
-## What is missing
+## What doesn't work yet
 
-- Swimming, flying by oneself, ships and vehicles.
-- Some of the functions that Lua can call in WrathPlus. One that is missing says so.
-- Server names. Addresses must be numbers, because looking a name up would hold up every session of a thread.
+What nobody has tried:
+
+- **Hundreds of playing characters for hours.** The longest run on a real realm was ten minutes with five. Hundreds have only stood on a fake realm.
+- **Servers other than one leyline** on the same machine. It is young itself: with it the dungeon finder and stables give no answer.
+- **Linux,** and high levels: agents have played by themselves up to level 3. Dungeons, raids, battlegrounds and arenas have their functions and windows, but no group has gone through one.
+
+What is missing:
+
+- **Warden.** A session ends when the server asks for it, because we have no answer.
+- **Server names.** Addresses must be numbers, because looking a name up would hold up every session of a thread.
+- **A crash ends its whole process,** and with it the up to 250 sessions there. They log in again after a second or two.
+- **113 functions that Lua can call in WrathPlus:** the dungeon finder, guild charters, the barber, tickets to game masters, placing glyphs and the list of currencies, most of all. With the interface each raises an error that says so. Without it they aren't there at all, macros can be kept but don't run, and the event `COMBAT_TEXT_UPDATE` never comes.
+- **Some answers differ from WrathPlus's.** `GetQuestResetTime()` counts to 6 o'clock by the realm's clock and not by what the server says. Of 712 functions called with 60 different sets of arguments each, 89% of the answers were the same, and 23 functions still raise an error now and then where WrathPlus answers.
+- **Sound,** of any kind.
+- **Speech bubbles,** and `$` words in what creatures say about others.
+- **Walking about on a moving ship** by hand. A character rides along where it stands.
 
 ## Licence
 

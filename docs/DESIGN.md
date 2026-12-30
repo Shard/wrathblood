@@ -40,7 +40,15 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 - **A shard** is one thread. It owns its poller, its sockets, one read buffer, one inflate buffer and one output record, and its sessions. Sessions never move between shards.
 - **A session** is one struct. It never sees a socket or a clock. It keeps its cipher state, an unfinished packet only while there is one, its world and its next deadline.
 - **Game data** is loaded once and lent to sessions as borrowed slices.
-- There is no thread, channel, frame or tick per session.
+- There is no thread, channel or picture per session, and no tick for one without Lua.
+
+## What a server can't do
+
+A client talks to servers that somebody else runs, and one bad server must not harm the sessions on others.
+
+- **Fill the memory.** One packet may be 8 MiB, and a server could begin one for every session. All sessions of a shard together may hold 64 MiB of unfinished packets, and 1 GiB of what they see (`shard.Config.max_unfinished`, `max_objects_bytes`). One session sees at most 8,192 objects. When a limit is passed, the session that holds the most loses its connection and logs in again.
+- **Fill one place of the index.** Objects are found by their GUID through a hash, and the server chooses the GUIDs. Each session's hash starts from 16 secret random bytes, so nobody can choose GUIDs that all fall on the same place and make every lookup slow (`world.Objects.keyed`).
+- **Waste our time with small packets.** Some packets hold many others, packed: one KB can unpack to 350,000 empty ones. Such a packet may have 1,024 in it and 64 KiB unpacked (`src/proto/moves_packed.blood`), and of a path we keep 1,000 points. Servers send a few dozen. Our fake realm at its worst takes a third of a core this way and holds other sessions up for 22 ms.
 
 ## One turn of a shard
 
@@ -52,6 +60,8 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 
 A session that plays has a listener, `session.Ear`, which hears each packet after `world` and gets one turn after each round. `game.Crew` is that listener for a whole shard. Sessions without one, as `bench` runs them, pay nothing for it. Whoever gives orders, a Lua function or the host, borrows a character between two turns with `Crew.lend`. What needs files or time, such as a route, leaves the shard as a wish and comes back as an answer.
 
+**The area under a character's feet** comes from the client's own maps and not from the server, which says it only at login. `game/chart.blood` reads the areas and the roofs of one tile, 1 to 40 KB, on the thread that finds routes, and all sessions of the process share it. For that the client's archives are open, which takes about 35 MB, and they are closed when nobody has needed them for a minute. Between two maps a character keeps its own data, so nobody asks for its level and hears 0.
+
 An idle session wakes only for server data and its ping every 30 seconds. One limiter for the whole host paces new connections.
 
 ## The program
@@ -59,10 +69,15 @@ An idle session wakes only for server data and its ping every 30 seconds. One li
 `play` and a worker of `host` run the same turn (`src/wrathblood/engine.blood`), for one session or some hundred. It waits once for everything: the game's sockets, the ports' sockets, the earliest deadline, and routes.
 
 - **Two threads.** One serves all sessions. The other has the navigation maps, once for the process, and finds routes. Each session has one question there at a time, so nobody waits long for one that asks without end.
-- **Lua runs on the thread of all sessions**, so every run has a limit in instructions. A session whose handlers use theirs up gets half as many turns each time, down to one in ten seconds, and gets them back when it behaves. Its Lua state is made when somebody first uses it, and anew at each login.
-- **The host plays nobody.** It starts workers, remembers who each session is, and passes requests on by session name (`port/relay.blood`). It reads no game data and takes 6 MB, so little can go wrong in it.
+- **Lua runs on the thread of all sessions**, so every run has a limit in instructions, and so have all handlers of one tick together. What takes longer than 20 ms is followed by a rest four times as long, 10 seconds at most, in which the other sessions have the thread. A session whose handlers use their limit up gets half as many turns each time, down to one in ten seconds, and gets them back when it behaves.
+- **WrathPlus's library is awake from the login on**, since it is what defends a character, releases it when it dies and walks back to its body. `"asleep": true` in the roster leaves a session without Lua until somebody asks for it. The Lua state is made anew at each login. It has ten ticks a second, and two while nothing happens to its character and nobody asks.
+- **Requests take turns.** A client may send many ahead on one connection. Each session answers one, and then it is the next one's turn.
+- **The host plays nobody.** It starts workers, remembers who each session is, and passes requests on by session name (`port/relay.blood`). It reads no game data and takes 6 MB, so little can go wrong in it. When 256 KB of an answer wait for a client who doesn't read, it stops taking more of that answer from the worker.
 - **Host and workers talk in lines of JSON** over a connection on 127.0.0.1 that each worker opens, with a key made for that worker. Passwords go this way and not through arguments or files. When the connection ends, a worker logs its sessions out and ends too, so none is left behind.
-- **A worker that ends** starts again after a second, then after two, up to a minute. The third time in a row its sessions are divided between two workers. So one session that always crashes is soon alone.
+- **A worker that ends** starts again after a second, then after two, up to a minute. The third time within an hour its sessions are divided between two workers. So one session that always crashes is soon alone.
+- **A worker that hangs** is noticed because each says every five seconds that it is alive. After 30 seconds of silence its sessions are shown as in trouble, and after 60 it is killed and starts again.
+- **Sessions with the game's own interface** have workers of their own, 20 in each, because they need far more memory.
+- **A session that the realm refuses**, or whose character isn't there, tries again by itself, and `GET /sessions` says why it isn't in the world.
 
 ## Ways to use a client
 
@@ -82,8 +97,9 @@ We offer simple outputs and leave the rest to the programs that use them. No vid
 
 Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the pictures and the fonts are read from his install, and his addons from `AddOns` in his folder. What we have written is what lies under them: widgets, events and some 2,500 functions and methods. `wrathblood-desktop` draws it, and `wrathblood play --interface` runs the same without a picture, for agents that want an addon and for tests.
 
-- **Who has none pays nothing.** The interface of a session is a list that is empty for agents. They keep the light frames of `luavm`, and nobody looks for events that only windows wait for.
-- **What comes from files is there once** (`ui.Stock`): the files read, their Lua compiled into the image that all Lua states share, the fonts, and how large each picture is. An XML handler becomes a function only when it first runs. A second session with an interface adds about 12 MB and 40 ms.
+- **Who has none pays little.** The interface of a session is a list that is empty for agents. They keep the light frames of `luavm`, and nobody looks for events that only windows wait for.
+- **An agent's code finds the same names without it.** A session without windows has most of their functions too, the client's texts, and a small stand-in for each window that agents ask about: `StaticPopup1:IsShown()` says whether that question would be open, and nothing is drawn (`agentapi/stand_ins.blood`). That is 8 KB of Lua for a session and 6 to 8 MB for a process.
+- **What comes from files is there once** (`ui.Stock`): the files read, their Lua compiled into the image that all Lua states share, the fonts, and how large each picture is. An XML handler becomes a function only when it first runs. Twenty sessions in one process take 19 MB each beyond the first.
 - **Nothing in `ui` calls Lua.** A function that wants a handler to run writes that down, and a loop in `luavm` runs what is written before the Lua line after the call goes on. So `f:Hide()` has run every `OnHide` when it returns, as in the game, and no handler can change something that is just being walked. When a handler has ended, everything is looked up again.
 - **The game's functions are those of the agents** (`agentapi`), so a fix helps both. The files called `front_*` have what only windows need. Windows hear of most things because somebody compares them with the last look, ten times a second: that way nothing has to know who listens.
 - **It is drawn into a layer that stays.** A picture in which nothing of it changes costs one call. Else only what changed is made anew (`paint`).

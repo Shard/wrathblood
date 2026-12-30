@@ -17,14 +17,14 @@ A World of Warcraft 3.3.5a (build 12340) client in Blood, ported from [WrathPlus
 
 ## Who works where today
 
-Several agents share this folder on 30 December 2026. Until this section is gone, change only the packages of your own task, even if your brief says everything is yours:
+Several agents share this folder in the night after 30 December 2026. Until this section is gone, change only the files of your own task. In files that several need (`names`, `events`, `notes*`, `front`, `absent`, `play`, `game`, the `package.blood` files, `desktop/main|sit|round`), add single lines, and merge three ways before you save:
 
-- Joining: `session`, `shard`, `world`, `game`, `agentapi`, `wrathblood`, `luavm`, `port`, `nav`, `motion`, `play`, `src/proto`, `tools`, `README.md`. Inside that build each agent has its own files.
-- Renderer: `ground`, `models`, `gfx`, `scene`, `viewer`
-- Interface: `ui`, `paint`
-- Cameras: `view`, `record`, `feed`, `cameras`
-- Gaps: new files in `play` and `src/proto` for guilds, vehicles, achievements and the like
-- Finished: `srp`, `wire`, `fields`, `realm`, `archive`, `gamedata`. Fix bugs there, nothing else.
+- Sound: `src/sound` (new), and new files `desktop/ears*.blood`
+- Screens before the world: new files `agentapi/screens*.blood`, `wrathblood/screens*.blood` and `desktop/screens*.blood`
+- Figures on those screens: `src/paint`, and new files `scene/booth*.blood`
+- Aiming, talents, barber: new files `agentapi/front_{aim,preview,barber}*.blood`, and what they need in `play` and `src/proto`
+- Charters and the group finder: new files `agentapi/front_{charters,finder}*.blood`, and what they need in `play` and `src/proto`
+- Everything else is finished. Fix bugs there, nothing else.
 
 A package that doesn't load stops the whole workspace. If someone else's is broken for the moment, test in a copy without it, and don't repair or remove it here.
 
