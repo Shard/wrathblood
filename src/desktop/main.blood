@@ -1,0 +1,170 @@
+/// `wrathblood-desktop`: a person plays one character in a window.
+///
+/// It is a program of its own, so that a program that plays hundreds without pictures needs no graphics
+/// card. The session, its Lua and its interface are those of `wrathblood play --interface`; the world is
+/// drawn as `wrathblood-cameras` does.
+///
+/// ```sh
+/// export WOW_DATA=~/wow/Data
+/// wrathblood-desktop --server 127.0.0.1:3724 --account NAME --password-env PW --character Name
+/// ```
+///
+/// **Threads.** The first has the window, the card, the session and Lua, and never waits for the network
+/// or a file. Others read land, models, the interface's pictures and the ground, and find routes.
+///
+/// **One picture.** Wait until the window takes one, hear what the person did, read what the server sent,
+/// move the character and run the interface, and only then draw. So what is drawn is as new as it can be.
+namespace desktop
+
+const VERSION: str = "wrathblood-desktop 0.1.0"
+const USAGE: str = r#"usage: wrathblood-desktop --account <name> (--password-env <VAR> | --password-stdin | --password-file <path>)
+    [--server <host[:port]>] [--realm <name>] [--character <name>] [--size <WxH>] [--samples 1|4] [--hidden]
+    [--agent-port <port>] [--script <path>] [--lua-log]
+Plays one character in a window. Without --character it lists those of the account and asks.
+--size is that of the window in pixels; a Retina screen has two for each point.
+--samples 4 smooths edges.
+--hidden keeps the window off the screen, and --script reads what the hands do from a file that grows: for tests.
+--lua-log also tells what is odd in the game's own files. Blizzard's have a dozen such places.
+WOW_DATA names the game's Data folder, and WOW_NAV_MMAPS the server's mmaps, for routes. What the player
+sets is kept in WRATHPLUS_HOME, or else in ~/.wrathblood."#
+
+/// Something the user can put right. Printed as it is.
+struct Options { launch: wrathblood.Launch, w: u32, h: u32, samples: u32, hidden: bool, script: str, chatty: bool }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu, luavm.Lua, nav.Detour } {
+        let args = std.os.args()
+        if args.any({ a => a == "--help" || a == "-h" }) { let _ = try std.sys.Stdio.write_out("$USAGE\n"); return 0 }
+        if args.any({ a => a == "--version" }) { let _ = try std.sys.Stdio.write_out("$VERSION\n"); return 0 }
+        try { run(args)? } catch {
+            wrathblood.Refused { why } => { std.sys.Stdio.eprintln("wrathblood-desktop: $why"); 2 },
+            gfx.Failed { call, label, why } => { std.sys.Stdio.eprintln("wrathblood-desktop: ${gfx.Failed { call, label, why }.text()}"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(if path.is_empty() { "wrathblood-desktop: $kind" } else { "wrathblood-desktop: $path: $kind" }); 1 },
+        }
+    }
+}
+
+/// Takes the window's own flags out and gives the rest to the reader of `wrathblood play`, which never
+/// repeats what may be a password.
+fn read_options(args: [str], env: |str| -> Option<str>) -> Options fails { wrathblood.Refused } {
+    let o = Options { launch: wrathblood.Launch {}, w: 2560, h: 1600, samples: 1, hidden: false, script: "", chatty: false }
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--hidden" { o.hidden = true; continue }
+        if a == "--lua-log" { o.chatty = true; continue }
+        if !(a is "--size" | "--samples" | "--script") { rest.push(a.clone()); continue }
+        if i >= args.len() { fail wrathblood.Refused { why: "$a needs a value" } }
+        let v = args[i]
+        i += 1
+        match a {
+            "--script" => o.script = v.clone(),
+            "--samples" => o.samples = match v { "1" => 1, "4" => 4, _ => fail wrathblood.Refused { why: "--samples is 1 or 4" } },
+            _ => {
+                let p = v.split("x")
+                let (w, h): (Option<u64>, Option<u64>) = if p.len() == 2 { (try std.num.parse_u64(p[0]), try std.num.parse_u64(p[1])) } else { (.None, .None) }
+                match (w, h) {
+                    (.Some(w), .Some(h)) if w >= 320 && h >= 240 && w <= 8192 && h <= 8192 => { o.w = w.to_u32(); o.h = h.to_u32() },
+                    _ => fail wrathblood.Refused { why: "--size is like 1920x1080" },
+                }
+            },
+        }
+    }
+    o.launch = match wrathblood.Launch.read(rest, env) { .Ok(l) => l, .Err(why) => fail wrathblood.Refused { why: why.replace(wrathblood.PLAY_USAGE, USAGE) } }
+    o
+}
+
+fn run(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu, luavm.Lua, nav.Detour } fails { wrathblood.Refused, gfx.Failed, std.sys.IoError } {
+    let o = read_options(args, { name => std.sys.Env.var(name) })?
+    let l = o.launch
+    let word = l.secret.fetch()?
+    let token = wrathblood.token_from_env()?
+    let (data, locale) = (std.sys.Env.var("WOW_DATA") ?? "", std.sys.Env.var_non_empty("WOW_LOCALE") ?? "enUS")
+    let home = std.sys.Env.var_non_empty("WRATHPLUS_HOME") ?? "${std.sys.Env.var("HOME") ?? "."}/.wrathblood"
+    let from = std.sys.Clock.now()
+
+    // The window comes first, so that one sees at once that something happens.
+    let window = gfx.Window.open(.{ title: "wrathblood", w: o.w, h: o.h, place: if o.hidden { .Hidden } else { .Front } })?
+    defer window.close()
+    let names = agentapi.Names.new()
+    let tables = wrathblood.load_tables(data, locale, mut names.goods)?
+    let gear = wrathblood.front_gear(move names, home, .World, tables, false)?
+    let chain = own_chain(data)?
+    defer archive.Chain.close(move chain)
+    let size = window.size()
+    let theatre = Theatre.open(chain, size.w, size.h, o.samples)?
+    wrathblood.log(false, "ready after ${(std.sys.Clock.now() - from) / 1_000_000} ms")
+
+    let stop = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move stop) }
+    let one = wrathblood.Newcomer {
+        name: "desktop", token, port: l.agent_port ?? 0, folder: std.sys.Env.var_non_empty("WOW_AGENT_SCRIPTS") ?? wrathblood.scripts_under(home), contract: l.contract, character: "", front: .Some(home.clone()),
+        login: session.Login {
+            account: l.account.clone(), password: word, realm: l.realm.clone(), character: l.character.clone(), choose: true,
+            seed: wrathblood.fresh_seed()?, logon: if l.server.is_empty() { "127.0.0.1" } else { l.server.clone() },
+        },
+    }
+    let asked = std.sync.Channel.unbounded<game.Wish>()
+    defer std.sync.Channel.release(move asked)
+    let flown = std.sync.Channel.unbounded<wrathblood.Flown>()
+    defer std.sync.Channel.release(move flown)
+    let digs = std.sync.Channel.unbounded<wrathblood.Dig>()
+    defer std.sync.Channel.release(move digs)
+    let dug = std.sync.Channel.unbounded<wrathblood.Dug>()
+    defer std.sync.Channel.close_drain(move dug) { move d => wrathblood.Dug.drop(move d) }
+    let asks = std.sync.Channel.unbounded<Ask>()
+    defer std.sync.Channel.release(move asks)
+    let news = std.sync.Channel.unbounded<News>()
+    defer std.sync.Channel.release(move news)
+    let wanted = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move wanted)
+    let pictures = std.sync.Channel.unbounded<Picture>()
+    defer std.sync.Channel.release(move pictures)
+    let country = game.Country.new()
+    defer game.Country.close(move country)
+    let limit = shard.Limiter.new(1)
+    let s = shard.Shard.open(.{ reach: .Anywhere })?
+    defer shard.Shard.close(move s, limit)
+    let up = s.waker()?
+    defer std.sys.Waker.release(move up)
+
+    let shop: Option<Shop> = .None
+    let done: Result<u8, Ended> = .Ok(0)
+    scope {
+        let ways = fork { wrathblood.fly(gear.mmaps, wrathblood.NAV_BYTES, asked, flown, up) }
+        let ground = fork { wrathblood.dig(data, locale, tables, digs, dug, up) }
+        let world = fork { bring_world(data, asks, news, up) }
+        let papers = fork { bring_pictures(data, wrathblood.addons_under(home), wanted, pictures) }
+        let w = wrathblood.Turning { gear, limit, asked, flown, spade: wrathblood.Spade { country, asked: digs, dug } }
+        done = play_on(o, one, window, mut theatre, mut s, tables, w, chain, stop, Lines { asks, news, wanted, pictures })
+        std.sync.Channel.close(asked)
+        std.sync.Channel.close(digs)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(wanted)
+        let _ = std.tasks.Task.join(move ways)
+        let _ = std.tasks.Task.join(move ground)
+        let _ = std.tasks.Task.join(move papers)
+        if move std.tasks.Task.join(move world) is .Ok(x) { shop = .Some(move x) }
+    }
+    theatre.close(move shop ?? Shop { land: [], water: .None, goals: [], next: 0 })
+    match move done {
+        .Ok(code) => code,
+        .Err(.Card(e)) => fail e,
+        .Err(.File(e)) => fail e,
+        .Err(.User(e)) => fail e,
+    }
+}
+
+/// What ended the play, when it wasn't the player.
+enum Ended { Card(gfx.Failed), File(std.sys.IoError), User(wrathblood.Refused) }
+
+priv fn play_on(o: Options, move one: wrathblood.Newcomer, window: gfx.Window, mut t: Theatre, mut s: shard.Shard, tables: play.Tables, w: wrathblood.Turning, chain: archive.Chain, stop: std.sys.SignalWatcher, l: Lines) -> Result<u8, Ended>
+    needs { std.sys.Host, std.tasks.Tasks, gfx.Gpu, luavm.Lua } {
+    try { .Ok(sit_down(o, move one, window, mut t, mut s, tables, w, chain, stop, l)?) } catch {
+        gfx.Failed { call, label, why } => .Err(.Card(gfx.Failed { call, label, why })),
+        std.sys.IoError { path, kind } => .Err(.File(std.sys.IoError { path, kind })),
+        wrathblood.Refused { why } => .Err(.User(wrathblood.Refused { why })),
+    }
+}

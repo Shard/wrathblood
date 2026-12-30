@@ -33,6 +33,8 @@ priv struct UnitModel {
     indices: gfx.Buffer
     /// It has a lamp.
     shines: bool
+    /// The flat squares that lie on the ground when it is an effect.
+    flats: Vec<Flat>
     /// The keys of `.anim` files by sequence, and which were asked for.
     keys: Vec<Option<models.Keys>>
     asked: Vec<bool>
@@ -65,7 +67,8 @@ priv struct Costume {
     model: Option<u32>
     batches: Vec<UnitBatch>
     worn: Vec<Hook>
-    /// The textures of its particles, for each source. Empty for a model without any.
+    /// The textures of its particles, for each source, and then of its ribbons. Empty for a model
+    /// without any.
     smoke: Vec<Option<gfx.Texture>>
     /// It has all it needs, or never will: then `model` is .None.
     is_ready: bool
@@ -90,7 +93,11 @@ pub struct Costumes {
     priv broken: Set<str>
     /// How particles of its models mix, and whether they are lit.
     priv smokes: Vec<(u8, bool)>
+    /// The ways in which flat effects mix with the ground.
+    priv drapes: Vec<u8>
     priv spells: SpellBook
+    /// The pictures of beams.
+    priv strips: Map<str, Option<gfx.Texture>>
     priv keys: Map<CostumeKey, u32>
     priv props: Map<str, u32>
     priv made: Vec<Costume>
@@ -115,7 +122,7 @@ pub fn Costumes.open(chain: archive.Chain) -> Costumes {
 pub fn Costumes.of(move wardrobe: Wardrobe) -> Costumes {
     let moves = wardrobe.moves()
     Costumes {
-        wardrobe: move wardrobe, moves: move moves, names: Map.new(), shelf: [], textures: Map.new(), houses: Map.new(), broken: Set.new(), smokes: [], spells: no_spells(), keys: Map.new(), props: Map.new(),
+        wardrobe: move wardrobe, moves: move moves, names: Map.new(), shelf: [], textures: Map.new(), houses: Map.new(), broken: Set.new(), smokes: [], drapes: [], spells: no_spells(), strips: Map.new(), keys: Map.new(), props: Map.new(),
         made: [], waiting: [], picture: 0, files_at_once: 24, most_bytes: 1 << 30, stats: .{},
     }
 }
@@ -134,6 +141,7 @@ pub fn Costumes.close(move c: Costumes, dev: gfx.Device) needs { gfx.Gpu } {
     for m in c.shelf { dev.release_buffer(m.points); dev.release_buffer(m.indices) }
     c.houses.for_each({ _, h => h.release(dev) })
     c.textures.for_each({ _, x => if x.t is .Some(t) { dev.release_texture(t) } })
+    for x in c.strips.values() { if x is .Some(t) { dev.release_texture(t) } }
 }
 
 /// The number of a costume, which may not be ready yet.
@@ -374,7 +382,7 @@ fn Costumes.lacks_skin(c: Costumes, g: Guise) -> bool {
 fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Model, move skin: models.Skin, move joints: Joints) needs { gfx.Gpu } fails { gfx.Failed } {
     let bare = m.points.is_empty() || skin.indices.is_empty()
     // A model may be nothing but particles.
-    if bare && m.particles.is_empty() { let _ = c.broken.insert(name.clone()); return }
+    if bare && m.particles.is_empty() && m.ribbons.is_empty() { let _ = c.broken.insert(name.clone()); return }
     if bare { skin.draws = [] }
     let points = if m.points.is_empty() { dev.buffer("unit points", 48, gfx.VERTICES)? } else { dev.buffer_of("unit points", m.points, gfx.VERTICES)? }
     let bytes = Vec.with_capacity<u8>(skin.indices.len() * 2 + 2)
@@ -383,6 +391,8 @@ fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Mod
     while bytes.is_empty() || bytes.len() % 4 != 0 { bytes.push(0) }
     let indices = dev.buffer_of("unit indices", bytes, gfx.INDICES)?
     let on_card = m.points.len() + bytes.len()
+    let flats = if bare { [] } else { flats_of(m, skin) }
+    for f in flats { let b = drape_blend(skin.draws[f.draw.to_u64()].blend); if !c.drapes.contains(b) { c.drapes.push(b) } }
     m.points = []
     skin.indices = []
     let size = on_card + m.bytes()
@@ -392,8 +402,14 @@ fn Costumes.keep(mut c: Costumes, dev: gfx.Device, name: str, move m: models.Mod
     let keys: Vec<Option<models.Keys>> = []
     for _ in 0u64..n { keys.push(.None) }
     for q in m.particles { for lit in [false, q.is_lit()] { if !c.smokes.contains((q.blend, lit)) { c.smokes.push((q.blend, lit)) } } }
+    for r in m.ribbons {
+        if r.material == models.NONE { continue }
+        let how = m.materials[r.material.to_u64()]
+        let blend = std.num.min(how.blend, 6).to_u8()
+        for lit in [false, is_ribbon_lit(how.flags, blend)] { if !c.smokes.contains((blend, lit)) { c.smokes.push((blend, lit)) } }
+    }
     c.names.insert(name.clone(), c.shelf.len().to_u32())
-    c.shelf.push(UnitModel { m: move m, skin: move skin, joints: move joints, file: name.clone(), reach: if far.is_finite() { far * 1.5 + 1.0 } else { 50.0 }, points, indices, shines, keys: move keys, asked: Vec.filled(n, false), bytes: size })
+    c.shelf.push(UnitModel { m: move m, skin: move skin, joints: move joints, file: name.clone(), reach: if far.is_finite() { far * 1.5 + 1.0 } else { 50.0 }, points, indices, shines, flats: move flats, keys: move keys, asked: Vec.filled(n, false), bytes: size })
     c.stats.models += 1
     c.stats.model_bytes += size
 }
@@ -477,7 +493,9 @@ fn Costumes.finish(mut c: Costumes, p: Painter, id: u32) -> bool needs { gfx.Gpu
         batches.push(UnitBatch { draw: i.to_u32(), art, group: p.model_group(art, key, d.blend is .Holes)?, fading: .None, said: UNSAID })
     }
     c.made[id.to_u64()].batches = move batches
-    c.made[id.to_u64()].smoke = [c.picture_of(u.m, q.texture, textures).0 for q in u.m.particles]
+    let smoke: Vec<Option<gfx.Texture>> = [c.picture_of(u.m, q.texture, textures).0 for q in u.m.particles]
+    for r in u.m.ribbons { smoke.push(c.picture_of(u.m, r.texture, textures).0) }
+    c.made[id.to_u64()].smoke = move smoke
     c.made[id.to_u64()].model = .Some(shelf)
     c.made[id.to_u64()].is_ready = true
     c.stats.costumes += 1

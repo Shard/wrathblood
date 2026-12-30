@@ -1,0 +1,307 @@
+/// The world as it is drawn: the card, the painter, clothes, creatures, and the land in patches.
+///
+/// This is cameras/stage.blood without its own solid world: the land that the character walks on is here
+/// already, in `game.Country`, and lent. The two belong in a package of their own; a program can't be a
+/// dependency in Blood 0.0.26, so for now they are copies.
+namespace desktop
+
+struct Patch {
+    world: scene.World
+    waters: scene.Waters
+    foam: scene.Foam
+    map: Option<u32>
+    folder: str
+    /// Whose time it runs on: 0 for everything live, else a recording's number.
+    clock: u32
+    /// What its loader was told last.
+    at: [f32; 3]
+    far: f32
+    /// The number of its last journey, and whether all has come since.
+    turn: u32
+    here: bool
+    thirsty: bool
+    /// When a camera last looked.
+    used: f64
+    /// Where cameras looked from since the last `Stage.settle`.
+    eyes: Vec<[f32; 3]>
+    /// Who stands in water, by any of its cameras, and when that was.
+    waders: Vec<(scene.Wader, f64)>
+}
+
+struct Stage {
+    dev: gfx.Device
+    painter: scene.Painter
+    patches: Vec<Patch>
+    /// Each view has one of its own while it is drawn, since they remember where the eye was.
+    skies: Vec<scene.Sky>
+    free_skies: Vec<u64>
+    specks: scene.Specks
+    falling: scene.WeatherArt
+    costumes: scene.Costumes
+    maps: Map<u32, MapRow>
+    kinds: scene.WeatherKinds
+    dresser: Dresser
+    turns: u32
+    /// What to ask the other threads for. `Stage.post` sends it.
+    asks: Vec<Ask>
+    settled: f64
+    /// Files that were missing or broken, each once.
+    bad: Vec<str>
+}
+
+/// How far one sees, in yards.
+const FAR: f32 = 777.0
+/// How many patches stay although nobody looks.
+const KEPT: u64 = 4
+const KEPT_FOR: f64 = 60.0
+/// Nothing is there on any map, so whoever loads this has nothing left.
+const NOWHERE: [f32; 3] = [17000.0, 17000.0, 0.0]
+/// Cameras farther than this from the middle of a patch get another, in yards.
+const SPREAD: f32 = 400.0
+
+/// Opens the card and reads what every place needs.
+fn Stage.open(c: archive.Chain, w: u32, h: u32, samples: u32) -> Stage needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let dev = gfx.Device.open(.{})?
+    let p = scene.Painter.open(dev, .{ w, h, samples })?
+    let water = scene.WaterLoader.open(mut p, c)?
+    let specks = scene.Specks.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let falling = scene.WeatherArt.open(mut p, { path, mut out => scene.read_file(c, path, mut out) })?
+    let s = Stage {
+        dev, painter: move p, patches: [], skies: [], free_skies: [], specks: move specks, falling: move falling, costumes: scene.Costumes.open(c), maps: read_maps(c),
+        kinds: scene.WeatherKinds.read({ path, mut out => scene.read_file(c, path, mut out) }), dresser: Dresser.read({ path, mut out => scene.read_file(c, path, mut out) }),
+        turns: 0, asks: [.Wet(move water)], settled: 0.0, bad: [],
+    }
+    for m in s.falling.missing { s.note(m) }
+    for m in s.costumes.wardrobe.missing { s.note(m) }
+    move s
+}
+
+fn Stage.note(mut s: Stage, bad: str) { if s.bad.len() < 1000 && !s.bad.contains(bad) { s.bad.push(bad.clone()) } }
+
+fn Stage.close(move s: Stage, move shop: Shop) needs { gfx.Gpu } {
+    let Stage { dev, patches, specks, falling, costumes, .. } = move s
+    for p in move patches {
+        let Patch { world, waters, foam, .. } = move p
+        waters.close(dev)
+        foam.close(dev)
+        world.close()
+    }
+    let Shop { land, .. } = move shop
+    for l in move land { l.close() }
+    specks.close(dev)
+    falling.close(dev)
+    costumes.close(dev)
+    dev.close()
+}
+
+/// Sends what has gathered for the other threads.
+fn Stage.post(mut s: Stage, asks: std.sync.Channel<Ask>) { for x in move std.mem.take(mut s.asks) { let _ = asks.try_send(move x) } }
+
+// ---- patches ----
+
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 { ((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1])).sqrt() }
+
+priv fn Patch.fits(p: Patch, map: u32, clock: u32, at: [f32; 3]) -> bool { p.map == .Some(map) && p.clock == clock && apart(p.at, at) <= SPREAD }
+
+/// The patch to look at a place in, which may not be all there yet, or `.None` on a map that nobody knows.
+/// `have` is the one that the view had until now.
+fn Stage.patch_for(mut s: Stage, chain: archive.Chain, map: u32, clock: u32, at: [f32; 3], have: Option<u64>, seconds: f64) -> Option<u64> needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let found: Option<u64> = .None
+    if have is .Some(i) && s.patches[i].fits(map, clock, at) { found = have } else {
+        for i in 0u64..s.patches.len() {
+            if s.patches[i].fits(map, clock, at) && (found is .None || apart(s.patches[found ?? 0].at, at) > apart(s.patches[i].at, at)) { found = .Some(i) }
+        }
+    }
+    let i = found ?? {
+        let folder = if s.maps.get_view(map) is .Some(m) { m.folder.clone() } else { return .None }
+        let i = s.free_patch(chain, seconds)?
+        s.turns += 1
+        s.patches[i].map = .Some(map)
+        s.patches[i].folder = move folder
+        s.patches[i].clock = clock
+        s.patches[i].at = at
+        s.patches[i].far = FAR
+        s.patches[i].turn = s.turns
+        s.patches[i].here = false
+        s.patches[i].eyes.clear()
+        s.patches[i].waders.clear()
+        s.asks.push(.Go { patch: i, want: scene.Want { map, folder: s.patches[i].folder.clone(), at, far: FAR }, turn: s.turns })
+        i
+    }
+    s.patches[i].used = seconds
+    s.patches[i].eyes.push(at)
+    .Some(i)
+}
+
+/// Whether a view may still use a patch that it is about to leave.
+fn Stage.reaches(s: Stage, i: u64, map: u32, clock: u32, at: [f32; 3]) -> bool { s.patches[i].here && s.patches[i].map == .Some(map) && s.patches[i].clock == clock && apart(s.patches[i].at, at) <= SPREAD * 1.5 }
+
+/// One that nobody has looked at for the longest time, or a new one.
+priv fn Stage.free_patch(mut s: Stage, chain: archive.Chain, seconds: f64) -> u64 needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    if s.patches.len() >= KEPT {
+        let best: Option<u64> = .None
+        for i in 0u64..s.patches.len() { if s.patches[i].used < seconds - 1.0 && (best is .None || s.patches[i].used < s.patches[best ?? 0].used) { best = .Some(i) } }
+        if best is .Some(i) { return i }
+    }
+    let land = scene.Loader.open(mut s.painter)?
+    let foam = scene.Foam.open(mut s.painter, { path, mut out => scene.read_file(chain, path, mut out) })?
+    s.patches.push(Patch {
+        world: scene.World.open(land), waters: scene.Waters.new(), foam: move foam, map: .None, folder: "", clock: 0, at: [0.0; 3], far: FAR, turn: 0, here: false, thirsty: false, used: seconds, eyes: [], waders: [],
+    })
+    s.asks.push(.Land(move land))
+    s.patches.len() - 1
+}
+
+/// Where a loader should look from so that it has what several eyes see, and how far.
+fn middle(eyes: [[f32; 3]]) -> ([f32; 3], f32) {
+    let (lo, hi) = (eyes[0], eyes[0])
+    for e in eyes { for k in 0u64..3 { lo[k] = lo[k].min(e[k]); hi[k] = hi[k].max(e[k]) } }
+    let at = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+    let far = 0.0f32
+    for e in eyes { far = far.max(apart(e, at)) }
+    (at, FAR + far)
+}
+
+/// Tells the loaders where their cameras are by now. Four times a second is enough.
+fn Stage.settle(mut s: Stage, seconds: f64) {
+    if seconds - s.settled < 0.25 { return }
+    s.settled = seconds
+    for i in 0u64..s.patches.len() {
+        if s.patches[i].eyes.is_empty() { continue }
+        let (at, far) = middle(s.patches[i].eyes)
+        s.patches[i].eyes.clear()
+        let map = s.patches[i].map ?? 0
+        if apart(at, s.patches[i].at) > 10.0 || (far - s.patches[i].far).abs() > 10.0 {
+            s.patches[i].at = at
+            s.patches[i].far = far
+            s.asks.push(.Go { patch: i, want: scene.Want { map, folder: s.patches[i].folder.clone(), at, far }, turn: 0 })
+        }
+        s.patches[i].waders.retain({ w => seconds - w.1 < 0.5 })
+    }
+    let full = 0u64
+    let oldest: Option<u64> = .None
+    for i in 0u64..s.patches.len() {
+        if s.patches[i].map is .None { continue }
+        full += 1
+        if s.patches[i].used < seconds - KEPT_FOR && (oldest is .None || s.patches[i].used < s.patches[oldest ?? 0].used) { oldest = .Some(i) }
+    }
+    if full > KEPT && oldest is .Some(i) {
+        let map = s.patches[i].map ?? 0
+        s.turns += 1
+        s.asks.push(.Go { patch: i, want: scene.Want { map, folder: s.patches[i].folder.clone(), at: NOWHERE, far: 1.0 }, turn: s.turns })
+        s.patches[i].map = .None
+        s.patches[i].here = false
+        s.patches[i].turn = s.turns
+        s.patches[i].used = 0.0
+    }
+}
+
+/// Takes in what the other threads sent. Of parcels at most one, since that takes time. True when there may
+/// be more.
+fn Stage.arrive(mut s: Stage, news: std.sync.Channel<News>) -> bool needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let n = match news.try_recv() { .Ok(n) => move n, .Err(_) => return false }
+    match move n {
+        .Trouble(e) => fail e,
+        .Water { patch, news } => {
+            s.patches[patch].waters.hold(move news)
+            s.patches[patch].thirsty = false
+            s.ask_water(patch)
+        },
+        .World { patch, parcel, turn, done } => {
+            for b in parcel.bad { s.note(b) }
+            // One from before the patch went elsewhere counts too: parcels come in the order they were made.
+            s.patches[patch].world.hold(move parcel, mut s.painter)?
+            if done && turn == s.patches[patch].turn { s.patches[patch].here = true }
+            s.ask_water(patch)
+        },
+    }
+    true
+}
+
+priv fn Patch.lacks(mut p: Patch, d: gfx.Device) -> scene.WaterWant needs { gfx.Gpu } { p.waters.want(p.world, p.folder, d) }
+/// Rings and wakes round everybody who stands in its water, whichever camera sees them.
+priv fn Patch.stir(mut p: Patch, seconds: f64) {
+    let waders: Vec<scene.Wader> = [w.0 for w in p.waders]
+    p.foam.pass(waders, p.waters, p.world, seconds)
+}
+
+/// One request at a time, or the same water would be asked for twice.
+priv fn Stage.ask_water(mut s: Stage, i: u64) needs { gfx.Gpu } {
+    if s.patches[i].thirsty { return }
+    let want = s.patches[i].lacks(s.dev)
+    if want.is_empty() { return }
+    s.patches[i].thirsty = true
+    s.asks.push(.Water { patch: i, want: move want })
+}
+
+// ---- skies ----
+
+fn Stage.take_sky(mut s: Stage, chain: archive.Chain) -> u64 needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    if s.free_skies.try_pop() is .Some(i) { return i }
+    let k = scene.Sky.open(mut s.painter, { path, mut out => scene.read_file(chain, path, mut out) })?
+    for m in k.missing { s.note(m) }
+    s.skies.push(move k)
+    s.skies.len() - 1
+}
+
+// ---- a picture ----
+
+/// What one view of the world remembers from picture to picture.
+struct Scenery {
+    eye: scene.Eye
+    hour: scene.Hour
+    weather: scene.Weather
+    /// Who is there. `Stage.view` puts them on the ground.
+    units: Vec<scene.Unit>
+    cast: scene.Cast
+    sky: u64
+}
+
+/// Lets some seconds pass for an eye that has only just opened, so that the fog of its room, the weather and
+/// the glare of the sun have come to rest.
+fn Stage.warm(mut s: Stage, mut c: Scenery, i: u64, l: ground.Land, chain: archive.Chain, seconds: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let map = c.hour.map
+    for k in 1u64..=5 {
+        let at = seconds - (6 - k).to_f64()
+        s.painter.begin(c.eye, at)
+        let _ = c.hour.look(s.painter.sight, mut s.patches[i].world, l)
+        let feet = [c.eye.at[0], c.eye.at[1], c.eye.at[2] - scene.EYE_HEIGHT]
+        c.weather.pass(.{ seconds: at, eye: c.eye.at, feet, yaw: c.eye.yaw, hidden: scene.hides_weather(s.patches[i].world) }, { at => if l.floor(map, at, 250.0) is .Some(f) { .Some(f.z) } else { .None } })
+        c.hour.storm = c.weather.storm
+        s.skies[c.sky].add(mut s.painter, c.hour, { at => l.height(map, at[0], at[1]) })?
+        if s.skies[c.sky].wants is .Some(name) { s.skies[c.sky].bring(mut s.painter, name.clone(), { path, mut out => scene.read_file(chain, path, mut out) })? }
+    }
+}
+
+/// Puts together what an eye sees in a patch. `Painter.finish` then draws it. `seconds` is on the patch's
+/// clock.
+fn Stage.view(mut s: Stage, mut c: Scenery, i: u64, l: ground.Land, chain: archive.Chain, seconds: f64) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let map = c.hour.map
+    s.painter.begin(c.eye, seconds)
+    // First what walls hide, since everything else goes by it.
+    let _ = c.hour.look(s.painter.sight, mut s.patches[i].world, l)
+    let feet = [c.eye.at[0], c.eye.at[1], c.eye.at[2] - scene.EYE_HEIGHT]
+    c.weather.pass(.{ seconds, eye: c.eye.at, feet, yaw: c.eye.yaw, hidden: scene.hides_weather(s.patches[i].world) }, { at => if l.floor(map, at, 250.0) is .Some(f) { .Some(f.z) } else { .None } })
+    c.hour.storm = c.weather.storm
+    s.skies[c.sky].add(mut s.painter, c.hour, { at => l.height(map, at[0], at[1]) })?
+    if s.skies[c.sky].wants is .Some(name) { s.skies[c.sky].bring(mut s.painter, name.clone(), { path, mut out => scene.read_file(chain, path, mut out) })? }
+    s.patches[i].world.add(mut s.painter)?
+    s.patches[i].waters.add(s.patches[i].world, mut s.painter)?
+    let units: Vec<scene.Unit> = Vec.with_capacity(c.units.len())
+    for u in c.units {
+        let x = u.settled(map, l, s.patches[i].world, mut s.painter)
+        // Behind a wall it is nothing, and else as faint as it was.
+        x.alpha = x.alpha.min(u.alpha)
+        if x.water is .Some(_) {
+            s.patches[i].waders.retain({ w => w.0.id != x.guid })
+            s.patches[i].waders.push((.{ id: x.guid, feet: x.at, facing: x.facing, size: x.size, water: x.water, flags: .Some(x.doing.flags) }, seconds))
+        }
+        units.push(x)
+    }
+    s.patches[i].stir(seconds)
+    s.patches[i].foam.add(mut s.painter)?
+    c.cast.add(mut s.costumes, mut s.painter, chain, units)?
+    c.cast.shade(mut s.painter, map, l)?
+    s.specks.add(mut s.painter, c.hour.under)?
+    s.falling.add(mut s.painter, c.weather)?
+}

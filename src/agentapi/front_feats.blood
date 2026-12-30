@@ -1,0 +1,593 @@
+/// Achievements and statistics: their window, the list of tracked ones, and comparing with somebody.
+///
+/// From wrathplus-ui/src/script/wrath_achievement{s,_listing,_progress,_format,_tracked}.rs. What we have
+/// achieved is `play.Achievements`; it is kept from the login on for a session with an interface.
+///
+/// Left out: averages for a day, since `play` doesn't keep when a part was counted (the total stands there
+/// instead), the five statistics that changed last, and the clocks of timed parts.
+namespace agentapi
+
+struct FeatFolder { id: u32, parent: i32, name: str }
+
+/// What the window needs besides the tables: one for the process, a part of `Atlas`.
+struct FeatLists {
+    folders: Vec<FeatFolder> = [],
+    /// An achievement and the step after it in its series.
+    steps: Vec<(u32, u32)> = [],
+    /// An achievement and one of its rows in Achievement_Criteria, in the order of that file.
+    parts: Vec<(u32, u32)> = [],
+}
+
+/// Of a session: what stands beside the map, ten at most, the oldest first.
+struct FeatMind { tracked: Vec<u32> = [] }
+
+const MOST_TRACKED: u64 = 10
+
+/// Achievement.41
+const FEAT_STATISTIC: u32 = 0x1
+const FEAT_HIDDEN: u32 = 0x2
+const FEAT_SUM: u32 = 0x8
+const FEAT_MOST: u32 = 0x10
+const FEAT_MET: u32 = 0x20
+const FEAT_BAR: u32 = 0x80
+const FEAT_NO_TIE: u32 = 0x400
+/// Shown only once it is earned.
+const FEAT_SECRET: u32 = 0x800
+/// Achievement_Criteria.26
+const PART_BAR: u32 = 0x1
+const PART_HIDDEN: u32 = 0x2
+const PART_DATE: u32 = 0x10
+const PART_MONEY: u32 = 0x20
+
+const FEATS_OF_STRENGTH: u32 = 81
+const STATISTICS: i32 = 1
+/// Instead of a category.
+const EVERY_FEAT: i64 = -1
+const EVERY_STATISTIC: i64 = -2
+
+fn FeatLists.build(t: play.Tables, folders: [u8]) -> FeatLists {
+    let l = FeatLists {}
+    with_rows(folders, 20, { r => l.folders.push(FeatFolder { id: r.id(), parent: r.i32(1), name: text_of(r.local(2)) }) })
+    let all = t.table(.Achievements)
+    for i in 0u64..all.len() { if all.at(i) is .Some(r) && r.u32(3) != 0 { l.steps.push((r.u32(3), r.id())) } }
+    let parts = t.table(.AchievementParts)
+    l.parts.reserve(parts.len())
+    for i in 0u64..parts.len() { if parts.at(i) is .Some(r) { l.parts.push((r.u32(1), i.to_u32())) } }
+    l.steps.sort_by({ (a: (u32, u32), b: (u32, u32)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), o => o } })
+    l.parts.sort_by({ (a: (u32, u32), b: (u32, u32)) -> std.Ordering => match a.0.cmp(b.0) { .Equal => a.1.cmp(b.1), o => o } })
+    l
+}
+
+/// The first place in a sorted list whose key isn't below `id`.
+priv fn first_of(all: [(u32, u32)], id: u32) -> u64 {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if all[mid].0 < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn FeatLists.next(l: FeatLists, id: u32) -> Option<u32> {
+    let i = first_of(l.steps, id)
+    if i < l.steps.len() && l.steps[i].0 == id { .Some(l.steps[i].1) } else { .None }
+}
+
+/// The rows of the parts that count for an achievement: its own, or those of the one it stands for.
+///
+/// With `hidden` false those that a list doesn't show are left out.
+priv fn FeatLists.parts_of(l: FeatLists, c: game.Call, feat: gamedata.Row, hidden: bool = true) -> Vec<gamedata.Row> {
+    let out: Vec<gamedata.Row> = []
+    let owner = if feat.u32(61) == 0 { feat.id() } else { feat.u32(61) }
+    let i = first_of(l.parts, owner)
+    while i < l.parts.len() && l.parts[i].0 == owner {
+        if c.see.tables.table(.AchievementParts).at(l.parts[i].1.to_u64()) is .Some(r) && (hidden || r.u32(26) & PART_HIDDEN == 0) { out.push(r) }
+        i += 1
+    }
+    out
+}
+
+/// What we and the one we compare with have, for one question.
+struct FeatSight { ours: Map<u32, u32>, theirs: Map<u32, u32>, our_list: Vec<u32>, their_list: Vec<u32>, side: i32, their_side: i32 }
+
+/// 0 the Horde, 1 the Alliance, -1 for whoever isn't in view.
+priv fn feat_side(c: game.Call, who: u64) -> i32 {
+    let .Some(r) = c.see.tables.data.race(c.see.race(who)) else { return -1 }
+    let .Some(t) = c.see.tables.data.faction_template(r.faction_template()) else { return -1 }
+    if t.group_mask() & 2 != 0 { 1 } else if t.group_mask() & 4 != 0 { 0 } else { -1 }
+}
+
+priv fn feat_sight(c: game.Call) -> FeatSight {
+    let a = c.game.play.achievements
+    let s = FeatSight { ours: Map.new(), theirs: Map.new(), our_list: [], their_list: [], side: feat_side(c, c.see.me()), their_side: -1 }
+    a.each(.Ours, { d => let _ = s.ours.insert(d.id, d.date); s.our_list.push(d.id) })
+    a.each(.Theirs, { d => let _ = s.theirs.insert(d.id, d.date); s.their_list.push(d.id) })
+    if a.other() != 0 { s.their_side = feat_side(c, a.other()) }
+    s
+}
+
+priv fn in_folder(r: gamedata.Row, folder: i64) -> bool {
+    if folder == EVERY_FEAT { return r.u32(41) & FEAT_STATISTIC == 0 }
+    if folder == EVERY_STATISTIC { return r.u32(41) & FEAT_STATISTIC != 0 }
+    r.u32(38).to_i64() == folder
+}
+
+priv fn for_side(r: gamedata.Row, side: i32) -> bool { r.i32(1) == -1 || side == -1 || r.i32(1) == side }
+
+/// We have a later step of the same series.
+priv fn FeatSight.passed(s: FeatSight, l: FeatLists, id: u32) -> bool { if l.next(id) is .Some(n) { s.ours.contains(n) } else { false } }
+
+/// The achievements of a category in the order of the window: those of both, ours, the other's, and then the
+/// table, where a series shows its first step that isn't earned.
+priv fn feats_in(c: game.Call, l: FeatLists, folder: i64) -> Vec<u32> {
+    let s = feat_sight(c)
+    let table = c.see.tables.table(.Achievements)
+    let every = folder == EVERY_FEAT || folder == EVERY_STATISTIC
+    let out: Vec<u32> = []
+    for pass in 0u32..3 {
+        let count = if pass == 2 { s.their_list.len() } else { s.our_list.len() }
+        for i in 0u64..count {
+            let id = if pass == 2 { s.their_list[i] } else { s.our_list[i] }
+            if match pass { 0 => !s.theirs.contains(id), 1 => s.theirs.contains(id), _ => s.ours.contains(id) } { continue }
+            let .Some(r) = table.find(id) else { continue }
+            if in_folder(r, folder) && (if every { r.u32(41) & FEAT_HIDDEN == 0 } else { !s.passed(l, id) }) { out.push(id) }
+        }
+    }
+    if folder == FEATS_OF_STRENGTH.to_i64() { return out }
+    let last = 0u32
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if !in_folder(r, folder) || !for_side(r, s.side) { continue }
+        let earned = s.ours.contains(r.id()) || s.theirs.contains(r.id())
+        if every {
+            if r.u32(41) & (FEAT_SECRET | FEAT_HIDDEN) == 0 && r.u32(38) != FEATS_OF_STRENGTH && (folder == EVERY_STATISTIC || !earned) { out.push(r.id()) }
+        } else if last != 0 && last == r.u32(3) { last = r.id() } else if !earned && r.u32(41) & FEAT_SECRET == 0 {
+            out.push(r.id())
+            last = r.id()
+        }
+    }
+    out
+}
+
+/// How many a category has, and how many of them we have.
+priv fn feats_count(c: game.Call, l: FeatLists, folder: i64, whole: bool) -> (i64, i64) {
+    let s = feat_sight(c)
+    let table = c.see.tables.table(.Achievements)
+    let whole = whole || folder == EVERY_FEAT || folder == EVERY_STATISTIC
+    let (total, done, others, last) = (0i64, 0i64, 0i64, 0u32)
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if !in_folder(r, folder) || r.u32(41) & FEAT_HIDDEN != 0 { continue }
+        let (ours, theirs) = (s.ours.contains(r.id()), s.theirs.contains(r.id()))
+        if !for_side(r, s.side) && !theirs { continue }
+        if !(r.u32(38) != FEATS_OF_STRENGTH && r.u32(41) & FEAT_SECRET == 0) && !ours && !theirs { continue }
+        if last == 0 || last != r.u32(3) {
+            if ours {
+                if !s.passed(l, r.id()) || whole { total += 1; done += 1 }
+            } else if theirs { others += 1 } else {
+                last = r.id()
+                total += 1
+            }
+        } else {
+            last = r.id()
+            if whole { total += 1 } else if theirs { others += 1 }
+        }
+    }
+    if folder == FEATS_OF_STRENGTH.to_i64() { total = done }
+    (total + others, done)
+}
+
+/// All that count for the summary, and how many of them somebody has.
+priv fn feats_done(c: game.Call, whose: play.Whose) -> (i64, i64) {
+    let s = feat_sight(c)
+    let table = c.see.tables.table(.Achievements)
+    let (total, done) = (0i64, 0i64)
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if r.u32(41) & (FEAT_STATISTIC | FEAT_HIDDEN) != 0 || r.u32(38) == FEATS_OF_STRENGTH { continue }
+        if !for_side(r, if whose == .Ours { s.side } else { s.their_side }) { continue }
+        if (if whose == .Ours { s.ours.contains(r.id()) } else { s.theirs.contains(r.id()) }) { done += 1 } else if r.u32(41) & FEAT_SECRET != 0 { continue }
+        total += 1
+    }
+    (total, done)
+}
+
+/// Month, day and the year since 2000.
+priv fn feat_date(packed: u32) -> [u32; 3] { [((packed >> 20) & 0xf) + 1, ((packed >> 14) & 0x3f) + 1, (packed >> 24) & 0x1f] }
+
+priv fn push_date(vm: luavm.Vm, packed: u32) needs { luavm.Lua } { for n in feat_date(packed) { vm.push(n.to_f64()) } }
+
+/// Copper as the windows show it, with the pictures of coins.
+priv fn coins_text(copper: u64) -> str {
+    let n = (copper & 0xffff_ffff).to_u32()
+    let out: Vec<str> = []
+    for (name, worth) in [("Gold", 10_000u32), ("Silver", 100u32), ("Copper", 1u32)] {
+        let k = n / worth
+        n = n % worth
+        if k != 0 || (worth == 1 && out.is_empty()) { out.push("$k|TInterface\\MoneyFrame\\UI-${name}Icon:0:0:2:0|t") }
+    }
+    std.text.join(out, " ")
+}
+
+/// What the parts of an achievement came to together.
+struct FeatTally { sum: u64 = 0, most: u64 = 0, most_text: str = "", met: u64 = 0, last: u64 = 0, last_flags: u32 = 0 }
+
+priv fn needed_of(part: gamedata.Row) -> u64 { let n = part.i32(4); if n < 0 { std.u64.MAX } else { n.to_u64() } }
+
+priv fn feat_tally(c: game.Call, whose: play.Whose, parts: [gamedata.Row], rule: u32) -> FeatTally {
+    let t = FeatTally {}
+    let tie = false
+    for p in parts {
+        let n = c.game.play.achievements.counter(whose, p.id())
+        if n == 0 { continue }
+        t.sum = t.sum.saturating_add(n)
+        if n > t.most { t.most = n; t.most_text = text_of(p.local(9)); tie = false } else if n == t.most { tie = true }
+        if n >= needed_of(p) { t.met += 1 }
+        t.last = n
+        t.last_flags = p.u32(26)
+    }
+    if tie && rule & FEAT_NO_TIE != 0 { t.most_text = "" }
+    t
+}
+
+/// How far it is, in words and as a number. `part` is the one it is about, none for a statistic.
+priv fn feat_text(feat: gamedata.Row, t: FeatTally, part: Option<gamedata.Row>, part_flags: u32, earned: bool, needed: u32, count: u64) -> (str, u64) {
+    let flags = feat.u32(41)
+    let statistic = flags & FEAT_STATISTIC != 0
+    let none: str = if statistic { "--" } else { "0" }
+    let (text, value): (str, u64) = ("", 0)
+    if flags & FEAT_SUM != 0 {
+        value = t.sum
+        text = if part_flags & PART_MONEY != 0 { coins_text(value) } else if value == 0 { none.clone() } else { "$value" }
+    } else if flags & FEAT_MOST != 0 {
+        value = t.most
+        text = if value == 0 { none.clone() } else if statistic && !t.most_text.is_empty() { "$value (${t.most_text})" } else { "$value" }
+    } else if flags & FEAT_MET != 0 {
+        value = t.met
+        text = if value == 0 { none.clone() } else { "$value" }
+    } else if count == 0 {
+        // One that was earned without anything counted has it all.
+        if part is .Some(p) && earned && feat.u32(60) == 0 { value = needed_of(p) }
+        text = if part_flags & PART_MONEY != 0 && (value != 0 || part_flags & PART_BAR != 0) { coins_text(value) } else if value == 0 { none.clone() } else { "$value" }
+    } else {
+        value = count
+        if !statistic && part is .Some(p) { value = std.num.min(value, needed_of(p)) }
+        text = if part_flags & PART_DATE != 0 {
+            let d = feat_date((value & 0xffff_ffff).to_u32())
+            "${two(d[0])}/${two(d[1])}/${d[2] + 2000}"
+        } else if part_flags & PART_MONEY != 0 { coins_text(value) } else { "$value" }
+    }
+    if part is .Some(p) && part_flags & PART_BAR != 0 {
+        let of = if needed != 0 { needed.to_u64() } else { needed_of(p) }
+        text = "$text / ${if part_flags & PART_MONEY != 0 { coins_text(of) } else { "$of" }}"
+    }
+    (text, value)
+}
+
+priv fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+@derive(Copy, Show, bind.Pack)
+pub enum FeatFn {
+    CanShowAchievementUI, HasCompletedAnyAchievement, GetCategoryList, GetStatisticsCategoryList, GetCategoryInfo, GetCategoryNumAchievements,
+    GetComparisonCategoryNumAchievements, GetAchievementInfo, GetAchievementInfoFromCriteria, GetNumCompletedAchievements, GetTotalAchievementPoints,
+    GetLatestCompletedAchievements, GetNumComparisonCompletedAchievements, GetComparisonAchievementPoints, GetLatestCompletedComparisonAchievements,
+    GetNextAchievement, GetPreviousAchievement, GetStatistic, GetComparisonStatistic, GetAchievementComparisonInfo, SetAchievementComparisonUnit,
+    ClearAchievementComparisonUnit, GetLatestUpdatedStats, GetLatestUpdatedComparisonStats, GetAchievementCategory, GetAchievementNumCriteria,
+    GetAchievementCriteriaInfo, GetAchievementNumRewards, GetAchievementReward, GetAchievementLink, AddTrackedAchievement, RemoveTrackedAchievement,
+    IsTrackedAchievement, GetNumTrackedAchievements, GetTrackedAchievements,
+}
+
+fn FeatFn.doc(f: FeatFn) -> str {
+    match f {
+        .CanShowAchievementUI => "CanShowAchievementUI() -> true once the server has sent our list",
+        .HasCompletedAnyAchievement => "HasCompletedAnyAchievement() -> bool",
+        .GetCategoryList => "GetCategoryList([table]) -> table of category IDs",
+        .GetStatisticsCategoryList => "GetStatisticsCategoryList([table]) -> table of category IDs",
+        .GetCategoryInfo => "GetCategoryInfo(categoryID) -> name, parentID, flags",
+        .GetCategoryNumAchievements => "GetCategoryNumAchievements(categoryID [, all]) -> total, completed",
+        .GetComparisonCategoryNumAchievements => "GetComparisonCategoryNumAchievements(categoryID) -> completed",
+        .GetAchievementInfo => "GetAchievementInfo(achievementID | categoryID, index) -> id, name, points, completed, month, day, year, description, flags, icon, reward",
+        .GetAchievementInfoFromCriteria => "GetAchievementInfoFromCriteria(criteriaID) -> id, name, points, description, flags, icon, reward",
+        .GetNumCompletedAchievements => "GetNumCompletedAchievements() -> total, completed",
+        .GetTotalAchievementPoints => "GetTotalAchievementPoints() -> points",
+        .GetLatestCompletedAchievements => "GetLatestCompletedAchievements() -> up to five IDs",
+        .GetNumComparisonCompletedAchievements => "GetNumComparisonCompletedAchievements() -> total, completed",
+        .GetComparisonAchievementPoints => "GetComparisonAchievementPoints() -> points",
+        .GetLatestCompletedComparisonAchievements => "GetLatestCompletedComparisonAchievements() -> up to five IDs",
+        .GetNextAchievement => "GetNextAchievement(achievementID) -> id, completed",
+        .GetPreviousAchievement => "GetPreviousAchievement(achievementID) -> id",
+        .GetStatistic => "GetStatistic(achievementID) -> text",
+        .GetComparisonStatistic => "GetComparisonStatistic(achievementID) -> text",
+        .GetAchievementComparisonInfo => "GetAchievementComparisonInfo(achievementID) -> completed, month, day, year, flags",
+        .SetAchievementComparisonUnit => "SetAchievementComparisonUnit(\"unit\") -> 1: INSPECT_ACHIEVEMENT_READY answers",
+        .ClearAchievementComparisonUnit => "ClearAchievementComparisonUnit()",
+        .GetLatestUpdatedStats => "GetLatestUpdatedStats(): nothing yet",
+        .GetLatestUpdatedComparisonStats => "GetLatestUpdatedComparisonStats(): nothing yet",
+        .GetAchievementCategory => "GetAchievementCategory(achievementID) -> categoryID",
+        .GetAchievementNumCriteria => "GetAchievementNumCriteria(achievementID) -> number",
+        .GetAchievementCriteriaInfo => "GetAchievementCriteriaInfo(achievementID, index | criteriaID) -> text, type, completed, quantity, required, player, flags, assetID, quantityText, criteriaID",
+        .GetAchievementNumRewards => "GetAchievementNumRewards(achievementID) -> 1",
+        .GetAchievementReward => "GetAchievementReward(achievementID, index) -> points",
+        .GetAchievementLink => "GetAchievementLink(achievementID) -> link",
+        .AddTrackedAchievement => "AddTrackedAchievement(achievementID)",
+        .RemoveTrackedAchievement => "RemoveTrackedAchievement(achievementID)",
+        .IsTrackedAchievement => "IsTrackedAchievement(achievementID) -> bool",
+        .GetNumTrackedAchievements => "GetNumTrackedAchievements() -> number",
+        .GetTrackedAchievements => "GetTrackedAchievements() -> IDs",
+    }
+}
+
+/// Whether a category belongs to the statistics.
+priv fn FeatLists.counts(l: FeatLists, folder: FeatFolder) -> bool {
+    let at = folder.parent
+    for _ in 0u32..16 {
+        if at == STATISTICS { return true }
+        if l.folders.find_index({ f => f.id.to_i64() == at.to_i64() }) is .Some(i) { at = l.folders[i].parent } else { return false }
+    }
+    false
+}
+
+/// Of the one it asks for, an achievement that the window may show.
+priv fn feat_row(c: game.Call, id: u32) -> Option<gamedata.Row> {
+    let r = c.see.tables.table(.Achievements).find(id)?
+    if r.u32(41) & FEAT_HIDDEN != 0 { .None } else { .Some(r) }
+}
+
+fn Mind.untrack(mut m: Mind, id: u32, now: u64) {
+    if m.agents.front.is_empty() { return }
+    let had = m.agents.front[0].feats.tracked.len()
+    m.agents.front[0].feats.tracked.retain({ x => x != id })
+    if m.agents.front[0].feats.tracked.len() == had { return }
+    m.events.add("TRACKED_ACHIEVEMENT_UPDATE", now)
+    m.events.int(id.to_i64())
+}
+
+fn FeatFn.call(f: FeatFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    let l = goods.atlas.feats
+    let first = vm.num(1)
+    let id = if first is .Some(n) && n >= 0.0 && n < 4.0e9 { n.to_u32() } else { 0 }
+    // All of these want a number first.
+    if first is .None {
+        match f {
+            .GetCategoryInfo | .GetCategoryNumAchievements | .GetComparisonCategoryNumAchievements | .GetAchievementInfo | .GetAchievementInfoFromCriteria | .GetNextAchievement
+            | .GetPreviousAchievement | .GetStatistic | .GetComparisonStatistic | .GetAchievementComparisonInfo | .GetAchievementCategory | .GetAchievementNumCriteria
+            | .GetAchievementCriteriaInfo | .GetAchievementNumRewards | .GetAchievementReward | .GetAchievementLink | .AddTrackedAchievement | .RemoveTrackedAchievement
+            | .IsTrackedAchievement => {
+                return vm.fail("Usage: ${f.doc()}")
+            },
+            _ => (),
+        }
+    }
+    let folder = cut_number(first ?? 0.0).to_i64()
+    match f {
+        .CanShowAchievementUI => { vm.push_bool(c.game.play.achievements.known(.Ours)); 1 },
+        .HasCompletedAnyAchievement => { vm.push_bool(!feat_sight(c).our_list.is_empty()); 1 },
+        .GetCategoryList | .GetStatisticsCategoryList => {
+            if vm.kind(1) is .Table { vm.push_copy(1) } else { vm.push_table() }
+            let n = 0u32
+            for x in l.folders {
+                let under = l.counts(x)
+                if if f is .GetStatisticsCategoryList { !under } else { under || x.id.to_i64() == STATISTICS.to_i64() } { continue }
+                n += 1
+                vm.push(x.id.to_f64())
+                let _ = vm.put_at(-2, n)
+            }
+            1
+        },
+        .GetCategoryInfo => {
+            let .Some(i) = l.folders.find_index({ x => x.id.to_i64() == folder }) else { return 0 }
+            vm.push_text(l.folders[i].name)
+            vm.push(if l.folders[i].parent == STATISTICS { -1.0 } else { l.folders[i].parent.to_f64() })
+            vm.push(0.0)
+            3
+        },
+        .GetCategoryNumAchievements => {
+            let (total, done) = feats_count(c, l, folder, vm.kind(2) is .Bool && switch_at(vm, 2, false))
+            vm.push(total.to_f64())
+            vm.push(done.to_f64())
+            2
+        },
+        .GetComparisonCategoryNumAchievements => {
+            let s = feat_sight(c)
+            let n = 0u32
+            for x in s.their_list {
+                if feat_row(c, x) is .Some(r) && in_folder(r, folder) && for_side(r, s.their_side) && (folder < 0 || !s.passed(l, x)) { n += 1 }
+            }
+            vm.push(n.to_f64())
+            1
+        },
+        .GetAchievementInfo => {
+            if vm.num(2) is .Some(n) {
+                let all = feats_in(c, l, folder)
+                let at = cut_number(n)
+                if at < 1 || at.to_u64() > all.len() { return 0 }
+                id = all[(at - 1).to_u64()]
+            }
+            let .Some(r) = feat_row(c, id) else { return 0 }
+            let date = c.game.play.achievements.date(.Ours, id)
+            if r.u32(41) & FEAT_SECRET != 0 && date is .None { return 0 }
+            vm.push(id.to_f64())
+            vm.push_bytes(r.local(4))
+            vm.push(r.u32(39).to_f64())
+            vm.push_bool(date is .Some(_))
+            if date is .Some(d) { push_date(vm, d) } else { for _ in 0u32..3 { vm.push_nil() } }
+            vm.push_bytes(r.local(21))
+            vm.push(r.u32(41).to_f64())
+            put_icon(c, vm, r.u32(42))
+            vm.push_bytes(r.local(43))
+            11
+        },
+        .GetAchievementInfoFromCriteria => {
+            let .Some(p) = c.see.tables.table(.AchievementParts).find(id) else { return 0 }
+            let .Some(r) = c.see.tables.table(.Achievements).find(p.u32(1)) else { return 0 }
+            vm.push(r.id().to_f64())
+            vm.push_bytes(r.local(4))
+            vm.push(r.u32(39).to_f64())
+            vm.push_bytes(r.local(21))
+            vm.push(r.u32(41).to_f64())
+            put_icon(c, vm, r.u32(42))
+            vm.push_bytes(r.local(43))
+            7
+        },
+        .GetNumCompletedAchievements | .GetNumComparisonCompletedAchievements => {
+            let (total, done) = feats_done(c, if f is .GetNumCompletedAchievements { .Ours } else { .Theirs })
+            vm.push(total.to_f64())
+            vm.push(done.to_f64())
+            2
+        },
+        .GetTotalAchievementPoints => { vm.push(c.game.play.achievements.points(.Ours, c.see).to_f64()); 1 },
+        .GetComparisonAchievementPoints => { vm.push(c.game.play.achievements.points(.Theirs, c.see).to_f64()); 1 },
+        .GetLatestCompletedAchievements | .GetLatestCompletedComparisonAchievements => {
+            let s = feat_sight(c)
+            let n = 0i32
+            for x in if f is .GetLatestCompletedAchievements { s.our_list } else { s.their_list } {
+                if n == 5 { break }
+                if c.see.tables.table(.Achievements).find(x) is .Some(r) && r.u32(41) & FEAT_STATISTIC != 0 { continue }
+                vm.push(x.to_f64())
+                n += 1
+            }
+            n
+        },
+        .GetNextAchievement => {
+            let .Some(n) = l.next(id) else { return 0 }
+            vm.push(n.to_f64())
+            if c.game.play.achievements.date(.Ours, n) is .None { return 1 }
+            vm.push_bool(true)
+            2
+        },
+        .GetPreviousAchievement => {
+            let .Some(r) = c.see.tables.table(.Achievements).find(id) else { return 0 }
+            if r.u32(3) == 0 { return 0 }
+            vm.push(r.u32(3).to_f64())
+            1
+        },
+        .GetStatistic | .GetComparisonStatistic => {
+            let .Some(r) = c.see.tables.table(.Achievements).find(id) else { return 0 }
+            let whose: play.Whose = if f is .GetStatistic { .Ours } else { .Theirs }
+            let t = feat_tally(c, whose, l.parts_of(c, r), r.u32(41))
+            vm.push_text(feat_text(r, t, .None, t.last_flags, false, 0, t.last).0)
+            1
+        },
+        .GetAchievementComparisonInfo => {
+            let .Some(d) = c.game.play.achievements.date(.Theirs, id) else { return 0 }
+            let .Some(r) = c.see.tables.table(.Achievements).find(id) else { return 0 }
+            vm.push_bool(true)
+            push_date(vm, d)
+            vm.push(r.u32(41).to_f64())
+            5
+        },
+        .SetAchievementComparisonUnit => {
+            if vm.text(1) is .None { return vm.fail("Usage: AddAchievementComparisonUnit(unitToken)") }
+            let who = unit_at(c, m, vm, 1)
+            if who == 0 { return 0 }
+            let _ = c.game.play.achievements.compare(who, c.see, mut c.kit.tx)
+            vm.push(1.0)
+            1
+        },
+        .ClearAchievementComparisonUnit => { let _ = c.game.play.achievements.compare(0, c.see, mut c.kit.tx); 0 },
+        .GetLatestUpdatedStats | .GetLatestUpdatedComparisonStats => 0,
+        .GetAchievementCategory => {
+            let .Some(r) = feat_row(c, id) else { return 0 }
+            if r.u32(38) == 0 { return 0 }
+            vm.push(r.u32(38).to_f64())
+            1
+        },
+        .GetAchievementNumCriteria => {
+            let .Some(r) = c.see.tables.table(.Achievements).find(id) else { return 0 }
+            let n = if r.u32(41) & FEAT_HIDDEN != 0 { 0u64 } else { l.parts_of(c, r, false).len() + if r.u32(41) & 0xb0 != 0 { 1 } else { 0 } }
+            vm.push(n.to_f64())
+            1
+        },
+        .GetAchievementCriteriaInfo => push_part(c, l, vm, id, vm.num(2)),
+        .GetAchievementNumRewards | .GetAchievementReward => {
+            let .Some(r) = feat_row(c, id) else { vm.push_nil(); return 1 }
+            vm.push(if f is .GetAchievementReward { r.u32(39).to_f64() } else { 1.0 })
+            1
+        },
+        .GetAchievementLink => {
+            let .Some(r) = c.see.tables.table(.Achievements).find(id) else { return 0 }
+            let bits: [u32; 4] = [0; 4]
+            let at = 0u64
+            for p in l.parts_of(c, r, false) {
+                if at < 128 && c.game.play.achievements.counter(.Ours, p.id()) >= needed_of(p) { bits[at / 32] = bits[at / 32] | (1u32 << (at % 32).to_u32()) }
+                at += 1
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_str("|cffffff00|Hachievement:$id:")
+            b.push_str(guid_text(c.see.me())[2..])
+            if c.game.play.achievements.date(.Ours, id) is .Some(packed) {
+                if r.u32(60) == 0 { bits = [std.u32.MAX; 4] }
+                let d = feat_date(packed)
+                b.push_str(":1:${d[0]}:${d[1]}:${d[2]}")
+            } else { b.push_str(":0:0:0:-1") }
+            for x in bits { b.push_str(":$x") }
+            b.push_str("|h[")
+            b.push_bytes(r.local(4))
+            b.push_str("]|h|r")
+            vm.push_bytes(b)
+            1
+        },
+        .AddTrackedAchievement => {
+            if c.see.tables.table(.Achievements).find(id) is .None { return 0 }
+            if !m.agents.front[0].feats.tracked.contains(id) {
+                if m.agents.front[0].feats.tracked.len() >= MOST_TRACKED { return 0 }
+                m.agents.front[0].feats.tracked.push(id)
+            }
+            m.events.add("TRACKED_ACHIEVEMENT_UPDATE", c.now)
+            m.events.int(id.to_i64())
+            0
+        },
+        .RemoveTrackedAchievement => { m.untrack(id, c.now); 0 },
+        .IsTrackedAchievement => { vm.push_bool(m.agents.front[0].feats.tracked.contains(id)); 1 },
+        .GetNumTrackedAchievements => { vm.push(m.agents.front[0].feats.tracked.len().to_f64()); 1 },
+        .GetTrackedAchievements => {
+            for x in m.agents.front[0].feats.tracked { vm.push(x.to_f64()) }
+            m.agents.front[0].feats.tracked.len().to_i32()
+        },
+    }
+}
+
+/// The ten answers of `GetAchievementCriteriaInfo`: a part by its place in an achievement, or by its own ID.
+priv fn push_part(c: game.Call, l: FeatLists, vm: luavm.Vm, id: u32, index: Option<f64>) -> i32 needs { luavm.Lua } {
+    let table = c.see.tables.table(.AchievementParts)
+    let found: Option<gamedata.Row> = .None
+    let feat = id
+    if index is .Some(n) {
+        let .Some(r) = feat_row(c, id) else { return 0 }
+        let all = l.parts_of(c, r, r.u32(41) & 0xb0 != 0)
+        let at = cut_number(n)
+        if at >= 1 && at.to_u64() <= all.len() { found = .Some(all[(at - 1).to_u64()]) }
+    } else if table.find(id) is .Some(p) {
+        found = .Some(p)
+        feat = p.u32(1)
+    }
+    let .Some(p) = found else { return 0 }
+    let .Some(r) = feat_row(c, feat) else { return 0 }
+    let flags = r.u32(41)
+    let earned = c.game.play.achievements.date(.Ours, feat) is .Some(_)
+    let count = c.game.play.achievements.counter(.Ours, p.id())
+    let t = feat_tally(c, .Ours, l.parts_of(c, r), flags)
+    let (part_flags, asked) = (p.u32(26), 0u32)
+    if flags & FEAT_BAR != 0 {
+        part_flags = part_flags | PART_BAR
+        if earned && flags & FEAT_SUM != 0 { t.sum = needed_of(p) }
+        if flags & FEAT_MET != 0 { asked = r.u32(60) }
+    }
+    let (text, value) = feat_text(r, t, .Some(p), part_flags, earned, asked, count)
+    let needed = if asked != 0 { asked } else { p.u32(4) }
+    let by_earn = earned && r.u32(60) == 0
+    // One with a bar is never ticked off by its counter.
+    let counted = count != 0 && !(index is .Some(_) && flags & 0xb0 != 0)
+    vm.push_bytes(p.local(9))
+    vm.push(p.u32(2).to_f64())
+    vm.push_bool(by_earn || (counted && count >= needed_of(p)))
+    vm.push(if !counted && by_earn { needed.to_f64() } else { (value & 0xffff_ffff).to_u32().to_i32().to_f64() })
+    vm.push(needed.to_i32().to_f64())
+    if counted && c.kit.shared.player(c.see.me()) is .Some(me) { vm.push_bytes(me.name) } else { vm.push_nil() }
+    vm.push(part_flags.to_f64())
+    vm.push(p.u32(3).to_f64())
+    vm.push_text(text)
+    vm.push(p.id().to_f64())
+    10
+}

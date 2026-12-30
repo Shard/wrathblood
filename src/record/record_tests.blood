@@ -78,6 +78,53 @@ test "a file that was cut anywhere reads up to its last whole block" {
     }
 }
 
+/// What is in a recording of these bytes, by the first byte of each packet, and how long it is.
+priv fn what(d: Vec<u8>) -> str {
+    let assert .Some(r) = Recording.open(d.clone())
+    let seen = if r.torn { "torn" } else { "whole" }
+    r.each({ _, _, _, body => seen.push(" ${body[0]}") })
+    "$seen, ${r.length_ms()}"
+}
+
+test "after a damaged block a recording goes on where a new login begins" {
+    let z = std.compress.zstd.CompressScratch.new()
+    let (b, plain, ends) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), Vec.new<u64>())
+    b.push_bytes(HEADER)
+    // Two logins, of three blocks and of two.
+    for (k, begins) in [(0u64, true), (1, false), (2, false), (3, true), (4, false)] {
+        plain.clear()
+        let us = k * 10_000_000
+        if begins { put_begin(mut plain, us, Begin { guid: ME + k, unix_ms: 5, late: false }) }
+        put_record(mut plain, us + 1_000, wire.SMSG_PONG, [k.to_u8()])
+        put_block(mut b, us, Head { until_us: us + 1_000, count: if begins { 2 } else { 1 }, begins }, plain, mut z)
+        ends.push(b.len())
+    }
+    let whole = std.bytes.Bytes.into_vec(move b)
+    assert what(whole) == "whole 0 1 2 3 4, 40001"
+    for (k, want) in [(0u64, "torn 3 4, 40001"), (1, "torn 0 3 4, 40001"), (2, "torn 0 1 3 4, 40001"), (3, "torn 0 1 2, 20001"), (4, "torn 0 1 2 3, 30001")] {
+        let bad = whole.clone()
+        bad[ends[k] - 3] = bad[ends[k] - 3] ^ 0x10
+        assert what(bad) == want
+        // A wrong length: nobody knows where the next one begins.
+        let long = whole.clone()
+        let at = (if k == 0 { HEADER.len() } else { ends[k - 1] }) + 10
+        long[at] = long[at] ^ 0x04
+        if k > 0 { assert what(long).starts_with("torn 0") } else { let _ = Recording.open(move long) }
+    }
+    // It plays over the hole: the world of the first login stays, and then comes the second.
+    let bad = whole.clone()
+    bad[ends[1] - 3] = bad[ends[1] - 3] ^ 0x10
+    let tables = no_tables()
+    let assert .Some(p) = Player.open(0, move bad)
+    let crew = game.Crew.new(tables)
+    p.run_to(25_000, mut crew)
+    assert p.at_ms() == 25_000 && p.session().stage() is .Entering && p.recording.marks.len() == 3
+    p.run_to(40_000, mut crew)
+    assert !p.is_over() && p.mark == 2
+    p.jump(5_000, mut crew)
+    assert p.mark == 1 && p.at_ms() == 5_000
+}
+
 test "junk is no recording, and never a trap" (seed: u64) {
     let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1u64
     let d = small()
@@ -103,7 +150,7 @@ test "what may not be kept" {
     for op in [wire.CMSG_AUTH_SESSION, wire.CMSG_WARDEN_DATA, wire.CMSG_REDIRECTION_AUTH_PROOF, wire.CMSG_UPDATE_ACCOUNT_DATA, wire.CMSG_JOIN_CHANNEL, wire.CMSG_CHANNEL_PASSWORD] {
         assert !keeps(op.to_u16(), true, [])
     }
-    assert keeps(wire.SMSG_MESSAGECHAT, false, []) && keeps(wire.MSG_MOVE_HEARTBEAT, true, [])
+    assert keeps(wire.SMSG_PONG, false, []) && keeps(wire.MSG_MOVE_HEARTBEAT, true, [])
     // One number means two things, and only one of them is a secret.
     assert keeps(wire.CMSG_JOIN_CHANNEL.to_u16(), false, [])
 }
@@ -114,16 +161,54 @@ priv fn line(kind: u8, to: str, text: str) -> std.bytes.Bytes {
     b
 }
 
+/// SMSG_MESSAGECHAT, or SMSG_GM_MESSAGECHAT with a name.
+fn heard(kind: u8, language: u32, sender: u64, text: str, gm: str = "") -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    b.push_u32_le(language)
+    b.push_u64_le(sender)
+    b.push_u32_le(0)
+    if kind == proto.chat.MONSTER_SAY || !gm.is_empty() { let name = if gm.is_empty() { "Hogger" } else { gm }; b.push_u32_le((name.len() + 1).to_u32()); wire.put_text(mut b, std.bytes.of_str(name)) }
+    if kind == proto.chat.CHANNEL { wire.put_text(mut b, b"General") }
+    b.push_u64_le(ME)
+    b.push_u32_le((text.len() + 1).to_u32())
+    wire.put_text(mut b, std.bytes.of_str(text))
+    b.push_byte(0)
+    b
+}
+
 test "commands to the server aren't talk" {
     let op = wire.CMSG_MESSAGECHAT.to_u16()
-    for text in [".account password old new new", "!account password x", "  .account create me secret", ".go 1 2 3"] {
+    let commands = [
+        ".account password old new new", "!account password x", "  .account create me secret", ".go 1 2 3", "\t.account password x", "\u{a0}.account password x", "\u{3000}\u{200b}!account x",
+        "|cffff0000.account password x|r", " |r|cFF00FF00 .account password x",
+    ]
+    for text in commands {
         assert !keeps(op, true, line(proto.chat.SAY, "", text)) && !keeps(op, true, line(proto.chat.WHISPER, "Jaina", text)) && !keeps(op, true, line(proto.chat.CHANNEL, "General", text))
     }
     assert keeps(op, true, line(proto.chat.SAY, "", "hello.")) && keeps(op, true, line(proto.chat.WHISPER, ".Jaina", "hello"))
     // An addon's line, as AzerothCore takes commands in one.
     let addon = std.bytes.Bytes.new()
     assert proto.chat.put_line(mut addon, proto.chat.WHISPER, proto.chat.ADDON, std.bytes.of_str("Me"), std.bytes.of_str("AzerothCore\ti0001account password old new new"))
-    assert !keeps(op, true, addon) && keeps(wire.SMSG_MESSAGECHAT, false, addon)
+    assert !keeps(op, true, addon)
+    // Mistyped, the server takes them for talk and says them again, to us and to everyone near.
+    for text in commands {
+        for kind in [proto.chat.SAY, proto.chat.WHISPER_SENT, proto.chat.CHANNEL, proto.chat.GUILD] {
+            for sender in [ME, FOE] {
+                assert !keeps(wire.SMSG_MESSAGECHAT, false, heard(kind, 7, sender, text), ME)
+                assert !keeps(wire.SMSG_GM_MESSAGECHAT, false, heard(kind, 7, sender, text, "Jaina"), ME)
+            }
+        }
+        assert keeps(wire.SMSG_MESSAGECHAT, false, heard(proto.chat.MONSTER_SAY, 0, WOLF, text), ME)
+    }
+    for text in ["hello.", "|cffff0000|Hitem:25|h[Worn Shortsword]|h|r!", "|TInterface\\Icons\\x:0|t hi", "\u{201e}so", "a .account"] {
+        assert keeps(wire.SMSG_MESSAGECHAT, false, heard(proto.chat.SAY, 7, FOE, text), ME) && keeps(wire.SMSG_GM_MESSAGECHAT, false, heard(proto.chat.SAY, 7, ME, text, "Jaina"), ME)
+    }
+    // An addon's line comes back too.
+    let own = heard(proto.chat.WHISPER, proto.chat.ADDON, ME, "AzerothCore\ti0001account password old new new")
+    assert !keeps(wire.SMSG_MESSAGECHAT, false, own, ME) && !keeps(wire.SMSG_MESSAGECHAT, false, heard(proto.chat.WHISPER_SENT, proto.chat.ADDON, FOE, "x\ty"), ME)
+    assert keeps(wire.SMSG_MESSAGECHAT, false, heard(proto.chat.PARTY, proto.chat.ADDON, FOE, "x\ty"), ME)
+    for n in 0u64..own.len() { assert !keeps(wire.SMSG_MESSAGECHAT, false, own.view_of()[0..n], ME) }
     // What can't be read isn't kept.
     let b = line(proto.chat.WHISPER, "Jaina", "x")
     for n in 0u64..14u64 { assert !keeps(op, true, b.view_of()[0..n]) }

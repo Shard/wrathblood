@@ -1,0 +1,106 @@
+/// Pipes that plain frames go to.
+///
+/// Opening a pipe for writing waits for its reader, and the thread that draws may not wait. So a pipe is
+/// opened in the way that fails without a reader, five times a second, and what was opened then goes to the
+/// feed as it is: a second look could find the reader gone, and stand still for good.
+namespace cameras
+
+/// A camera's pipe. While the feed has it there is nothing to do. When its reader goes it is opened again for
+/// the next one.
+struct Opening {
+    camera: u64
+    path: str
+    plain: feed.Plain
+    again_ns: u64
+    /// Why no frames go there, for who asks.
+    why: str
+}
+
+/// For the feed's thread.
+linear struct Pour { camera: u64, to: std.os.Fd, plain: feed.Plain }
+
+struct Pipes { all: Vec<Opening> }
+
+const STDOUT: str = "/dev/stdout"
+const NEVER: u64 = std.u64.MAX
+
+/// The kinds of file in a mode.
+const KIND: u32 = 0o170000
+const IS_PIPE: u32 = 0o010000
+const IS_DEVICE: u32 = 0o020000
+const IS_SOCKET: u32 = 0o140000
+
+linear enum Opened { Open(std.os.Fd), Later(str), Never(str) }
+
+/// Where frames for this path go.
+priv fn target(path: str) -> str { if path == "-" { STDOUT.clone() } else { path.clone() } }
+
+/// Whether frames may go into this. Standard output may also be a file: whoever began us has chosen it.
+priv fn takes_frames(path: str, mode: u16) -> bool { let k = mode.to_u32() & KIND; path == STDOUT || k == IS_PIPE || k == IS_DEVICE || k == IS_SOCKET }
+priv fn no_pipe(path: str) -> str { "$path is no pipe, and nothing is written over it. Make one with mkfifo" }
+
+/// Why frames can never go to this path as it is now, or nothing. One that isn't there may still come.
+fn pipe_trouble(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path == "-" { return "" }
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if there is .Some(s) && !takes_frames(path, s.mode) { no_pipe(path) } else { "" }
+}
+
+/// Opens it if somebody reads it.
+fn open_pipe(path: str) -> Opened needs { std.sys.Fs, std.os.Libc } {
+    let raw = match try std.os.Libc.open(path, std.os.O_WRONLY | std.os.O_NONBLOCK, 0) {
+        .Ok(x) => x,
+        .Err(e) => return match e.code {
+            ENXIO => .Later("nobody reads $path"),
+            ENOENT => .Later("there is no $path yet"),
+            _ => .Later("$path can't be opened"),
+        },
+    }
+    let fd = std.os.from_raw(raw)
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    if there is .Some(s) && takes_frames(path, s.mode) { return .Open(move fd) }
+    std.sys.close_quiet(move fd)
+    .Never(no_pipe(path))
+}
+const ENOENT: i32 = 2
+const ENXIO: i32 = 6
+
+/// A camera whose frames go to a pipe begins as soon as somebody reads it.
+fn Pipes.begin(mut p: Pipes, camera: u64, s: Spec) {
+    if !s.pipe.is_empty() { p.all.push(Opening { camera, path: target(s.pipe), plain: feed.Plain { fps: s.fps.to_f64(), bare: s.bare }, again_ns: 0, why: "" }) }
+}
+fn Pipes.end(mut p: Pipes, camera: u64) { p.all.retain({ o => o.camera != camera }) }
+
+/// Why no frames of this camera go to its pipe, or nothing.
+fn Pipes.why(p: Pipes, camera: u64) -> str { if p.all.find({ o => o.camera == camera }) is .Some(o) { o.why.clone() } else { "" } }
+
+/// Tries those that wait for a reader.
+fn Pipes.open(mut p: Pipes, pours: std.sync.Channel<Pour>, desk: feed.Desk, now_ns: u64) needs { std.sys.Fs, std.os.Libc } {
+    for i in 0u64..p.all.len() {
+        if p.all[i].again_ns > now_ns || desk.pours(p.all[i].camera) { continue }
+        p.all[i].again_ns = now_ns + 200 * MS
+        p.all[i].why = match open_pipe(p.all[i].path) {
+            .Open(fd) => {
+                // Standard output comes only once.
+                if p.all[i].path == STDOUT { p.all[i].again_ns = NEVER }
+                desk.will_pour(p.all[i].camera)
+                match pours.try_send(Pour { camera: p.all[i].camera, to: move fd, plain: p.all[i].plain }) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => { let Pour { to, .. } = move item; std.sys.close_quiet(move to) } }
+                desk.wake()
+                ""
+            },
+            .Later(why) => move why,
+            .Never(why) => { p.all[i].again_ns = NEVER; move why },
+        }
+    }
+}
+
+/// Whether standard output has had its reader, and he has gone. Then whoever began the program has what he
+/// wanted.
+fn Pipes.is_over(p: Pipes, desk: feed.Desk) -> bool { p.all.any({ o => o.path == STDOUT && o.again_ns == NEVER && o.why.is_empty() && !desk.pours(o.camera) }) }
+
+/// When to try the next one again, if any waits.
+fn Pipes.next(p: Pipes, desk: feed.Desk) -> Option<u64> {
+    let at: Option<u64> = .None
+    for o in p.all { if o.again_ns != NEVER && !desk.pours(o.camera) { at = .Some(std.num.min(at ?? NEVER, o.again_ns)) } }
+    at
+}

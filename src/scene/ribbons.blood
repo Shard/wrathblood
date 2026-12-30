@@ -1,0 +1,182 @@
+/// The bands that moving things leave in the air: the ribbons of models, as behind a frostbolt or a
+/// glowing sword, and the arc of a blow.
+///
+/// A ribbon is a row of edges. Each is as wide as the ribbon was when it was left behind, and dies
+/// after a while; the picture on the band slides over it with the edges' age, and its end is
+/// transparent. `Smoke` keeps them together with the particles of the same model.
+///
+/// From wrathplus-world/src/ribbons.rs, wrathplus-formats/src/ribbons.rs and
+/// wrathplus-app-world/src/weapon_trail.rs. Left out: riding on ships, and that the client's arc of a
+/// blow that goes on for ten seconds shows wrong corners after the first.
+namespace scene
+
+/// One edge that a ribbon left behind, and its age in seconds.
+@derive(Copy)
+priv struct Edge { top: models.Vec3, low: models.Vec3, age: f32 }
+/// The edges of one ribbon, the oldest first, and how much of the next one there is.
+priv struct Band { edges: Vec<Edge>, owed: f32 }
+priv fn no_band() -> Band { Band { edges: [], owed: 0.0 } }
+
+priv const MOST_EDGES: u64 = 512
+/// No edge is gone sooner than that.
+priv const SHORTEST_LIFE: f32 = 0.25
+
+/// Whether the light falls on a ribbon, by the flags and the blend of its material.
+priv fn is_ribbon_lit(flags: u16, blend: u8) -> bool { flags & 1 == 0 && blend != 5 && blend != 6 }
+
+/// Where a ribbon comes from: its middle, and the way of its width.
+priv fn ribbon_head(r: models.Ribbon, at: models.Mat) -> (models.Vec3, models.Vec3) { (at.point(r.at), at.y.unit_or(models.UNMOVED.y)) }
+
+/// How far an edge rises in a step.
+priv fn edge_rise(gravity: f32, age: f32, dt: f32) -> f32 { gravity * (age + age + dt) * dt }
+
+/// Takes a ribbon `dt` seconds on. `sheds`: it leaves new edges behind.
+priv fn pull(mut b: Band, r: models.Ribbon, n: models.RibbonNow, at: models.Mat, sheds: bool, dt: f32) {
+    let life = r.lifetime.max(SHORTEST_LIFE)
+    if !b.edges.is_empty() {
+        for e in mut b.edges {
+            let up = edge_rise(r.gravity, e.age, dt)
+            e.top.z += up
+            e.low.z += up
+            e.age += dt
+        }
+        b.edges.retain({ e => e.age < life })
+    }
+    let (above, below): (f32, f32) = (n.above.max(0.0), n.below.max(0.0))
+    if !sheds || !(r.edges_per_second > 0.0) || !(dt > 0.0) { return }
+    b.owed += r.edges_per_second.min(1.0e4) * dt
+    let new = b.owed.floor()
+    b.owed -= new
+    let (middle, across) = ribbon_head(r, at)
+    if !(middle.dot(middle) < 1.0e10) || !(above < 1.0e3) || !(below < 1.0e3) { return }
+    let count = std.num.min(new.to_u64(), MOST_EDGES - std.num.min(b.edges.len(), MOST_EDGES))
+    for k in 0u64..count {
+        // They come one after the other within the step.
+        let age: f32 = dt * (count - 1 - k).to_f32() / count.to_f32()
+        if age < life { b.edges.push(Edge { top: middle.add(across.times(above)), low: middle.sub(across.times(below)), age }) }
+    }
+}
+
+/// The squares of a ribbon, from its bone, which is at `at` now, back to its oldest edge.
+priv fn put_band(mut out: Vec<u32>, b: Band, r: models.Ribbon, n: models.RibbonNow, at: models.Mat, eye: [f32; 3], alpha: f32, tint: [f32; 3]) {
+    if b.edges.is_empty() { return }
+    let (rows, columns) = (std.num.max(r.sheet_rows, 1), std.num.max(r.sheet_columns, 1))
+    let cell = std.num.min(r.cell.to_u32(), rows.to_u32() * columns.to_u32() - 1)
+    let (u, v) = ((cell % columns.to_u32()).to_f32() / columns.to_f32(), (cell / columns.to_u32()).to_f32() / rows.to_f32())
+    let (wide, high) = (1.0 / columns.to_f32(), 1.0 / rows.to_f32())
+    let life = r.lifetime.max(SHORTEST_LIFE)
+    let colour = shade_of(n.colour.x * tint[0]) | shade_of(n.colour.y * tint[1]) << 8 | shade_of(n.colour.z * tint[2]) << 16 | shade_of(n.alpha * alpha) << 24
+    let from = vec_of(eye)
+    let (middle, across) = ribbon_head(r, at)
+    let last: (models.Vec3, models.Vec3, f32) = (middle.add(across.times(n.above.max(0.0))).sub(from), middle.sub(across.times(n.below.max(0.0))).sub(from), 0.0)
+    let i = b.edges.len()
+    while i > 0 {
+        i -= 1
+        let e = b.edges[i]
+        let now = (e.top.sub(from), e.low.sub(from), (e.age / life).clamp(0.0, 1.0))
+        // Where nothing moved there is nothing to see.
+        if now.0 == last.0 && now.1 == last.1 { last = now; continue }
+        let (a, z) = (u + wide * last.2, u + wide * now.2)
+        put_square(mut out, [last.1, now.1, now.0, last.0], [[a, v + high], [z, v + high], [z, v], [a, v]], colour)
+        last = now
+    }
+}
+
+// ---- the arc of a blow ----
+
+/// The band behind one hand's weapon, from its guard to its tip.
+struct Arc {
+    /// 0 the main hand, 1 the other.
+    hand: u8
+    /// Low and high end, the oldest first.
+    pairs: Vec<(models.Vec3, models.Vec3)>
+    colour: [f32; 3]
+    /// It loses this from its half time on.
+    alpha: u32
+    ms: f64
+    since: f64
+    last: f64
+}
+/// The two ends of a weapon's blade, by the names that its model has for them.
+priv const BLADE_LOW: u32 = 0x4254_5724
+priv const BLADE_HIGH: u32 = 0x5454_5724
+
+priv const FADES_BY: f64 = 0.0033333334
+/// An arc keeps no more than so many places of its weapon.
+priv const MOST_PAIRS: u64 = 64
+
+/// It shows through everything.
+priv fn arc_style() -> Style {
+    Style { name: "arc", files: ["wow_effect"], defines: ["BLEND_ALPHA"], vertices: gfx.vertices(.Effect), blend: .Some(gfx.ALPHA), depth: gfx.Depth { write: false, compare: .Always } }
+}
+
+fn arc_of(k: KitTrail, hand: u8, now: f64) -> Arc {
+    let c = k.colour
+    Arc { hand, pairs: [], colour: [(c >> 16 & 255).to_f32() / 255.0, (c >> 8 & 255).to_f32() / 255.0, (c & 255).to_f32() / 255.0], alpha: c >> 24, ms: k.ms.to_f64(), since: now, last: now }
+}
+
+/// How much fainter each place is than the one before it: the less, the faster the pictures come.
+priv fn fade_step(ms: f64, alpha: u32) -> u32 {
+    let x = (ms.clamp(0.0, 1.0e6) * FADES_BY * alpha.to_f64()).trunc().to_u32()
+    // The client looks at the lowest byte alone.
+    if x & 0xff >= 1 { x } else { 1 }
+}
+
+/// Takes an arc to this moment, with the weapon where it is now. The alpha of each of its places, or
+/// `.None` when it is over.
+fn Arc.step(mut a: Arc, now: f64, low: models.Vec3, high: models.Vec3) -> Option<Vec<f32>> {
+    let age = now - a.since
+    if age < a.ms { a.pairs.push((low, high)) }
+    let by = fade_step(now - a.last, a.alpha)
+    a.last = now
+    let most: u64 = (a.alpha / by).to_u64()
+    if most <= 1 { return .None }
+    let keep = std.num.min(most, MOST_PAIRS)
+    if a.pairs.len() > keep { a.pairs = [x for x in a.pairs.view_of()[a.pairs.len() - keep..a.pairs.len()]] }
+    if a.pairs.is_empty() { return .None }
+    let out: Vec<f32> = []
+    let left = a.alpha
+    for _ in a.pairs { left = if left > by { left - by } else { 0 }; out.push(left.to_f32() / 255.0) }
+    if age > a.ms * 0.5 { a.alpha = if a.alpha > by { a.alpha - by } else { 0 } }
+    .Some(out)
+}
+
+/// Begins the arcs of a blow: `begun` counts what the body of member `i` has begun to do.
+fn Cast.swing(mut t: Cast, i: u64, begun: u32, now: f64) {
+    // Those of a hand that let go of its weapon.
+    if !t.members[i].spelled.arcs.is_empty() { t.members[i].spelled.arcs.retain({ a => now - a.since < 2.0 * a.ms + 1000.0 }) }
+    if begun == t.members[i].spelled.begun { return }
+    t.members[i].spelled.begun = begun
+    let .Some(k) = t.members[i].spelled.trail else { return }
+    t.members[i].spelled.trail = .None
+    t.members[i].spelled.arcs = [arc_of(k, 0, now), arc_of(k, 1, now)]
+}
+
+/// Goes on with the arc behind the weapon that member `i` holds at `point`, and draws it. `at` is
+/// where the weapon is, measured from the unit's feet.
+fn Cast.sweep(mut t: Cast, c: Costumes, mut p: Painter, i: u64, point: u16, weapon: u32, at: models.Mat, air: Around, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let hand: u8 = if point == HAND_RIGHT { 0 } else if point == HAND_LEFT { 1 } else { return }
+    let .Some(k) = t.members[i].spelled.arcs.find_index({ a => a.hand == hand }) else { return }
+    let ends: [Option<models.Vec3>; 2] = [.None; 2]
+    for e in c.shelf[weapon.to_u64()].m.events { if e.name == BLADE_LOW { ends[0] = .Some(e.at) } else if e.name == BLADE_HIGH { ends[1] = .Some(e.at) } }
+    let feet = vec3(t.members[i].unit.at)
+    let alphas: Option<Vec<f32>> = if ends[0] is .Some(low) && ends[1] is .Some(high) { t.members[i].spelled.arcs[k].step(now, at.point(low).add(feet), at.point(high).add(feet)) } else { .None }
+    let .Some(all) = move alphas else { t.members[i].spelled.arcs.retain({ a => a.hand != hand }); return }
+    let a = t.members[i].spelled.arcs[k]
+    if all.len() < 2 || t.only_lamps { return }
+    let light = p.light.ambient
+    let row = (air.probe ?? 0xFFFF_FFFF).to_u64() * 28
+    if row + 28 <= p.probes.len() { light = from_above(p.probes[row..row + 28]) }
+    let colour = shade_of(a.colour[0] * light[0]) | shade_of(a.colour[1] * light[1]) << 8 | shade_of(a.colour[2] * light[2]) << 16
+    let eye = vec_of(p.eye.at)
+    let words: Vec<u32> = []
+    for n in 1u64..all.len() {
+        let (x, y) = (a.pairs[n - 1], a.pairs[n])
+        let (cx, cy) = (colour | shade_of(all[n - 1] * air.alpha) << 24, colour | shade_of(all[n] * air.alpha) << 24)
+        for (v, c) in [(x.0, cx), (y.0, cy), (y.1, cy), (x.1, cx)] { weather_point(mut words, list_of(v.sub(eye)), 0.0, 0.0, c) }
+    }
+    let look = p.look("arc")?
+    let white: Option<gfx.Group> = t.blade
+    if white is .None { t.blade = .Some(smoke_group(p, look, p.white, t.smoke.fog(p, 0)?)?) }
+    if t.blade is .Some(g) { p.squares(words, .World, p.sight.depth(list_of(a.pairs[a.pairs.len() - 1].0)), look, g) }
+}

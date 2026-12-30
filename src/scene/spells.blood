@@ -1,0 +1,634 @@
+/// What happens while somebody casts: the glow in his hands, what flies from them and where it
+/// lands, and what comes down on the ground.
+///
+/// ```blood
+/// cast.tell([SpellNews { step: .Began, caster, spell: 133, ms, long_ms: 3000 }])
+/// cast.tell([SpellNews { step: .Went, caster, spell: 133, ms, hits: [target] }])
+/// cast.add(mut costumes, mut p, chain, units)?
+/// ```
+///
+/// News are plain data with a moment, on the clock of `Painter.begin` like all others. They may be
+/// told again and again: each counts once. Those of the future wait. A channel is no news but a state
+/// of its unit (`Unit.channels`), and an area on the ground is a unit of the kind `.Area`, so that
+/// whoever comes later sees them too.
+///
+/// The body moves with it: the cast of the spell while it lasts, and the gesture that lets it go. A
+/// missile starts at the moment of that gesture in which the model says so, and arrives when it
+/// would have, had it started with the spell.
+///
+/// From wrathplus-app-world/src/{creature_anim/spell_visual.rs, entities/{missile,dest_fx}.rs,
+/// entities/spell_fx/{mod,lifecycle}.rs}. Beams are in beams.blood, ribbons in ribbons.blood, and
+/// what lies on the ground in drapes.blood. Differences:
+/// - Things on the ground come from the columns that 3.3.5a has for them. See spells_book.blood.
+/// - A missile whose target goes away flies on to where that was last.
+/// - Who starts to cast and is never heard of again stops two seconds after he should have ended.
+/// - What rains on an area is read from its table.
+/// Left out: sounds, shaking cameras, the bending of bows, the arcs of thrown things (the scripts of
+/// SpellMissileMotion), what bounces off a shield, and what shows when somebody gains a level, gets
+/// on a mount or changes his shape.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub enum SpellStep {
+    /// Somebody begins to cast: SMSG_SPELL_START.
+    Began
+    /// The spell goes off: SMSG_SPELL_GO.
+    Went
+    /// The cast came to nothing.
+    Stopped
+}
+
+/// Something that happened with a spell.
+pub struct SpellNews {
+    pub step: SpellStep
+    pub caster: u64
+    pub spell: u32
+    pub ms: f64
+    /// How long the cast takes, for one that began.
+    pub long_ms: u32 = 0
+    /// Whom it hit, and whom it missed and why, as SMSG_SPELL_GO has them.
+    pub hits: Vec<u64> = []
+    pub misses: Vec<(u64, u8)> = []
+    /// The place on the ground that it was aimed at.
+    pub at: Option<[f32; 3]> = .None
+    /// What was shot, a row of ItemDisplayInfo.
+    pub ammo: u32 = 0
+}
+fn SpellNews.again(n: SpellNews) -> SpellNews { SpellNews { hits: n.hits.clone(), misses: n.misses.clone(), ..n } }
+
+/// Who casts and isn't heard of again stops so long after the end.
+priv const OVERDUE_MS: f64 = 2000.0
+/// News that wait, at most.
+priv const MOST_NEWS: u64 = 1024
+
+/// How long a missile waits for the gesture that lets it go to begin.
+priv const RELEASE_MS: f64 = 250.0
+/// What should fly farther than so many yards is there at once.
+priv const FARTHEST: f32 = 2000.0
+/// The animation of something that flies.
+priv const IN_FLIGHT: u16 = 144
+
+/// Moments of an animation, by the four letters that models have for them: a spell leaves the left
+/// hand, the right one, or both, and an arrow the string.
+priv const LEFT_HAND_CASTS: u32 = 0x4C53_4324
+priv const RIGHT_HAND_CASTS: u32 = 0x5253_4324
+priv const BOTH_HANDS_CAST: u32 = 0x5453_4324
+priv const STRING_LOOSED: u32 = 0x5257_4224
+priv fn lets_go(name: u32) -> bool { name == LEFT_HAND_CASTS || name == RIGHT_HAND_CASTS || name == BOTH_HANDS_CAST || name == STRING_LOOSED }
+
+/// A place on a body that something of a spell wants to know.
+@derive(Copy, Eq)
+enum Spot {
+    /// Where spells leave it.
+    Hands
+    /// Where a beam leaves it.
+    Palm
+    /// Where a missile meets it, and a beam.
+    Point(u16)
+    Struck(u16)
+}
+/// A question for the picture that is being drawn, and its answer.
+@derive(Copy)
+struct Ask { who: u64, spot: Spot, at: Option<models.Vec3> }
+
+/// Missiles that wait to be let go, one for each target.
+struct Shot {
+    caster: u64
+    spell: u32
+    from: f64
+    /// It waits for a gesture.
+    waits: bool
+    /// The gesture that was seen, and how far of it. `goes_on`: it is still being made.
+    row: u32 = 0xFFFF_FFFF
+    seen: f32 = -1.0
+    goes_on: bool = false
+    /// Where it was let go, once it was.
+    freed: Option<models.Vec3> = .None
+    /// With why it misses, or 0.
+    targets: Vec<(u64, u8)>
+    aim: Option<[f32; 3]>
+    point: u16
+    speed: f32
+    costume: Option<u32>
+    size: f32
+    impact: u32
+    lands: u32
+}
+
+/// Something on its way. `target` 0 flies to a place on the ground.
+@derive(Copy)
+struct Flight {
+    caster: u64
+    target: u64
+    miss: u8
+    spell: u32
+    at: models.Vec3
+    aim: models.Vec3
+    way: models.Vec3
+    /// When it arrives, when it left, and when it was last moved.
+    ends: f64
+    since: f64
+    moved: f64
+    point: u16
+    costume: Option<u32>
+    size: f32
+    impact: u32
+    lands: u32
+    serial: u32
+}
+
+/// A model that a spell put into the world by itself. The light on it is that of the unit `like`.
+@derive(Copy)
+struct Loose { e: Effect, like: u64 }
+
+/// A spell that lies on the ground for a while.
+struct Area {
+    guid: u64
+    at: [f32; 3]
+    reach: f32
+    effects: Vec<Effect>
+    /// What rains on it, how many a second, and how much of the next one there is.
+    rain: Option<(u32, f32)>
+    owed: f32
+    dice: u32
+    now: f64
+    turn: u64
+    is_over: bool
+}
+
+/// All that a cast remembers of spells beyond what is on its units.
+struct Sorcery {
+    news: Vec<SpellNews>
+    /// Those heard before, by what they are, with their moments.
+    told: Map<u64, f64>
+    asks: Vec<Ask>
+    shots: Vec<Shot>
+    flights: Vec<Flight>
+    loose: Vec<Loose>
+    areas: Vec<Area>
+    beams: Vec<Beam>
+}
+fn no_sorcery() -> Sorcery { Sorcery { news: [], told: Map.new(), asks: [], shots: [], flights: [], loose: [], areas: [], beams: [] } }
+fn Sorcery.clear(mut s: Sorcery) {
+    s.news.clear()
+    s.asks.clear()
+    s.shots.clear()
+    s.flights.clear()
+    s.loose.clear()
+    s.areas.clear()
+    s.beams.clear()
+}
+/// Nothing of all this is going on.
+fn Sorcery.is_idle(s: Sorcery) -> bool { s.shots.is_empty() && s.flights.is_empty() && s.loose.is_empty() && s.areas.is_empty() && s.beams.is_empty() }
+
+// ---- news ----
+
+@overflow(wrap)
+priv fn news_key(n: SpellNews) -> u64 {
+    let h = n.caster ^ (n.spell.to_u64() << 32) ^ (match n.step { .Began => 1u64, .Went => 2, .Stopped => 3 }) << 61
+    h = (h ^ (h >> 31)) * 0x9E37_79B9_7F4A_7C15
+    h = (h ^ n.ms.to_bits()) * 0xBF58_476D_1CE4_E5B9
+    h ^ (h >> 29)
+}
+
+/// Tells what happened, before `add`. What was told before is left out.
+pub fn Cast.tell(mut t: Cast, news: [SpellNews]) {
+    for n in news {
+        if !n.ms.is_finite() || t.magic.news.len() >= MOST_NEWS { continue }
+        let key = news_key(n)
+        if t.magic.told.contains(key) { continue }
+        t.magic.told.insert(key, n.ms)
+        t.magic.news.push(n.again())
+    }
+    if t.magic.told.len() < 4 * MOST_NEWS { return }
+    // The oldest are told no more.
+    let latest: f64 = 0.0
+    for ms in t.magic.told.values() { latest = latest.max(ms) }
+    let kept = Map.new<u64, f64>()
+    t.magic.told.for_each({ (k: u64, ms: f64) -> () => if ms + 5000.0 > latest { kept.insert(k, ms) } })
+    t.magic.told = move kept
+}
+
+/// Takes the news whose moment has come.
+fn Cast.hear(mut t: Cast, mut c: Costumes, now: f64) {
+    if t.magic.news.is_empty() { return }
+    let all = std.mem.take(mut t.magic.news)
+    all.sort_by({ (a: SpellNews, b: SpellNews) -> std.Ordering => if a.ms < b.ms { .Less } else if a.ms > b.ms { .Greater } else { .Equal } })
+    let later: Vec<SpellNews> = []
+    for n in move all {
+        if n.ms > now { later.push(move n); continue }
+        // What was over before anybody looked isn't shown.
+        let end: f64 = n.ms + (if n.step is .Began { n.long_ms.to_f64() + OVERDUE_MS } else { STALE_MS })
+        if now <= end || n.step is .Stopped { t.heed(mut c, n, now) }
+    }
+    t.magic.news = move later
+}
+
+fn Cast.member(t: Cast, guid: u64) -> Option<u64> { if t.where.lookup(guid) is .Some(i) { .Some(i.to_u64()) } else { .None } }
+
+/// What a spell shows from the hands of this unit.
+priv fn Cast.stages_for(t: Cast, c: Costumes, l: SpellLook, caster: u64) -> Stages {
+    let weapon = 0u32
+    if l.shoots && t.member(caster) is .Some(i) {
+        if c.wardrobe.item(t.members[i].unit.weapons[2]) is .Some(x) { if c.wardrobe.row(ITEM_DISPLAYS, x.display) is .Some(d) { weapon = d.u32(11) } }
+    }
+    c.spells.stages_of(l, weapon)
+}
+
+priv fn Cast.heed(mut t: Cast, mut c: Costumes, n: SpellNews, now: f64) {
+    let caster = t.member(n.caster)
+    if n.step is .Stopped {
+        if caster is .Some(i) { t.members[i].spelled.stop_casting(n.spell, now) }
+        return
+    }
+    let .Some(l) = c.spells.looks.lookup(n.spell) else {
+        if caster is .Some(i) { t.members[i].spelled.stop_casting(n.spell, now) }
+        return
+    }
+    let s = t.stages_for(c, l, n.caster)
+    if n.step is .Began {
+        let .Some(i) = caster else { return }
+        t.members[i].spelled.stop_casting(0, now)
+        t.members[i].spelled.casts = n.spell
+        t.members[i].spelled.cast_until = n.ms + n.long_ms.to_f64() + OVERDUE_MS
+        if s.precast == NO_KIT { return }
+        t.members[i].spelled.cast_pose = c.spells.kits[s.precast.to_u64()].pose
+        t.members[i].spelled.wear(mut c, n.spell, s.precast, .Casts, false, n.ms)
+        return
+    }
+    if caster is .Some(i) {
+        t.members[i].spelled.stop_casting(n.spell, now)
+        if s.channel != NO_KIT && c.spells.kits[s.channel.to_u64()].beam.is_some() { t.members[i].spelled.met = n.hits.clone() }
+        t.perform(mut c, i, n.spell, s.cast, n.hits, n.ms)
+    }
+    if n.at is .Some(at) {
+        t.burst(mut c, s.instant, at, n.spell, n.caster, n.ms)
+        if l.speed == 0.0 { t.burst(mut c, s.lands, at, n.spell, n.caster, n.ms) }
+    }
+    if l.speed == 0.0 {
+        for who in n.hits {
+            let .Some(i) = t.member(who) else { continue }
+            t.perform(mut c, i, n.spell, s.impact, [], n.ms)
+            if l.harms { t.members[i].actor.urge(.Hurt { crit: false }) }
+        }
+        return
+    }
+    let targets: Vec<(u64, u8)> = [(h, 0u8) for h in n.hits]
+    // One that is parried is deflected, which looks like a miss.
+    for (who, why) in n.misses { targets.push((who, std.num.max(why, 1))) }
+    if targets.is_empty() && n.at.is_none() { return }
+    let (costume, size) = t.missile_of(mut c, s, n.ammo)
+    let gesture: u16 = if s.cast == NO_KIT { 0 } else { c.spells.kits[s.cast.to_u64()].pose }
+    if t.magic.shots.len() >= MOST_NEWS { return }
+    t.magic.shots.push(Shot {
+        caster: n.caster, spell: n.spell, from: n.ms, waits: gesture != 0 && caster.is_some(), targets: move targets, aim: n.at, point: if s.at.to_u64() < ARRIVES_AT.len() { ARRIVES_AT[s.at.to_u64()] } else { PLANTED },
+        speed: l.speed, costume, size, impact: s.impact, lands: s.lands,
+    })
+}
+
+/// The model that flies, and its size: the spell's own, or what was shot. `.None`: nothing one can see.
+priv fn Cast.missile_of(t: Cast, mut c: Costumes, s: Stages, ammo: u32) -> (Option<u32>, f32) {
+    if s.missile != NO_KIT {
+        let (model, size) = { let m = c.spells.missiles[s.missile.to_u64()]; (m.model.clone(), planted_size(m.size, 1.0)) }
+        return (.Some(c.prop(Hung { point: 0, model })), size)
+    }
+    let h: Option<Hung> = if c.wardrobe.row(ITEM_DISPLAYS, ammo) is .Some(d) {
+        // A thrown weapon has its model in the first column, an arrow in the second.
+        if !d.text(1).is_empty() { hung(0, "Weapon", name_of(d, 1), name_of(d, 3)) } else { hung(0, "Ammo", name_of(d, 2), name_of(d, 4)) }
+    } else { .None }
+    if move h is .Some(x) { (.Some(c.prop(x)), 1.0) } else { (.None, 1.0) }
+}
+
+/// Nothing shows any more of a cast of `spell`, or of any if that is 0.
+fn Spelled.stop_casting(mut s: Spelled, spell: u32, now: f64) {
+    s.shed(spell, .Casts, now)
+    if spell != 0 && s.casts != spell { return }
+    s.casts = 0
+    s.cast_pose = 0
+}
+
+/// Shows a kit on member `i` once: its models, its gesture, the band of its blow, and its beam to
+/// those that it met.
+priv fn Cast.perform(mut t: Cast, mut c: Costumes, i: u64, spell: u32, kit: u32, met: [u64], from: f64) {
+    if kit == NO_KIT { return }
+    let (pose, trail, beam) = { let k = c.spells.kits[kit.to_u64()]; (k.pose, k.trail, k.beam) }
+    if trail.is_some() { t.members[i].spelled.trail = trail }
+    if beam is .Some(b) { t.strike(c, i, spell, b, met, from) }
+    // Wounds come over whatever the body does.
+    if pose >= 8 && pose <= 10 { t.members[i].actor.urge(.Hurt { crit: false }) } else if pose != 0 { t.members[i].actor.urge(.Play(pose)) }
+    t.members[i].spelled.wear(mut c, spell, kit, .Once, false, from)
+}
+
+/// Puts the models of a kit into the world, once.
+priv fn Cast.burst(mut t: Cast, mut c: Costumes, kit: u32, at: [f32; 3], spell: u32, like: u64, from: f64) {
+    if kit == NO_KIT { return }
+    for n in 0u64..c.spells.kits[kit.to_u64()].parts.len() {
+        let (row, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.model.clone(), p.size) }
+        t.set_loose(Loose { like, e: Effect { spell, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, why: .Once, size, from, place: at } })
+    }
+}
+priv fn Cast.set_loose(mut t: Cast, x: Loose) { if t.magic.loose.len() < MOST_NEWS { t.magic.loose.push(x) } }
+
+// ---- channels ----
+
+/// Member `i` channels something else now than `old`, or nothing.
+fn Cast.channel(mut t: Cast, mut c: Costumes, i: u64, old: u32, now: f64) {
+    let spell = t.members[i].unit.channels
+    if old != 0 { t.members[i].spelled.shed(old, .Channels, now) }
+    t.members[i].spelled.channels = spell
+    t.members[i].spelled.channel_pose = 0
+    if spell == 0 { t.members[i].spelled.met = []; return }
+    let .Some(l) = c.spells.looks.lookup(spell) else { return }
+    let kit = c.spells.stages[l.stages.to_u64()].channel
+    if kit == NO_KIT { return }
+    let (pose, trail, beam) = { let k = c.spells.kits[kit.to_u64()]; (k.pose, k.trail, k.beam) }
+    t.members[i].spelled.channel_pose = pose
+    if trail.is_some() { t.members[i].spelled.trail = trail }
+    let met = std.mem.take(mut t.members[i].spelled.met)
+    let one = t.members[i].unit.channels_at
+    if met.len() <= 1 && one != 0 { met = [one] }
+    if beam is .Some(b) { t.strike(c, i, spell, b, met, now) }
+    t.members[i].spelled.wear(mut c, spell, kit, .Channels, false, now)
+}
+
+// ---- places on bodies ----
+
+fn Cast.ask(mut t: Cast, who: u64, spot: Spot) {
+    if t.magic.asks.any({ a => a.who == who && a.spot == spot }) { return }
+    t.magic.asks.push(Ask { who, spot, at: .None })
+}
+fn Cast.is_asked(t: Cast, who: u64) -> bool { !t.magic.asks.is_empty() && t.magic.asks.any({ a => a.who == who }) }
+
+/// Asks for all that this picture has to know of where units have their hands and heads.
+fn Cast.ask_all(mut t: Cast) {
+    t.magic.asks.clear()
+    if t.magic.is_idle() { return }
+    for k in 0u64..t.magic.shots.len() {
+        t.magic.shots[k].goes_on = false
+        let (who, point) = (t.magic.shots[k].caster, t.magic.shots[k].point)
+        t.ask(who, .Hands)
+        for n in 0u64..t.magic.shots[k].targets.len() { t.ask(t.magic.shots[k].targets[n].0, .Point(point)) }
+    }
+    for k in 0u64..t.magic.flights.len() { let f = t.magic.flights[k]; if f.target != 0 { t.ask(f.target, .Point(f.point)) } }
+    for k in 0u64..t.magic.beams.len() { t.ask_beam(k) }
+}
+
+/// Answers what was asked of member `i`, whose body `t.poser` has. `stands` is where that is,
+/// measured from the unit's feet.
+fn Cast.answer(mut t: Cast, c: Costumes, i: u64, model: u32, stands: models.Mat) {
+    let u = t.members[i].unit
+    let m = c.shelf[model.to_u64()].m
+    let feet = vec3(u.at)
+    for k in 0u64..t.magic.asks.len() {
+        if t.magic.asks[k].who != u.guid { continue }
+        let at: Option<models.Vec3> = match t.magic.asks[k].spot {
+            .Hands => t.marker(m, [LEFT_HAND_CASTS, RIGHT_HAND_CASTS, BOTH_HANDS_CAST]),
+            .Palm => if t.marker(m, [LEFT_HAND_CASTS]) is .Some(v) { .Some(v) } else { .Some(models.Vec3 { x: 0.0, y: 0.0, z: (m.bounds.low.z + m.bounds.high.z).max(0.0) * 0.75 }) },
+            .Point(p) => t.point_of(m, [p, ARRIVES_ELSE[0], ARRIVES_ELSE[1]]),
+            .Struck(p) => t.point_of(m, [p, STRUCK_ELSE]),
+        }
+        t.magic.asks[k].at = .Some(feet.add(stands.point(at ?? models.ZERO)))
+    }
+}
+priv fn Cast.point_of(t: Cast, m: models.Model, points: [u16]) -> Option<models.Vec3> {
+    for p in points { if t.poser.point(m, p) is .Some(at) { return .Some(at.at) } }
+    .None
+}
+/// Where the first of these marks is on the body now.
+priv fn Cast.marker(t: Cast, m: models.Model, names: [u32]) -> Option<models.Vec3> {
+    for n in names { for e in m.events { if e.name == n { return .Some(t.poser.bone(e.bone.to_u64()).point(e.at)) } } }
+    .None
+}
+
+/// The answer, or where the unit stands if it wasn't drawn. `.None`: it isn't there at all.
+fn Cast.spot(t: Cast, who: u64, spot: Spot) -> Option<models.Vec3> {
+    for a in t.magic.asks { if a.who == who && a.spot == spot && a.at.is_some() { return a.at } }
+    if t.member(who) is .Some(i) { .Some(vec3(t.members[i].unit.at)) } else { .None }
+}
+
+/// Lets go what waits for the gesture that member `i` makes, if this is the moment.
+fn Cast.release(mut t: Cast, c: Costumes, i: u64, model: u32, stands: models.Mat) {
+    let u = t.members[i].unit
+    let .Some((row, ms)) = t.members[i].actor.doing_once() else { return }
+    let s = c.shelf[model.to_u64()]
+    let marks: Vec<u32> = []
+    for k in 0u64..t.magic.shots.len() {
+        if t.magic.shots[k].caster != u.guid || !t.magic.shots[k].waits || t.magic.shots[k].freed.is_some() { continue }
+        let from: f32 = if t.magic.shots[k].row == row && t.magic.shots[k].seen <= ms { t.magic.shots[k].seen } else { -1.0 }
+        t.magic.shots[k].goes_on = true
+        t.magic.shots[k].row = row
+        t.magic.shots[k].seen = ms
+        marks.clear()
+        let source: u64 = s.m.sequences[row.to_u64()].source.to_u64()
+        if source < s.keys.len() && s.keys[source] is .Some(x) { s.m.happened(x, row.to_u64(), from, ms, mut marks) } else { s.m.happened(models.Keys.none(), row.to_u64(), from, ms, mut marks) }
+        for e in marks {
+            let mark = s.m.events[e.to_u64()]
+            if !lets_go(mark.name) { continue }
+            t.magic.shots[k].freed = .Some(vec3(u.at).add(stands.point(t.poser.bone(mark.bone.to_u64()).point(mark.at))))
+            break
+        }
+    }
+}
+
+// ---- what flies ----
+
+/// Something reaches its aim at the moment `when`.
+priv fn Cast.arrive(mut t: Cast, mut c: Costumes, f: Flight, when: f64) {
+    if f.target == 0 { t.burst(mut c, f.lands, [f.aim.x, f.aim.y, f.aim.z], f.spell, f.caster, when); return }
+    let .Some(i) = t.member(f.target) else { return }
+    match f.miss {
+        0 => {
+            if !t.members[i].unit.doing.is_dead { t.members[i].actor.urge(.Hurt { crit: false }) }
+            t.perform(mut c, i, f.spell, f.impact, [], when)
+        },
+        // It is dodged, or blocked.
+        3 => t.members[i].actor.urge(.Defend(2)),
+        5 => t.members[i].actor.urge(.Defend(5)),
+        _ => {},
+    }
+}
+
+/// Lets what has arrived by now do its work, before the units are drawn.
+fn Cast.land(mut t: Cast, mut c: Costumes, now: f64) {
+    if t.magic.flights.is_empty() { return }
+    let all = std.mem.take(mut t.magic.flights)
+    for f in all {
+        if f.ends > now { t.magic.flights.push(f); continue }
+        if f.costume is .Some(x) { if c.made[x.to_u64()].model is .Some(m) { t.let_go(0, f.serial, m) } }
+        t.arrive(mut c, f, f.ends)
+    }
+}
+
+/// Sends the missiles of a shot from a place.
+priv fn Cast.launch(mut t: Cast, mut c: Costumes, s: Shot, from: Option<models.Vec3>, now: f64) {
+    let aims = s.targets.clone()
+    // What bursts on the ground does so as well where somebody was hit.
+    if s.aim.is_some() && (aims.is_empty() || s.lands != NO_KIT) { aims.push((0, 0)) }
+    let missiles = s.targets.len()
+    for (target, miss) in aims {
+        let aim: Option<models.Vec3> = if target == 0 { if s.aim is .Some(a) { .Some(vec3(a)) } else { .None } } else { t.spot(target, .Point(s.point)) }
+        let .Some(to) = aim else { continue }
+        let start = from ?? to
+        let far = to.sub(start)
+        let f = Flight {
+            caster: s.caster, target, miss, spell: s.spell, at: start, aim: to, way: far.unit_or(models.UNMOVED.x), ends: s.from + (far.length() / s.speed).to_f64() * 1000.0, since: now, moved: now,
+            point: s.point, costume: if target == 0 && missiles > 0 { .None } else { s.costume }, size: s.size, impact: s.impact, lands: s.lands, serial: t.next_serial(),
+        }
+        if !(f.ends > now) || !(far.length() < FARTHEST) || from.is_none() || t.magic.flights.len() >= MOST_NEWS { t.arrive(mut c, f, now); continue }
+        t.magic.flights.push(f)
+    }
+}
+
+/// How a missile stands: its nose ahead, and never on its side.
+priv fn flying(way: models.Vec3, size: f32) -> models.Mat {
+    let x = way.unit_or(models.UNMOVED.x)
+    let y = models.UNMOVED.z.cross(x).unit_or(models.UNMOVED.y)
+    models.Mat { x: x.times(size), y: y.times(size), z: x.cross(y).times(size), at: models.ZERO }
+}
+
+/// The light on something that no unit wears: that on the unit `like`.
+priv fn Cast.air_like(t: Cast, p: Painter, like: u64, at: [f32; 3]) -> Around {
+    let a = Around { shade: 0.0, probe: .None, room_fog: false, bright: false, far: p.sight.depth(at), alpha: 1.0 }
+    if t.member(like) is .Some(i) {
+        let u = t.members[i].unit
+        a.shade = u.shade
+        a.probe = u.room
+        a.room_fog = u.room_fog
+        if u.water is .Some(w) { if (at[2] > w) != (p.eye.at[2] >= w) { a.rung = .BeyondWater } }
+    }
+    a
+}
+
+/// Draws all that spells have in the world by themselves, after the units.
+fn Cast.conjure(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    if t.magic.is_idle() { return }
+    t.only_lamps = false
+    t.who = 0
+    if !t.magic.shots.is_empty() {
+        let shots = std.mem.take(mut t.magic.shots)
+        for s in move shots {
+            let is_late = if s.seen >= 0.0 { !s.goes_on } else { now - s.from > RELEASE_MS }
+            if s.waits && s.freed.is_none() && !is_late { t.magic.shots.push(move s); continue }
+            let from = if s.freed.is_some() { s.freed } else { t.spot(s.caster, .Hands) }
+            t.launch(mut c, s, from, now)
+        }
+    }
+    for k in 0u64..t.magic.flights.len() { t.fly(mut c, mut p, chain, k, now)? }
+    if !t.magic.areas.is_empty() { t.rain(mut c, mut p, chain, now)? }
+    if !t.magic.loose.is_empty() {
+        let all = std.mem.take(mut t.magic.loose)
+        let left: Vec<Loose> = []
+        for x in all {
+            let .Some(e) = t.go_on(mut c, 0, x.e, now) else { continue }
+            left.push(Loose { e, ..x })
+            t.conjure_one(mut c, mut p, chain, e, x.like, now)?
+        }
+        t.magic.loose = move left
+    }
+    if !t.magic.beams.is_empty() { t.flash(mut c, mut p, chain, now)? }
+}
+
+/// One model that stands in the world.
+priv fn Cast.conjure_one(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, e: Effect, like: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    if e.since < 0.0 { return }
+    let .Some(model) = c.made[e.costume.to_u64()].model else { return }
+    let size = planted_size(e.size, e.own)
+    t.only_lamps = !p.sight.sees(e.place, c.shelf[model.to_u64()].reach * size)
+    if t.only_lamps && !(c.shelf[model.to_u64()].shines && p.lamp_counts(e.place)) { t.only_lamps = false; return }
+    let air = t.air_like(p, like, e.place)
+    t.effect(mut c, mut p, chain, e, upright(e.yaw, 0.0, size, models.ZERO), true, RigDesc { at: to_card(e.place) }, air, now)?
+    t.only_lamps = false
+}
+
+/// Takes one missile on, and draws it.
+priv fn Cast.fly(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, k: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let f = t.magic.flights[k]
+    if f.target != 0 { if t.spot(f.target, .Point(f.point)) is .Some(at) { f.aim = at } }
+    let left = f.aim.sub(f.at)
+    let (by, rest) = (now - f.moved, f.ends - f.moved)
+    if by > 0.0 && rest > 0.0 { f.at = f.at.add(left.times((by / rest).clamp(0.0, 1.0).to_f32())) }
+    f.way = left.unit_or(f.way)
+    f.moved = now
+    t.magic.flights[k] = f
+    let .Some(costume) = f.costume else { return }
+    if !c.is_whole(costume) { t.waits += 1; return }
+    let .Some(model) = c.made[costume.to_u64()].model else { return }
+    let at = list_of(f.at)
+    t.only_lamps = !p.sight.sees(at, c.shelf[model.to_u64()].reach * f.size)
+    if !t.only_lamps || (c.shelf[model.to_u64()].shines && p.lamp_counts(at)) {
+        let m = c.shelf[model.to_u64()].m
+        t.layers.clear()
+        if m.sequences.len() > 0 {
+            let row: u64 = head_of(m, IN_FLIGHT) ?? 0
+            let s = m.sequences[row]
+            let ms = now - f.since
+            t.layers.push(Strand { row: row.to_u32(), ms: if s.loops() { turned_over(ms, s.ms) } else { ms.min(s.ms.to_f64()).to_f32() }, share: 1.0 })
+        }
+        t.nth = serial_place(f.serial)
+        let air = t.air_like(p, f.caster, at)
+        t.opened = f.since
+        let _ = t.body(mut c, mut p, chain, costume, model, flying(f.way, f.size), (0.0, 0.0), RigDesc { at: to_card(at) }, air, false)?
+        t.opened = 0.0
+    }
+    t.only_lamps = false
+}
+
+// ---- on the ground ----
+
+/// Takes the news of an area.
+fn Cast.mark_out(mut t: Cast, mut c: Costumes, u: Unit, now: f64) {
+    let k = t.magic.areas.find_index({ a => a.guid == u.guid }) ?? t.magic.areas.len()
+    if k < t.magic.areas.len() { t.magic.areas[k].turn = t.turn; return }
+    let a = Area { guid: u.guid, at: u.at, reach: if u.size > 0.0 && u.size < 1000.0 { u.size } else { 0.0 }, effects: [], rain: .None, owed: 0.0, dice: (u.guid ^ (u.guid >> 32)).to_u32() | 1, now, turn: t.turn, is_over: false }
+    if c.spells.looks.lookup(u.display) is .Some(l) {
+        let kit = c.spells.stages[l.stages.to_u64()].area
+        if kit != NO_KIT {
+            for n in 0u64..c.spells.kits[kit.to_u64()].parts.len() {
+                let (row, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.model.clone(), p.size) }
+                a.effects.push(Effect { spell: u.display, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, size, from: now, place: u.at })
+            }
+            if c.spells.kits[kit.to_u64()].rain is .Some((n, rate)) {
+                let file = if n.to_u64() < c.spells.rains.len() { c.spells.rains[n.to_u64()].clone() } else { "" }
+                if !file.is_empty() { a.rain = .Some((c.prop(Hung { point: 0, model: file }), rate)) }
+            }
+        }
+    }
+    t.magic.areas.push(move a)
+}
+
+/// Those areas that aren't there any more come to their ends.
+fn Cast.wipe_out(mut t: Cast, now: f64) {
+    for a in mut t.magic.areas {
+        if a.turn == t.turn || a.is_over { continue }
+        a.is_over = true
+        a.rain = .None
+        for e in mut a.effects { e.ended = now }
+    }
+}
+
+/// Goes on with the areas, and draws them.
+priv fn Cast.rain(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let areas = std.mem.take(mut t.magic.areas)
+    for k in 0u64..areas.len() {
+        let left: Vec<Effect> = []
+        for e in areas[k].effects {
+            let .Some(x) = t.go_on(mut c, 0, e, now) else { continue }
+            left.push(x)
+            t.conjure_one(mut c, mut p, chain, x, 0, now)?
+        }
+        areas[k].effects = move left
+        let gone: f32 = ((now - areas[k].now) / 1000.0).clamp(0.0, 1.0).to_f32()
+        areas[k].now = now
+        let .Some((costume, rate)) = areas[k].rain else { continue }
+        areas[k].owed += rate * gone
+        while areas[k].owed >= 1.0 {
+            areas[k].owed -= 1.0
+            // As many here as there, all over the round.
+            let r = areas[k].reach * roll_one(mut areas[k].dice).sqrt()
+            let a = roll_one(mut areas[k].dice) * 6.2831855
+            let place = [areas[k].at[0] + r * a.cos(), areas[k].at[1] + r * a.sin(), areas[k].at[2]]
+            t.set_loose(Loose { like: 0, e: Effect { spell: 0, costume, point: PLANTED, row: 0, why: .Once, size: [1.0, 0.0, 100.0], from: now, place } })
+        }
+    }
+    t.magic.areas = [a for a in move areas if !(a.is_over && a.effects.is_empty())]
+}

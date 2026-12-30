@@ -17,7 +17,46 @@ priv fn call(port: u16, method: str, path: str, body: str) -> (u16, str, Vec<u8>
 }
 priv fn text(port: u16, method: str, path: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } { let (s, _, b) = call(port, method, path, body)?; "$s ${std.text.from_utf8_lossy(b)}" }
 
-priv fn ask_all(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// So many bytes of a pipe, and then its reader goes. How many came.
+priv fn drink(path: str, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    while b.len() < most { if std.sys.Fs.read_some_max(fd, mut b, most - b.len())? == 0 { break } }
+    b.len()
+}
+
+/// Asks about the camera `piped` until its answer has this.
+priv fn until(port: u16, what: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + 10_000 * MS
+    while std.sys.Clock.now() < end { if text(port, "GET", "/cameras/piped", "")?.contains(what) { return true }; std.sys.Clock.sleep(std.time.millis(20)) }
+    false
+}
+
+/// What is asked for goes into a pipe for one reader after another, and into nothing else. `dir` has a pipe
+/// and an ordinary file.
+priv fn ask_pipes(port: u16, dir: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let eye = "\"eye\":[-8913,-133,95],\"map\":0,\"yaw\":60,\"size\":\"320x180\",\"bare\":true"
+    assert text(port, "POST", "/cameras", "{\"name\":\"piped\",\"pipe\":\"$dir/film.mp4\",$eye}")? == "400 {\"error\":\"$dir/film.mp4 is no pipe, and nothing is written over it. Make one with mkfifo\"}"
+    assert text(port, "POST", "/cameras", "{\"name\":\"piped\",\"pipe\":\"$dir/pipe\",$eye}")?.starts_with("201 ")
+    assert text(port, "PATCH", "/cameras/piped", "{\"pipe\":\"$dir/film.mp4\"}")?.starts_with("400 ")
+    for _ in 0u32..3 {
+        assert until(port, "\"waits\":\"nobody reads $dir/pipe\"")?
+        assert drink("$dir/pipe", 3 * 320 * 180 * 4)? == 3 * 320 * 180 * 4
+    }
+    assert std.sys.Fs.read("$dir/film.mp4")?.len() == 17 && text(port, "DELETE", "/cameras/piped", "")? == "200 {}"
+    // What can't be played says so at once, when the game's tables are there. Those take a debug build a while.
+    assert text(port, "POST", "/cameras", "{\"name\":\"old\",\"recording\":\"$dir/film.mp4\"}")?.starts_with("201 ")
+    let end = std.sys.Clock.now() + 60_000 * MS
+    while std.sys.Clock.now() < end { if text(port, "GET", "/cameras/old/picture", "")? == "503 {\"error\":\"$dir/film.mp4 is no recording\"}" { break } }
+    let from = std.sys.Clock.now()
+    assert from < end && text(port, "PATCH", "/cameras/old", "{\"recording\":\"$dir/none\"}")?.starts_with("200 ")
+    assert text(port, "GET", "/cameras/old/picture", "")? == "503 {\"error\":\"$dir/none can't be read\"}"
+    assert std.sys.Clock.now() < from + 6_000 * MS
+    assert text(port, "PATCH", "/cameras/old", "{\"speed\":1e-300}")?.starts_with("400 ") && text(port, "DELETE", "/cameras/old", "")? == "200 {}"
+}
+
+priv fn ask_all(port: u16, dir: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     // Until it listens.
     let end = std.sys.Clock.now() + 60_000 * MS
     while std.sys.Clock.now() < end { if (try text(port, "GET", "/status", "")) is .Ok(t) && t.starts_with("200 ") { break }; std.sys.Clock.sleep(std.time.millis(50)) }
@@ -43,6 +82,7 @@ priv fn ask_all(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.
     for (method, path, want) in [("GET", "/", "404"), ("GET", "/cameras/none", "404"), ("GET", "/cameras/gate/sound", "404"), ("PUT", "/cameras/gate", "405"), ("POST", "/cameras/gate/picture", "405"), ("DELETE", "/cameras", "405"), ("GET", "/status/x", "404")] {
         assert text(port, method, path, "")?.starts_with("$want ")
     }
+    ask_pipes(port, dir)?
     assert text(port, "DELETE", "/cameras/gate", "")? == "200 {}" && text(port, "GET", "/cameras/gate", "")?.starts_with("404 ")
 }
 
@@ -52,6 +92,13 @@ test "the program answers over HTTP, draws what it is asked for, and ends when i
         if data.is_empty() { std.sys.Stdio.eprintln("skipped: WOW_DATA isn't set"); return }
         let card: Result<gfx.Device, gfx.Failed> = try gfx.Device.open(.{})
         match card { .Ok(d) => d.close(), .Err(e) => { std.sys.Stdio.eprintln("skipped, no graphics card: ${e.text()}"); return } }
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/wo${std.perf.now_ns() % 1_000_000}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.write_text("$dir/film.mp4", "an evening's work")?
+        let c = std.sys.command("mkfifo")
+        std.sys.arg(mut c, "$dir/pipe")
+        let _ = std.sys.Process.run(c)?
         // One that is free now.
         let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
         let port = std.sys.Net.local_port(probe) ?? 0
@@ -59,7 +106,7 @@ test "the program answers over HTTP, draws what it is asked for, and ends when i
         let a = Args { port, data: .Some(move data), views: ["/nonexistent"] }
         let (asked, code) = scope {
             let caller = fork {
-                let r = try ask_all(port)
+                let r = try ask_all(port, dir)
                 std.sys.Signals.Test.inject(.Term)
                 r
             }

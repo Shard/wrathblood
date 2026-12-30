@@ -74,6 +74,9 @@ static const uint8_t usb[128] = {
 
 // ---- the view: everything the user does lands here ----
 
+// No event that a program makes can say how far the mouse went, so gx_window_pretend says it here.
+static NSPoint pretended;
+
 @interface GxView : NSView <NSWindowDelegate, CALayerDelegate>
 @property (nonatomic) Window *owner;
 @end
@@ -131,7 +134,7 @@ static const uint8_t usb[128] = {
 - (void)move:(NSEvent *)e {
     GxEvent m = [self event:MOVED from:e];
     CGFloat scale = self.window.backingScaleFactor;
-    m.dx = (float)(e.deltaX * scale); m.dy = (float)(e.deltaY * scale);
+    m.dx = (float)((e.deltaX + pretended.x) * scale); m.dy = (float)((e.deltaY + pretended.y) * scale);
     push(_owner, m);
 }
 // 1 left, 2 right, 3 middle, then the others: WoW's own numbers.
@@ -351,12 +354,16 @@ void gx_window_pretend(uint64_t window, const GxEvent *e) {
                 : e->number == 2 ? (e->kind == BUTTON_DOWN ? NSEventTypeRightMouseDown : NSEventTypeRightMouseUp)
                 : (e->kind == BUTTON_DOWN ? NSEventTypeLeftMouseDown : NSEventTypeLeftMouseUp);
             made = [NSEvent mouseEventWithType:t location:p modifierFlags:f timestamp:0 windowNumber:number context:nil eventNumber:0 clickCount:1 pressure:1];
+        } else if (e->kind == WHEEL) {
+            CGEventRef turn = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, (int32_t)e->dy, (int32_t)e->dx);
+            if (turn) { [x->view scrollWheel:[NSEvent eventWithCGEvent:turn]]; CFRelease(turn); }
         } else if (e->kind == CLOSE) {
             [x->window performClose:nil];
         }
         // AppKit has no buttons for a window that isn't on the screen.
         if (x->apart && e->kind == BUTTON_DOWN) { if (e->number == 2) [x->view rightMouseDown:made]; else [x->view mouseDown:made]; }
         else if (x->apart && e->kind == BUTTON_UP) { if (e->number == 2) [x->view rightMouseUp:made]; else [x->view mouseUp:made]; }
+        else if (x->apart && e->kind == MOVED) { pretended = NSMakePoint(e->dx, e->dy); [x->view mouseMoved:made]; pretended = NSZeroPoint; }
         else if (made) [NSApp postEvent:made atStart:NO];
     }
 }

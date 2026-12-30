@@ -1,0 +1,171 @@
+/// Tests of a view of a recording, at moments that the test chooses. They need WOW_DATA, WB_RECORDINGS and a
+/// graphics card.
+namespace cameras
+
+const TAPE: str = "/recorded"
+priv fn plays(speed: f32) -> View { View { look: .Recording { path: TAPE, from_ms: 0, speed }, aim: Aim { distance: 4.0 } } }
+
+/// The tape at a moment, as far as the views are concerned, with everything heard until then.
+priv fn wind(mut t: Tapes, mut h: Hosts, mut p: record.Player, mut crew: game.Crew, seat: u64, to_ms: u64) {
+    let b = std.bytes.Bytes.new()
+    while p.at_ms() < to_ms {
+        p.run_to(std.num.min(p.at_ms() + 100, to_ms), mut crew)
+        b.clear()
+        if p.see(crew, mut b) { let _ = h.reads(seat, b, p.at_ms() + TAPE_START); h.views[seat].show(p.at_ms() + TAPE_START) }
+    }
+    t.rows[0].pace = .Some(Pace { at_ms: to_ms, since_ns: 0, speed: 0.0, end_ms: p.length_ms() })
+}
+
+priv fn runs(h: Hosts, seat: u64) -> bool { if h.views[seat].unit(h.views[seat].me) is .Some(u) { u.flags & 0xF != 0 } else { false } }
+
+/// A picture of the camera at this moment, once all it needs is there.
+priv fn picture(mut c: Camera, mut s: Stage, chain: archive.Chain, b: Blit, mut h: Hosts, mut t: Tapes, mut l: ground.Land, now: Now) -> Option<feed.Picture> needs { std.tasks.Tasks, gfx.Gpu, std.sys.Clock } fails { gfx.Failed } {
+    if !c.draw([], true, false, mut s, chain, b, mut h, mut t, mut l, now)? { return .None }
+    let end = std.sys.Clock.now() + 5_000 * MS
+    while std.sys.Clock.now() < end { if c.harvest()? is .Some((_, _, q)) { return .Some(q) }; std.sys.Clock.sleep(std.time.millis(1)) }
+    .None
+}
+
+/// How many pixels differ clearly.
+priv fn apart_by(a: feed.Picture, b: feed.Picture) -> u64 {
+    let n = 0u64
+    for i in 0u64..a.pixels.len() / 4 {
+        let most = 0u8
+        for k in 0u64..3 { let (x, y) = (a.pixels[i * 4 + k], b.pixels[i * 4 + k]); most = std.num.max(most, std.num.max(x, y) - std.num.min(x, y)) }
+        if most > 24 { n += 1 }
+    }
+    n
+}
+
+priv fn reel(path: str) -> Option<record.Player> needs { std.sys.Fs } {
+    let d: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let p = record.Player.open(1, move d?)?
+    p.watch(true)
+    .Some(move p)
+}
+
+/// A recording and a moment when he runs, three seconds before he has stood for a while.
+priv fn moment(folder: str, files: [str], mut t: Tapes, mut h: Hosts, mut crew: game.Crew, seat: u64) -> Option<(str, u64)> needs { std.sys.Fs } {
+    for f in files {
+        let .Some(p) = reel("$folder/$f") else { continue }
+        let ran: Vec<bool> = []
+        h.views[seat] = view.View.new()
+        while p.at_ms() < std.num.min(p.length_ms(), 300_000) {
+            wind(mut t, mut h, mut p, mut crew, seat, p.at_ms() + 100)
+            ran.push(runs(h, seat))
+            let n = ran.len()
+            if n > 60 && ran[n - 31] && ran[n - 32] && !ran[n - 1] && !ran[n - 10] && !ran[n - 20] { p.leave(mut crew); return .Some(("$folder/$f", p.at_ms() - 3000)) }
+        }
+        p.leave(mut crew)
+    }
+    .None
+}
+
+test "pictures far apart show everyone as he is by then, and all views lie in one land" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu } {
+        let (folder, data) = (std.sys.Env.var("WB_RECORDINGS") ?? "", std.sys.Env.var("WOW_DATA") ?? "")
+        let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        let files: Vec<str> = [e.name.clone() for e in list ?? [] if e.name.ends_with(".azbwrpk")]
+        files.sort()
+        if data.is_empty() || files.is_empty() { std.sys.Stdio.eprintln("skipped: WB_RECORDINGS or WOW_DATA isn't set"); return }
+        let chain = own_chain(data)?
+        defer archive.Chain.close(move chain)
+        let made: Result<Stage, gfx.Failed> = try Stage.open(chain, 320, 240, 1)
+        let stage = match move made { .Ok(s) => move s, .Err(e) => { std.sys.Stdio.eprintln("skipped, no graphics card: ${e.text()}"); return } }
+        let tables = read_tables(data)?
+        let crew = game.Crew.new(tables)
+        let blit = Blit.open(stage.dev)?
+        let events: Vec<std.sys.PollEvent> = []
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let up = p.waker(.{ raw: 1 })?
+        defer std.sys.Waker.release(move up)
+        let asks = std.sync.Channel.new<Ask>(0)
+        defer std.sync.Channel.release(move asks)
+        let news = std.sync.Channel.new<News>(0)
+        defer std.sync.Channel.release(move news)
+        let plots = std.sync.Channel.new<Plot>(0)
+        defer std.sync.Channel.release(move plots)
+        let loans = std.sync.Channel.new<Loan>(0)
+        defer end_loans(move loans)
+        let (hosts, tapes, land) = (Hosts.new([]), Tapes.new(), ground.Land.new())
+        // Two cameras look at one recording, which the test plays itself.
+        let (_, seat) = tapes.open(mut hosts, TAPE, 0, 1.0)
+        let found = moment(folder, files, mut tapes, mut hosts, mut crew, seat)
+        let shop: Option<Shop> = .None
+        let r: Result<(), gfx.Failed> = .Ok(())
+        let said: Vec<str> = []
+        let (one, two) = (Camera.new(Spec { name: "one", views: [plays(1.0)], w: 320, h: 240 }, 1, false), Camera.new(Spec { name: "two", views: [plays(1.0)], w: 320, h: 240 }, 2, false))
+        scope {
+            let world = fork { bring_world(data, asks, news, up) }
+            let solid = fork { bring_ground(data, plots, loans, up) }
+            let played = if found is .Some((f, _)) { reel(f) } else { Option<record.Player>.None }
+            if move played is .Some(player) && found is .Some((_, then)) {
+                hosts.views[seat] = view.View.new()
+                r = try {
+                    for i in 0u32..2 {
+                        let x = Shot.new(plays(1.0), mut stage, chain, Now { seconds: 20.0, ms: 0, ns: 0 })?
+                        x.tape = 1
+                        x.seats = [seat]
+                        if i == 0 { one.shots = [move x] } else { two.shots = [move x]; hosts.seats[seat].by += 1 }
+                    }
+                    wind(mut tapes, mut hosts, mut player, mut crew, seat, then)
+                    // Until the land is there and he is dressed.
+                    let seconds = 20.0f64
+                    let end = std.sys.Clock.now() + 60_000 * MS
+                    let first: Option<feed.Picture> = .None
+                    for calm in 0u32..100_000 {
+                        seconds += 0.02
+                        while stage.arrive(mut land, news, loans, seconds)? {}
+                        let q = picture(mut one, mut stage, chain, blit, mut hosts, mut tapes, mut land, Now { seconds, ms: 0, ns: 0 })?
+                        stage.settle(mut land, seconds)
+                        stage.post(asks, plots)
+                        if q is .Some(_) { first = move q }
+                        if first is .Some(_) && calm > 300 && !one.shots[0].scenery.cast.is_waiting() && stage.asked.is_empty() || std.sys.Clock.now() > end { break }
+                        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(4 * MS))
+                    }
+                    assert runs(hosts, seat)
+                    // Three seconds in which nobody draws.
+                    wind(mut tapes, mut hosts, mut player, mut crew, seat, then + 3000)
+                    assert !runs(hosts, seat)
+                    let now = Now { seconds: seconds + 3.0, ms: 0, ns: 0 }
+                    let late = picture(mut one, mut stage, chain, blit, mut hosts, mut tapes, mut land, now)?
+                    let fresh = picture(mut two, mut stage, chain, blit, mut hosts, mut tapes, mut land, now)?
+                    let assert .Some(a) = late
+                    let assert .Some(b) = fresh
+                    let assert .Some(c) = first
+                    said.push("differ late from fresh ${apart_by(a, b)}, from the first ${apart_by(a, c)}")
+                    assert apart_by(a, c) > 300 && apart_by(a, b) < 20
+                    // Another who looks from there, at what is live, loads nothing.
+                    let there = one.shots[0].at
+                    let eye = Camera.new(Spec { name: "eye", views: [View { look: .Eye { map: one.shots[0].scenery.hour.map, at: [there[0], there[1], there[2] + 5.0] }, aim: Aim {} }], w: 320, h: 240 }, 3, false)
+                    assert picture(mut eye, mut stage, chain, blit, mut hosts, mut tapes, mut land, now)? is .Some(_) && stage.turns == 1 && stage.patches.len() == 1
+                    eye.close(mut stage, mut hosts, mut tapes)
+                    // Another speed is no other recording: the thread hears of the speed, and of no moment.
+                    tapes.asks.clear()
+                    let to = one.spec.clone()
+                    to.views = [plays(0.0)]
+                    one.change(to, false, [], mut stage, chain, mut hosts, mut tapes, now)?
+                    assert one.shots.len() == 1 && one.shots[0].tape == 1 && tapes.asks.len() == 1 && tapes.asks[0] is .Go { tape: 1, at_ms: .None, .. }
+                    // A client whose host stands still.
+                    one.shots[0].of.look = .Session("alice")
+                    assert one.silence(hosts) == ""
+                    hosts.views[seat].show(then + 3000 + TAPE_START + 5200)
+                    assert one.silence(hosts) == "the host of alice has said nothing for 5 seconds"
+                }
+            } else { said.push("skipped: nobody runs and then stands in these recordings") }
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(plots)
+            if move std.tasks.Task.join(move world) is .Ok(x) { shop = .Some(move x) }
+            std.tasks.Task.join_ok(move solid)
+        }
+        for x in said { std.sys.Stdio.eprintln(x) }
+        one.close(mut stage, mut hosts, mut tapes)
+        two.close(mut stage, mut hosts, mut tapes)
+        blit.close()
+        ground.Land.close(move land)
+        hosts.close()
+        if move shop is .Some(x) { stage.close(move x) }
+        r?
+    }
+}

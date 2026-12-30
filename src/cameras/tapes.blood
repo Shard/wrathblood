@@ -13,7 +13,14 @@ enum TapeAsk {
 
 /// How a tape's time runs: at `since_ns` it was at `at_ms`, and from then on it goes at `speed` up to `end_ms`.
 @derive(Copy, Eq, Show)
-struct Pace { at_ms: u64, since_ns: u64, speed: f32, end_ms: u64 }
+struct Pace {
+    at_ms: u64
+    since_ns: u64
+    speed: f32
+    end_ms: u64
+    /// Something in its file is missing or damaged.
+    torn: bool = false
+}
 
 struct TapeSaid { tape: u32, what: TapeNews }
 enum TapeNews {
@@ -34,6 +41,7 @@ priv struct Tape { tape: u32, player: record.Player, pace: Pace, due_ns: u64, aw
 /// How often a tape is written, in milliseconds.
 const TAPE_MS: u64 = 100
 const TAPE_FASTEST_MS: u64 = 25
+const TAPE_SLOWEST_MS: u64 = 60_000
 /// A larger file is no recording: an hour takes about a megabyte.
 const TAPE_MOST: u64 = 1_000_000_000
 
@@ -75,8 +83,7 @@ priv fn run_tapes(tables: play.Tables, move first: TapeAsk, asks: std.sync.Chann
         let now = std.sys.Clock.now()
         for i in 0u64..all.len() {
             if all[i].due_ns > now || !(all[i].pace.speed > 0.0) || all[i].player.is_over() { continue }
-            let step = std.num.max((TAPE_MS.to_f32() / all[i].pace.speed).to_u64(), TAPE_FASTEST_MS)
-            all[i].due_ns = now + step * 1_000_000
+            all[i].due_ns = now + step_of(all[i].pace.speed) * MS
             all[i].player.run_to(all[i].pace.now(now), mut crew)
             all[i].show(crew, mut b, said, up)
         }
@@ -85,6 +92,9 @@ priv fn run_tapes(tables: play.Tables, move first: TapeAsk, asks: std.sync.Chann
         let _ = crew.take_wishes()
     }
 }
+
+/// How long after one message the next is written, at a speed above 0.
+fn step_of(speed: f32) -> u64 { (TAPE_MS.to_f32() / speed).clamp(TAPE_FASTEST_MS.to_f32(), TAPE_SLOWEST_MS.to_f32()).to_u64() }
 
 priv fn Tape.show(mut t: Tape, crew: game.Crew, mut b: std.bytes.Bytes, said: std.sync.Channel<TapeSaid>, up: std.sys.Waker) {
     b.clear()
@@ -119,7 +129,7 @@ priv fn Tape.turn_to(mut t: Tape, at_ms: u64, speed: f32, mut crew: game.Crew, m
     let from = at.saturating_sub(4 * TAPE_MS)
     t.player.jump(from, mut crew)
     let now = std.sys.Clock.now()
-    t.pace = Pace { at_ms: at, since_ns: now, speed, end_ms: end }
+    t.pace = Pace { at_ms: at, since_ns: now, speed, end_ms: end, torn: t.player.recording.torn }
     t.due_ns = now
     t.away = false
     tell(said, up, t.tape, .Plays(t.pace))
@@ -130,6 +140,7 @@ priv fn Tape.turn_to(mut t: Tape, at_ms: u64, speed: f32, mut crew: game.Crew, m
 
 priv struct Playing {
     tape: u32
+    path: str
     seat: u64
     pace: Option<Pace>
     /// What to add to its time, in seconds, for the painter's: that one never goes back.
@@ -140,9 +151,15 @@ priv struct Playing {
 }
 
 /// Every view of a recording has one of its own, since two may look at different moments.
-struct Tapes { rows: Vec<Playing>, asks: Vec<TapeAsk>, made: u32 }
+struct Tapes {
+    rows: Vec<Playing>
+    asks: Vec<TapeAsk>
+    made: u32
+    /// Files with something missing that have been opened since somebody last looked.
+    damaged: Vec<str>
+}
 
-fn Tapes.new() -> Tapes { Tapes { rows: [], asks: [], made: 0 } }
+fn Tapes.new() -> Tapes { Tapes { rows: [], asks: [], made: 0, damaged: [] } }
 
 /// Views start at a clock of 0 like one that has never shown anything, so ours begins a little later.
 const TAPE_START: u64 = 1000
@@ -151,7 +168,7 @@ const TAPE_START: u64 = 1000
 fn Tapes.open(mut t: Tapes, mut h: Hosts, path: str, from_ms: u64, speed: f32) -> (u32, u64) {
     t.made += 1
     let (seat, _) = h.take_seat(.Tape(t.made))
-    t.rows.push(Playing { tape: t.made, seat, pace: .None, base: 0.0, last: 0.0, turned: false })
+    t.rows.push(Playing { tape: t.made, path: path.clone(), seat, pace: .None, base: 0.0, last: 0.0, turned: false })
     t.asks.push(.Open { tape: t.made, path: path.clone(), at_ms: from_ms, speed })
     (t.made, seat)
 }
@@ -174,6 +191,7 @@ fn Tapes.hear(mut t: Tapes, mut h: Hosts, move x: TapeSaid, seconds: f64) needs 
     let seat = t.rows[i].seat
     match move what {
         .Plays(p) => {
+            if p.torn && t.rows[i].pace is .None { t.damaged.push(t.rows[i].path.clone()) }
             // Only another speed: everybody stays where he is.
             let on = if t.rows[i].pace is .Some(old) { let was = old.now(p.since_ns); std.num.max(was, p.at_ms) - std.num.min(was, p.at_ms) < 300 } else { false }
             t.rows[i].base = seconds.max(t.rows[i].last) - p.at_ms.to_f64() / 1000.0
@@ -201,7 +219,7 @@ fn Tapes.time(mut t: Tapes, tape: u32, now_ns: u64) -> Option<(u64, f64)> {
     t.rows[i].last = s
     .Some((ms + TAPE_START, s))
 }
-/// Where a recording is and how long it is, in milliseconds, for who asks.
-fn Tapes.place(t: Tapes, tape: u32, now_ns: u64) -> Option<(u64, u64)> { let p = t.rows.find({ r => r.tape == tape })?.pace?; .Some((p.now(now_ns), p.end_ms)) }
+/// How a recording plays, for who asks.
+fn Tapes.pace(t: Tapes, tape: u32) -> Option<Pace> { t.rows.find({ r => r.tape == tape })?.pace }
 /// Whether it has gone elsewhere since the last call.
 fn Tapes.turned(mut t: Tapes, tape: u32) -> bool { if t.rows.find_index({ r => r.tape == tape }) is .Some(i) { std.mem.replace(mut t.rows[i].turned, false) } else { false } }

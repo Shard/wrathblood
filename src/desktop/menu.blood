@@ -1,0 +1,101 @@
+/// The characters of the account, in the terminal: which one to play, or a new one.
+///
+/// Nothing waits for the person, since the server throws out who stops answering.
+namespace desktop
+
+linear struct Menu {
+    /// Who goes in without a question, if there is one.
+    name: str
+    /// The list that was last shown, or 256.
+    shown: u32
+    poll: Option<std.sys.Poller>
+    typed: std.bytes.Bytes
+    over: bool
+    /// What is typed comes from a file.
+    plain: bool
+}
+
+const RACES: [(str, u8); 10] = [("human", 1), ("orc", 2), ("dwarf", 3), ("nightelf", 4), ("undead", 5), ("tauren", 6), ("gnome", 7), ("troll", 8), ("bloodelf", 10), ("draenei", 11)]
+const CLASSES: [(str, u8); 10] = [("warrior", 1), ("paladin", 2), ("hunter", 3), ("rogue", 4), ("priest", 5), ("deathknight", 6), ("shaman", 7), ("mage", 8), ("warlock", 9), ("druid", 11)]
+
+fn Menu.new(name: str) -> Menu { Menu { name: name.clone(), shown: 256, poll: .None, typed: std.bytes.Bytes.new(), over: false, plain: false } }
+
+fn Menu.close(move m: Menu) needs { std.sys.Poll } {
+    let Menu { poll, .. } = move m
+    if move poll is .Some(p) { let _ = try std.sys.Poll.close(mut p) }
+}
+
+/// What a line at the terminal asks for.
+enum Answer { Play { name: str }, New { who: wire.Create }, Unclear { why: str } }
+
+fn read_answer(line: str) -> Answer {
+    let w = std.text.split_whitespace(line)
+    if w.len() == 1 { return .Play { name: w[0].clone() } }
+    if w.len() < 4 || w[0] != "new" { return .Unclear { why: "type a name, or: new NAME RACE CLASS [female]" } }
+    let race = RACES.find_index({ x => x.0 == std.text.ascii_lower_str(w[2]) })
+    let class = CLASSES.find_index({ x => x.0 == std.text.ascii_lower_str(w[3]) })
+    let (.Some(r), .Some(c)) = (race, class) else { return .Unclear { why: "races: ${called(RACES)}\nclasses: ${called(CLASSES)}" } }
+    .New { who: wire.Create { name: w[1].clone(), race: RACES[r].1, class: CLASSES[c].1, gender: if w.len() > 4 && w[4] == "female" { 1 } else { 0 } } }
+}
+
+priv fn called(list: [(str, u8)]) -> str { let out = ""; for (name, _) in list { out = "$out$name " }; out }
+
+/// Shows the list when it is new, and does what was typed.
+fn Menu.turn(mut m: Menu, mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathblood.Turning, i: u64) needs { std.sys.Host, luavm.Lua } fails { std.sys.IoError, wrathblood.Refused } {
+    let now = s.session(i).screen_changes().to_u32()
+    let list = s.session(i).roster()
+    if now != m.shown {
+        m.shown = now
+        if !m.name.is_empty() {
+            let name = std.mem.take(mut m.name)
+            if list.find_index({ x => same_name(x.name, name) }) is .Some(k) { return enter(list[k].guid, mut s, mut e, mut seats, w, i) }
+            std.sys.Stdio.eprintln("the account has no character called $name")
+        }
+        let text = if s.session(i).verdict() is .Some(v) && !v.good() { "the server refuses: code ${v.code}\n" } else { "" }
+        text = "${text}characters:\n"
+        for x in list { text = "$text  ${std.text.from_utf8_lossy(x.name)}, level ${x.level}\n" }
+        std.sys.Stdio.write_out("${text}Which one? Or: new NAME RACE CLASS [female]\n")?
+    }
+    let .Some(line) = m.line()? else { return }
+    match read_answer(line) {
+        .Play { name } => {
+            if list.find_index({ x => same_name(x.name, name) }) is .Some(k) { return enter(list[k].guid, mut s, mut e, mut seats, w, i) }
+            std.sys.Stdio.eprintln("no character is called $name")
+        },
+        .New { who } => seats.lend(i, mut s, mut e.crew, w.limit, { mut c, _, _ => c.wants.push(.Create { who: who.clone() }) }),
+        .Unclear { why } => std.sys.Stdio.eprintln(why),
+    }
+}
+
+priv fn same_name(a: [u8], b: str) -> bool { std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(a), b) }
+
+priv fn enter(guid: u64, mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathblood.Turning, i: u64) needs { std.sys.Host, luavm.Lua } {
+    seats.lend(i, mut s, mut e.crew, w.limit, { mut c, _, _ => c.wants.push(.Enter { guid }) })
+}
+
+/// A line that was typed, if there is a whole one.
+priv fn Menu.line(mut m: Menu) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError, wrathblood.Refused } {
+    if m.typed.view_of().find_index({ b => b == 0x0a }) is .Some(k) {
+        let line = std.text.from_utf8_lossy(m.typed.view_of()[0..k]).trim()
+        let rest = m.typed.view_of()[k + 1..m.typed.len()].to_vec()
+        m.typed.clear()
+        m.typed.push_bytes(rest)
+        return .Some(line)
+    }
+    if m.over { fail wrathblood.Refused { why: "nobody chose a character: use --character" } }
+    let taken = std.mem.take(mut m.poll)
+    let p = match move taken {
+        .Some(p) => move p,
+        .None => {
+            let p = std.sys.Poll.open()?
+            // A file can't be waited for, and never makes anybody wait.
+            m.plain = (try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))) is .Err(_)
+            move p
+        },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = (try std.sys.Poll.wait(mut p, mut events, .Some(0))).ok() ?? 0
+    m.poll = .Some(move p)
+    if (n > 0 || m.plain) && std.sys.Stdio.read_in(mut m.typed)? == 0 { m.over = true }
+    .None
+}

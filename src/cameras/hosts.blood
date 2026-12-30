@@ -8,7 +8,17 @@
 namespace cameras
 
 /// A client that may be watched.
-struct Person { host: u64, who: u32, name: str, token: str, contract: str, opened_ms: u64 }
+struct Person {
+    host: u64
+    who: u32
+    /// Its name here. No other client has the same.
+    name: str
+    /// Its name with its host. Two hosts may each have an `alice`: the second is `alice.2` here.
+    called: str
+    token: str
+    contract: str
+    opened_ms: u64
+}
 
 priv linear struct Host {
     fd: Option<std.os.Fd>
@@ -42,7 +52,11 @@ linear struct Hosts {
     /// Where the streams are, so that hosts can send people there.
     port: u16
     hosts: Vec<Host>
-    people: Vec<Person>
+    /// By host and number, and where they are by their names here.
+    people: Map<(u64, u32), Person>
+    names: Map<str, (u64, u32)>
+    /// Names of those who have come, changed or gone since somebody last looked.
+    changed: Vec<str>
     seats: Vec<Seat>
     /// Of each seat what it sees.
     views: Vec<view.View>
@@ -51,8 +65,6 @@ linear struct Hosts {
     surveys: bool
     /// Pictures that control ports want: host, ticket, whose and how.
     asks: Vec<(u64, u32, u32, str)>
-    /// Changes when somebody comes or goes.
-    edition: u64
     looked_ms: u64
     buf: std.bytes.Bytes
 }
@@ -61,7 +73,7 @@ linear struct Hosts {
 const HOSTS: u64 = 1 << 40
 
 fn Hosts.new(move places: Vec<str>) -> Hosts {
-    Hosts { places: move places, port: 0, hosts: Vec.new_linear(), people: [], seats: [], views: [], spots: [], surveys: false, asks: [], edition: 0, looked_ms: 0, buf: std.bytes.Bytes.new() }
+    Hosts { places: move places, port: 0, hosts: Vec.new_linear(), people: Map.new(), names: Map.new(), changed: [], seats: [], views: [], spots: [], surveys: false, asks: [], looked_ms: 0, buf: std.bytes.Bytes.new() }
 }
 
 fn Hosts.close(move h: Hosts) needs { std.sys.Net } {
@@ -128,25 +140,48 @@ priv fn Hosts.lose(mut h: Hosts, mut p: std.sys.Poller, i: u64) needs { std.sys.
         let _ = try std.sys.Poll.deregister_fd(mut p, fd.borrow())
         std.sys.Net.close_quiet(move fd)
     }
-    h.people.retain({ x => x.host != i })
+    let gone: Vec<(u64, u32)> = [k for k in h.people.keys_view() if k.0 == i]
+    for k in gone { h.part(k) }
     h.spots.retain({ x => x.0 != i })
     h.asks.retain({ x => x.0 != i })
     for k in 0u64..h.seats.len() { if h.seats[k].source is .Guest { host, .. } && host == i { h.seats[k].gone = true; h.seats[k].here = false } }
-    h.edition += 1
 }
+
+/// A client is no more.
+fn Hosts.part(mut h: Hosts, k: (u64, u32)) {
+    let .Some(x) = h.people.remove(k) else { return }
+    let _ = h.names.remove(x.name)
+    h.changed.push(x.name.clone())
+}
+
+/// A client has come. If its name is taken it gets another, and its host hears which.
+fn Hosts.greet(mut h: Hosts, x: Person) {
+    let k = (x.host, x.who)
+    h.part(k)
+    // It goes into addresses.
+    if !is_name(x.called) { return }
+    let x = x.clone()
+    let n = 2u32
+    while h.names.contains_str(x.name) {
+        let end = ".$n"
+        x.name = "${x.called[0..x.called.floor_char_boundary(std.num.min(x.called.len(), NAME_MOST - end.len()))]}$end"
+        n += 1
+    }
+    if x.name != x.called { h.hosts[x.host].line.named(x.who, x.name) }
+    h.names.insert(x.name.clone(), k)
+    h.changed.push(x.name.clone())
+    h.people.insert(k, move x)
+}
+
+/// The client of this name, if it is here.
+fn Hosts.person(h: Hosts, name: str) -> Option<view Person> from { h } { h.people.get_view(h.names.lookup_str(name)?) }
 
 priv fn Hosts.said(mut h: Hosts, i: u64, move x: view.Said, now_ms: u64, clock_ms: u64) {
     match move x {
-        .Guest { who, name, token, contract, age_ms } => {
-            h.people.retain({ p => p.host != i || p.who != who })
-            // It goes into addresses.
-            if is_name(name) { h.people.push(Person { host: i, who, name: move name, token: move token, contract: move contract, opened_ms: clock_ms.saturating_sub(age_ms) }) }
-            h.edition += 1
-        },
+        .Guest { who, name, token, contract, age_ms } => h.greet(Person { host: i, who, name: name.clone(), called: move name, token: move token, contract: move contract, opened_ms: clock_ms.saturating_sub(age_ms) }),
         .Parted(who) => {
-            h.people.retain({ p => p.host != i || p.who != who })
+            h.part((i, who))
             if h.seat_of(.Guest { host: i, who }) is .Some(k) { h.seats[k].gone = true; h.seats[k].here = false }
-            h.edition += 1
         },
         .Places(all) => {
             h.spots.retain({ s => s.0 != i })
@@ -185,6 +220,9 @@ fn Hosts.send(mut h: Hosts, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.
     }
 }
 
+/// What to call a host: the name of its socket, without its ending.
+fn Hosts.title(h: Hosts, i: u64) -> str { let p = h.hosts[i].path.split("/"); let n = p[p.len() - 1].clone(); if n.ends_with(".view") { n[0..n.len() - 5].clone() } else { n } }
+
 /// How many hosts are connected.
 fn Hosts.count(h: Hosts) -> u64 { let n = 0u64; for i in 0u64..h.hosts.len_linear() { if h.hosts[i].fd is .Some(_) { n += 1 } }; n }
 
@@ -197,8 +235,8 @@ priv fn Hosts.seat_of(h: Hosts, s: Source) -> Option<u64> { h.seats.find_index({
 
 /// A seat with the client of this name, or `.None` when there is none now. Give it back with `rise`.
 fn Hosts.sit(mut h: Hosts, name: str) -> Option<u64> {
-    let i = h.people.find_index({ p => p.name == name })?
-    .Some(h.sit_with(h.people[i].host, h.people[i].who))
+    let (host, who) = h.names.lookup_str(name)?
+    .Some(h.sit_with(host, who))
 }
 fn Hosts.sit_with(mut h: Hosts, host: u64, who: u32) -> u64 {
     let (k, new) = h.take_seat(.Guest { host, who })

@@ -26,6 +26,10 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `port` | The control port that agents speak, as in WrathPlus, and the relay before many processes | yes |
 | `wp` | WrathPlus's Lua library for agents, word for word | yes |
 | `models`, `gfx`, `scene`, `viewer` | Drawing. No headless program depends on these | C |
+| `view` | What one session sees, as messages for a camera, and the smooth movement in between | yes |
+| `record` | Packet recordings and playing them, and the socket at which a host lets cameras in | no |
+| `feed` | Pictures on their way out: JPEG, PNG, MJPEG streams and plain frames | no |
+| `cameras` | The program that draws clients, places and recordings. No headless program depends on it | C |
 | `wrathblood` | The program | no |
 
 ## Who owns what
@@ -65,7 +69,7 @@ The same parts serve all of these, and each pays only for what it uses.
 |---|---|
 | Agents, by the hundred | `wrathblood host`: no pictures, no interface |
 | Playing by hand | `wrathblood play --window`: one session, drawn in the same process on every frame, with the game's own interface |
-| Watching or streaming agents | `wrathblood cameras` beside a host |
+| Watching or streaming agents | `wrathblood-cameras` beside a host |
 | Recording agents | A packet recording, which is small and needs no graphics card, drawn later from any angle. Or a camera's pictures, piped into an encoder |
 | Watching a fight between players | A camera on the players that are ours, or on a character of its own that stands there |
 
@@ -73,19 +77,21 @@ We offer simple outputs and leave the rest to the programs that use them. No vid
 
 ## Cameras
 
-Agents' clients never draw. Their pictures come from a program of their own, `wrathblood cameras`, that draws what a client sees only while somebody watches.
+Agents' clients never draw. Their pictures come from a program of their own, `wrathblood-cameras`, that draws what a client sees only while somebody watches. [CAMERAS.md](CAMERAS.md) says how to use it.
 
-- **One host, any number of cameras.** The host opens the graphics card once and loads land, models and textures once for all of its cameras. A camera has a size, a frame rate and something to look at. Adding one near another costs little more than its draws.
-- **What a camera can look at:** one client, from behind it or from its eyes; a place, seen through whichever clients are near it; or a wall of many small views in one picture. It can change from one client to another while it runs.
-- **A client that nobody watches pays nothing.** For a watched one its worker sends the host a short list several times a second: who is in view, where they are, how they move and what they wear. The host moves everyone smoothly in between, so its frame rate doesn't depend on the client.
-- **Where pictures go:** a window, a PNG or JPEG, a live MJPEG stream, or plain frames on a pipe for ffmpeg and the like. `GET /screenshot` and `GET /stream` on a client's control port lead to the host and answer as WrathPlus does (`stream.rs`, `stream_port.rs`), so its tools keep working. Without a host they say so.
-- **Recordings are drawn the same way.** A recording replays through the same session code, so a camera can't tell it from a client that is playing.
+- **One program, any number of cameras.** It opens the graphics card once and loads land, models and textures once for all of its cameras. A camera has a size, a frame rate and something to look at. Adding one near another costs little more than its draws. One thread draws. Others read files, play recordings and send pictures out.
+- **What a camera can look at:** one client, from behind it or from its eyes; a place, seen through whichever clients are near it; a recording; or a wall of many small views in one picture. It can change from one to another while it runs.
+- **Workers let cameras in.** Each worker listens at a socket in a folder that only its user may open (`record.Doorway`), and the cameras look there once a second. Either side may come and go. Two workers may have clients of the same name: the cameras give the second another one and tell its worker.
+- **A client that nobody watches pays one look at an empty list for each packet.** For a watched one its worker sends a short message ten times a second: who is in view, where they are, how they move and what they wear, and only what is new (`view.Writer`). The cameras move everyone smoothly in between (`view.View`), so their frame rate doesn't depend on the client.
+- **Where pictures go:** a window, a PNG or JPEG, a live MJPEG stream, or plain frames on a pipe for ffmpeg and the like. The streams answer as WrathPlus's do (`stream.rs`, `stream_port.rs`). `GET /screenshot` and `GET /stream` on a client's control port are to lead there.
+- **A client's own token opens only its own picture.** It opens the stream under its name while that camera shows this client. When the camera hops to another one, whoever came with that token is sent away before the first picture of the other.
+- **Recordings are drawn the same way.** A recording replays through the same session code and sends the same messages, so a camera can't tell it from a client that is playing. Bodies in it move by the recording's own clock. Land, water and sky go by the one of the program, so all views share them.
 - **A camera sees what a server sends.** That is only what is near one of our characters. A free camera far from all of them shows an empty land.
-- **The host can crash without harm.** It is another process, so the clients play on.
+- **The cameras can crash without harm.** They are another process, so the clients play on.
 
 For the code this means: nothing in `scene` or `viewer` may assume one camera, one size or one session. Art and land are lent to cameras, like game data to sessions. What a camera needs to know about a session is a plain value that fits in a message.
 
-Not built yet. The viewer comes first.
+Still to do: `play` and the workers of `host` don't open that socket yet, and `/screenshot` and `/stream` on a control port still answer 501.
 
 ## When something goes wrong
 

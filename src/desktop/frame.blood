@@ -1,0 +1,248 @@
+/// One turn of the interface and the character for one picture, and the loop around it.
+namespace desktop
+
+/// How often the session's view is written for the painter, in milliseconds. Between two of them everybody
+/// goes on as he was going.
+const VIEW_MS: u64 = 33
+/// How long the server may take to let us go when the window closes.
+const GOODBYE_NS: u64 = 3_000_000_000
+
+/// What stays from picture to picture on the session's side.
+struct Seated {
+    hands: Hands
+    /// When the view was written last.
+    viewed: u64
+    /// What lay under the pointer at the last look, or 0.
+    over: u64
+    /// Questions of a script, and their answers.
+    questions: Vec<str>
+    answers: Vec<str>
+}
+
+/// Runs what the interface wrote down to do.
+priv fn run_ui(gear: wrathblood.Gear, folder: str, mut c: game.Call, mut a: agentapi.Agent, mut f: Vec<wrathblood.Front>) needs { std.sys.Fs, std.sys.Clock, luavm.Lua } {
+    let _ = a.run_with(gear.names, mut c, .Event, "", gear.limits.handler, wrathblood.unix(), { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
+}
+
+/// What the player set for the camera.
+priv fn taste(m: agentapi.Mind) -> Taste {
+    if m.settings().is_empty() { return Taste {} }
+    let s = m.settings()[0]
+    let most = number(s, "cameraDistanceMax", 15.0) * number(s, "cameraDistanceMaxFactor", 1.0)
+    Taste { invert: s.is_on("mouseInvertPitch"), speed: number(s, "mousespeed", 1.0).clamp(0.5, 1.5).to_f32(), most: most.clamp(0.0, 50.0).to_f32(), style: match number(s, "cameraSmoothStyle", 1.0).clamp(0.0, 9.0).to_u32() { 0 | 3 => 0, 2 => 2, _ => 1 } }
+}
+priv fn number(s: agentapi.Settings, name: str, otherwise: f64) -> f64 { if s.get(name) is .Some(_) { s.number(name) } else { otherwise } }
+
+/// Lets the interface and the character have what the person did, moves both on to now, and looks around.
+fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathblood.Turning, i: u64, mut n: Seated, mut t: Theatre, inputs: Vec<Input>, size: gfx.Size, passed: f32, now: Now) -> Glance
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+    let g = Glance {}
+    let gear = w.gear
+    let folder = seats.at(i).folder.clone()
+    // Blood can't lend two parts of a struct to a closure, so they are taken out for the while.
+    let writer = std.mem.replace(mut e.writer, view.Writer.new())
+    let batch = std.mem.replace(mut seats.batch, port.Batch.new())
+    let message = std.mem.replace(mut t.message, std.bytes.Bytes.new())
+    let orbit = t.orbit
+    let shapes = std.mem.take(mut t.shapes)
+    let (air, eye, shows) = (e.air, t.scenery.eye, t.shows)
+    message.clear()
+    seats.lend(i, mut s, mut e.crew, w.limit, { mut c, mut a, mut f =>
+        let ready = a.awake() && !f.is_empty() && f[0].up && c.game.is_here()
+        if ready {
+            let none: Vec<Shape> = []
+            for x in inputs { hear(x, mut n, gear, folder, mut c, mut a, mut f, if shows { shapes.view_of() } else { none.view_of() }, eye, size, now) }
+            let push = Push { held: f[0].u.input.steer, seconds: passed }
+            if is_looking(push.held) { push.dx = n.hands.dx; push.dy = n.hands.dy }
+            for x in std.mem.take(mut f[0].asked) {
+                match x {
+                    .Do(.ZoomIn(y)) => push.wheel += y,
+                    .Do(.ZoomOut(y)) => push.wheel -= y,
+                    .Do(.TurnView(d)) => orbit.yaw = whole_turn(orbit.yaw + d * RADIANS),
+                    x => g.asked.push(x.clone()),
+                }
+            }
+            f[0].look = orbit.turn(push, c.game.play.stand.facing, taste(a.mind))
+            f[0].u.parts.facing = .Some(c.game.play.stand.facing)
+            f[0].step(gear, mut c, mut a)
+            // Something else than a key may have ended the run.
+            if f[0].u.steers(ui.STEER_AUTORUN) && c.game.held() & ui.STEER_AUTORUN == 0 { f[0].u.set_steer(ui.STEER_AUTORUN, false) }
+        }
+        // Without an interface too: what waits is told to the Lua that it was meant for.
+        if a.awake() {
+            let unix = wrathblood.unix()
+            let _ = a.tick_with(gear.names, mut c, gear.limits.handler, unix, { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
+            let _ = a.deliver_with(gear.names, mut c, gear.limits.handler, unix, mut batch, { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
+        }
+        if ready {
+            // The pointer: a window has it, or the world.
+            let u = f[0].u
+            n.over = 0
+            if u.input.hover == ui.NONE && shows && !is_looking(u.input.steer) {
+                n.over = under(c, shapes, eye, n.hands.at, takes_all(a.mind, u))
+                g.over = .Some(if n.over == 0 { ("Point", false) } else { meaning(c, n.over, takes_all(a.mind, u)) ?? ("Point", false) })
+            }
+            g.here = true
+            g.me = c.see.me()
+            g.map = c.game.map
+            g.zone = c.game.zone
+            g.stand = c.game.play.stand
+            g.pitch = c.game.body.at(c.now).pitch
+            g.ghost = c.see.is_ghost(g.me)
+            g.blips = blips(c, a.mind)
+            g.names = tags(c, a.mind, shapes)
+            if n.over != a.mind.under_mouse() {
+                a.mind.set_under_mouse(n.over)
+                let tip = if c.see.is_unit(n.over) || c.see.is_player(n.over) { a.mind.say("UPDATE_MOUSEOVER_UNIT", c.now); UNIT_TIP.clone() }
+                    else if n.over != 0 && c.kit.shared.object(c.see.entry(n.over)) is .Some(o) { thing_tip(std.text.from_utf8_lossy(o.name)) }
+                    else { NO_TIP.clone() }
+                let _ = a.run_with(gear.names, mut c, .Eval, std.bytes.of_str(tip), gear.limits.handler, wrathblood.unix(), { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
+                run_ui(gear, folder, mut c, mut a, mut f)
+            }
+            for name in FACES {
+                let who = agentapi.resolve(c, a.mind, std.bytes.of_str(name))
+                if who.ok && c.see.known(who.guid) { g.faces.push((name.clone(), who.guid)) }
+            }
+        }
+        if c.game.is_here() && c.see.me() != 0 && c.now >= n.viewed + VIEW_MS {
+            n.viewed = c.now
+            writer.write(view.Source { see: c.see, play: c.game.play, shared: c.kit.shared, map: c.game.map, own: .Some(view.Own { info: c.game.body.at(c.now), speeds: c.game.body.speeds }), air }, c.now, mut message)
+            for guild in writer.guilds { let _ = c.ask(.Guild, guild.to_u64(), 0) }
+            for entry in writer.breeds { let _ = c.ask(.Creature, entry.to_u64(), 0) }
+        }
+        for q in std.mem.take(mut n.questions) { n.answers.push(where_is(mut c, q, shapes, eye)) }
+    })
+    n.hands.dx = 0.0
+    n.hands.dy = 0.0
+    if !message.is_empty() && t.seen.read(message, now.ms) != .Ok { writer.again() }
+    e.writer = move writer
+    seats.batch = move batch
+    t.message = move message
+    t.orbit = orbit
+    t.shapes = move shapes
+    g
+}
+
+/// Whether a click on a corpse takes everything: the setting, or shift, but not both.
+priv fn takes_all(m: agentapi.Mind, u: ui.Ui) -> bool { (!m.settings().is_empty() && m.settings()[0].is_on("autoLootDefault")) != (u.input.held & 0x03 != 0) }
+
+/// What lies under the pointer in the world, or 0.
+priv fn under(c: game.Call, shapes: [Shape], eye: scene.Eye, at: [f32; 2], all: bool) -> u64 {
+    let way = ray(eye, at[0], at[1])
+    let near: Vec<Shape> = []
+    for s in shapes { if s.meets(eye.at, way) is .Some(_) && meaning(c, s.guid, all) is .Some(_) { near.push(s) } }
+    if near.is_empty() { return 0 }
+    let open: Option<f32> = .None
+    let map = c.game.map
+    let to = [eye.at[0] + way[0] * 300.0, eye.at[1] + way[1] * 300.0, eye.at[2] + way[2] * 300.0]
+    if c.land is .Some(l) { l.with { land => open = land.sight(map, eye.at, to) } }
+    if pick(near, eye.at, way, open) is .Some(p) { p.0 } else { 0 }
+}
+
+/// One thing that the person did.
+priv fn hear(x: Input, mut n: Seated, gear: wrathblood.Gear, folder: str, mut c: game.Call, mut a: agentapi.Agent, mut f: Vec<wrathblood.Front>, shapes: [Shape], eye: scene.Eye, size: gfx.Size, now: Now)
+    needs { std.sys.Fs, std.sys.Clock, luavm.Lua } {
+    let stock = gear.stock.view_of()[0]
+    let px = f[0].u.pixels
+    match x {
+        .Move => {
+            let _ = f[0].u.mouse_to(stock, n.hands.at[0] / px, (n.hands.high - n.hands.at[1]) / px)
+            run_ui(gear, folder, mut c, mut a, mut f)
+        },
+        .Button { n: b, down } => {
+            let _ = f[0].u.mouse_to(stock, n.hands.at[0] / px, (n.hands.high - n.hands.at[1]) / px)
+            let ours = f[0].u.mouse_button(stock, b, down)
+            run_ui(gear, folder, mut c, mut a, mut f)
+            if down {
+                // A second button means a run, and no click any more.
+                if !n.hands.presses.is_empty() { n.hands.presses.clear(); return }
+                if ours || b > 2 { return }
+                n.hands.presses.push(Press { button: b, on: under(c, shapes, eye, n.hands.at, takes_all(a.mind, f[0].u)), at: now.seconds })
+                return
+            }
+            let i = n.hands.presses.find_index({ p => p.button == b })
+            let .Some(i) = i else { return }
+            let p = n.hands.presses[i]
+            n.hands.presses.clear()
+            if ours || !p.is_click(now.seconds) { return }
+            if click(p, mut c, a) is .Some(why) && refusal_key(why) is .Some(key) { agentapi.tell_error(mut a.mind, gear.names.goods, key, c.now) }
+            run_ui(gear, folder, mut c, mut a, mut f)
+        },
+        .Wheel(by) => {
+            let one = if by > 0.0 { 1.0f32 } else { -1.0 }
+            for _ in 0u32..by.abs().min(20.0).to_u32() { let _ = f[0].u.mouse_wheel(stock, one) }
+            run_ui(gear, folder, mut c, mut a, mut f)
+        },
+        .Key { name, down, text, again } => {
+            if name.is_empty() { let _ = f[0].u.type_text(stock, text) } else { let _ = f[0].u.key(stock, name, down, text, again) }
+            run_ui(gear, folder, mut c, mut a, mut f)
+        },
+        .Away => {
+            f[0].u.keys_gone(stock)
+            n.hands.presses.clear()
+            f[0].u.set_steer(ui.STEER_LOOK | ui.STEER_CAMERA, false)
+            run_ui(gear, folder, mut c, mut a, mut f)
+        },
+        .Size => {
+            f[0].size = [size.w.to_f32(), size.h.to_f32(), size.scale]
+            if f[0].fit(wrathblood.front_scale(a.mind)) { a.mind.say("DISPLAY_SIZE_CHANGED", c.now); a.mind.say("UI_SCALE_CHANGED", c.now) }
+        },
+        .Close => (),
+    }
+}
+
+/// A click on the world.
+priv fn click(p: Press, mut c: game.Call, a: agentapi.Agent) -> Option<game.ClickRefusal> {
+    if p.button == 1 {
+        if p.on == 0 {
+            if a.mind.settings().is_empty() || a.mind.settings()[0].get("deselectOnClick") is .None || a.mind.settings()[0].is_on("deselectOnClick") { let _ = c.game.play.deselect(c.now, c.see, mut c.kit.notes, mut c.kit.tx) }
+        } else { let _ = c.game.play.select(p.on, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) }
+        return .None
+    }
+    if p.on != 0 { c.click(p.on) } else { .None }
+}
+
+/// The red line for a click that did nothing. The game says nothing about some.
+fn refusal_key(why: game.ClickRefusal) -> Option<str> {
+    match why {
+        .Talk(.TooFar) | .Loot(.TooFar) => .Some("ERR_USE_TOO_FAR"),
+        .Loot(.Dead) => .Some("ERR_PLAYER_DEAD"),
+        .Loot(.Locked) => .Some("ERR_USE_LOCKED"),
+        .Attack(.Dead) => .Some("ERR_ATTACK_DEAD"),
+        .Attack(.Charmed) => .Some("ERR_ATTACK_CHARMED"),
+        .Attack(.Stunned) => .Some("ERR_ATTACK_STUNNED"),
+        .Attack(.Pacified) => .Some("ERR_ATTACK_PACIFIED"),
+        .Attack(.Fleeing) => .Some("ERR_ATTACK_FLEEING"),
+        .Attack(.Confused) => .Some("ERR_ATTACK_CONFUSED"),
+        .Attack(.Mounted) => .Some("ERR_ATTACK_MOUNTED"),
+        .Attack(.NoTarget) => .Some("ERR_GENERIC_NO_TARGET"),
+        .Attack(.BadTarget) => .Some("ERR_INVALID_ATTACK_TARGET"),
+        _ => .None,
+    }
+}
+
+/// For scripts: where somebody of that name is in the picture, the nearest first.
+priv fn where_is(mut c: game.Call, name: str, shapes: [Shape], eye: scene.Eye) -> str {
+    let best: Option<(f32, u64)> = .None
+    let at = c.game.play.stand
+    let dead = name.starts_with("+")
+    let name = if dead { name[1..name.len()].clone() } else { name.clone() }
+    for s in shapes {
+        let entry = c.see.entry(s.guid)
+        let called = match c.see.objects.kind(s.guid) {
+            .Some(.Unit) => if c.kit.shared.creature(entry) is .Some(x) { std.text.from_utf8_lossy(x.name) } else { "" },
+            .Some(.GameObject) => if c.kit.shared.object(entry) is .Some(x) { std.text.from_utf8_lossy(x.name) } else { "" },
+            _ => "",
+        }
+        if called != name || c.see.is_unit(s.guid) && c.see.is_dead(s.guid) != dead { continue }
+        let d = ((s.at[0] - at.x) * (s.at[0] - at.x) + (s.at[1] - at.y) * (s.at[1] - at.y)).sqrt()
+        if best is .None || d < (best ?? (0.0, 0)).0 { best = .Some((d, s.guid)) }
+    }
+    let .Some((d, guid)) = best else { return "$name: nobody" }
+    let i = shapes.find_index({ s => s.guid == guid }) ?? 0
+    let s = shapes[i]
+    let mid = [s.at[0], s.at[1], s.at[2] + (s.lo[2] + s.hi[2]) * 0.5]
+    let way = whole_turn((s.at[1] - at.y).atan2(s.at[0] - at.x))
+    let head = "$name: at ${s.at[0]} ${s.at[1]} ${s.at[2]}, yards $d, way $way, facing ${at.facing}"
+    if spot(eye, mid) is .Some(q) { "$head, pixel ${q[0].round()} ${q[1].round()}" } else { "$head, behind" }
+}

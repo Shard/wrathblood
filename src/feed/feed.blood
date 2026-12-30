@@ -73,6 +73,9 @@ const HEAD_MAX: u64 = 16_384
 /// it was given. It is also tried again this often, because macOS doesn't tell when the reader of a
 /// named pipe has gone.
 const HOLD: u64 = 1_000_000_000
+/// Plain frames a second.
+const PLAIN_LEAST: f64 = 0.01
+const PLAIN_MOST: f64 = 1000.0
 
 const DOOR: std.sys.Token = std.sys.Token { raw: 0xffff_fffe }
 const BELL: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
@@ -152,13 +155,20 @@ fn Feed.count(f: Feed, which: |Seat| -> bool) -> u64 {
 /// Sends a camera's plain frames to a pipe or a connected socket, until its reader or the camera is
 /// gone. Whoever pours into a pipe has called `std.sys.Process.ignore_sigpipe` before.
 pub fn Feed.pour(mut f: Feed, camera: u64, move to: std.os.Fd, way: Way, as: Plain) needs { std.sys.Net } fails { std.sys.IoError } {
-    errdefer std.sys.Net.close_quiet(move to)
+    errdefer {
+        std.sys.Net.close_quiet(move to)
+        std.sync.Shared.with_mutex(f.board, { mut b => b.poured.retain { c => c != camera } })
+    }
     std.sys.Net.set_nonblocking(to, true)?
     let i = f.place()
-    let fps = rate(as.fps)
+    // Bare frames say nothing of their time, so their rate is what was asked for or it is wrong.
+    let fps = if as.fps > 0.0 { as.fps.clamp(PLAIN_LEAST, PLAIN_MOST) } else { DEFAULT_FPS }
     let scale: f32 = if as.scale > 0.0 && as.scale <= 1.0 { as.scale } else { 1.0 }
     f.sit(i, Seat { fd: .Some(move to), way, doing: .Watching, camera, plain: .Some(Plain { fps, scale, bare: as.bare }) })
-    let _ = std.sync.Shared.with_mutex(f.board, { mut b => b.watch(camera, i, fps, false) })
+    std.sync.Shared.with_mutex(f.board, { mut b =>
+        if !b.poured.contains(camera) { b.poured.push(camera) }
+        let _ = b.watch(camera, i, fps, false)
+    })
     f.ring()
 }
 
@@ -246,10 +256,10 @@ priv fn Feed.answer(mut f: Feed, i: u64, now: u64) needs { std.sys.Net, std.sys.
 /// Lets a request in to its camera, or says why not.
 priv fn enter(mut b: Board, seat: u64, head: [u8], operator: str) -> Result<(u64, u64, Ask), Refusal> {
     match admit(head, b.gates, operator) {
-        .Ok((g, ask)) => {
-            let camera = b.gates[g].camera
-            let opened_ms = b.gates[g].opened_ms
-            if !b.watch(camera, seat, ask.fps, true) { return .Err(.{ status: 503, why: "$MAX_WATCHERS streams are open; close one", fallback: true }) }
+        .Ok((g, own, ask)) => {
+            let camera = b.gates.values_view()[g].camera
+            let opened_ms = b.gates.values_view()[g].opened_ms
+            if !b.watch(camera, seat, ask.fps, true, own) { return .Err(.{ status: 503, why: "$MAX_WATCHERS streams are open; close one", fallback: true }) }
             .Ok((camera, opened_ms, ask))
         },
         .Err(no) => .Err(no),
@@ -261,12 +271,13 @@ priv struct News { camera: u64, number: u64, picture: Picture, takers: Vec<u64> 
 
 /// Takes new pictures from the board, and forgets those of cameras that nobody watches any more.
 priv fn Feed.collect(mut f: Feed) {
-    let ended: Vec<u64> = []
+    let (ended, out): (Vec<u64>, Vec<u64>) = ([], [])
     let quiet: Vec<u64> = []
     let news: Vec<News> = []
     for k in 0u64..f.shots.len_linear() { quiet.push(f.shots[k].camera) }
     std.sync.Shared.with_mutex(f.board, { mut b =>
         ended = std.mem.take(mut b.ended)
+        out = std.mem.take(mut b.out)
         quiet.retain { c => !b.is_watched(c) }
         for k in 0u64..b.spots.len() {
             let camera = b.spots[k].camera
@@ -283,6 +294,7 @@ priv fn Feed.collect(mut f: Feed) {
         f.shots.push_linear(Shot.new(camera, number, move picture))
         for i in takers { f.seats[i].fresh = true }
     }
+    for i in out { f.seats[i].ending = true }
     for c in ended {
         for i in 0u64..f.seats.len_linear() { if f.seats[i].doing == .Watching && f.seats[i].camera == c { f.seats[i].ending = true } }
     }
@@ -463,9 +475,16 @@ pub fn Desk.release(move d: Desk) {
     std.sys.Waker.release(move feed)
 }
 
-/// Lets a camera be watched under a client's name. A gate of the same name goes, and who came in
-/// through it stays.
-pub fn Desk.admit(d: Desk, move g: Gate) { std.sync.Shared.with_mutex(d.board, { mut b => b.admit(move g) }) }
+/// Lets a camera be watched under a client's name. A gate of the same name goes, and who came in through it
+/// stays, unless he came with that client's token and the new gate has another: then he saw this client and
+/// no other, and his stream ends. Call it before you `give` the first picture of somebody else.
+pub fn Desk.admit(d: Desk, move g: Gate) { if std.sync.Shared.with_mutex(d.board, { mut b => b.admit(move g) }) { d.wake() } }
+
+/// A pipe for this camera is on its way to the feed's thread, for `Feed.pour`. From now on `pours` is true.
+pub fn Desk.will_pour(d: Desk, camera: u64) { std.sync.Shared.with_mutex(d.board, { mut b => if !b.poured.contains(camera) { b.poured.push(camera) } }) }
+
+/// Whether plain frames of this camera still go somewhere. No more once their reader has gone.
+pub fn Desk.pours(d: Desk, camera: u64) -> bool { std.sync.Shared.with_mutex(d.board, { mut b => b.poured.contains(camera) }) }
 
 /// Ends the wait of `Feed.step`, for a program that has something for the feed's thread.
 pub fn Desk.wake(d: Desk) { std.sys.Waker.wake(d.feed) }

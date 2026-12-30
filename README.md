@@ -79,7 +79,9 @@ What costs most is reading a socket, not what is in the packet. Two packets that
 
 A session that is played costs more than these, which only watch. In `host`, a process begins at about 95 MB for the game's tables. Each played session adds about 50 KB with 30 units in view, and 240 KB more once an agent uses its Lua, most of it for WrathPlus's library. 250 sessions took 0.018 of a core, and 0.07 with Lua, whose frames run ten times a second.
 
-For comparison, the same load with WrathPlus's own protocol code, in a small test program without a window that has one thread for each session: 2,000 sessions took 2.0 and 2.3 cores in two runs, and 231 MiB. It keeps no list of objects, but reads more kinds of packets. It wasn't built for many sessions, so this says little about Rust and Blood. WrathPlus itself was not measured.
+For comparison, the same load with WrathPlus's own protocol code, in a small test program without a window that has one thread for each session: 2,000 sessions took 2.0 and 2.3 cores in two runs, and 231 MiB. It keeps no list of objects, but reads more kinds of packets. It wasn't built for many sessions, so this says little about Rust and Blood.
+
+WrathPlus itself was measured on a real realm, with one new character that plays by itself up to level 3 with WrathPlus's Lua library, and nothing drawn (`tools/play-realm`): 0.67 to 0.72 of a core and 1,840 to 1,920 MiB. The same in `wrathblood play` took 0.004 to 0.005 of a core and 81 to 89 MiB, nearly all of that the game's tables. It got about 15 packets a second and sent 3 to 4. Five characters in one process of `host` took 0.015 of a core and 100 MiB after ten minutes, all together. Lua takes 0.3 to 0.6 MiB for each. The driver asks each client for its character's state once a second, which is in these numbers.
 
 ## Work on it
 

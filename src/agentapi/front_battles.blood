@@ -1,0 +1,457 @@
+/// Battlegrounds, arenas and their teams, and the raids we are bound to, for the game's own windows.
+///
+/// From wrathplus-ui/src/script/{battlefield_queue,battlefield_score,battlefield_positions,wrath_arena,
+/// wrath_saved_instances}.rs and wrathplus-app-ui/src/ui_battlefield.rs.
+///
+/// Left out: sorting the members of an arena team, teams of somebody inspected, and the pictures of the
+/// vehicles of Wintergrasp on the map.
+namespace agentapi
+
+struct BattleMind {
+    /// The kind of battle on the page, and the battle chosen of its list.
+    kind: u32 = 0,
+    chosen: u32 = 0,
+    /// By what the score is sorted, the last click first, and whose is shown: -1 is both sides.
+    by: BattleOrder = BattleOrder.Blows,
+    turned: bool = false,
+    side: i32 = -1,
+    /// The member chosen of an arena team.
+    member: u64 = 0,
+    hide_offline: bool = false,
+}
+
+@derive(Copy, Eq)
+enum BattleOrder { Blows, Deaths, Honor, Name, Class, Kills, Damage, Healing, Team, Goal(u8) }
+
+@derive(Copy, Show, bind.Pack)
+pub enum BattleFn {
+    GetNumBattlegroundTypes, GetBattlegroundInfo, SortBGList, RequestBattlegroundInstanceInfo, GetNumBattlefields, GetBattlefieldInfo,
+    GetBattlefieldInstanceInfo, SetSelectedBattlefield, GetSelectedBattlefield, JoinBattlefield, GetBattlefieldStatus, GetBattlefieldPortExpiration,
+    GetBattlefieldEstimatedWaitTime, GetBattlefieldTimeWaited, GetBattlefieldInstanceExpiration, GetBattlefieldInstanceRunTime, AcceptBattlefieldPort,
+    CanJoinBattlefieldAsGroup, IsActiveBattlefieldArena, IsBattlefieldArena, GetRandomBGHonorCurrencyBonuses, GetHolidayBGHonorCurrencyBonuses,
+    LeaveBattlefield, CloseBattlefield, GetNumBattlefieldScores, GetBattlefieldScore, GetBattlefieldWinner, SetBattlefieldScoreFaction,
+    GetNumBattlefieldStats, GetBattlefieldStatInfo, GetBattlefieldStatData, RequestBattlefieldScoreData, GetBattlefieldTeamInfo, SortBattlefieldScoreData,
+    GetNumBattlefieldPositions, GetBattlefieldPosition, GetNumBattlefieldFlagPositions, GetBattlefieldFlagPosition, RequestBattlefieldPositions,
+    GetWorldPVPQueueStatus, BattlefieldMgrQueueRequest, BattlefieldMgrExitRequest, BattlefieldMgrEntryInviteResponse, BattlefieldMgrQueueInviteResponse,
+    GetNumSavedInstances, GetSavedInstanceInfo, SetSavedInstanceExtend,
+    ArenaTeamRoster, GetArenaTeam, IsArenaTeamCaptain, IsInArenaTeam, GetNumArenaTeamMembers, GetArenaTeamRosterInfo, GetArenaTeamRosterSelection,
+    SetArenaTeamRosterSelection, SetArenaTeamRosterShowOffline, GetArenaTeamRosterShowOffline, AcceptArenaTeam, DeclineArenaTeam, ArenaTeamLeave,
+    ArenaTeamDisband, ArenaTeamInviteByName, ArenaTeamUninviteByName, ArenaTeamSetLeaderByName,
+}
+
+fn BattleFn.doc(f: BattleFn) -> str {
+    match f {
+        .GetBattlegroundInfo => "GetBattlegroundInfo(index) -> name, canEnter, isHoliday, isRandom, id",
+        .RequestBattlegroundInstanceInfo => "RequestBattlegroundInstanceInfo(index): PVPQUEUE_ANYWHERE_SHOW answers",
+        .GetBattlefieldStatus => "GetBattlefieldStatus(1 | 2) -> none | queued | confirm | active, name, instance, minLevel, maxLevel, teamSize, rated",
+        .JoinBattlefield => "JoinBattlefield(index [, asGroup, rated]): 0 for the first with room",
+        .AcceptBattlefieldPort => "AcceptBattlefieldPort(index, accept)",
+        .GetBattlefieldScore => "GetBattlefieldScore(index) -> name, killingBlows, honorableKills, deaths, honor, faction, 0, race, class, CLASS, damage, healing",
+        .GetSavedInstanceInfo => "GetSavedInstanceInfo(index) -> name, id, seconds, difficulty, locked, extended, idHigh, isRaid, maxPlayers, difficultyName",
+        .GetArenaTeam => "GetArenaTeam(team) -> name, size, rating, weekPlayed, weekWins, seasonPlayed, seasonWins, playerPlayed, seasonPlayerPlayed, rank, playerRating, colors ...",
+        _ => "$f: see the game's PVPFrame.lua, WorldStateFrame.lua and RaidFrame.lua",
+    }
+}
+
+/// The kinds of battleground, the random one first, then a holiday's, then by level.
+priv fn battle_kinds(c: game.Call) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let t = c.see.tables.table(.Battlegrounds)
+    for i in 0u64..t.len() {
+        let .Some(r) = t.at(i) else { continue }
+        if r.u32(9) != 3 { continue }
+        out.push((if r.id() == proto.battlefield.RANDOM { 0 } else if on_holiday(c, r) { 1 } else { 2 + r.u32(30) }, r.id()))
+    }
+    out.sort()
+    out
+}
+
+priv fn on_holiday(c: game.Call, r: gamedata.Row) -> bool { r.u32(29) != 0 && (c.game.play.scores.value(r.u32(29)) ?? 0) != 0 }
+
+priv fn war_word(status: u32) -> str { match status { 0 => "none", 1 => "queued", 2 => "confirm", 3 => "active", _ => "error" } }
+
+/// One of the board, whichever kind of battle it is.
+priv struct BattleRow { player: u64, blows: u32, kills: u32, deaths: u32, honor: u32, damage: u32, healing: u32, side: u32, goals: Vec<u32> }
+
+priv fn goals_of(g: proto.battlefield.Goals) -> Vec<u32> { let out: Vec<u32> = []; for i in 0u64..std.num.min(g.len(), 8) { out.push(g.at(i)) }; out }
+
+/// 0 for the Horde and 1 for the Alliance, from the race.
+priv fn side_of(race: u32) -> u32 { if race == 2 || race == 5 || race == 6 || race == 8 || race == 10 { 0 } else { 1 } }
+
+/// The score as it is sorted and filtered.
+priv fn board_rows(c: game.Call, m: Mind) -> Vec<BattleRow> {
+    let all: Vec<BattleRow> = []
+    c.game.play.battles.with_board({ b =>
+        let (players, fighters) = (b.players, b.fighters)
+        while players.next() is .Some(r) {
+            let race = if c.kit.shared.player(r.player) is .Some(p) { p.race.to_u32() } else { 0 }
+            all.push(BattleRow { player: r.player, blows: r.blows, kills: r.kills, deaths: r.deaths, honor: r.honor, damage: r.damage, healing: r.healing, side: side_of(race), goals: goals_of(r.goals) })
+        }
+        while fighters.next() is .Some(r) { all.push(BattleRow { player: r.player, blows: r.blows, kills: 0, deaths: 0, honor: 0, damage: r.damage, healing: r.healing, side: r.team.to_u32(), goals: goals_of(r.goals) }) }
+    })
+    let k = m.agents.front[0].battle
+    let (by, turned, side) = (k.by, k.turned, k.side)
+    all.retain({ r => side < 0 || r.side.to_i32() == side })
+    all.sort_by({ a, b =>
+        let (x, y) = match by {
+            .Blows => (b.blows, a.blows), .Deaths => (a.deaths, b.deaths), .Honor => (b.honor, a.honor), .Kills => (b.kills, a.kills), .Damage => (b.damage, a.damage),
+            .Healing => (b.healing, a.healing), .Team => (a.side, b.side), .Class | .Name => (0u32, 0u32), .Goal(i) => (goal_at(b, i), goal_at(a, i)),
+        }
+        let o = if by is .Name || by is .Class { fighter_name(c, a.player).cmp(fighter_name(c, b.player)) } else { x.cmp(y) }
+        if turned { o.reverse() } else { o }
+    })
+    all
+}
+
+priv fn goal_at(r: BattleRow, i: u8) -> u32 { if i.to_u64() < r.goals.len() { r.goals[i.to_u64()] } else { 0 } }
+
+priv fn fighter_name(c: game.Call, who: u64) -> str { if c.kit.shared.player(who) is .Some(p) { text_of(p.name) } else { "" } }
+
+/// Where of the players and flags is the one that argument 1 names.
+priv fn battle_spot(c: game.Call, n: f64, flags: bool) -> (u64, Option<(u64, f32, f32)>) {
+    let (count, at): (u64, Option<(u64, f32, f32)>) = (0, .None)
+    c.game.play.battles.with_positions({ p =>
+        let all = if flags { p.carriers } else { p.players }
+        while all.next() is .Some(one) {
+            count += 1
+            if count.to_f64() == n.trunc() { at = .Some((one.player, one.x, one.y)) }
+        }
+    })
+    (count, at)
+}
+
+priv fn refused(d: Option<play.Denial>, mut m: Mind, goods: Goods, now: u64) { if d is .Some(x) && x is .Says(line) { tell_error(mut m, goods, line.key(), now) } }
+
+priv fn push_colour(vm: luavm.Vm, argb: u32) needs { luavm.Lua } { for s in [16u32, 8, 0] { vm.push(((argb >> s) & 0xff).to_f64() / 255.0) } }
+
+fn BattleFn.call(f: BattleFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.need_front()
+    let n = vm.num(1)
+    // Not a number is no row either.
+    let x = if n is .Some(k) && k == k { k.trunc() } else { 0.0f64 }
+    let place: Option<play.BattlePlace> = if x >= 1.0 && x <= 2.0 { c.game.play.battles.place(x.to_u64() - 1) } else { .None }
+    let kind = m.agents.front[0].battle.kind
+    let team: Option<u8> = if x >= 1.0 && x <= 3.0 { .Some(x.to_u8() - 1) } else { .None }
+    match f {
+        .GetNumBattlegroundTypes => { vm.push(battle_kinds(c).len().to_f64()); 1 },
+        .GetBattlegroundInfo => {
+            if n is .None { return vm.fail("Usage: GetBattlegroundInfo(index)") }
+            let all = battle_kinds(c)
+            if x < 1.0 || x > all.len().to_f64() { return 0 }
+            let id = all[x.to_u64() - 1].1
+            let .Some(r) = c.see.tables.table(.Battlegrounds).find(id) else { return 0 }
+            vm.push_bytes(r.local(11))
+            push_flag(vm, play.battle_bracket(id, c.see.level(c.see.me()), c.see) is .Some(_))
+            push_flag(vm, on_holiday(c, r))
+            push_flag(vm, id == proto.battlefield.RANDOM)
+            vm.push(id.to_f64())
+            5
+        },
+        .SortBGList => { vm.push_bool(true); 1 },
+        .RequestBattlegroundInstanceInfo => {
+            if n is .None { return vm.fail("Usage: RequestBattlegroundInstanceInfo(index)") }
+            let all = battle_kinds(c)
+            if x < 1.0 || x > all.len().to_f64() { return 0 }
+            m.agents.front[0].battle.kind = all[x.to_u64() - 1].1
+            m.agents.front[0].battle.chosen = 0
+            let _ = c.game.play.battles.ask_list(all[x.to_u64() - 1].1, c.see, mut c.kit.tx)
+            0
+        },
+        .GetNumBattlefields | .GetBattlefieldInstanceInfo | .SetSelectedBattlefield | .GetSelectedBattlefield => {
+            let ids: Vec<u32> = []
+            c.game.play.battles.with_list({ l => let all = l.instances; while all.next() is .Some(i) { ids.push(i.id) } })
+            if f is .GetNumBattlefields { vm.push(ids.len().to_f64()); return 1 }
+            if f is .GetSelectedBattlefield {
+                let chosen = m.agents.front[0].battle.chosen
+                vm.push(if ids.find_index({ i => i == chosen }) is .Some(i) { i.to_f64() + 1.0 } else { 0.0 })
+                return 1
+            }
+            if n is .None { return vm.fail("Usage: $f(index)") }
+            let id = if x >= 1.0 && x <= ids.len().to_f64() { ids[x.to_u64() - 1] } else { 0 }
+            if f is .SetSelectedBattlefield { m.agents.front[0].battle.chosen = id; return 0 }
+            if id == 0 { return 0 }
+            vm.push(id.to_f64())
+            1
+        },
+        .GetBattlefieldInfo => {
+            let id = listed_kind(c, kind)
+            let .Some(r) = c.see.tables.table(.Battlegrounds).find(id) else { return 0 }
+            let .Some(map) = c.see.tables.data.map(if r.i32(1) >= 0 { r.u32(1) } else { 0 }) else { return 0 }
+            vm.push_bytes(r.local(11))
+            vm.push_bytes(if side_of(c.see.race(c.see.me())) == 0 { map.horde_text() } else { map.alliance_text() })
+            vm.push(r.u32(28).to_f64())
+            push_flag(vm, play.battle_bracket(id, c.see.level(c.see.me()), c.see) is .Some(_))
+            push_flag(vm, on_holiday(c, r))
+            push_flag(vm, id == proto.battlefield.RANDOM)
+            6
+        },
+        .CanJoinBattlefieldAsGroup => { push_flag(vm, c.see.tables.table(.Battlegrounds).find(listed_kind(c, kind)) is .Some(r) && r.u32(10) != 0); 1 },
+        .IsBattlefieldArena => { push_flag(vm, c.see.tables.table(.Battlegrounds).find(listed_kind(c, kind)) is .Some(r) && r.u32(9) == 4); 1 },
+        .JoinBattlefield => {
+            if n is .None { return vm.fail("Usage: JoinBattlefield(index)") }
+            let arena = c.see.tables.table(.Battlegrounds).find(listed_kind(c, kind)) is .Some(r) && r.u32(9) == 4
+            let (group, rated) = (switch_at(vm, 2, false), switch_at(vm, 3, false))
+            let no = if arena { c.game.play.join_arena(std.num.clamp(x - 1.0, 0.0, 3.0).to_u8(), if rated { .Rated } else if group { .Group } else { .Alone }, c.see, mut c.kit.tx) }
+                else { c.game.play.join_battle(if x >= 1.0 { .Some(x.to_u64() - 1) } else { .None }, group, c.see, mut c.kit.tx) }
+            refused(no, mut m, goods, c.now)
+            0
+        },
+        .GetBattlefieldStatus => {
+            if n is .None { return vm.fail("Usage: GetBattlefieldStatus(index)") }
+            if x < 1.0 || x > 2.0 { vm.push_nil(); vm.push_nil(); for _ in 0u32..4 { vm.push(0.0) }; vm.push_nil(); return 7 }
+            let q = if place is .Some(p) { p.queue } else { proto.battlefield.Queue {} }
+            vm.push_text(war_word(q.status))
+            if q.status != 0 && c.see.tables.table(.Battlegrounds).find(q.kind) is .Some(r) { vm.push_bytes(r.local(11)) } else { vm.push_nil() }
+            for v in [q.instance, q.least_level.to_u32(), q.most_level.to_u32(), q.arena.to_u32()] { vm.push(v.to_f64()) }
+            push_flag(vm, q.rated)
+            7
+        },
+        .GetBattlefieldPortExpiration => { vm.push(if place is .Some(p) && p.queue.status == proto.battlefield.INVITED { (p.left(c.now) / 1000).to_f64() } else { 0.0 }); 1 },
+        .GetBattlefieldEstimatedWaitTime => { vm.push(if place is .Some(p) && p.queue.status == proto.battlefield.QUEUED { p.queue.first_ms.to_f64() } else { 0.0 }); 1 },
+        .GetBattlefieldTimeWaited => { vm.push(if place is .Some(p) { p.waited(c.now).to_f64() } else { 0.0 }); 1 },
+        .GetBattlefieldInstanceExpiration => { vm.push(if c.game.play.battles.playing() is .Some(p) { p.left(c.now).to_f64() } else { 0.0 }); 1 },
+        .GetBattlefieldInstanceRunTime => { vm.push(if c.game.play.battles.playing() is .Some(p) { p.running(c.now).to_f64() } else { 0.0 }); 1 },
+        .AcceptBattlefieldPort => {
+            if n is .None { return vm.fail("Usage: AcceptBattlefieldPort(index, accept)") }
+            if x < 1.0 || x > 2.0 { vm.push_nil(); return 1 }
+            let no = c.game.play.answer_battle(x.to_u64() - 1, switch_at(vm, 2, false), c.see, mut c.kit.tx)
+            let went = no is .None
+            refused(no, mut m, goods, c.now)
+            push_flag(vm, went)
+            1
+        },
+        .IsActiveBattlefieldArena => {
+            let q = if c.game.play.battles.playing() is .Some(p) { p.queue } else { proto.battlefield.Queue {} }
+            push_flag(vm, q.arena != 0)
+            push_flag(vm, q.arena != 0 && q.rated)
+            2
+        },
+        .GetRandomBGHonorCurrencyBonuses | .GetHolidayBGHonorCurrencyBonuses => {
+            let k = proto.battlefield.Reward { had: false, honor: 0, arena: 0, loss: 0 }
+            c.game.play.battles.with_list({ l => if f is .GetHolidayBGHonorCurrencyBonuses { k = l.reward } else if l.random is .Some(r) { k = r } })
+            vm.push_bool(k.had)
+            for v in [k.honor, k.arena, k.loss, 0] { vm.push(v.to_f64()) }
+            5
+        },
+        .LeaveBattlefield => { let _ = c.game.play.battles.leave(mut c.kit.tx); 0 },
+        .CloseBattlefield => { c.game.play.battles.close(mut c.kit.notes); 0 },
+        .GetNumBattlefieldScores => { vm.push(board_rows(c, m).len().to_f64()); 1 },
+        .GetBattlefieldScore => {
+            if n is .None { return vm.fail("Usage: GetBattlefieldScore(index)") }
+            let all = board_rows(c, m)
+            if x < 1.0 || x > all.len().to_f64() {
+                vm.push_nil()
+                for _ in 0u32..6 { vm.push(0.0) }
+                for _ in 0u32..3 { vm.push_nil() }
+                vm.push(0.0)
+                vm.push(0.0)
+                return 12
+            }
+            let r = all[x.to_u64() - 1]
+            vm.push_text(known_name(mut c, r.player))
+            for v in [r.blows, r.kills, r.deaths, r.honor, r.side, 0] { vm.push(v.to_f64()) }
+            let (race, class) = if c.kit.shared.player(r.player) is .Some(p) { (p.race.to_u32(), p.class.to_u32()) } else { (0u32, 0u32) }
+            if c.see.tables.data.race(race) is .Some(k) { vm.push_bytes(k.name()) } else { vm.push_nil() }
+            push_class(c, vm, class)
+            vm.push(r.damage.to_f64())
+            vm.push(r.healing.to_f64())
+            12
+        },
+        .GetBattlefieldWinner => {
+            let who: Option<u8> = .None
+            c.game.play.battles.with_board({ b => who = b.winner })
+            if who is .Some(w) { vm.push(w.to_f64()) } else { vm.push_nil() }
+            1
+        },
+        .SetBattlefieldScoreFaction => {
+            let s = if n is .Some(k) { cut_number(k) } else { -1i32 }
+            if s >= -1 && s <= 1 { m.agents.front[0].battle.side = s; m.events.add("UPDATE_BATTLEFIELD_SCORE", c.now) }
+            0
+        },
+        .SortBattlefieldScoreData => {
+            let .Some(word) = vm.text(1) else { return vm.fail("Usage: SortBattlefieldScoreData(\"type\")") }
+            let by = match std.text.ascii_lower_str(word) {
+                "deaths" => BattleOrder.Deaths, "cp" => BattleOrder.Honor, "name" => BattleOrder.Name, "class" => BattleOrder.Class, "hk" => BattleOrder.Kills,
+                "damage" => BattleOrder.Damage, "healing" => BattleOrder.Healing, "team" => BattleOrder.Team, "stat1" => BattleOrder.Goal(0), "stat2" => BattleOrder.Goal(1),
+                "stat3" => BattleOrder.Goal(2), "stat4" => BattleOrder.Goal(3), "stat5" => BattleOrder.Goal(4), _ => BattleOrder.Blows,
+            }
+            m.agents.front[0].battle.turned = m.agents.front[0].battle.by == by && !m.agents.front[0].battle.turned
+            m.agents.front[0].battle.by = by
+            m.events.add("UPDATE_BATTLEFIELD_SCORE", c.now)
+            0
+        },
+        .GetNumBattlefieldStats => { vm.push(play.score_columns(c.game.map, c.see).len().to_f64()); 1 },
+        .GetBattlefieldStatInfo => {
+            if n is .None { return vm.fail("Usage: GetBattlefieldStatInfo(index)") }
+            let all = play.score_columns(c.game.map, c.see)
+            if x >= 1.0 && x <= all.len().to_f64() && c.see.tables.table(.ScoreLines).find(all[x.to_u64() - 1]) is .Some(r) {
+                vm.push_bytes(r.local(5))
+                vm.push_bytes(r.text(4))
+                vm.push_bytes(r.local(22))
+            } else { for _ in 0u32..3 { vm.push_nil() } }
+            3
+        },
+        .GetBattlefieldStatData => {
+            let .Some(s) = vm.num(2) else { return vm.fail("Usage: GetBattlefieldStatData(playerIndex, statIndex)") }
+            let all = board_rows(c, m)
+            vm.push(if x >= 1.0 && x <= all.len().to_f64() && s >= 1.0 && s < 9.0 { goal_at(all[x.to_u64() - 1], s.to_u8() - 1).to_f64() } else { 0.0 })
+            1
+        },
+        .RequestBattlefieldScoreData => { let _ = c.game.play.ask_score(c.now, c.see, mut c.kit.tx); 0 },
+        .GetBattlefieldTeamInfo => {
+            if n is .None { return vm.fail("Usage: GetBattlefieldTeamInfo(index)") }
+            let row: Option<(str, [u32; 3])> = .None
+            c.game.play.battles.with_board({ b => if b.arena is .Some(two) && x >= 0.0 && x <= 1.0 { let t = two[x.to_u64()]; row = .Some((text_of(t.name), [t.lost, t.won, t.matched])) } })
+            // What was lost is told apart from what was won. The window wants the rating before and after.
+            if row is .Some(r) { vm.push_text(r.0); for v in r.1 { vm.push(v.to_f64()) } } else { vm.push_nil(); for _ in 0u32..3 { vm.push(0.0) } }
+            4
+        },
+        .GetNumBattlefieldPositions | .GetNumBattlefieldFlagPositions => { vm.push(battle_spot(c, 0.0, f is .GetNumBattlefieldFlagPositions).0.to_f64()); 1 },
+        .GetBattlefieldPosition | .GetBattlefieldFlagPosition => {
+            if n is .None { return vm.fail("Usage: $f(index)") }
+            let flags = f is .GetBattlefieldFlagPosition
+            let one = battle_spot(c, x, flags).1
+            let _ = push_spot(vm, if one is .Some(p) { goods.atlas.place(m.agents.front[0].map.shown, c.game.map, p.1, p.2) } else { .None })
+            if one is .Some(p) {
+                if flags { vm.push_text(if x < 2.0 { "HordeFlag" } else { "AllianceFlag" }) } else { vm.push_text(known_name(mut c, p.0)) }
+            } else { vm.push_nil() }
+            3
+        },
+        .RequestBattlefieldPositions => { let _ = c.game.play.battles.ask_positions(c.now, mut c.kit.tx); 0 },
+        .GetWorldPVPQueueStatus => {
+            if n is .None { return vm.fail("Usage: GetWorldPVPQueueStatus(index)") }
+            if x != 1.0 { return 0 }
+            let w = c.game.play.battles.war()
+            vm.push_text(war_word(w.status))
+            if w.status != 0 && c.see.tables.data.area(w.zone) is .Some(z) { vm.push_bytes(z.name()) } else { vm.push_nil() }
+            vm.push(w.battle.to_f64())
+            let now = if c.kit.shared.time(c.now) is .Some(t) { t.seconds() } else { 0 }
+            vm.push(if w.status == 2 { w.until.to_f64() - now.to_f64() } else { 0.0 })
+            4
+        },
+        .BattlefieldMgrQueueRequest | .BattlefieldMgrExitRequest => { play.ask_war(count_at(vm, 1), f is .BattlefieldMgrExitRequest, mut c.kit.tx); 0 },
+        .BattlefieldMgrEntryInviteResponse => { let _ = c.game.play.battles.answer_entry(switch_at(vm, 2, false), mut c.kit.tx); 0 },
+        .BattlefieldMgrQueueInviteResponse => { play.answer_queue(count_at(vm, 1), switch_at(vm, 2, false), mut c.kit.tx); 0 },
+        .GetNumSavedInstances => {
+            let count = 0u32
+            c.game.play.instances.each(c.now, { _ => count += 1 })
+            vm.push(count.to_f64())
+            1
+        },
+        .GetSavedInstanceInfo => {
+            if n is .None { return vm.fail("Usage: GetSavedInstanceInfo(index)") }
+            let (at, row): (f64, Option<proto.instances.Bound>) = (0.0, .None)
+            c.game.play.instances.each(c.now, { b => at += 1.0; if at == x { row = .Some(b) } })
+            if row is .Some(b) && c.see.tables.data.map(b.map) is .Some(map) {
+                let raid = map.instance_type() == 2
+                vm.push_bytes(map.name())
+                vm.push((b.id & 0xffff_ffff).to_f64())
+                vm.push(b.seconds.to_f64())
+                vm.push(b.difficulty.to_f64() + 1.0)
+                vm.push_bool(b.locked)
+                vm.push_bool(b.extended)
+                vm.push((b.id >> 32).to_f64())
+                vm.push_bool(raid)
+                let words = if raid { ["RAID_DIFFICULTY1", "RAID_DIFFICULTY2", "RAID_DIFFICULTY3", "RAID_DIFFICULTY4"] } else { ["DUNGEON_DIFFICULTY1", "DUNGEON_DIFFICULTY2", "", ""] }
+                vm.push(if raid { if b.difficulty % 2 == 1 { 25.0 } else { 10.0 } } else { 5.0 })
+                if b.difficulty < 4 && !words[b.difficulty.to_u64()].is_empty() { push_word(vm, words[b.difficulty.to_u64()]) } else { vm.push_text("") }
+                return 10
+            }
+            vm.push_nil()
+            vm.push(0.0)
+            vm.push_nil()
+            vm.push(0.0)
+            vm.push_bool(false)
+            vm.push_bool(false)
+            vm.push(0.0)
+            vm.push_bool(false)
+            vm.push(0.0)
+            vm.push_text("")
+            10
+        },
+        .SetSavedInstanceExtend => {
+            if n is .None || vm.kind(2) != .Bool { return vm.fail("Usage: SetSavedInstanceExtend(index, extend)") }
+            if x >= 1.0 && x < 1000.0 { refused(c.game.play.instances.extend(x.to_u64() - 1, vm.truth(2), mut c.kit.tx), mut m, goods, c.now) }
+            0
+        },
+        _ => {
+            if n is .None && !(f is .AcceptArenaTeam || f is .DeclineArenaTeam || f is .SetArenaTeamRosterShowOffline || f is .GetArenaTeamRosterShowOffline || f is .IsInArenaTeam) { return vm.fail("Usage: $f(team)") }
+            arena_call(f, team, mut c, mut m, vm)
+        },
+    }
+}
+
+/// The kind of battle whose list we have, or else the one asked for last.
+priv fn listed_kind(c: game.Call, asked: u32) -> u32 {
+    let k = asked
+    c.game.play.battles.with_list({ l => k = l.kind })
+    k
+}
+
+priv struct TeamRow { who: u64, name: str, online: bool, class: u32, first: [u32; 2], last: [u32; 5] }
+
+priv fn arena_call(f: BattleFn, team: Option<u8>, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let slot = team ?? 3u8
+    let name = if f is .ArenaTeamInviteByName || f is .ArenaTeamUninviteByName || f is .ArenaTeamSetLeaderByName { vm.bytes(2) ?? std.bytes.Bytes.new() } else { std.bytes.Bytes.new() }
+    match f {
+        .ArenaTeamRoster => { if slot < 3 { let _ = c.game.play.teams.ask_roster(slot, c.now, mut c.kit.tx) }; 0 },
+        .IsInArenaTeam => { vm.push_bool(c.game.play.teams.team(0) != 0 || c.game.play.teams.team(1) != 0 || c.game.play.teams.team(2) != 0); 1 },
+        .IsArenaTeamCaptain => { push_flag(vm, slot < 3 && (c.game.play.teams.team(slot) == 0 || c.game.play.teams.is_captain(slot))); 1 },
+        .GetArenaTeam => {
+            if slot < 3 && c.game.play.teams.team(slot) != 0 && c.game.play.teams.page() is .Some(b) && !b.slots[slot.to_u64()].name.is_empty() {
+                let t = b.slots[slot.to_u64()]
+                vm.push_text(t.name)
+                for v in [t.own[1], t.stats.rating, t.stats.week_games, t.stats.week_wins, t.stats.season_games, t.stats.season_wins, t.own[3], t.own[4], t.stats.rank, t.own[6]] { vm.push(v.to_f64()) }
+                push_colour(vm, t.banner[0])
+                vm.push(t.banner[1].to_f64())
+                push_colour(vm, t.banner[2])
+                vm.push(t.banner[3].to_f64())
+                push_colour(vm, t.banner[4])
+            } else {
+                vm.push_nil()
+                for _ in 0u32..21 { vm.push(0.0) }
+            }
+            22
+        },
+        .GetNumArenaTeamMembers => {
+            let count = 0u32
+            let all = !m.agents.front[0].battle.hide_offline || switch_at(vm, 2, false)
+            if slot < 3 && c.game.play.teams.roster(slot) is .Some(r) { let rows = r.members; while rows.next() is .Some(x) { if all || x.online { count += 1 } } }
+            vm.push(count.to_f64())
+            1
+        },
+        .GetArenaTeamRosterInfo | .SetArenaTeamRosterSelection | .GetArenaTeamRosterSelection => {
+            let want = vm.num(2) ?? 0.0
+            let (at, row, chosen): (u32, Option<TeamRow>, u32) = (0, .None, 0)
+            let who = m.agents.front[0].battle.member
+            if slot < 3 && c.game.play.teams.roster(slot) is .Some(r) { let rows = r.members; while rows.next() is .Some(x) { at += 1; if at.to_f64() == want.trunc() { row = .Some(TeamRow { who: x.who, name: text_of(x.name), online: x.online, class: x.class.to_u32(), first: [x.rank, x.level.to_u32()], last: [x.week_games, x.week_wins, x.season_games, x.season_wins, x.rating] }) }; if x.who == who && who != 0 { chosen = at } } }
+            if f is .GetArenaTeamRosterSelection { vm.push(chosen.to_f64()); return 1 }
+            if f is .SetArenaTeamRosterSelection { m.agents.front[0].battle.member = if row is .Some(x) { x.who } else { 0 }; return 0 }
+            if row is .Some(x) {
+                vm.push_text(x.name)
+                for v in x.first { vm.push(v.to_f64()) }
+                if c.see.tables.data.class(x.class) is .Some(k) { vm.push_bytes(k.name()) } else { vm.push_nil() }
+                push_flag(vm, x.online)
+                for v in x.last { vm.push(v.to_f64()) }
+            } else {
+                vm.push_nil()
+                vm.push(0.0)
+                vm.push(0.0)
+                vm.push_nil()
+                vm.push_nil()
+                for _ in 0u32..5 { vm.push(0.0) }
+            }
+            10
+        },
+        .SetArenaTeamRosterShowOffline => { m.agents.front[0].battle.hide_offline = !switch_at(vm, 1, true); 0 },
+        .GetArenaTeamRosterShowOffline => { push_flag(vm, !m.agents.front[0].battle.hide_offline); 1 },
+        .AcceptArenaTeam => { c.game.play.teams.accept(mut c.kit.tx); 0 },
+        .DeclineArenaTeam => { c.game.play.teams.decline(mut c.kit.tx); 0 },
+        .ArenaTeamLeave => { if slot < 3 { let _ = c.game.play.teams.quit(slot, mut c.kit.tx) }; 0 },
+        .ArenaTeamDisband => { if slot < 3 { let _ = c.game.play.teams.disband(slot, mut c.kit.tx) }; 0 },
+        .ArenaTeamInviteByName => { if slot < 3 { let _ = c.game.play.teams.invite(slot, name.view_of(), mut c.kit.tx) }; 0 },
+        .ArenaTeamUninviteByName => { if slot < 3 { let _ = c.game.play.teams.remove(slot, name.view_of(), mut c.kit.tx) }; 0 },
+        .ArenaTeamSetLeaderByName => { if slot < 3 { let _ = c.game.play.teams.hand_over(slot, name.view_of(), mut c.kit.tx) }; 0 },
+        _ => 0,
+    }
+}

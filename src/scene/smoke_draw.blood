@@ -1,7 +1,8 @@
-/// Draws the particles of all models in a picture. They live on in `Smoke` from picture to picture,
-/// and rest while nobody sees their model, as in the client.
+/// Draws the particles of all models in a picture, and their ribbons (ribbons.blood). They live on in
+/// `Smoke` from picture to picture, and rest while nobody sees their model, as in the client. What a
+/// model leaves behind when its time is over fades by itself: see `Smoke.let_go`.
 ///
-/// From wrathplus-world/src/particles/{render,buffer}.rs.
+/// From wrathplus-world/src/particles/{render,buffer}.rs and ribbons.rs.
 namespace scene
 
 /// What tells one model in one place from all others.
@@ -19,8 +20,10 @@ struct Smoke {
     twinkle: [f32; 128]
     words: Vec<u32>
     turn: u64
+    /// Those whose models are over.
+    alone: Vec<SmokeKey>
 }
-priv fn no_smoke() -> Smoke { Smoke { clouds: Map.new(), all: [], keys: [], groups: Map.new(), fogs: [], twinkle: twinkles(), words: [], turn: 0 } }
+priv fn no_smoke() -> Smoke { Smoke { clouds: Map.new(), all: [], keys: [], groups: Map.new(), fogs: [], twinkle: twinkles(), words: [], turn: 0, alone: [] } }
 
 /// Pictures without its model after which a cloud is forgotten.
 priv const SMOKE_REST: u64 = 600
@@ -61,13 +64,44 @@ fn Smoke.end(mut k: Smoke) {
     let i = 0u64
     while i < k.all.len() {
         if k.all[i].turn + SMOKE_REST >= k.turn { i += 1; continue }
-        let _ = k.clouds.remove(k.keys[i])
-        let last = k.all.len() - 1
-        if i < last { k.clouds.insert(k.keys[last], i.to_u32()); k.all.swap(i, last); k.keys.swap(i, last) }
-        k.all.truncate(last)
-        k.keys.truncate(last)
+        k.drop_cloud(i)
     }
 }
+priv fn Smoke.drop_cloud(mut k: Smoke, i: u64) {
+    let _ = k.clouds.remove(k.keys[i])
+    let last = k.all.len() - 1
+    if i < last { k.clouds.insert(k.keys[last], i.to_u32()); k.all.swap(i, last); k.keys.swap(i, last) }
+    k.all.truncate(last)
+    k.keys.truncate(last)
+}
+
+/// The model with this key is over: its ribbons go with it, nothing more comes out of it, and what did
+/// goes on until it is gone.
+fn Smoke.let_go(mut k: Smoke, key: SmokeKey) {
+    let .Some(i) = k.clouds.lookup(key) else { return }
+    if is_blown(k.all[i.to_u64()]) { k.drop_cloud(i.to_u64()) } else if !k.alone.contains(key) { k.alone.push(key) }
+}
+
+/// Takes what was let go to this moment and draws it.
+fn Smoke.go_on(mut k: Smoke, c: Costumes, mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
+    if k.alone.is_empty() { return }
+    let none = models.Keys.none()
+    for key in std.mem.take(mut k.alone) {
+        let .Some(at) = k.clouds.lookup(key) else { continue }
+        let i: u64 = at.to_u64()
+        let .Some(art) = k.all[i].art else { k.drop_cloud(i); continue }
+        let x = c.made[art.model.to_u64()]
+        let .Some(model) = x.model else { k.drop_cloud(i); continue }
+        let s = c.shelf[model.to_u64()]
+        let places: Vec<models.Mat> = [w.stood for w in k.all[i].swarms]
+        let from = art.now.sequence.to_u64()
+        // Between pictures the place of a cloud among the others can change, but not within one.
+        let still = Smoking { is_over: true, ..art }
+        if from < s.keys.len() && s.keys[from] is .Some(keys) { k.add(mut p, s.m, keys, still, places, x.smoke)? } else { k.add(mut p, s.m, none, still, places, x.smoke)? }
+        if is_blown(k.all[i]) { k.drop_cloud(i) } else { k.alone.push(key) }
+    }
+}
+
 
 /// The model is gone from the card, or all are.
 fn Smoke.forget(mut k: Smoke, model: u32, d: gfx.Device) needs { gfx.Gpu } {
@@ -85,9 +119,11 @@ fn Smoke.clear(mut k: Smoke, d: gfx.Device) needs { gfx.Gpu } {
     k.clouds = Map.new()
     k.all = []
     k.keys = []
+    k.alone = []
 }
 
 /// One model with sources, for one picture.
+@derive(Copy)
 priv struct Smoking {
     key: SmokeKey
     /// Its number, by which its textures are known.
@@ -98,22 +134,27 @@ priv struct Smoking {
     rung: Rung = .World
     /// The light of its room, or `.None` for that of the sky.
     light: Option<[f32; 3]> = .None
+    /// The model itself is there no more.
+    is_over: bool = false
 }
 
-/// Takes the particles of a model to this moment and draws them. `place` says how each source's bone
-/// takes the model's points to the world, and `textures` has one for each source.
+/// Takes the particles and ribbons of a model to this moment and draws them. `places` says how the bone
+/// of each source, and then of each ribbon, takes the model's points to the world. `textures` has one
+/// for each of them.
 fn Smoke.add(mut k: Smoke, mut p: Painter, m: models.Model, keys: models.Keys, s: Smoking, places: [models.Mat], textures: [Option<gfx.Texture>]) needs { gfx.Gpu } fails { gfx.Failed } {
-    if m.particles.is_empty() || places.len() < m.particles.len() { return }
+    let sources = m.particles.len()
+    if (sources == 0 && m.ribbons.is_empty()) || places.len() < sources + (if s.is_over { 0 } else { m.ribbons.len() }) { return }
     let slot: u64 = if k.clouds.lookup(s.key) is .Some(i) { i.to_u64() } else {
         k.clouds.insert(s.key, k.all.len().to_u32())
         k.keys.push(s.key)
-        k.all.push(Cloud { swarms: [], dice: (s.key.a ^ (s.key.a >> 32) ^ s.key.b).to_u32() | 1, now: p.seconds, turn: k.turn })
+        k.all.push(Cloud { swarms: [], bands: [], art: .None, dice: (s.key.a ^ (s.key.a >> 32) ^ s.key.b).to_u32() | 1, now: p.seconds, turn: k.turn })
         k.all.len() - 1
     }
     if k.all[slot].swarms.len() != m.particles.len() { k.all[slot].swarms = [no_swarm() for _ in m.particles] }
     let gone: f64 = p.seconds - k.all[slot].now
     k.all[slot].now = p.seconds
     k.all[slot].turn = k.turn
+    k.all[slot].art = .Some(s)
     let left: f32 = if !(gone > 0.0) { 0.0 } else if gone > LONGEST_REST { 1.0 / 60.0 } else { gone.to_f32() }
     for i in 0u64..m.particles.len() {
         let q = m.particles[i]
@@ -121,6 +162,8 @@ fn Smoke.add(mut k: Smoke, mut p: Painter, m: models.Model, keys: models.Keys, s
         if !q.model.is_empty() { continue }
         let at = places[i]
         let n = m.particles_now(keys, i, s.now)
+        if s.is_over { n.on = false }
+        k.all[slot].swarms[i].stood = at
         // Yards from the eye, by which the client thins them out.
         let away = at.at.sub(vec_of(p.eye.at)).length()
         let share = (1.0 - (away - 50.0) * 0.02).clamp(0.25, 1.0)
@@ -136,20 +179,48 @@ fn Smoke.add(mut k: Smoke, mut p: Painter, m: models.Model, keys: models.Keys, s
         // Another painter learnt it.
         if !p.styles.contains(style.name) { p.stats.left_out += 1; continue }
         let look = p.look(style.name)?
-        let group: gfx.Group = if k.groups.lookup((s.model, i.to_u32())) is .Some(g) { g } else {
-            if i >= textures.len() { continue }
-            let .Some(t) = textures[i] else { continue }
-            if k.fogs.is_empty() { for v in 0u32..5 { k.fogs.push(p.dev.buffer_of_floats("effect", [v.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], gfx.UNIFORM)?) } }
-            // Fog takes what adds to black, what multiplies to white, and what doubles to grey.
-            let fog: u64 = if q.flags & 8 != 0 { 0 } else { match q.blend { 3 | 4 => 2, 5 => 3, 6 => 4, _ => 1 } }
-            let g = smoke_group(p, look, t, k.fogs[fog])?
-            k.groups.insert((s.model, i.to_u32()), g)
-            g
-        }
+        let .Some(group) = k.group_for(p, look, (s.model, i.to_u32()), textures, fog_with(q.blend, q.flags & 8 != 0))? else { continue }
         k.words.clear()
         put_swarm(mut k.words, k.all[slot].swarms[i], q, at, p.sight, k.twinkle, s.alpha, if lit { s.light ?? [1.0, 1.0, 1.0] } else { [1.0, 1.0, 1.0] })
         p.squares(k.words, s.rung, s.far, look, group)
     }
+    if m.ribbons.is_empty() || s.is_over { return }
+    if k.all[slot].bands.len() != m.ribbons.len() { k.all[slot].bands = [no_band() for _ in m.ribbons] }
+    for i in 0u64..m.ribbons.len() {
+        let r = m.ribbons[i]
+        let n = m.ribbon_now(keys, i, s.now)
+        pull(mut k.all[slot].bands[i], r, n, places[sources + i], n.visible, left)
+        if !n.visible || !(s.alpha > 0.0) || r.material == models.NONE { continue }
+        let (flags, blend) = (m.materials[r.material.to_u64()].flags, std.num.min(m.materials[r.material.to_u64()].blend, 6).to_u8())
+        let lit = is_ribbon_lit(flags, blend)
+        let style = smoke_style(blend, lit && s.light is .None)
+        if !p.styles.contains(style.name) { p.stats.left_out += 1; continue }
+        k.words.clear()
+        put_band(mut k.words, k.all[slot].bands[i], r, n, places[sources + i], p.eye.at, s.alpha, if lit { s.light ?? [1.0, 1.0, 1.0] } else { [1.0, 1.0, 1.0] })
+        if k.words.is_empty() { continue }
+        let look = p.look(style.name)?
+        let .Some(group) = k.group_for(p, look, (s.model, (sources + i).to_u32()), textures, fog_with(blend, flags & 2 != 0))? else { continue }
+        p.squares(k.words, s.rung, s.far, look, group)
+    }
+}
+
+/// Fog takes what adds to black, what multiplies to white, and what doubles to grey: a number of the shader's.
+priv fn fog_with(blend: u8, is_off: bool) -> u64 { if is_off { 0 } else { match blend { 3 | 4 => 2, 5 => 3, 6 => 4, _ => 1 } } }
+
+/// The group of a source or a ribbon, made when it is first drawn.
+priv fn Smoke.group_for(mut k: Smoke, p: Painter, look: Look, id: (u32, u32), textures: [Option<gfx.Texture>], fog: u64) -> Option<gfx.Group> needs { gfx.Gpu } fails { gfx.Failed } {
+    if k.groups.lookup(id) is .Some(g) { return .Some(g) }
+    let i: u64 = id.1.to_u64()
+    if i >= textures.len() { return .None }
+    let .Some(t) = textures[i] else { return .None }
+    let g = smoke_group(p, look, t, k.fog(p, fog)?)?
+    k.groups.insert(id, g)
+    .Some(g)
+}
+/// The numbers of the shader for one of the five ways that fog has.
+fn Smoke.fog(mut k: Smoke, p: Painter, way: u64) -> gfx.Buffer needs { gfx.Gpu } fails { gfx.Failed } {
+    if k.fogs.is_empty() { for v in 0u32..5 { k.fogs.push(p.dev.buffer_of_floats("effect", [v.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], gfx.UNIFORM)?) } }
+    k.fogs[way]
 }
 
 priv fn smoke_group(p: Painter, look: Look, t: gfx.Texture, fog: gfx.Buffer) -> gfx.Group needs { gfx.Gpu } fails { gfx.Failed } {

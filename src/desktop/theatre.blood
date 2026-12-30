@@ -1,0 +1,261 @@
+/// Everything that is drawn: the world as the session sees it, the interface over it, and the pointer.
+///
+/// The world is `Stage`, the interface `paint`. Their files come from two other threads: `bring_world` and
+/// `bring_pictures`. The thread that draws only takes in what is there.
+namespace desktop
+
+struct Theatre {
+    stage: Stage
+    kit: paint.Kit
+    page: paint.Page
+    studio: paint.Studio
+    /// The clothes of whom the studio draws. A body's material has numbers of the painter that loaded it, so
+    /// two painters can't share them: the world's bodies would be black.
+    clothes: scene.Costumes
+    board: Signboard
+    /// How tall those are who have a name.
+    seats: Vec<(Tag, Seat)>
+    chart: paint.Chart
+    tiles: paint.Tiles
+    /// What the session sees, as `view` has it, and the message it comes in.
+    seen: view.View
+    message: std.bytes.Bytes
+    units: Vec<view.Unit>
+    shapes: Vec<Shape>
+    scenery: Scenery
+    orbit: Orbit
+    patch: Option<u64>
+    /// Whether the last picture had a world.
+    shows: bool
+    begun: f64
+    last: f64
+    told: (u32, f32, u32)
+    /// Black, for the time without a world.
+    dark: Option<gfx.Texture>
+    /// Pictures that were asked for and haven't come.
+    out: u64
+}
+
+/// A picture's time: seconds for the painter, and the same clock as the session's in milliseconds.
+@derive(Copy)
+struct Now { seconds: f64, ms: u64 }
+
+fn Theatre.open(c: archive.Chain, w: u32, h: u32, samples: u32) -> Theatre needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let stage = Stage.open(c, w, h, samples)?
+    let sky = stage.take_sky(c)?
+    let dev = stage.dev
+    let kit = paint.Kit.open(dev)?
+    let page = paint.Page.open(mut kit, w, h)?
+    let text: Vec<u8> = []
+    let _ = scene.read_file(c, paint.TILES_FILE, mut text)
+    let clothes = scene.Costumes.open(c)
+    clothes.most_bytes = 64 << 20
+    Theatre {
+        clothes: move clothes, board: Signboard.new(), seats: [],
+        stage: move stage, kit: move kit, page: move page, studio: paint.Studio.open(dev, samples)?, chart: paint.Chart.open(dev)?, tiles: paint.Tiles.read(text),
+        seen: view.View.new(), message: std.bytes.Bytes.new(), units: [], shapes: [], scenery: fresh_scenery(sky), orbit: Orbit {}, patch: .None, shows: false, begun: -1.0, last: -1.0, told: (0, 0.0, 0), dark: .None, out: 0,
+    }
+}
+
+priv fn fresh_scenery(sky: u64) -> Scenery { Scenery { eye: scene.Eye { at: [0.0; 3], yaw: 0.0, pitch: 0.0 }, hour: scene.Hour {}, weather: scene.Weather.new(), units: [], cast: scene.Cast.new(), sky } }
+
+fn Theatre.close(move t: Theatre, move shop: Shop) needs { gfx.Gpu } {
+    let Theatre { stage, kit, page, studio, chart, scenery, dark, clothes, .. } = move t
+    studio.leave(mut kit, mut page)
+    studio.close()
+    clothes.close(stage.dev)
+    chart.close()
+    page.close(mut kit)
+    kit.close()
+    scenery.cast.close(stage.dev)
+    if dark is .Some(d) { stage.dev.release_texture(d) }
+    stage.close(move shop)
+}
+
+fn Theatre.resize(mut t: Theatre, w: u32, h: u32) needs { gfx.Gpu } fails { gfx.Failed } {
+    t.stage.painter.resize(w, h)?
+    t.page.resize(w, h)?
+    if std.mem.take(mut t.dark) is .Some(d) { t.stage.dev.release_texture(d) }
+}
+
+/// The character has left the world: the next one begins anew.
+fn Theatre.leave(mut t: Theatre) {
+    t.seen = view.View.new()
+    t.units.clear()
+    t.shapes.clear()
+    t.seats.clear()
+    t.scenery.units.clear()
+    t.scenery.cast.clear()
+    t.orbit = Orbit { wanted: t.orbit.wanted, distance: t.orbit.distance }
+    t.begun = -1.0
+    t.last = -1.0
+    t.shows = false
+}
+
+/// Puts the world together as it is now. False while the land isn't there.
+fn Theatre.world(mut t: Theatre, g: Glance, air: view.Air, land: ground.Land, chain: archive.Chain, now: Now) -> bool needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    if !g.here { t.shows = false; return false }
+    let feet = [g.stand.x, g.stand.y, g.stand.z]
+    let .Some(i) = t.stage.patch_for(chain, g.map, 0, feet, t.patch, now.seconds)? else { t.shows = false; return false }
+    if !t.stage.patches[i].here {
+        if t.patch is .Some(old) && old != i && t.stage.reaches(old, g.map, 0, feet) { i = old; t.stage.patches[i].used = now.seconds; t.stage.patches[i].eyes.push(feet) } else { t.shows = false; return false }
+    }
+    if !land.has(g.map, feet[0], feet[1]) { t.shows = false; return false }
+    t.patch = .Some(i)
+    if t.scenery.hour.map != g.map { t.scenery.cast.clear(); t.scenery.hour.map = g.map }
+
+    t.seen.show(now.ms)
+    t.seen.units(mut t.units)
+    let passed: f32 = if t.last < 0.0 { 0.0 } else { (now.seconds - t.last).clamp(0.0, 0.5).to_f32() }
+    let (w, h) = (t.stage.painter.w, t.stage.painter.h)
+    let head = 1.9f32
+    t.scenery.units.clear()
+    t.shapes.clear()
+    let behind = now.seconds * 1000.0 - now.ms.to_f64()
+    let mine: Option<scene.Unit> = .None
+    for k in 0u64..t.units.len() {
+        let u = t.units[k]
+        if u.guid == g.me {
+            // We know better than any message where we are.
+            u.at = feet
+            u.facing = g.stand.facing
+            u.pitch = g.pitch
+            u.flags = g.stand.flags
+            u.speed = g.stand.speed
+            u.walk = g.stand.walk
+            head = t.stage.dresser.head(u)
+            mine = .Some(t.stage.dresser.dress(u, behind))
+            continue
+        }
+        let q = t.stage.dresser.dress(u, behind)
+        if u.on_ground && apart(u.at, feet) < FLOORS { if land.floor(g.map, [u.at[0], u.at[1], u.at[2] + 1.5], 3.0) is .Some(f) { q.at[2] = f.z } }
+        q.is_named = g.names.any({ x => x.guid == u.guid })
+        let s = t.stage.dresser.shape(u)
+        s.at = q.at
+        t.shapes.push(s)
+        t.scenery.units.push(q)
+    }
+    let map = g.map
+    t.scenery.eye = t.orbit.eye(feet, head, passed, w, h, { a, b => land.sight(map, a, b) })
+    t.seats.clear()
+    for tag in g.names {
+        let .Some(k) = t.shapes.find_index({ s => s.guid == tag.guid }) else { continue }
+        let s = t.shapes[k]
+        let tall = s.hi[2] + 0.2
+        if seat(t.scenery.eye, s.at, tall) is .Some(p) && land.sight(map, t.scenery.eye.at, [s.at[0], s.at[1], s.at[2] + tall]) is .None { t.seats.push((tag.clone(), p)) }
+    }
+    t.seats.sort_by({ (a: (Tag, Seat), b: (Tag, Seat)) -> std.Ordering => b.1.depth.to_bits().cmp(a.1.depth.to_bits()) })
+    if mine is .Some(m) {
+        let q = m
+        q.alpha *= t.orbit.fades()
+        t.scenery.units.push(q)
+    }
+    let clock = now.ms
+    t.scenery.hour.minute = air.minute(clock)
+    t.scenery.hour.day = air.day(clock)
+    t.scenery.hour.dead = g.ghost
+    if t.told != (air.weather, air.grade, 1) {
+        // What fell before anybody looked is there at once.
+        t.scenery.weather.tell(t.stage.kinds.of(air.weather), air.grade, air.at_once || t.told.2 == 0, now.seconds)
+        t.told = (air.weather, air.grade, 1)
+    }
+    // Who is there at first is there at once. Later comers fade in.
+    if t.begun < 0.0 { t.begun = now.seconds }
+    t.scenery.cast.fades = now.seconds - t.begun > 1.0
+    if t.last < 0.0 { t.stage.warm(mut t.scenery, i, land, chain, now.seconds)? }
+    t.last = now.seconds
+    t.stage.view(mut t.scenery, i, land, chain, now.seconds)?
+    t.stage.painter.finish()?
+    t.shows = true
+    true
+}
+/// So far away others are put on the floor under them.
+const FLOORS: f32 = 150.0
+
+/// Draws the interface over the world, and the pointer over both.
+fn Theatre.cover(mut t: Theatre, g: Glance, mut u: ui.Ui, stock: ui.Stock, tables: play.Tables, chain: archive.Chain, to: gfx.Texture, hand: Option<paint.Pointer>, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let dev = t.stage.dev
+    if g.here {
+        let who = std.mem.take(mut t.scenery.units)
+        let drew: Result<bool, gfx.Failed> = try t.studio.turn(mut t.kit, mut t.page, u, mut t.clothes, chain, now.seconds, { slot => sitter(slot, u, who, g) })
+        t.scenery.units = move who
+        let _ = drew?
+    }
+    let frame = dev.frame("ui")?
+    if g.here && map_zoom(t.page) is .Some((zoom, inside)) {
+        let radius = paint.map_radius(zoom, inside, u.parts.indoors)
+        let folder = if tables.data.map(g.map) is .Some(m) { std.text.from_utf8_lossy(m.directory()) } else { "" }
+        let v = paint.MapView { at: [g.stand.x, g.stand.y, g.stand.z], facing: g.stand.facing, radius, tiles: t.tiles.around(folder, g.stand.x, g.stand.y, radius), blips: g.blips.clone() }
+        let _ = t.chart.turn(mut t.kit, mut t.page, v, frame)?
+    }
+    t.board.turn(mut t.page, mut t.kit, mut u, stock, t.seats, t.page.h.to_f32(), frame)?
+    if !t.shows && t.dark is .None {
+        let d = dev.texture(gfx.TextureDesc { label: "dark", w: t.page.w, h: t.page.h, format: .Rgba8, usage: gfx.TARGET | gfx.SAMPLED })?
+        frame.pass("dark", [gfx.Colour { to: d.whole(), clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .None)?.end()
+        t.dark = .Some(d)
+    }
+    t.page.cover(mut t.kit, frame, paint.Cover { to: to.whole(), world: if t.shows { .Some(t.stage.painter.picture) } else { t.dark }, pointer: hand })?
+    frame.submit()?
+}
+
+/// How far the map is zoomed, outdoors and in buildings, if one shows.
+priv fn map_zoom(p: paint.Page) -> Option<(u32, u32)> {
+    for q in p.list { if q.look is .Map { zoom, inside } { return .Some((zoom, inside)) } }
+    .None
+}
+
+/// Who sits for a portrait or a figure of the interface.
+priv fn sitter(slot: paint.Slot, u: ui.Ui, who: [scene.Unit], g: Glance) -> Option<paint.Sitter> {
+    if slot.name.starts_with(paint.FACE) {
+        let token = std.text.ascii_lower_str(slot.name[paint.FACE.len()..slot.name.len()].clone())
+        let k = g.faces.find_index({ f => f.0 == token })?
+        let guid = g.faces[k].1
+        let i = who.find_index({ x => x.guid == guid })?
+        return .Some(paint.Sitter { unit: who[i], shot: .Face })
+    }
+    let p = u.pane(slot.widget)
+    let i = who.find_index({ x => x.guid == g.me })?
+    .Some(paint.Sitter { unit: scene.Unit { facing: p.facing, ..who[i] }, shot: .Whole, position: p.position, scale: p.scale })
+}
+
+/// Takes in what the threads with the files have, and asks them for more.
+fn Theatre.supply(mut t: Theatre, l: Lines, now: Now) needs { std.tasks.Tasks, gfx.Gpu } fails { gfx.Failed } {
+    let _ = t.stage.arrive(l.news)?
+    t.stage.settle(now.seconds)
+    t.stage.post(l.asks)
+    for path in move t.kit.wanted() { if l.wanted.try_send(move path) is .Ok(_) { t.out += 1 } }
+    // A few for each picture, since each is unpacked and goes to the card.
+    for _ in 0..PICTURES_AT_ONCE {
+        match l.pictures.try_recv() {
+            .Ok(p) => { t.out = t.out.saturating_sub(1); let _ = t.kit.give(p.path, move p.file)? },
+            .Err(_) => break,
+        }
+    }
+}
+const PICTURES_AT_ONCE: u32 = 8
+
+/// The other threads, as the one that draws sees them.
+@derive(Copy)
+struct Lines {
+    asks: view std.sync.Channel<Ask>
+    news: view std.sync.Channel<News>
+    wanted: view std.sync.Channel<str>
+    pictures: view std.sync.Channel<Picture>
+}
+
+/// A picture of the interface, or nothing when there is no such file.
+struct Picture { path: str, file: Option<Vec<u8>> }
+
+/// Reads pictures of the interface until nobody wants any more.
+fn bring_pictures(data: str, addons: str, wanted: std.sync.Channel<str>, pictures: std.sync.Channel<Picture>) needs { std.sys.Fs } {
+    let opened: Result<archive.Chain, gfx.Failed> = try own_chain(data)
+    let .Ok(c) = move opened else { return }
+    defer archive.Chain.close(move c)
+    let z = archive.Unpacker.new()
+    while true {
+        let .Ok(path) = try wanted.recv() else { return }
+        let got: Option<Vec<u8>> = .None
+        for f in paint.files_of(path) { if got is .None { got = wrathblood.file_of(c, mut z, addons, f) } }
+        let _ = pictures.try_send(Picture { path: move path, file: move got })
+    }
+}
