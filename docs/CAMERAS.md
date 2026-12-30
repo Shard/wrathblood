@@ -2,8 +2,6 @@
 
 `wrathblood-cameras` draws what clients see while somebody watches: a client from behind or through its eyes, a place near one, many in one picture, or a recording. It gives pictures, live streams and plain frames, and leaves the rest to the program that uses them. It is a program of its own, so programs that play characters need no graphics card.
 
-**Not joined yet:** `wrathblood play` and `wrathblood host` don't open the socket that cameras connect to. Until they use `record.Taped` and `record.Doorway`, only recordings and the empty land can be seen. Everything below was tried with a small stand-in host on a real server.
-
 ## Start it
 
 ```sh
@@ -17,7 +15,11 @@ out/wrathblood-cameras --look alice --pipe - --bare \
     | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x720 -r 30 -i - alice.mp4
 ```
 
-It finds the clients by itself, and a host may come and go. `--views` names another folder for their sockets, and `--help` lists the rest.
+It finds the clients of `wrathblood host`, `wrathblood play` and `wrathblood-desktop` by itself, and they may come and go. `--help` lists the rest.
+
+- **What a client is called:** in `host` by its name in the roster (`alice`), in `play` and `wrathblood-desktop` by its character's name (`Alice`), once that is in a world.
+- **Where they meet:** in a folder that only you can open. `--views DIR` names another, for the clients and for the cameras. A client with `--views none` can't be watched.
+- **To make a recording:** `wrathblood play --record hunt.azbwrpk`, or `wrathblood host --record DIR` for a file of each session. It has a client's whole session, and it is complete once the client has ended.
 
 ## Add cameras while it runs
 
@@ -40,6 +42,19 @@ api -X DELETE localhost:17990/cameras/gate
 - **An answer also says how the camera is.** `waits` says why there is no picture, or that the client's host stands still. `plays` says where a recording is, and `damaged` that a part of the file is missing.
 - **Two hosts may each have an `alice`.** The second is called `alice.2` here. `/sessions` has its own name in `called` and its host in `host`.
 
+## Through a client's own port
+
+While the cameras run, `GET /screenshot` and `GET /stream` on a client's control port work as in WrathPlus, with `format`, `quality`, `scale` and `fps`. So does `take_screenshot` of WrathPlus's MCP server. Without cameras both answer 501 and say how to start them.
+
+```sh
+agent() { curl -s -H "Authorization: Bearer $WOW_AGENT_TOKEN" "$@"; }
+
+agent localhost:17980/s/alice/screenshot -o alice.png                 # `host`; with `play` just /screenshot
+agent "localhost:17980/s/alice/stream?fps=30"                         # says where the stream is, with a 307
+```
+
+The stream itself is at the cameras' port. It takes the token of the client's own session or that of the cameras. The host's `WOW_AGENT_TOKEN` opens it only if the cameras have the same one: start them with `WRATHBLOOD_CAMERAS_TOKEN=$WOW_AGENT_TOKEN`.
+
 ## What comes out
 
 | Where | What |
@@ -53,7 +68,9 @@ The streams take the token of the cameras. A client's own token opens the stream
 
 ## Good to know
 
-- A client that nobody watches costs nothing, and a camera that nobody watches draws nothing. After 4 seconds it lets go of its client.
+- A client that nobody watches costs next to nothing, and a camera that nobody watches draws nothing. After 4 seconds it lets go of its client.
 - Cameras share the land. Eight views of one recording took 770 MB, one took 707 MB.
+- The cameras may crash, stand still or start again. The clients play on, and a stream ends or waits.
+- Hosts and cameras must be built from the same source. The cameras refuse others.
 - A camera sees what the server sends to our characters. Far from all of them the land is empty.
 - **Recordings are private.** They hold all chat, whispers included. Lines that begin with `.` or `!` are left out, since they may be commands with a password.

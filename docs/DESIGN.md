@@ -82,16 +82,14 @@ Agents' clients never draw. Their pictures come from a program of their own, `wr
 - **One program, any number of cameras.** It opens the graphics card once and loads land, models and textures once for all of its cameras. A camera has a size, a frame rate and something to look at. Adding one near another costs little more than its draws. One thread draws. Others read files, play recordings and send pictures out.
 - **What a camera can look at:** one client, from behind it or from its eyes; a place, seen through whichever clients are near it; a recording; or a wall of many small views in one picture. It can change from one to another while it runs.
 - **Workers let cameras in.** Each worker listens at a socket in a folder that only its user may open (`record.Doorway`), and the cameras look there once a second. Either side may come and go. Two workers may have clients of the same name: the cameras give the second another one and tell its worker.
-- **A client that nobody watches pays one look at an empty list for each packet.** For a watched one its worker sends a short message ten times a second: who is in view, where they are, how they move and what they wear, and only what is new (`view.Writer`). The cameras move everyone smoothly in between (`view.View`), so their frame rate doesn't depend on the client.
-- **Where pictures go:** a window, a PNG or JPEG, a live MJPEG stream, or plain frames on a pipe for ffmpeg and the like. The streams answer as WrathPlus's do (`stream.rs`, `stream_port.rs`). `GET /screenshot` and `GET /stream` on a client's control port are to lead there.
+- **A client that nobody watches pays one look at an empty list for each packet.** For a watched one its worker sends a short message ten times a second: who is in view, where they are, how they move, what they wear and cast, and only what is new (`view.Writer`). The cameras move everyone smoothly in between (`view.View`), so their frame rate doesn't depend on the client.
+- **Where pictures go:** a window, a PNG or JPEG, a live MJPEG stream, or plain frames on a pipe for ffmpeg and the like. The streams answer as WrathPlus's do (`stream.rs`, `stream_port.rs`). `GET /screenshot` and `GET /stream` on a client's control port lead there, and say 501 while no cameras run.
 - **A client's own token opens only its own picture.** It opens the stream under its name while that camera shows this client. When the camera hops to another one, whoever came with that token is sent away before the first picture of the other.
 - **Recordings are drawn the same way.** A recording replays through the same session code and sends the same messages, so a camera can't tell it from a client that is playing. Bodies in it move by the recording's own clock. Land, water and sky go by the one of the program, so all views share them.
 - **A camera sees what a server sends.** That is only what is near one of our characters. A free camera far from all of them shows an empty land.
 - **The cameras can crash without harm.** They are another process, so the clients play on.
 
 For the code this means: nothing in `scene` or `viewer` may assume one camera, one size or one session. Art and land are lent to cameras, like game data to sessions. What a camera needs to know about a session is a plain value that fits in a message.
-
-Still to do: `play` and the workers of `host` don't open that socket yet, and `/screenshot` and `/stream` on a control port still answer 501.
 
 ## When something goes wrong
 

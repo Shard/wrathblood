@@ -40,7 +40,7 @@ ulimit -n 8192
 ALICE_PASSWORD=.. out/wrathblood host --server 127.0.0.1:3724 --port 17980 --roster roster.json
 ```
 
-**`play`** takes the flags of WrathPlus's client, so WrathPlus's tools for agents can start it: set `WRATHPLUS_CLIENT` to the program. The port answers `/status`, `/lua`, `/events`, `/nearby`, `/quests`, `/files` and `/lua/search` as WrathPlus does. `/screenshot` and `/stream` say 501, because nothing is drawn.
+**`play`** takes the flags of WrathPlus's client, so WrathPlus's tools for agents can start it: set `WRATHPLUS_CLIENT` to the program. The port answers `/status`, `/lua`, `/events`, `/nearby`, `/quests`, `/files` and `/lua/search` as WrathPlus does. `/screenshot` and `/stream` work while [wrathblood-cameras](docs/CAMERAS.md) runs, and say 501 without it.
 
 **`host`** reads a roster without secrets in it:
 
@@ -54,6 +54,18 @@ ALICE_PASSWORD=.. out/wrathblood host --server 127.0.0.1:3724 --port 17980 --ros
 - `GET /sessions` lists them, `POST /sessions` starts another, and `DELETE /sessions/<name>` ends one. These take the token in `WOW_AGENT_TOKEN`, which also opens every session. Each session's own token opens only that one.
 - An agent's modules are in `sessions/<name>/Agent/scripts` under `--home`. One called `autoexec` runs whenever its character comes into the world.
 - Sessions are spread over processes, 250 in each. When a process crashes, the host starts it again and its sessions log back in, with the same ports and tokens. What their Lua kept in memory is lost.
+
+## Watch them
+
+`wrathblood-cameras` shows any running client, or many in one picture, in a window, as pictures or as live streams. It may come and go while they play.
+
+```sh
+tools/gfx-fetch                                               # once: the graphics library
+blood build cameras.main -o out/wrathblood-cameras
+out/wrathblood-cameras --look alice --window
+```
+
+[docs/CAMERAS.md](docs/CAMERAS.md) has the rest. `--record` of `play` and `host` keeps a session to look at later. **A recording holds all chat, whispers and letters included, and the names of everyone near.**
 
 ## What a session costs
 
@@ -96,7 +108,6 @@ WrathPlus itself was measured on a real realm, with one new character that plays
 - Swimming, flying by oneself, ships and vehicles.
 - Some of the functions that Lua can call in WrathPlus. One that is missing says so.
 - Server names. Addresses must be numbers, because looking a name up would hold up every session of a thread.
-- Pictures.
 
 ## Licence
 

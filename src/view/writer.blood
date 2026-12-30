@@ -5,7 +5,7 @@
 /// Moves of other players, blows, emotes and spells pass by and are in no state, so a writer has to
 /// hear the packets too.
 ///
-/// What a writer holds: 300 bytes for each thing in view, and what it heard since the last message.
+/// What a writer holds: 450 bytes for each thing in view, and what it heard since the last message.
 ///
 /// Blows are read as in attacker_state in wrathplus-app-world/src/creature_anim/net.rs. There the
 /// victim flinches when the blow lands in the attacker's animation; here at once.
@@ -79,6 +79,8 @@ pub struct Writer {
     priv numbers: Map<u64, u32>
     priv free: Vec<u32>
     priv heard: Vec<Heard>
+    /// Spells that somebody began, let go or broke off since the last message, on the session's clock.
+    priv casts: Vec<Cast>
     /// The number of the next message.
     priv count: u64
     priv last_ms: u64
@@ -101,7 +103,7 @@ pub struct Writer {
 
 pub fn Writer.new() -> Writer {
     Writer {
-        known: [], numbers: Map.new(), free: [], heard: [], count: 0, last_ms: 0, turn: 0, map: 0, me: 0, ghost: false, air: Air {}, own: .None,
+        known: [], numbers: Map.new(), free: [], heard: [], casts: [], count: 0, last_ms: 0, turn: 0, map: 0, me: 0, ghost: false, air: Air {}, own: .None,
         list: [], part: std.bytes.Bytes.new(), guilds: [], breeds: [],
     }
 }
@@ -112,6 +114,7 @@ pub fn Writer.again(mut w: Writer) {
     w.numbers = Map.new()
     w.free.clear()
     w.heard.clear()
+    w.casts.clear()
     w.count = 0
     w.own = .None
 }
@@ -151,7 +154,11 @@ priv fn Writer.hear_one(mut w: Writer, op: u16, body: [u8], now: u64) {
         },
         wire.SMSG_ATTACKSTART => if proto.combat.read_attack(body) is .Some(a) { w.note(a.attacker, now, .Fights(true)) },
         wire.SMSG_ATTACKSTOP => if proto.combat.read_attack_end(body) is .Some(a) { w.note(a.attacker, now, .Fights(false)) },
-        wire.SMSG_SPELL_GO => if proto.spells.read_go(body) is .Some(g) { w.note(g.caster, now, .Did(.Went(g.spell))) },
+        wire.SMSG_SPELL_GO => {
+            if proto.spells.read_go(body) is .Some(g) { w.note(g.caster, now, .Did(.Went(g.spell))) }
+            w.note_cast(op, body, now)
+        },
+        wire.SMSG_SPELL_START | wire.SMSG_SPELL_FAILURE | wire.SMSG_SPELL_FAILED_OTHER => w.note_cast(op, body, now),
         wire.SMSG_EMOTE => {
             let r = std.bytes.Reader.new(body)
             let id = r.u32_le() ?? 0
@@ -162,6 +169,11 @@ priv fn Writer.hear_one(mut w: Writer, op: u16, body: [u8], now: u64) {
             if proto.movement.relayed(op, body) is .Some(m) { w.note(m.guid, now, .Move { info: m.info, jumps: op == wire.MSG_MOVE_TELEPORT }) }
         },
     }
+}
+
+priv fn Writer.note_cast(mut w: Writer, op: u16, body: [u8], now: u64) {
+    if w.count == 0 || w.casts.len() >= MAX_CASTS { return }
+    if Cast.of(op, body, now) is .Some(c) { w.casts.push(move c) }
 }
 
 /// The blow did something to the victim.
@@ -177,7 +189,8 @@ pub fn Writer.write(mut w: Writer, s: Source, now_ms: u64, mut out: std.bytes.By
     let ghost = s.see.is_ghost(me)
     let place = whole || ghost != w.ghost || s.air != w.air
     out.push_byte(VERSION)
-    out.push_byte((if whole { WHOLE } else { 0 }) | (if place { PLACE } else { 0 }))
+    if whole { w.catch_up(s, now) }
+    out.push_byte((if whole { WHOLE } else { 0 }) | (if place { PLACE } else { 0 }) | (if w.casts.is_empty() { 0 } else { CASTS }))
     put_n(mut out, w.count)
     put_n(mut out, if whole { now } else { now - w.last_ms })
     if place {
@@ -195,7 +208,7 @@ pub fn Writer.write(mut w: Writer, s: Source, now_ms: u64, mut out: std.bytes.By
     w.breeds.clear()
 
     w.list.clear()
-    for (what, kind) in [(fields.Kind.Player, Kind.Player), (.Unit, .Creature), (.GameObject, .Object), (.Corpse, .Corpse)] {
+    for (what, kind) in [(fields.Kind.Player, Kind.Player), (.Unit, .Creature), (.GameObject, .Object), (.Corpse, .Corpse), (.DynamicObject, .Area)] {
         s.see.objects.each(what, { guid => w.meet(guid, kind, s.see) })
     }
     // Who isn't there any more. Their numbers are free from the next message on.
@@ -220,14 +233,30 @@ pub fn Writer.write(mut w: Writer, s: Source, now_ms: u64, mut out: std.bytes.By
     for k in 0u64..w.list.len() { w.row(w.list[k].to_u64(), s, now, mut out) }
     out.push_byte(0)
     w.heard.clear()
+    if !w.casts.is_empty() {
+        put_n(mut out, w.casts.len())
+        for c in w.casts { c.put(now, mut out) }
+        w.casts.clear()
+    }
 
     w.count += 1
     w.last_ms = now
 }
 
+/// Whoever begins to look sees a spell that somebody is in the middle of.
+priv fn Writer.catch_up(mut w: Writer, s: Source, now: u64) {
+    for what in [fields.Kind.Player, .Unit] {
+        s.see.objects.each(what, { guid =>
+            if w.casts.len() < MAX_CASTS && s.play.casting.bar(guid, now) is .Some(b) && !b.channel {
+                w.casts.push(Cast { step: .Began, caster: guid, spell: b.spell, ms: b.start, long_ms: std.num.min(b.end.saturating_sub(b.start), LONGEST_CAST).to_u32() })
+            }
+        })
+    }
+}
+
 /// Puts something on the list if it can be shown, with a number.
 priv fn Writer.meet(mut w: Writer, guid: u64, kind: Kind, see: play.See) {
-    let shows = see.field(guid, match kind { .Object => fields.GAMEOBJECT_DISPLAY_ID, .Corpse => fields.CORPSE_DISPLAY_ID, _ => fields.UNIT_DISPLAY_ID })
+    let shows = see.field(guid, match kind { .Object => fields.GAMEOBJECT_DISPLAY_ID, .Corpse => fields.CORPSE_DISPLAY_ID, .Area => fields.DYNAMICOBJECT_SPELLID, _ => fields.UNIT_DISPLAY_ID })
     if shows == 0 || guid == 0 || w.list.len() >= MAX_THINGS { return }
     let .Some(p) = see.objects.position(guid) else { return }
     if !is_place([p.x, p.y, p.z]) || !(p.facing.abs() <= EDGE) { return }
@@ -298,8 +327,9 @@ priv fn Writer.row(mut w: Writer, n: u64, s: Source, now: u64, mut out: std.byte
     if new.emote != old.emote || new.mount != old.mount { has = has | HABIT }
     if new.is != old.is || new.stand != old.stand || new.drawn != old.drawn { has = has | MANNER }
     if new.target != old.target { has = has | TARGET }
-    if new.cast != old.cast { has = has | CAST }
+    if new.cast != old.cast || new.channels_at != old.channels_at { has = has | CAST }
     if new.sign != old.sign || new.ring != old.ring { has = has | SIGNS }
+    if new.auras != old.auras { has = has | UNDER }
     if speeds != k.speeds { has = has | SPEEDS }
     if steps > 0 { has = has | STEPS }
     if did > 0 { has = has | ACTS }
@@ -313,7 +343,7 @@ priv fn Writer.row(mut w: Writer, n: u64, s: Source, now: u64, mut out: std.byte
     put_n(mut out, has)
     if has & NEW != 0 {
         wire.put_packed(mut out, k.guid)
-        out.push_byte(match k.kind { .Creature => 0, .Player => 1, .Object => 2, .Corpse => 3 })
+        out.push_byte(match k.kind { .Creature => 0, .Player => 1, .Object => 2, .Corpse => 3, .Area => 4 })
     }
     if has & LOOK != 0 { put_n(mut out, new.display.to_u64()); put_f(mut out, new.size); put_f(mut out, new.grown) }
     if has & OWN != 0 { let f = new.own; for x in [f.race, f.sex, f.class, f.skin, f.face, f.hair, f.hair_colour, f.beard] { out.push_byte(x) } }
@@ -329,8 +359,14 @@ priv fn Writer.row(mut w: Writer, n: u64, s: Source, now: u64, mut out: std.byte
     if has & HABIT != 0 { put_n(mut out, new.emote.to_u64()); put_n(mut out, new.mount.to_u64()) }
     if has & MANNER != 0 { put_n(mut out, new.is.to_u64()); out.push_byte(new.stand); out.push_byte(new.drawn) }
     if has & TARGET != 0 { wire.put_packed(mut out, new.target) }
-    if has & CAST != 0 { put_n(mut out, new.cast.to_u64()) }
+    if has & CAST != 0 { put_n(mut out, new.cast.to_u64()); wire.put_packed(mut out, new.channels_at) }
     if has & SIGNS != 0 { out.push_byte(new.sign); put_n(mut out, new.ring.to_u64()) }
+    if has & UNDER != 0 {
+        let many = 0u64
+        while many < 32 && new.auras[many] != 0 { many += 1 }
+        put_n(mut out, many)
+        for i in 0u64..many { put_n(mut out, new.auras[i].to_u64()) }
+    }
     if has & SPEEDS != 0 { for x in speeds { put_f(mut out, x) } }
     if has & STEPS != 0 { put_n(mut out, steps); out.push_bytes(w.part) }
     if has & ACTS != 0 {
@@ -429,6 +465,12 @@ priv fn state_of(s: Source, k: Known, now: u64, mut guilds: Vec<u32>) -> State {
             x.stand = byte(see.field(guid, fields.GAMEOBJECT_BYTES1), 0)
             return x
         },
+        .Area => {
+            x.display = see.field(guid, fields.DYNAMICOBJECT_SPELLID)
+            let reach = std.f32.from_bits(see.field(guid, fields.DYNAMICOBJECT_RADIUS))
+            x.size = if reach > 0.0 && reach < 100.0 { reach } else { 1.0 }
+            return x
+        },
         .Corpse => {
             x.display = see.field(guid, fields.CORPSE_DISPLAY_ID)
             let (one, two, flags) = (see.field(guid, fields.CORPSE_BYTES1), see.field(guid, fields.CORPSE_BYTES2), see.field(guid, fields.CORPSE_FLAGS))
@@ -463,6 +505,8 @@ priv fn state_of(s: Source, k: Known, now: u64, mut guilds: Vec<u32>) -> State {
     if guid == see.me() && s.play.casting.repeat != 0 { x.is = x.is | IS_SHOOTING }
     // The server tells the start of a channel to the one who channels, and shows it to others in a field.
     x.cast = see.field(guid, fields.UNIT_CHANNEL_SPELL)
+    if x.cast != 0 { x.channels_at = see.guid(guid, fields.UNIT_CHANNEL_OBJECT) }
+    s.play.auras.each(guid, now, { a => add_aura(mut x.auras, a.spell) })
     if x.cast != 0 { x.is = x.is | CHANNELS } else if s.play.casting.bar(guid, now) is .Some(b) {
         x.cast = b.spell
         if b.channel { x.is = x.is | CHANNELS }
@@ -494,6 +538,16 @@ fn grown(t: play.Tables, family: u32, level: u32) -> f32 {
     let (small, from, large, to) = (r.f32(1), r.u32(2), r.f32(3), r.u32(4))
     if to <= from || !(small > 0.0 && small < 100.0 && large > 0.0 && large < 100.0) { return 0.0 }
     small + (large - small) * (std.num.min(level.saturating_sub(from), to - from).to_f32() / (to - from).to_f32())
+}
+
+/// Keeps them in order and each once, so that the same spells are always the same list.
+fn add_aura(mut auras: [u32; 32], spell: u32) {
+    let i = 0u64
+    while i < 32 && auras[i] != 0 && auras[i] < spell { i += 1 }
+    if i == 32 || spell == 0 || auras[i] == spell { return }
+    let k = 31u64
+    while k > i { auras[k] = auras[k - 1]; k -= 1 }
+    auras[i] = spell
 }
 
 priv fn byte(word: u32, i: u32) -> u8 { ((word >> (i * 8)) & 0xff).to_u8() }

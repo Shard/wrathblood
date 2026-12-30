@@ -1,0 +1,139 @@
+/// Spells on their way from the packets to whoever draws them: who begins one, lets it go or breaks it
+/// off, whom it hits, and where. What lasts is in the view itself: `Unit.auras`, `Unit.channels_at` and the
+/// units of the kind `.Area`.
+///
+/// In a message each is
+///
+///     n       how long ago it was
+///     u8      1 began, 2 went, 3 stopped
+///     packed  the caster
+///     n       the spell
+///     n       of 1: how long it takes. Of 2: whether there is a place, and the place
+///     n       of 1 and 2: the display of the ammunition
+///     n, n    of 2: how many it hit and missed; the hits packed, the misses packed with a byte for why
+///
+/// The packets are read as in wrathplus-app-world/src/creature_anim/net.rs.
+namespace view
+
+@derive(Copy, Eq, Show)
+pub enum CastStep { Began, Went, Stopped }
+
+pub struct Cast {
+    pub step: CastStep
+    pub caster: u64
+    pub spell: u32
+    /// When it was, on the session's clock. From `View.casts` it is on the clock of `View.show`.
+    pub ms: u64
+    pub long_ms: u32 = 0
+    pub hits: Vec<u64> = []
+    /// Whom it missed, and why: a `MISS_` of `proto.spells`.
+    pub misses: Vec<(u64, u8)> = []
+    /// The place on the ground that it was aimed at.
+    pub at: Option<[f32; 3]> = .None
+    /// The display of the arrow or bullet, or 0.
+    pub ammo: u32 = 0
+}
+
+/// Casts that wait, for a message or for their time. A battle has a few hundred a second.
+const MAX_CASTS: u64 = 1024
+/// Nothing takes longer than ten minutes.
+const LONGEST_CAST: u64 = 600_000
+/// After its end nobody asks for a cast any more.
+priv const KEPT_MS: u64 = 1000
+
+fn Cast.again(c: Cast) -> Cast { Cast { hits: c.hits.clone(), misses: c.misses.clone(), ..c } }
+
+fn Cast.of(op: u16, body: [u8], ms: u64) -> Option<Cast> {
+    match op {
+        wire.SMSG_SPELL_START => {
+            let s = proto.spells.read_start(body)?
+            .Some(Cast { step: .Began, caster: s.caster, spell: s.spell, ms, long_ms: std.num.min(s.cast_ms.to_u64(), LONGEST_CAST).to_u32(), ammo: s.ammo ?? 0 })
+        },
+        wire.SMSG_SPELL_GO => {
+            let g = proto.spells.read_go(body)?
+            let c = Cast { step: .Went, caster: g.caster, spell: g.spell, ms, ammo: g.ammo ?? 0 }
+            if g.aim.to is .Some(p) { if is_place(p) { c.at = .Some(p) } }
+            g.each_hit({ who => c.hits.push(who) })
+            g.each_miss({ m => c.misses.push((m.unit, m.why)) })
+            .Some(move c)
+        },
+        wire.SMSG_SPELL_FAILURE | wire.SMSG_SPELL_FAILED_OTHER => {
+            let b = proto.spells.read_broken(body)?
+            .Some(Cast { step: .Stopped, caster: b.caster, spell: b.spell, ms })
+        },
+        _ => .None,
+    }
+}
+
+fn Cast.put(c: Cast, now: u64, mut b: std.bytes.Bytes) {
+    put_n(mut b, now.saturating_sub(c.ms))
+    b.push_byte(match c.step { .Began => 1, .Went => 2, .Stopped => 3 })
+    wire.put_packed(mut b, c.caster)
+    put_n(mut b, c.spell.to_u64())
+    match c.step {
+        .Began => { put_n(mut b, c.long_ms.to_u64()); put_n(mut b, c.ammo.to_u64()) },
+        .Went => {
+            if c.at is .Some(p) { put_n(mut b, 1); put_place(mut b, p) } else { put_n(mut b, 0) }
+            put_n(mut b, c.ammo.to_u64())
+            put_n(mut b, c.hits.len())
+            put_n(mut b, c.misses.len())
+            for x in c.hits { wire.put_packed(mut b, x) }
+            for (x, why) in c.misses { wire.put_packed(mut b, x); b.push_byte(why) }
+        },
+        .Stopped => (),
+    }
+}
+
+/// `at` is the time of the message.
+fn Cast.read(mut r: std.bytes.Reader, at: u64) -> Option<Cast> {
+    let ms = at.saturating_sub(read_n(mut r)?)
+    let step: CastStep = match r.u8()? { 1 => .Began, 2 => .Went, 3 => .Stopped, _ => return .None }
+    let c = Cast { step, caster: wire.packed(mut r)?, spell: read_n32(mut r)?, ms }
+    match step {
+        .Began => {
+            c.long_ms = read_n32(mut r)?
+            if c.long_ms.to_u64() > LONGEST_CAST { return .None }
+            c.ammo = read_n32(mut r)?
+        },
+        .Went => {
+            match read_n(mut r)? { 0 => (), 1 => { c.at = .Some(read_place(mut r)?) }, _ => return .None }
+            c.ammo = read_n32(mut r)?
+            let (hits, misses) = (read_n(mut r)?, read_n(mut r)?)
+            // A packet has a byte for each number.
+            if hits > 255 || misses > 255 { return .None }
+            for _i in 0u64..hits { c.hits.push(wire.packed(mut r)?) }
+            for _i in 0u64..misses { c.misses.push((wire.packed(mut r)?, r.u8()?)) }
+        },
+        .Stopped => (),
+    }
+    .Some(move c)
+}
+
+/// A cast that a view has read, and when it was by the session's clock. `shown` is when it fell due, on the
+/// clock of `show`, or 0 before that.
+struct Told { cast: Cast, when: u64, shown: u64 = 0 }
+
+/// Whether somebody who asked at `since` hasn't heard of it. Who asks for the first time hears of what is
+/// going on, and not of what has already happened.
+fn Told.is_news(t: Told, since: u64, now: u64) -> bool { t.shown != 0 && (if since == 0 { t.shown == now || t.cast.step is .Began } else { t.shown > since }) }
+
+fn View.told(mut v: View, move c: Cast) {
+    if v.casts.len() >= MAX_CASTS { return }
+    // A whole view tells again what is going on.
+    if c.step is .Began && v.casts.any({ t => t.when == c.ms && t.cast.step is .Began && t.cast.caster == c.caster && t.cast.spell == c.spell }) { return }
+    v.casts.push(Told { when: c.ms, cast: move c })
+}
+
+/// Brings them to the moment `at`, which is `now` on the reader's clock.
+fn View.hear_casts(mut v: View, at: u64, now: u64) {
+    if v.casts.is_empty() { return }
+    for i in 0u64..v.casts.len() {
+        if v.casts[i].shown != 0 || v.casts[i].cast.ms > at { continue }
+        v.casts[i].cast.ms = now.saturating_sub(at - v.casts[i].cast.ms)
+        v.casts[i].shown = now
+    }
+    v.casts.retain({ t => t.shown == 0 || now < t.cast.ms + t.cast.long_ms.to_u64() + KEPT_MS || now == t.shown })
+}
+
+/// Adds the casts that fell due after the picture of `since`, a time of `show`. 0 for the first one.
+pub fn View.casts(v: View, since: u64, mut out: Vec<Cast>) { for t in v.casts { if t.is_news(since, v.asked) { out.push(t.cast.again()) } } }
