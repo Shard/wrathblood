@@ -43,7 +43,7 @@ tools/play server
 
 `wrathblood setup` suggests Leyline's address, so just press Enter there.
 
-Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too.
+Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too. For mods with models, textures and table rows, see [docs/MODDING.md](docs/MODDING.md).
 
 ## Agents
 

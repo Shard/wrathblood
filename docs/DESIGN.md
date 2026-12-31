@@ -15,6 +15,7 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `session` | The life of one client as a state machine: bytes and time in, bytes out | yes |
 | `shard` | Sockets, timers and threads: many sessions on one worker | no |
 | `archive` | The client's MPQ archives and their patch order | files |
+| `mods` | Packs what mods bring for clients into one more archive | files |
 | `gamedata` | Read-only game tables, shared by every session | yes |
 | `play` | What a character has and does: bags, spells, quests, groups, talk | yes |
 | `game` | One played character: packets to `play`, the server's orders, walking, and what happened as news | yes |

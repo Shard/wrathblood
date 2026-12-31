@@ -1,0 +1,177 @@
+/// What mods bring to the client. A mod is a folder, as for leyline, and what is in its folder `client` is for clients: files
+/// under the names that the game has for them, as in `client/Character/Human/Male/HumanMale.m2`, and `tables.json` (see
+/// `rows.blood`). They go into one archive, which is made anew only when something changed, and which all clients of the
+/// machine read as they read the game's own.
+///
+/// Left out: `needs` of a mod's mod.json, which is about the server. The mods come in the order of their folders' names, and
+/// of two with the same file the later has its way.
+namespace mods
+
+/// The archive, and what was found on the way to it.
+@derive(Eq, Show)
+pub struct Bundle {
+    /// Empty when no mod has anything for clients.
+    pub path: str
+    pub mods: Vec<str>
+    pub files: u64
+    pub rows: u64
+    /// Things that were left out, and why.
+    pub trouble: Vec<str>
+}
+
+/// Without this the mods can't be read at all.
+@derive(Eq, Show)
+pub struct Unreadable { pub why: str }
+
+priv struct Loose { path: str, name: str }
+/// Folders within folders.
+priv const DEEPEST: u64 = 16
+priv const TABLES: str = "tables.json"
+/// Goes up when the same mods would make another archive.
+priv const MADE_BY: u32 = 1
+
+/// Makes the archive of the mods in `dir`, or finds the one that was made before, in the folder `cache`. `own` is some text
+/// that no other program uses at the same time.
+pub fn bundle(game: archive.Install, dir: str, cache: str, own: str) -> Bundle needs { std.sys.Fs } fails { Unreadable } {
+    let all = (try std.sys.Fs.list(dir)).ok()
+    let .Some(all) = all else { fail Unreadable { why: "there is no folder $dir for mods" } }
+    let out = Bundle { path: "", mods: [], files: 0, rows: 0, trouble: [] }
+    let names = [e.name.clone() for e in all if !e.name.starts_with(".")]
+    names.sort_by({ (a: str, b: str) -> Ordering => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) })
+
+    let mark = 0xcbf2_9ce4_8422_2325u64
+    let files: Map<str, Loose> = Map.new()
+    let tables: Vec<(str, str)> = []
+    for mod in names {
+        let at = "$dir/$mod/client"
+        if !is_folder(at) { continue }
+        out.mods.push(mod.clone())
+        let found: Vec<Loose> = []
+        walk(at, "", 0, mut found)
+        for f in found {
+            stamp(mut mark, "$mod ${f.name} ${how(f.path)}\n")
+            if f.name == TABLES { tables.push((mod.clone(), f.path.clone())); continue }
+            // Notes that lie beside the folders are for people.
+            if !f.name.contains("\\") { continue }
+            files.insert(std.text.ascii_lower_str(f.name), Loose { path: f.path.clone(), name: f.name.clone() })
+        }
+    }
+    if files.is_empty() && tables.is_empty() { return out }
+
+    let plan = (try game.plan()).ok()
+    let .Some(plan) = plan else { fail Unreadable { why: "the game's files in ${game.data} can't be read" } }
+    for p in plan.paths { stamp(mut mark, "$p ${how(p)}\n") }
+    stamp(mut mark, "${game.locale} $MADE_BY")
+    let path = "$cache/mods-${hex(mark)}"
+    if remembered(path, mut out) { out.path = "$path.mpq"; return out }
+
+    let entries: Vec<archive.Entry> = []
+    if !tables.is_empty() { change_tables(plan, tables, mut files, mut entries, mut out)? }
+    for f in files.values_view() { entries.push(archive.Entry { name: f.name.clone(), from: .File(f.path.clone()) }) }
+    out.files = entries.len()
+    let _ = try std.sys.Fs.make_dir_all(cache)
+    try { archive.write_archive("$path.mpq", "$path.$own", entries)? } catch {
+        archive.PackError.TooLarge => fail Unreadable { why: "the mods' files are more than 4 GB together. Put large ones into a patch, such as Data/patch-A.MPQ" },
+        archive.PackError.TooMany => fail Unreadable { why: "the mods have more than 250,000 files. Put them into a patch, such as Data/patch-A.MPQ" },
+        _ => fail Unreadable { why: "can't make $path.mpq of the mods' files" },
+    }
+    remember(path, own, out)
+    forget_old(cache, "mods-${hex(mark)}")
+    out.path = "$path.mpq"
+    out
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir }
+
+/// All files below a folder. `inside` is where we are, as the game writes it, and ends with a backslash unless empty.
+priv fn walk(dir: str, inside: str, deep: u64, mut out: Vec<Loose>) needs { std.sys.Fs } {
+    if deep > DEEPEST { return }
+    let .Ok(all) = try std.sys.Fs.list(dir) else { return }
+    all.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) })
+    for e in all {
+        if e.name.starts_with(".") { continue }
+        let path = "$dir/${e.name}"
+        if is_folder(path) { walk(path, "$inside${e.name}\\", deep + 1, mut out) } else { out.push(Loose { path, name: "$inside${e.name}" }) }
+    }
+}
+
+/// A file's length and when it was written.
+priv fn how(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { "${s.len} ${s.modified}" } else { "gone" } }
+priv fn stamp(mut mark: u64, what: str) { for x in std.bytes.of_str(what) { mark = (mark ^ x.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) } }
+priv fn hex(n: u64) -> str { let t = ""; std.text.push_hex_u64(mut t, n, 16); t }
+
+/// Puts the rows of all mods into their tables, and those into the archive.
+priv fn change_tables(plan: archive.Plan, tables: [(str, str)], mut files: Map<str, Loose>, mut entries: Vec<archive.Entry>, mut out: Bundle) needs { std.sys.Fs } fails { Unreadable } {
+    let chain = (try archive.Chain.open(plan)).ok()
+    let .Some(c) = move chain else { fail Unreadable { why: "the game's archives can't be read" } }
+    defer archive.Chain.close(move c)
+    let un = archive.Unpacker.new()
+    let changed: Vec<(str, Vec<u8>)> = []
+    for (mod, path) in tables {
+        let place = "mod $mod: client/$TABLES"
+        let text = (try std.sys.Fs.read_text(path)).ok()
+        let .Some(text) = text else { out.trouble.push("$place can't be read"); continue }
+        let read: Result<Vec<NewRows>, Mistake> = try read_tables(text)
+        let adds = match move read { .Ok(x) => move x, .Err(m) => { out.trouble.push("$place:${m.line}: ${m.why}"); continue } }
+        for add in adds {
+            let name = "DBFilesClient\\${add.table}.dbc"
+            let low = std.text.ascii_lower_str(name)
+            let n = changed.find_index({ x => std.text.ascii_lower_str(x.0) == low })
+            if n is .None {
+                // A mod may bring the whole table as well.
+                let b: Vec<u8> = []
+                let there = if files.remove(low) is .Some(f) { b = (try std.sys.Fs.read(f.path)).ok() ?? []; !b.is_empty() } else { (try c.read(name, mut un, mut b)) is .Ok(_) }
+                if !there { out.trouble.push("$place:${if add.rows.is_empty() { 1u64 } else { add.rows[0].line }}: the game has no table ${add.table}"); continue }
+                n = .Some(changed.len())
+                changed.push((name, move b))
+            }
+            let .Some(n) = n else { continue }
+            let r: Result<Vec<u8>, Mistake> = try with_rows(changed[n].1, add)
+            match move r { .Ok(b) => { changed[n].1 = move b; out.rows += add.rows.len() }, .Err(m) => out.trouble.push("$place:${m.line}: ${m.why}") }
+        }
+    }
+    for (name, b) in changed { entries.push(archive.Entry { name: name.clone(), from: .Bytes(b.clone()) }) }
+}
+
+// ---- what was made before ----
+
+/// Beside each archive lies a note with what was said when it was made.
+priv fn remember(path: str, own: str, b: Bundle) needs { std.sys.Fs } {
+    let note = "${b.files} ${b.rows}\n"
+    for t in b.trouble { note.push(t.replace("\n", " ")); note.push("\n") }
+    let half = "$path.$own.txt"
+    if (try std.sys.Fs.write(half, std.bytes.of_str(note).clone())) is .Ok(_) { let _ = try std.sys.Fs.rename(half, "$path.txt") }
+}
+priv fn remembered(path: str, mut b: Bundle) -> bool needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists("$path.mpq")) is .Ok(true)) { return false }
+    let note: Option<str> = try std.sys.Fs.read_text("$path.txt")
+    let .Some(note) = note else { return false }
+    let lines = note.lines()
+    if lines.is_empty() { return false }
+    let n = lines[0].split(" ")
+    if n.len() != 2 { return false }
+    let files: Option<u64> = try std.num.parse_u64(n[0])
+    let rows: Option<u64> = try std.num.parse_u64(n[1])
+    let (.Some(files), .Some(rows)) = (files, rows) else { return false }
+    b.files = files
+    b.rows = rows
+    for l in lines[1..] { if !l.is_empty() { b.trouble.push(l.clone()) } }
+    true
+}
+
+/// How many old archives stay: clients that run may still open them for another thread, and a mod may go back.
+priv const KEPT: u64 = 4
+priv fn forget_old(cache: str, newest: str) needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(cache) else { return }
+    let old: Vec<(str, str)> = []
+    for e in all {
+        if !e.name.starts_with("mods-") || !e.name.ends_with(".mpq") || e.name == "$newest.mpq" { continue }
+        if (try std.sys.Fs.stat("$cache/${e.name}")) is .Ok(s) { old.push(("${s.modified}", e.name.clone())) }
+    }
+    old.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => b.0.cmp(a.0) })
+    for n in KEPT..std.num.max(old.len(), KEPT) {
+        let name = old[n].1
+        let _ = try std.sys.Fs.remove("$cache/$name")
+        let _ = try std.sys.Fs.remove("$cache/${name[..name.len() - 4]}.txt")
+    }
+}

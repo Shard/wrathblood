@@ -1,0 +1,96 @@
+/// Writes an archive that every client of build 12340 can read: its files as they are, neither packed nor encrypted, so
+/// all clients on a machine share the same pages of it. WrathPlus reads loose files instead, each client for itself.
+namespace archive
+
+@derive(Eq, Show)
+pub enum PackError {
+    /// The format counts bytes with 32 bits.
+    TooLarge
+    /// More files than its table can hold.
+    TooMany
+}
+
+priv const HEADER_BYTES: u64 = 32
+priv const MOST_FILES: u64 = 250_000
+
+/// A file for a new archive: its name there, and where its contents are.
+pub struct Entry { pub name: str, pub from: Source }
+pub enum Source { File(str), Bytes(Vec<u8>) }
+
+/// Writes these files into a new archive at `path`. No two names may be the same but for the case of letters. Nobody sees the
+/// archive before it is whole: until then it is at `half`, which has to be a path that no other program writes to.
+pub fn write_archive(path: str, half: str, files: [Entry]) needs { std.sys.Fs } fails { std.sys.IoError, PackError } {
+    if files.len() >= MOST_FILES { fail .TooMany }
+    errdefer { let _ = try std.sys.Fs.remove(half) }
+    write_half(half, files)?
+    std.sys.Fs.rename(half, path)?
+}
+
+priv fn write_half(path: str, files: [Entry]) needs { std.sys.Fs } fails { std.sys.IoError, PackError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    // The tables come behind the files, and what the header says of them last.
+    std.sys.Fs.write_all(fd, Vec.filled<u8>(HEADER_BYTES, 0))?
+    let at = HEADER_BYTES
+    let block: Vec<u32> = []
+    let list = ""
+    for f in files {
+        match f.from {
+            .File(p) => { let b = std.sys.Fs.read(p)?; put_file(fd, b, mut at, mut block)? },
+            .Bytes(b) => put_file(fd, b, mut at, mut block)?,
+        }
+        list.push(f.name)
+        list.push("\r\n")
+    }
+    put_file(fd, std.bytes.of_str(list), mut at, mut block)?
+
+    let slots = 16u64
+    while slots < (files.len() + 1) * 2 { slots *= 2 }
+    let hash: Vec<u32> = Vec.filled<u32>(slots * 4, NO_BLOCK)
+    for i in 0u64..files.len() + 1 {
+        let name = if i < files.len() { files[i].name.clone() } else { "(listfile)" }
+        let s: u64 = storm_hash(name, HASH_SLOT).to_u64() & (slots - 1)
+        while hash[s * 4 + 3] != NO_BLOCK { s = (s + 1) & (slots - 1) }
+        let key = NameKey.of(name)
+        hash[s * 4] = key.a
+        hash[s * 4 + 1] = key.b
+        hash[s * 4 + 2] = 0
+        hash[s * 4 + 3] = i.to_u32()
+    }
+    let (hash_at, block_at) = (at, at + slots * TABLE_ROW)
+    let end = block_at + block.len() * 4
+    if end > 0xFFFF_FFFF { fail .TooLarge }
+    std.sys.Fs.write_all(fd, encrypt_words(hash, storm_hash("(hash table)", HASH_KEY)))?
+    std.sys.Fs.write_all(fd, encrypt_words(block, storm_hash("(block table)", HASH_KEY)))?
+    let h: Vec<u8> = []
+    // Version 0 with sectors of 4 KB, which no file here has.
+    for w in [HEADER_MAGIC, 32, end.to_u32(), 3 << 16, hash_at.to_u32(), block_at.to_u32(), slots.to_u32(), (block.len() / 4).to_u32()] { h.push_u32_le(w) }
+    let from = 0u64
+    while from < h.len() {
+        let n = std.sys.Fs.write_at(fd, from, h.view_of()[from..h.len()])?
+        if n == 0 { fail std.sys.io(.Invalid, "the header of an archive") }
+        from += n
+    }
+}
+
+priv fn put_file(fd: std.os.Fd, b: [u8], mut at: u64, mut block: Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError, PackError } {
+    if at + b.len() > 0xF000_0000 { fail .TooLarge }
+    std.sys.Fs.write_all(fd, b)?
+    for w in [at.to_u32(), b.len().to_u32(), b.len().to_u32(), FLAG_EXISTS | FLAG_SINGLE_UNIT] { block.push(w) }
+    at += b.len()
+}
+
+/// The other direction of `decrypt_words`. From crypto.rs, `encrypt_block`.
+@overflow(wrap)
+priv fn encrypt_words(words: [u32], key: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed = 0xEEEE_EEEEu32
+    let k = key
+    for plain in words {
+        seed = seed + CRYPT[CIPHER_ROW + (k & 0xFF).to_u64()]
+        out.push_u32_le(plain ^ (k + seed))
+        k = ((~k << 21) + 0x1111_1111) | (k >> 11)
+        seed = plain + seed + (seed << 5) + 3
+    }
+    out
+}

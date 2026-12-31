@@ -6,7 +6,7 @@ Run `wrathblood setup` once, so that every command knows the game's files and th
 wrathblood setup --game ~/wow --server 127.0.0.1:3725 --mmaps ~/server/mmaps
 ```
 
-`WOW_DATA`, `WOW_LOCALE` and `WOW_NAV_MMAPS` go before what `setup` has kept.
+`WOW_DATA`, `WOW_LOCALE`, `WOW_NAV_MMAPS` and `WOW_MODS` go before what `setup` has kept.
 
 ## One character
 
