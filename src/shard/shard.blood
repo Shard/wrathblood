@@ -37,13 +37,15 @@ pub struct Config {
     /// players and more with long paths, and a hostile server could fill the machine through many sessions.
     /// Past it, the session that holds the most loses its connection.
     pub max_objects_bytes: u64 = 1_073_741_824,
+    /// Somebody looks up names for this shard: see directory.blood. Else only addresses in numbers can be dialled.
+    pub names: bool = false,
 }
 
 /// What went wrong with a session's last connection, beyond what the session itself can say.
 @derive(Copy, Eq, Show)
 pub enum Trouble {
     None,
-    /// The host isn't an IP address or `localhost`. Looking names up would block the whole shard.
+    /// Nobody has this name, or it isn't an address in numbers and nobody looks up names here.
     NoAddress,
     /// `Reach.Loopback` forbids this address.
     NotLoopback,
@@ -59,10 +61,10 @@ pub enum Trouble {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Phase {
+enum Phase {
     /// No connection, and none wanted now.
     Idle,
-    /// Its dial waits for a place in the limiter.
+    /// Its dial waits for a place in the limiter, or for the server's address.
     Waiting,
     Dialing,
     Up,
@@ -92,7 +94,7 @@ priv linear struct Slot {
 
 /// What a session hears from its shard.
 @derive(Copy)
-priv enum News {
+enum News {
     /// Its deadline has come.
     Due,
     /// Something happened elsewhere that its listener waits for.
@@ -108,7 +110,10 @@ priv enum News {
 
 /// A dial that waits for its turn.
 @derive(Copy)
-priv struct Wish { slot: u32, dial: u32, to: std.sys.SocketAddr }
+struct Wish { slot: u32, dial: u32, to: std.sys.SocketAddr }
+
+/// A dial that waits for the address of a name.
+struct Nameless { slot: u32, dial: u32, host: str, port: u16 }
 
 pub linear struct Shard {
     config: Config,
@@ -124,6 +129,10 @@ pub linear struct Shard {
     /// The earliest deadline of each session, in milliseconds.
     timers: std.sys.TimerHeap,
     wishes: std.VecDeque<Wish>,
+    nameless: Vec<Nameless>,
+    /// Names for the directory, and its answers.
+    unasked: Vec<str>,
+    found: Vec<Found>,
     buf: std.bytes.Bytes,
     out: session.Out,
     /// Read once a turn.
@@ -150,7 +159,7 @@ pub fn Shard.open(config: Config) -> Shard needs { std.sys.Poll } fails { std.sy
     let poller = std.sys.Poll.open()?
     Shard {
         config, poller: move poller, events: Vec.with_capacity(std.sys.Poll.batch_capacity()), slots: Vec.new_linear(), free: [], guests: [], moved: [],
-        timers: std.sys.TimerHeap.new(), wishes: std.VecDeque.new(), buf: std.bytes.Bytes.with_capacity(config.read_bytes),
+        timers: std.sys.TimerHeap.new(), wishes: std.VecDeque.new(), nameless: [], unasked: [], found: [], buf: std.bytes.Bytes.with_capacity(config.read_bytes),
         out: session.Out.new(), now_ms: 0, flying: 0, in_world: 0, over: 0, unfinished: 0, seen: 0, sends: 0, reads: 0,
     }
 }
@@ -290,7 +299,9 @@ pub fn Shard.step(mut s: Shard, limit: Limiter, longest_ns: u64)
 pub fn Shard.step_for<E: session.Ear>(mut s: Shard, limit: Limiter, longest_ns: u64, mut ear: E)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     s.rouse(limit, mut ear)
-    let patience = s.patience(limit, longest_ns)
+    if !s.found.is_empty() { s.read_names(limit, mut ear) }
+    // Somebody has to be told which names to look up.
+    let patience = if s.unasked.is_empty() { s.patience(limit, longest_ns) } else { 0 }
     let _ = std.sys.Poll.wait(mut s.poller, mut s.events, .Some(patience))?
     s.now_ms = std.sys.Clock.now() / 1_000_000
     for k in 0u64..s.events.len() {
@@ -410,7 +421,7 @@ priv fn Shard.read<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear
 }
 
 /// Calls the session. What it answers is in `Shard.out`, for `settle`.
-priv fn Shard.tell<E: session.Ear>(mut s: Shard, i: u64, news: News, mut ear: E) {
+fn Shard.tell<E: session.Ear>(mut s: Shard, i: u64, news: News, mut ear: E) {
     let one = s.slots[i].session.view_of_mut()
     match news {
         .Due => {
@@ -474,6 +485,11 @@ fn Shard.settle<E: session.Ear>(mut s: Shard, i: u64, limit: Limiter, mut ear: E
                     .Ok(to) => {
                         s.slots[i].phase = .Waiting
                         s.wishes.push_back(Wish { slot: i.to_u32(), dial: s.slots[i].dials, to })
+                        break
+                    },
+                    .Err(.NoAddress) if s.config.names && may_be_name(host) => {
+                        s.slots[i].phase = .Waiting
+                        s.wants_name(i, host, port)
                         break
                     },
                     .Err(t) => s.slots[i].trouble = t,
@@ -648,7 +664,7 @@ fn place(host: str, port: u16, reach: Reach) -> Result<std.sys.SocketAddr, Troub
     .Ok(to)
 }
 
-/// Whether this `host` or `host:port` can be dialled: names of hosts can't.
+/// Whether this `host` or `host:port` is an address in numbers or `localhost`, which nobody has to look up.
 pub fn is_address(address: str) -> bool { place(wire.host_port(address, 0).0, 0, .Anywhere).is_ok() }
 
 /// 127.0.0.0/8 or ::1.

@@ -505,3 +505,92 @@ test "a session begins anew in its place" {
         assert s.over() == 0
     }
 }
+
+/// As a program does it: a turn, and then the names. The clerk here is the test itself.
+priv fn run_with(mut s: Shard, l: Limiter, d: Directory, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        s.step(l, 10_000_000)?
+        s.consult(d)
+        while d.asked.try_recv() is .Ok(host) { let at = address_of(host); let _ = d.found.send(Found { host: move host, at: move at }) }
+        std.sim.ClockCtrl.advance(100_000)
+    }
+}
+
+test "a server may be dialled by its name" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("logon.example", ["::1", "127.0.0.1"])
+        std.sys.DnsTable.set("far.example", ["10.0.0.1"])
+        let l = Limiter.new(4)
+        let names = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move names)
+        let found = std.sync.Channel.unbounded<Found>()
+        defer std.sync.Channel.release(move found)
+        let d = Directory { asked: names, found }
+        {
+            let s = Shard.open(.{ reach: .Anywhere, names: true })?
+            defer s.close(l)
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move door)
+            for a in ["logon.example", "nobody.example", "Logon.Example", "127.0.0.1", "logon.example", "no name"] { let _ = s.add(login(a, false)) }
+            // While the name is looked up the session waits, and those with a number don't.
+            s.step(l, 0)?
+            assert s.unasked == ["logon.example", "nobody.example", "Logon.Example"] && s.trouble(0) == .None && s.trouble(5) == .NoAddress
+            // One leaves before the answer comes: nothing dials for him.
+            s.logout(4, l)
+            run_with(mut s, l, d, 1000)?
+            for i in [0u64, 2, 3] { assert s.session(i).stage() == .Challenge && s.trouble(i) == .None }
+            assert s.trouble(1) == .NoAddress && s.session(1).why() == .Some(.Lost { stage: .LogonDial }) && s.nameless.is_empty() && s.unasked.is_empty()
+            assert s.socket(4) is .None
+        }
+        {
+            // One leaves, and another gets the place while the first one's name is still looked up: that answer isn't for him.
+            let s = Shard.open(.{ reach: .Anywhere, names: true })?
+            defer s.close(l)
+            let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(LOGON), .{ backlog: 8 })?
+            defer std.sys.Net.close_quiet(move door)
+            let nobody = session.Deaf {}
+            assert s.add(login("nobody.example", false)) == 0
+            s.step(l, 0)?
+            s.remove(0, l, mut nobody)
+            assert s.add(login("logon.example", false)) == 0
+            s.step(l, 0)?
+            assert s.nameless.len() == 2
+            run_with(mut s, l, d, 500)?
+            assert s.session(0).stage() == .Challenge && s.trouble(0) == .None
+        }
+        {
+            // The address counts, not the name: a shard that may only dial this machine doesn't dial another by its name.
+            let s = Shard.open(.{ names: true })?
+            defer s.close(l)
+            let _ = s.add(login("far.example", false))
+            run_with(mut s, l, d, 200)?
+            assert s.trouble(0) == .NotLoopback
+        }
+    }
+}
+
+test "names are looked up in a thread until nobody asks any more" {
+    provide { std.sys.Dns.Memory, std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Net.Live } {
+        std.sys.DnsTable.set("logon.example", ["192.0.2.7"])
+        let s = Shard.open(.{ names: true })?
+        let l = Limiter.new(1)
+        defer s.close(l)
+        let up = s.waker()?
+        defer std.sys.Waker.release(move up)
+        let names = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move names)
+        let found = std.sync.Channel.unbounded<Found>()
+        defer std.sync.Channel.release(move found)
+        scope {
+            let clerk = fork { look_up(names, found, up) }
+            for host in ["logon.example", "nobody.example"] { let _ = names.send(host.clone()) }
+            let one: Result<Found, std.sync.ChannelClosed> = try found.recv()
+            let two: Result<Found, std.sync.ChannelClosed> = try found.recv()
+            std.sync.Channel.close(names)
+            std.tasks.Task.join_ok(move clerk)
+            assert one is .Ok(a) && a.host == "logon.example" && a.at == .Some("192.0.2.7")
+            assert two is .Ok(b) && b.host == "nobody.example" && b.at is .None
+        }
+    }
+}

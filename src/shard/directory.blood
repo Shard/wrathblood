@@ -1,0 +1,77 @@
+/// Looks up the names of servers, in a thread of its own: an answer can take seconds, and a shard has others to serve.
+///
+/// A program that lets its sessions dial names opens its shard with `Config.names`, gives a thread to `look_up`, and
+/// calls `Shard.consult` after each step:
+///     let names = std.sync.Channel.unbounded<str>()
+///     let found = std.sync.Channel.unbounded<shard.Found>()
+///     let clerk = fork { shard.look_up(names, found, up) }      // `up` is the shard's waker
+///     ... s.step(limit, wait)?; s.consult(shard.Directory { asked: names, found }) ...
+///     std.sync.Channel.close(names)                             // and the thread ends
+///
+/// From `connect_bounded` in wrathplus-protocol/src/wrath_world.rs. It tries every address that a name has, one after the
+/// other. Here it's one for each dial, the first of the older kind (IPv4), which these servers listen on.
+namespace shard
+
+/// What came of a name. Without an address nobody has that name, or nobody could be asked.
+pub struct Found { pub host: str, pub at: Option<str> }
+
+/// The way to the thread and back.
+@derive(Copy)
+pub struct Directory { pub asked: view std.sync.Channel<str>, pub found: view std.sync.Channel<Found> }
+
+/// The thread itself. It ends when `asked` is closed.
+pub fn look_up(asked: std.sync.Channel<str>, found: std.sync.Channel<Found>, up: std.sys.Waker) needs { std.sys.Dns } {
+    while true {
+        let next: Result<str, std.sync.ChannelClosed> = try asked.recv()
+        let .Ok(host) = move next else { break }
+        let at = address_of(host)
+        let _ = found.send(Found { host: move host, at: move at })
+        up.wake()
+    }
+}
+
+/// The address of a name, in numbers. It waits for the answer.
+pub fn address_of(host: str) -> Option<str> needs { std.sys.Dns } {
+    let .Ok(all) = try std.sys.Dns.resolve(host) else { return .None }
+    for a in all { if !a.contains(":") { return .Some(a.clone()) } }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Whether it may be the name of a host at all.
+fn may_be_name(host: str) -> bool { (try std.sys.dns_validate_host(host)).is_ok() }
+
+/// Asks for the names that sessions want to dial, and takes what was found. The next step dials.
+pub fn Shard.consult(mut s: Shard, d: Directory) {
+    for host in std.mem.take(mut s.unasked) { let _ = d.asked.send(host.clone()) }
+    while d.found.try_recv() is .Ok(f) { s.found.push(move f) }
+}
+
+/// A session waits for this name.
+fn Shard.wants_name(mut s: Shard, i: u64, host: str, port: u16) {
+    if !s.nameless.any({ x => x.host == host }) { s.unasked.push(host.clone()) }
+    s.nameless.push(Nameless { slot: i.to_u32(), dial: s.slots[i].dials, host: host.clone(), port })
+}
+
+/// Lets those dial whose server was found, and tells the others.
+fn Shard.read_names<E: session.Ear>(mut s: Shard, limit: Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll } {
+    for f in std.mem.take(mut s.found) {
+        let here: Vec<Nameless> = []
+        let rest: Vec<Nameless> = []
+        for x in std.mem.take(mut s.nameless) { if x.host == f.host { here.push(x.clone()) } else { rest.push(x.clone()) } }
+        s.nameless = move rest
+        for x in here {
+            let i = x.slot.to_u64()
+            // The session was logged out meanwhile, and its place may have gone to another.
+            if !(s.slots[i].phase is .Waiting) || s.slots[i].dials != x.dial { continue }
+            match place(f.at ?? "", x.port, s.config.reach) {
+                .Ok(to) => s.wishes.push_back(Wish { slot: x.slot, dial: x.dial, to }),
+                .Err(t) => {
+                    s.slots[i].phase = .Idle
+                    s.slots[i].trouble = t
+                    s.tell(i, .Lost, mut ear)
+                    s.settle(i, limit, mut ear)
+                },
+            }
+        }
+    }
+}
