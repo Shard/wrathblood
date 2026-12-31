@@ -18,6 +18,13 @@ FIXES = [
     # A spell refused for want of a line of sight was left alone for 4 seconds, then 8, up to 60. `Combat` waits for three such
     # refusals before it leaves the target, so a caster with one spell stood before a wall for minutes.
     ("rotation", '"not enough", "moving" }', '"not enough", "moving", "line of sight" }'),
+    # And then he only left it for the next mob behind the same wall: three of a hundred stood in one building for an hour. Now
+    # he walks towards it, half the way each time, and gives up when he stands beside it.
+    ("combat", 'if lower:find("line of sight") then still.blind = still.blind + 1 end', """if lower:find("line of sight") then
+        still.blind = still.blind + 1
+        local u = C.ranged and C.auto_reach and C.active and find(C.active)
+        if u then C.reach = math.max(3, math.min(C.reach, u.distance or C.reach) / 2) end
+      end"""),
 ]
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "wp")
