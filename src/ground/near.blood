@@ -1,5 +1,8 @@
 /// The faces round a body, collected once and used by every sweep of a step. They lie round their
 /// own middle, so that a body far from the middle of the map moves as finely as one near it.
+///
+/// Things that aren't part of the map, such as ships, are guests: see guests.blood. Their faces come after those of
+/// the map, and when one of them has moved only its own faces and those behind them are collected anew.
 namespace ground
 
 @derive(Copy)
@@ -17,9 +20,17 @@ pub struct Nearby {
     priv faces: Vec<Near>
     /// How often it had to collect.
     pub collected: u64
+    /// Who else is there. Hardly any body has any.
+    priv party: Option<std.Box<Party>>
 }
 
-pub fn Nearby.new() -> Nearby { Nearby { map: 0, version: 0, box: NOWHERE, middle: ZERO, faces: [], collected: 0 } }
+struct Party {
+    guests: Vec<Guest> = [],
+    /// Where the faces of each guest begin, for those that are here.
+    first: Vec<u64> = [],
+}
+
+pub fn Nearby.new() -> Nearby { Nearby { map: 0, version: 0, box: NOWHERE, middle: ZERO, faces: [], collected: 0, party: .None } }
 pub fn Nearby.faces(n: Nearby) -> u64 { n.faces.len() }
 
 /// More than fits in any box that a body needs. A broken model can't make a step last long.
@@ -32,17 +43,37 @@ priv fn covers(a: Box, b: Box) -> bool {
 
 /// Makes sure that the faces in `box` are there. Collects some more round it when they aren't.
 priv fn need(l: Land, map: u32, box: Box, mut n: Nearby) {
-    if n.map == map && n.version == l.version && covers(n.box, box) { return }
-    let wide = grown(box, 0.75)
-    n.map = map
-    n.version = l.version
-    n.box = wide
-    n.middle = mul(add(wide.lo, wide.hi), 0.5)
-    n.faces.clear()
-    n.collected += 1
+    let good = n.map == map && n.version == l.version && covers(n.box, box)
+    if good && (n.party is .None || n.party is .Some(p) && p.view().first.len() == p.view().guests.len()) { return }
+    if !good {
+        n.map = map
+        n.version = l.version
+        n.box = grown(box, 0.75)
+        n.middle = mul(add(n.box.lo, n.box.hi), 0.5)
+        n.faces.clear()
+        n.collected += 1
+        gather(l, map, .None, mut n)
+    }
+    let .Some(p) = std.mem.take(mut n.party) else { return }
+    let all = p.view_of_mut()
+    if !good { all[0].first.clear() }
+    while all[0].first.len() < all[0].guests.len() {
+        let k = all[0].first.len()
+        let g = all[0].guests[k]
+        let from = n.faces.len()
+        all[0].first.push(from)
+        gather(l, g.map, .Some(g), mut n)
+        if !g.shows { for i in from..n.faces.len() { n.faces[i].surface = .Guest { n: k.to_u32() } } }
+    }
+    n.party = .Some(move p)
+}
+
+/// Collects what a map, or a guest, has in the box.
+priv fn gather(l: Land, map: u32, g: Option<Guest>, mut n: Nearby) {
+    let wide = if g is .Some(x) { x.box_of(n.box) } else { n.box }
     if !finite(wide.lo) || !finite(wide.hi) { return }
-    let (x0, y0) = tile_of(wide.hi.x + MAX_SPILL, wide.hi.y + MAX_SPILL)
-    let (x1, y1) = tile_of(wide.lo.x - MAX_SPILL, wide.lo.y - MAX_SPILL)
+    let box = n.box
+    let (x0, y0, x1, y1) = tiles_at(map, wide)
     let seen = Seen { ids: [0; 16], n: 0 }
     for ty in y0..=y1 {
         for tx in x0..=x1 {
@@ -50,16 +81,16 @@ priv fn need(l: Land, map: u32, box: Box, mut n: Nearby) {
             let lease = l.held.view_linear()[i.to_u64()].lease
             std.sync.Shared.with(lease.tile, { t =>
                 if over(t, wide, false) || t.x == TILES {
-                    near_ground(t, wide, mut n)
-                    for s in t.sites { if meets(s.box, wide) && is_new(mut seen, s.id) { near_site(lease, s, wide, mut n) } }
+                    near_ground(t, wide, g, mut n)
+                    for s in t.sites { if meets(s.box, wide) && is_new(mut seen, s.id) { near_site(lease, Site { frame: seen_by(g, s.frame), ..s }, box, mut n) } }
                 }
-                if over(t, wide, true) {
+                if over(t, wide, true) || t.x == TILES {
                     let q = Box { lo: steps(t.prop_tree, wide.lo), hi: steps(t.prop_tree, wide.hi) }
                     let at = 0u64
                     while next_in(t.prop_tree, mut at, q) is .Some(f) {
                         for k in f.first..f.end {
                             let p = t.props[k]
-                            std.sync.Shared.with(lease.hulls.view_linear()[p.hull.to_u64()], { h => near_solid(h.solid, p.frame, wide, .Doodad { placement: p.id }, 0, mut n) })
+                            std.sync.Shared.with(lease.hulls.view_linear()[p.hull.to_u64()], { h => near_solid(h.solid, seen_by(g, p.frame), box, .Doodad { placement: p.id }, 0, mut n) })
                         }
                     }
                 }
@@ -130,7 +161,8 @@ priv fn near_face(a: V, b: V, c: V, surface: Surface, mut n: Nearby) {
     n.faces.push(Near { a, b, c, normal, surface })
 }
 
-priv fn near_ground(t: Tile, box: Box, mut n: Nearby) {
+/// `box` is the map's. The faces lie as the guest shows them, if the map is one.
+priv fn near_ground(t: Tile, box: Box, g: Option<Guest>, mut n: Nearby) {
     if t.plots.is_empty() { return }
     let (north, west) = (line_at((t.y * 128).to_i64()), line_at((t.x * 128).to_i64()))
     let r0 = ((north - box.hi.x) / UNIT - 0.01).max(0.0).to_u64()
@@ -145,7 +177,7 @@ priv fn near_ground(t: Tile, box: Box, mut n: Nearby) {
             let .Some(c) = cell_at(t, row, col) else { continue }
             for i in 0u64..4 {
                 let (x, y, z) = side_of(c, i)
-                near_face(sub(x, n.middle), sub(y, n.middle), sub(z, n.middle), .Ground, mut n)
+                near_face(from_middle(g, x, n), from_middle(g, y, n), from_middle(g, z, n), .Ground, mut n)
             }
         }
     }
@@ -157,7 +189,10 @@ priv fn near_ground(t: Tile, box: Box, mut n: Nearby) {
             let (lid, base) = (box.hi.z + 10.0, x.z.max(box.lo.z - 10.0))
             let clip: [V; 3] = [x, y, z]
             for j in 0u64..3 { clip[j].z = if clip[j].z > x.z { lid } else { base } }
-            near_face(sub(clip[0], n.middle), sub(clip[1], n.middle), sub(clip[2], n.middle), .Ground, mut n)
+            near_face(from_middle(g, clip[0], n), from_middle(g, clip[1], n), from_middle(g, clip[2], n), .Ground, mut n)
         }
     }
 }
+
+@inline
+priv fn from_middle(g: Option<Guest>, p: V, n: Nearby) -> V { if g is .Some(x) { sub(x.shown(p), n.middle) } else { sub(p, n.middle) } }

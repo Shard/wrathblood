@@ -24,7 +24,7 @@ The order is what depends on what. Steps are built side by side where they don't
 | | State | Still to prove or do |
 |---|---|---|
 | 1 | Done. 2,000 characters played at once on the realm | |
-| 2 | Done, also in the air, on ships and in vehicles | Walking about on a moving ship |
+| 2 | Done, also in the air, in vehicles and on ships, whose decks one walks about on while they sail | |
 | 3 | Done. WrathPlus's MCP server and Lua library run unchanged | The functions that are still missing (`src/agentapi/absent.blood`, `front_plain.blood`) |
 | 4 | Done. A session's area and roof come from a small extract of the maps. At 94% of 16,073 places round eleven towns it names the same area as the whole land does | Nearly all others are in the quarters of Dalaran |
 | 5 | Done | |

@@ -61,7 +61,7 @@ An agent plays with Lua over HTTP. The control port works like WrathPlus's, and 
 
 - **Proof at high levels.** Agents have only played by themselves up to about level 6. Dungeons, raids, battlegrounds and arenas have their windows and functions, but no group has played through one yet.
 - **Other servers.** It has only been tested with Leyline, on the same machine. Servers that use Warden will disconnect you, because wrathblood can't answer it.
-- **The intro films,** and walking around on a moving ship.
+- **The intro films.**
 - **A few rarely used Lua functions.**
 
 ## Contributing
