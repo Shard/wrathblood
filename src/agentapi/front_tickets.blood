@@ -1,0 +1,181 @@
+/// The help window: tickets to the game masters, their answer, and the questions about them afterwards. `play.Tickets`
+/// has what the server said.
+///
+/// From wrathplus-ui/src/script/{gm_ticket,wrath_help_request,wrath_gm_survey,wrath_static_popup}.rs, the feed of
+/// wrathplus-app-ui/src/{ui_gm_ticket,ui_gm_response}.rs and wrathplus-formats/src/{gm_ticket_category,gm_survey}.rs.
+///
+/// Nothing here waits: each call that asks is one packet, in the order of the calls, and events answer. A server that
+/// knows no tickets says nothing at all, and then neither does the window.
+///
+/// - GMSurveySubmit sends nothing when nobody asked. WrathPlus sends an empty survey with the number 0.
+/// - Left out: GMReportLag, which is on the list `NEVER`.
+namespace agentapi
+
+@derive(Copy, Show, bind.Pack)
+pub enum TicketFn {
+    GetGMTicket, GetGMStatus, GetGMTicketCategories, NewGMTicket, UpdateGMTicket, DeleteGMTicket, GMResponseNeedMoreHelp, GMResponseResolve,
+    GMSurveyQuestion, GMSurveyAnswer, GMSurveyAnswerSubmit, GMSurveyCommentSubmit, GMSurveySubmit,
+}
+
+fn TicketFn.doc(f: TicketFn) -> str {
+    match f {
+        .GetGMTicket => "GetGMTicket(): UPDATE_TICKET answers with category, text, age, oldest, updated, assigned, opened of our ticket to the game masters, the times in days. Without a ticket it has no arguments",
+        .GetGMStatus => "GetGMStatus(): UPDATE_GM_STATUS answers with 1 when tickets are taken, -1 when not",
+        .GetGMTicketCategories => "GetGMTicketCategories() -> id, name, id, name ..",
+        .NewGMTicket => "NewGMTicket(\"text\", needResponse): writes a ticket to the game masters",
+        .UpdateGMTicket => "UpdateGMTicket(\"text\"): writes another text into our ticket",
+        .DeleteGMTicket => "DeleteGMTicket(): takes our ticket back",
+        .GMResponseNeedMoreHelp => "GMResponseNeedMoreHelp(\"text\"): a new ticket, because the answer to the last was no help",
+        .GMResponseResolve => "GMResponseResolve(): we have read the answer",
+        .GMSurveyQuestion => "GMSurveyQuestion(1 .. 10) -> text | nil, after GMSURVEY_DISPLAY",
+        .GMSurveyAnswer => "GMSurveyAnswer(question, answer) -> text | nil",
+        .GMSurveyAnswerSubmit => "GMSurveyAnswerSubmit(question, rank, \"comment\"): notes our answer. GMSurveySubmit sends all",
+        .GMSurveyCommentSubmit => "GMSurveyCommentSubmit(\"comment\"): notes what else we have to say",
+        .GMSurveySubmit => "GMSurveySubmit(): sends the survey",
+    }
+}
+
+/// A question of the survey, and its answers by their place, from 0.
+struct SurveyQuestion { id: u32, text: str, answers: Vec<(u32, str)> }
+
+/// What the tables have for this window: the kinds of tickets, which 3.3.5a's window doesn't show, and the survey of
+/// this language. An empty place of its ten is a question 0.
+struct TicketTables { kinds: Vec<(u32, str)> = [], survey: u32 = 0, questions: Vec<SurveyQuestion> = [] }
+
+/// GMTicketCategory, GMSurveyCurrentSurvey, GMSurveySurveys, GMSurveyQuestions and GMSurveyAnswers, as `ATLAS_FILES`
+/// has them. A broken one leaves its part empty.
+fn TicketTables.read(files: [Vec<u8>], lang: u64) -> TicketTables {
+    let t = TicketTables {}
+    if files.len() != 5 { return t }
+    rows_of(files[0], 18, lang, { r => if !r.local(1).is_empty() { t.kinds.push((r.id(), text_of(r.local(1)))) } })
+    // Languages have the same numbers there as columns have.
+    rows_of(files[1], 2, lang, { r => if r.id().to_u64() == lang { t.survey = r.u32(1) } })
+    rows_of(files[2], 11, lang, { r => if r.id() == t.survey { for i in 1u64..11 { t.questions.push(SurveyQuestion { id: r.u32(i), text: "", answers: [] }) } } })
+    rows_of(files[3], 18, lang, { r => for q in mut t.questions { if q.id == r.id() { q.text = text_of(r.local(1)) } } })
+    rows_of(files[4], 20, lang, { r => for q in mut t.questions { if q.id != 0 && q.id == r.u32(2) { q.answers.push((r.u32(1), text_of(r.local(3)))) } } })
+    t
+}
+
+priv fn rows_of(b: [u8], fields: u32, lang: u64, on: |gamedata.Row| -> ()) {
+    let .Ok(index) = try { gamedata.Index.of(b, fields)? } else { return }
+    let t = gamedata.Table.of(b, index, lang)
+    for i in 0u64..t.len() { if t.at(i) is .Some(row) { on(row) } }
+}
+
+/// What we have filled in so far. There is one once somebody has asked us.
+struct SurveyDraft { ranks: [u8; 10] = [0; 10], remarks: Vec<str> = ["", "", "", "", "", "", "", "", "", ""], remark: str = "" }
+
+/// A number rounded as the client does it, .None for what is none. The ends don't matter: nothing has such a number.
+priv fn rounded(vm: luavm.Vm, at: i32) -> Option<i64> needs { luavm.Lua } {
+    let n = vm.num(at)?
+    if n.is_nan() { return .Some(0) }
+    .Some(std.num.clamp(n.round(), -9.0e15, 9.0e15).to_i64())
+}
+
+/// A question that is there, from 1.
+priv fn asked(t: TicketTables, m: Mind, n: i64) -> Option<u64> {
+    if m.agents.front.is_empty() || m.agents.front[0].survey.is_empty() || n < 1 || n > t.questions.len().to_i64() { return .None }
+    if t.questions.view_of()[n.to_u64() - 1].id == 0 { .None } else { .Some(n.to_u64() - 1) }
+}
+
+fn TicketFn.call(f: TicketFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let t: view TicketTables = goods.atlas.tickets
+    match f {
+        .GetGMTicket => { play.ask_ticket(mut c.kit.tx); 0 },
+        .GetGMStatus => { play.send_empty(mut c.kit.tx, wire.CMSG_GMTICKET_SYSTEMSTATUS); 0 },
+        .DeleteGMTicket => { play.send_empty(mut c.kit.tx, wire.CMSG_GMTICKET_DELETETICKET); 0 },
+        .GMResponseResolve => { play.send_empty(mut c.kit.tx, wire.CMSG_GMRESPONSE_RESOLVE); 0 },
+        .GetGMTicketCategories => {
+            for i in 0u64..t.kinds.len() {
+                vm.push(t.kinds[i].0.to_f64())
+                vm.push_text(t.kinds[i].1)
+            }
+            t.kinds.len().to_i32() * 2
+        },
+        .NewGMTicket | .UpdateGMTicket | .GMResponseNeedMoreHelp => {
+            let how = match f { .NewGMTicket => "NewGMTicket(ticketDescription, needResponse)", .UpdateGMTicket => "UpdateGMTicket(ticketDescription)", _ => "GMResponseNeedMoreHelp(newTicketDescription)" }
+            let more = f is .GMResponseNeedMoreHelp
+            // This one takes no number for a text. Reading the text makes one of it, so the kind comes first.
+            if more && vm.kind(1) != .Text { return usage(vm, how) }
+            let .Some(text) = vm.bytes(1) else { return usage(vm, how) }
+            let no = if f is .UpdateGMTicket { play.change_ticket(text, mut c.kit.tx) } else { c.game.play.write_ticket(c.game.map, text, more || vm.truth(2), more, mut c.kit.tx) }
+            if no is .Some(line) { m.line(line.key(), [], c.now) }
+            0
+        },
+        .GMSurveyQuestion => {
+            let .Some(n) = rounded(vm, 1) else { return usage(vm, "GMSurveyGetQuestion(index)") }
+            if asked(t, m, n) is .Some(i) { vm.push_text(t.questions[i].text) } else { vm.push_nil() }
+            1
+        },
+        .GMSurveyAnswer => {
+            let (.Some(n), .Some(k)) = (rounded(vm, 1), rounded(vm, 2)) else { return usage(vm, "GMSurveyGetAnswer(questionIndex, answerIndex)") }
+            if asked(t, m, n) is .Some(i) {
+                let all: view Vec<(u32, str)> = t.questions[i].answers
+                for j in 0u64..all.len() { if all[j].0.to_i64() == k - 1 { vm.push_text(all[j].1); return 1 } }
+            }
+            vm.push_nil()
+            1
+        },
+        .GMSurveyAnswerSubmit => {
+            let (.Some(n), .Some(rank), .Some(remark)) = (rounded(vm, 1), rounded(vm, 2), vm.text(3)) else { return usage(vm, "GMSurveyAnswerSubmit(question, rank, comment)") }
+            if n < 1 || n > 10 { return vm.fail("GMSurveyAnswerSubmit: Questions limited from 1 to 10") }
+            if !m.agents.front.is_empty() {
+                for x in mut m.agents.front[0].survey {
+                    x.ranks[n.to_u64() - 1] = (rank & 0xff).to_u8()
+                    x.remarks[n.to_u64() - 1] = remark.clone()
+                }
+            }
+            0
+        },
+        .GMSurveyCommentSubmit => {
+            let .Some(remark) = vm.text(1) else { return usage(vm, "GMSurveyCommentSubmit(comment)") }
+            if !m.agents.front.is_empty() { for x in mut m.agents.front[0].survey { x.remark = remark.clone() } }
+            0
+        },
+        .GMSurveySubmit => {
+            if m.agents.front.is_empty() || m.agents.front[0].survey.is_empty() { return 0 }
+            let x: view SurveyDraft = m.agents.front[0].survey[0]
+            let at = play.begin(mut c.kit.tx, wire.CMSG_GMSURVEY_SUBMIT)
+            let s = proto.help.Survey.begin(mut c.kit.tx, t.survey)
+            for i in 0u64..std.num.min(t.questions.len(), 10) { s.mark(mut c.kit.tx, t.questions[i].id, x.ranks[i], std.bytes.of_str(x.remarks[i])) }
+            s.end(mut c.kit.tx, std.bytes.of_str(x.remark))
+            play.end(mut c.kit.tx, at)
+            m.agents.front[0].survey = [SurveyDraft {}]
+            0
+        },
+    }
+}
+
+/// What a server said of tickets. No ticket is no arguments: the window asks whether the first is there, and in Lua
+/// a 0 is. This build's tickets have no kind, so theirs is 0.
+fn Mind.tell_tickets(mut m: Mind, n: play.TicketNote, mut c: game.Call) {
+    match n {
+        .Queue { status } => {
+            m.events.add("UPDATE_GM_STATUS", c.now)
+            m.events.int(status.to_i64())
+        },
+        .Ticket => {
+            m.events.add("UPDATE_TICKET", c.now)
+            if c.game.play.tickets.open() is .Some(t) {
+                m.events.int(0)
+                m.events.str(t.text)
+                for days in [t.age, t.oldest, t.updated] { m.events.num(days.to_f64()) }
+                m.events.int(t.assigned.to_i64())
+                m.events.int(t.opened.to_i64())
+            }
+        },
+        .Over => m.events.add("UPDATE_TICKET", c.now),
+        .Answered => if c.game.play.tickets.answer() is .Some(a) {
+            m.events.add("GMRESPONSE_RECEIVED", c.now)
+            m.events.str(a.text)
+            m.events.str(a.reply)
+            c.game.play.tickets.forget_answer()
+        },
+        .Survey => {
+            m.need_front()
+            m.agents.front[0].survey = [SurveyDraft {}]
+            m.events.add("GMSURVEY_DISPLAY", c.now)
+        },
+        .Says(line) => m.line(line.key(), [], c.now),
+    }
+}

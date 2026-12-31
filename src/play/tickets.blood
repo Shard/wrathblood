@@ -1,0 +1,169 @@
+/// Tickets to the game masters: our open one, whether they take any now, their answer, and what they ask us
+/// afterwards. What is in the survey is in agentapi/front_tickets.blood.
+///
+/// From wrathplus-app-ui/src/{ui_gm_ticket,ui_gm_response}.rs. The server's word is the only truth: whoever wants
+/// to know asks, every answer is told, an unchanged one too, and nothing is asked twice when no answer comes.
+///
+/// Differences: a ticket without text, or with more than the client's 1,999 bytes, isn't sent, and the game's own
+/// lines say so. The client refuses these before it sends (0x5ef808, 0x5efae7 for the first); WrathPlus notes that
+/// and sends them all the same. And when the server refuses a ticket, the line is told whose name is that of the
+/// server's number. WrathPlus only logs the number, since it hasn't seen which line the client shows.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum TicketNote {
+    /// UPDATE_TICKET: `Tickets.open` has our ticket, or there is none.
+    Ticket,
+    /// UPDATE_GM_STATUS: 1 when tickets are taken, -1 when not.
+    Queue { status: i32 },
+    /// GMRESPONSE_RECEIVED: `Tickets.answer` has it.
+    Answered,
+    /// We are done with an answer: UPDATE_TICKET with no ticket.
+    Over,
+    /// GMSURVEY_DISPLAY: we are asked how the game master did.
+    Survey,
+    Says(TicketLine),
+}
+
+@derive(Copy, Eq, Show)
+pub enum TicketLine { NoText, TooLong, HasOne, NotCreated, NotUpdated }
+
+/// Its name in GlobalStrings.lua.
+pub fn TicketLine.key(l: TicketLine) -> str {
+    match l {
+        .NoText => "ERR_TICKET_NO_TEXT",
+        .TooLong => "ERR_TICKET_TEXT_TOO_LONG",
+        .HasOne => "ERR_TICKET_ALREADY_EXISTS",
+        .NotCreated => "ERR_TICKET_CREATE_ERROR",
+        .NotUpdated => "ERR_TICKET_UPDATE_ERROR",
+    }
+}
+
+/// How much the client's buffers hold, without their NUL: a ticket, a piece of an answer, and all of it.
+const TICKET_TEXT: u64 = 1_999
+const ANSWER_PIECE: u64 = 3_999
+const ANSWER_TEXT: u64 = 15_999
+
+/// Our ticket. The numbers are those of `proto.help.Ticket`.
+pub struct OpenTicket { pub text: str, pub age: f32, pub oldest: f32, pub updated: f32, pub assigned: u8, pub opened: u8 }
+
+/// What we had written, and what a game master says to it.
+pub struct TicketAnswer { pub text: str, pub reply: str }
+
+priv struct TicketBook { ticket: Option<OpenTicket>, answer: Option<TicketAnswer> }
+
+pub struct Tickets { priv book: Option<Box<TicketBook>> }
+
+pub fn Tickets.new() -> Tickets { Tickets { book: .None } }
+
+priv fn Tickets.write(mut t: Tickets, on: |mut TicketBook| -> ()) {
+    if t.book is .None { t.book = .Some(Box.new(TicketBook { ticket: .None, answer: .None })) }
+    let idle = false
+    alter(mut t.book, { mut b =>
+        on(mut b)
+        idle = b.ticket is .None && b.answer is .None
+    })
+    if idle { t.book = .None }
+}
+
+pub fn Tickets.open(t: Tickets) -> Option<OpenTicket> { if t.book is .Some(b) { b.view_of()[0].ticket.clone() } else { .None } }
+
+/// The answer that came last. Whoever has told it lets it go: `forget_answer`.
+pub fn Tickets.answer(t: Tickets) -> Option<TicketAnswer> { if t.book is .Some(b) { b.view_of()[0].answer.clone() } else { .None } }
+pub fn Tickets.forget_answer(mut t: Tickets) { if t.book is .Some(_) { t.write({ mut b => b.answer = .None }) } }
+
+/// As much of a text as fits into `most` bytes, without a letter cut in two.
+priv fn fitting(text: [u8], most: u64) -> str {
+    let n = std.num.min(text.len(), most)
+    if n < text.len() { while n > 0 && text[n] & 0xc0u8 == 0x80u8 { n -= 1 } }
+    std.text.from_utf8_lossy(text[0..n])
+}
+
+pub fn Tickets.packet(mut t: Tickets, op: u16, body: [u8], mut notes: Notes) -> bool {
+    match op {
+        wire.SMSG_GMTICKET_GETTICKET => {
+            let .Some(reply) = proto.help.read_ticket(body) else { return notes.spoiled() }
+            match reply {
+                .Nothing => if t.book is .Some(_) { t.write({ mut b => b.ticket = .None }) },
+                .Open(x) => t.write({ mut b =>
+                    b.ticket = .Some(OpenTicket { text: fitting(x.text, TICKET_TEXT), age: x.age, oldest: x.oldest, updated: x.updated, assigned: x.assigned, opened: x.opened })
+                }),
+            }
+            notes.add(.Tickets(.Ticket))
+        },
+        // Neither brings the ticket along.
+        wire.SMSG_GMTICKET_CREATE | wire.SMSG_GMTICKET_UPDATETEXT => {
+            let .Some(code) = proto.help.read_word(body) else { return notes.spoiled() }
+            match code {
+                proto.help.CREATED if op == wire.SMSG_GMTICKET_CREATE => ask_ticket(mut notes.tx),
+                proto.help.UPDATED if op == wire.SMSG_GMTICKET_UPDATETEXT => ask_ticket(mut notes.tx),
+                proto.help.HAS_ONE => notes.add(.Tickets(.Says(.HasOne))),
+                proto.help.NOT_CREATED => notes.add(.Tickets(.Says(.NotCreated))),
+                proto.help.NOT_UPDATED => notes.add(.Tickets(.Says(.NotUpdated))),
+                _ => (),
+            }
+        },
+        // The server says next that there is no ticket.
+        wire.SMSG_GMTICKET_DELETETICKET => if proto.help.read_word(body) is .None { return notes.spoiled() },
+        wire.SMSG_GMTICKET_SYSTEMSTATUS => {
+            let .Some(status) = proto.help.read_word(body) else { return notes.spoiled() }
+            notes.add(.Tickets(.Queue { status: status.to_i32() }))
+        },
+        // A game master did something with it. That he closed it (2) shows when we ask next.
+        wire.SMSG_GM_TICKET_STATUS_UPDATE => {
+            let .Some(status) = proto.help.read_word(body) else { return notes.spoiled() }
+            if status == 1 { ask_ticket(mut notes.tx) } else if status == 3 { notes.add(.Tickets(.Survey)) }
+        },
+        wire.SMSG_GMRESPONSE_RECEIVED => {
+            let .Some(a) = proto.help.read_answer(body) else { return notes.spoiled() }
+            let all = std.bytes.Bytes.new()
+            for p in a.parts { all.push_str(fitting(p, ANSWER_PIECE)) }
+            let reply = fitting(all, ANSWER_TEXT)
+            t.write({ mut b => b.answer = .Some(TicketAnswer { text: fitting(a.text, TICKET_TEXT), reply: reply.clone() }) })
+            notes.add(.Tickets(.Answered))
+        },
+        wire.SMSG_GMRESPONSE_STATUS_UPDATE => {
+            let .Some(survey) = proto.help.read_over(body) else { return notes.spoiled() }
+            notes.add(.Tickets(if survey { .Survey } else { .Over }))
+        },
+        _ => { return false },
+    }
+    true
+}
+
+// --- Orders -------------------------------------------------------------------------------------
+
+/// Asks for our ticket. The window does it when we come into the world, and every ten minutes while there is one.
+pub fn ask_ticket(mut tx: std.bytes.Bytes) { send_empty(mut tx, wire.CMSG_GMTICKET_GETTICKET) }
+
+/// Why a text is no ticket.
+priv fn unfit(text: [u8]) -> Option<TicketLine> {
+    if text.is_empty() || text[0] == 0u8 { .Some(.NoText) } else if text.len() > TICKET_TEXT { .Some(.TooLong) } else { .None }
+}
+
+/// Writes a new ticket. `reply`: we want to hear of it. `more_help`: the answer to the last one was no help.
+pub fn Play.write_ticket(p: Play, map: u32, text: [u8], reply: bool, more_help: bool, mut tx: std.bytes.Bytes) -> Option<TicketLine> {
+    if unfit(text) is .Some(why) { return .Some(why) }
+    let at = begin(mut tx, wire.CMSG_GMTICKET_CREATE)
+    proto.help.put_ticket(mut tx, map, [p.stand.x, p.stand.y, p.stand.z], text, reply, more_help)
+    end(mut tx, at)
+    .None
+}
+
+/// Writes another text into our ticket.
+pub fn change_ticket(text: [u8], mut tx: std.bytes.Bytes) -> Option<TicketLine> {
+    if unfit(text) is .Some(why) { return .Some(why) }
+    let at = begin(mut tx, wire.CMSG_GMTICKET_UPDATETEXT)
+    wire.put_text(mut tx, text)
+    end(mut tx, at)
+    .None
+}
+
+pub fn Tickets.heap(t: Tickets) -> u64 {
+    let .Some(b) = t.book else { return 0 }
+    let x = b.view_of()[0]
+    let n = std.mem.size_of<TicketBook>()
+    if x.ticket is .Some(o) { n += o.text.len() }
+    if x.answer is .Some(a) { n += a.text.len() + a.reply.len() }
+    n
+}

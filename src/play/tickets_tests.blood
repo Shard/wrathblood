@@ -1,0 +1,128 @@
+// Expected values are WrathPlus's, from the tests of wrathplus-app-ui/src/{ui_gm_ticket,ui_gm_response}.rs, but for the
+// lines of a refusal.
+namespace play
+
+priv fn ticket_body(text: str, times: [f32; 3], assigned: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in [6u32, 77] { b.push_u32_le(w) }
+    b.push_str(text)
+    for x in [0u8, 1] { b.push_byte(x) }
+    for t in times { b.push_u32_le(t.to_bits()) }
+    for x in [assigned, 1u8] { b.push_byte(x) }
+    b
+}
+
+priv fn answer_body(text: str, parts: [str; 4]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in [1u32, 77] { b.push_u32_le(w) }
+    b.push_str(text)
+    b.push_byte(0)
+    for p in parts { b.push_str(p); b.push_byte(0) }
+    b
+}
+
+const EVERY_TICKET_OP: [u16; 8] = [
+    wire.SMSG_GMTICKET_CREATE, wire.SMSG_GMTICKET_UPDATETEXT, wire.SMSG_GMTICKET_GETTICKET, wire.SMSG_GMTICKET_DELETETICKET, wire.SMSG_GMTICKET_SYSTEMSTATUS,
+    wire.SMSG_GM_TICKET_STATUS_UPDATE, wire.SMSG_GMRESPONSE_RECEIVED, wire.SMSG_GMRESPONSE_STATUS_UPDATE,
+]
+
+test "every answer about our ticket is told, and one that we have none empties it" {
+    let assert .Some(r) = rig(8, [])
+    assert r.p.tickets.open() is .None && r.p.tickets.heap() == 0
+    // One that was never there costs nothing, and is told all the same.
+    assert r.got(wire.SMSG_GMTICKET_GETTICKET, words([10])) && r.notes.list == [Note.Tickets(.Ticket)] && r.p.tickets.heap() == 0
+    for _ in 0..2 { assert r.got(wire.SMSG_GMTICKET_GETTICKET, ticket_body("Stuck in a rock.", [0.5, -1.0, -1.0], 2)) && r.notes.list == [Note.Tickets(.Ticket)] }
+    let .Some(t) = r.p.tickets.open() else { assert false }
+    assert t.text == "Stuck in a rock." && t.age == 0.5 && t.oldest == -1.0 && t.updated == -1.0 && t.assigned == 2 && t.opened == 1
+    assert r.p.tickets.heap() > 16
+    for _ in 0..2 { assert r.got(wire.SMSG_GMTICKET_GETTICKET, words([10])) && r.notes.list == [Note.Tickets(.Ticket)] && r.p.tickets.open() is .None && r.p.tickets.heap() == 0 }
+}
+
+test "a ticket that was written is asked for once, and one that was refused has a line" {
+    let assert .Some(r) = rig(8, [])
+    let (new, change) = (wire.SMSG_GMTICKET_CREATE, wire.SMSG_GMTICKET_UPDATETEXT)
+    for (op, code) in [(new, 2u32), (change, 4)] {
+        assert r.got(op, words([code])) && r.notes.list.is_empty() && sent(r.notes.tx) == [wire.CMSG_GMTICKET_GETTICKET]
+    }
+    for (op, code, line) in [(new, 1u32, TicketLine.HasOne), (new, 3, .NotCreated), (change, 5, .NotUpdated)] {
+        assert r.got(op, words([code])) && r.notes.list == [Note.Tickets(.Says(line))] && sent(r.notes.tx).is_empty()
+    }
+    // Each has its own number for success.
+    for (op, code) in [(new, 4u32), (change, 2), (new, 99), (wire.SMSG_GMTICKET_DELETETICKET, 9)] {
+        assert r.got(op, words([code])) && r.notes.list.is_empty() && sent(r.notes.tx).is_empty()
+    }
+    assert r.got(wire.SMSG_GMTICKET_SYSTEMSTATUS, words([1])) && r.notes.list == [Note.Tickets(.Queue { status: 1 })]
+    assert r.got(wire.SMSG_GMTICKET_SYSTEMSTATUS, words([0xffff_ffff])) && r.notes.list == [Note.Tickets(.Queue { status: -1 })]
+    assert r.notes.bad == 0u32
+}
+
+test "a game master's answer, and what comes after it" {
+    let assert .Some(r) = rig(8, [])
+    assert r.got(wire.SMSG_GMRESPONSE_RECEIVED, answer_body("stuck", ["try ", "again", "", ""])) && r.notes.list == [Note.Tickets(.Answered)]
+    // That there is no ticket any more takes no answer away that nobody has read.
+    assert r.got(wire.SMSG_GMTICKET_GETTICKET, words([10]))
+    let .Some(a) = r.p.tickets.answer() else { assert false }
+    assert a.text == "stuck" && a.reply == "try again"
+    r.p.tickets.forget_answer()
+    assert r.p.tickets.answer() is .None && r.p.tickets.heap() == 0
+    assert r.got(wire.SMSG_GMRESPONSE_STATUS_UPDATE, [0u8]) && r.notes.list == [Note.Tickets(.Over)]
+    assert r.got(wire.SMSG_GMRESPONSE_STATUS_UPDATE, [1u8]) && r.notes.list == [Note.Tickets(.Survey)]
+    let status = wire.SMSG_GM_TICKET_STATUS_UPDATE
+    assert r.got(status, words([1])) && r.notes.list.is_empty() && sent(r.notes.tx) == [wire.CMSG_GMTICKET_GETTICKET]
+    assert r.got(status, words([2])) && r.notes.list.is_empty() && sent(r.notes.tx).is_empty()
+    assert r.got(status, words([3])) && r.notes.list == [Note.Tickets(.Survey)] && sent(r.notes.tx).is_empty()
+}
+
+test "texts are kept as long as the client keeps them, and no letter is cut in two" {
+    let assert .Some(r) = rig(8, [])
+    let long = std.bytes.Bytes.new()
+    // 1,998 letters of one byte, and then some of two.
+    for _ in 0u32..1_998 { long.push_byte(0x61) }
+    for _ in 0u32..1_500 { long.push_str("é") }
+    let text = std.text.from_utf8_lossy(long)
+    assert r.got(wire.SMSG_GMTICKET_GETTICKET, ticket_body(text, [0.0, 0.0, 0.0], 0))
+    assert r.p.tickets.open() is .Some(t) && t.text.len() == 1_998
+    assert r.got(wire.SMSG_GMRESPONSE_RECEIVED, answer_body(text, [text.clone(), text.clone(), text.clone(), text.clone()]))
+    let .Some(a) = r.p.tickets.answer() else { assert false }
+    // Each piece has 3,998 of its 4,998 bytes left, and all four 15,992.
+    assert a.text.len() == 1_998 && a.reply.len() == 4 * 3_998
+}
+
+test "a ticket is sent from where we stand, but not an empty or an endless one" {
+    let assert .Some(r) = rig(8, [])
+    r.p.stand.x = 1.0
+    r.p.stand.y = 2.0
+    r.p.stand.z = 3.0
+    assert r.p.write_ticket(571, b"help", true, false, mut r.tx) is .None
+    let want = std.bytes.Bytes.new()
+    proto.help.put_ticket(mut want, 571, [1.0, 2.0, 3.0], b"help", true, false)
+    assert sent(r.tx) == [wire.CMSG_GMTICKET_CREATE] && sent_body(r.tx, wire.CMSG_GMTICKET_CREATE) == want.view_of().to_vec()
+    r.tx.clear()
+    assert change_ticket(b"help me", mut r.tx) is .None
+    assert sent(r.tx) == [wire.CMSG_GMTICKET_UPDATETEXT] && sent_body(r.tx, wire.CMSG_GMTICKET_UPDATETEXT) == b"help me\0".to_vec()
+    r.tx.clear()
+    let long: Vec<u8> = []
+    for _ in 0u32..1_999 { long.push(0x61) }
+    assert change_ticket(long, mut r.tx) is .None && sent(r.tx).len() == 1
+    r.tx.clear()
+    long.push(0x61)
+    assert change_ticket(long, mut r.tx) == .Some(.TooLong) && r.p.write_ticket(0, long, true, false, mut r.tx) == .Some(.TooLong)
+    assert change_ticket(b"", mut r.tx) == .Some(.NoText) && r.p.write_ticket(0, b"\0x", true, false, mut r.tx) == .Some(.NoText)
+    assert r.tx.is_empty()
+}
+
+test "a broken packet about tickets is counted, and changes nothing" {
+    let assert .Some(r) = rig(8, [])
+    assert r.got(wire.SMSG_GMTICKET_GETTICKET, ticket_body("Stuck.", [0.0, 0.0, 0.0], 0))
+    for op in EVERY_TICKET_OP {
+        assert r.got(op, []) && r.notes.list.is_empty()
+        assert r.got(op, [1u8, 2]) && r.notes.list.is_empty()
+        assert r.got(op, [6u8, 0, 0, 0, 1]) && r.notes.list.is_empty()
+    }
+    assert r.notes.bad > 0u32 && r.p.tickets.open() is .Some(t) && t.text == "Stuck."
+    for op in EVERY_TICKET_OP {
+        hammer(ticket_body("Stuck.", [0.0, 0.0, 0.0], 0), 77, { d => let _ = r.got(op, d) })
+        hammer(answer_body("Stuck.", ["No.", "", "", "x"]), 78, { d => let _ = r.got(op, d) })
+    }
+    assert r.p.tickets.heap() < 20_000
+}
