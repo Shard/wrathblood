@@ -27,8 +27,8 @@ def lacking(*more):
 
 
 def named(prefix, i):
-    """The name of character `i`. Names have letters only."""
-    return prefix + "".join(chr(97 + i // 26**k % 26) for k in range(3))
+    """The name of character `i`, one of 10,000."""
+    return prefix + P.letters(i)
 
 
 def free_ports(count):
