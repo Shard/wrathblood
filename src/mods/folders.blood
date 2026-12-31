@@ -15,6 +15,7 @@ pub struct Bundle {
     pub mods: Vec<str>
     pub files: u64
     pub rows: u64
+    pub animations: u64
     /// Things that were left out, and why.
     pub trouble: Vec<str>
 }
@@ -28,20 +29,21 @@ priv struct Loose { path: str, name: str }
 priv const DEEPEST: u64 = 16
 priv const TABLES: str = "tables.json"
 /// Goes up when the same mods would make another archive.
-priv const MADE_BY: u32 = 1
+priv const MADE_BY: u32 = 2
 
 /// Makes the archive of the mods in `dir`, or finds the one that was made before, in the folder `cache`. `own` is some text
 /// that no other program uses at the same time.
 pub fn bundle(game: archive.Install, dir: str, cache: str, own: str) -> Bundle needs { std.sys.Fs } fails { Unreadable } {
     let all = (try std.sys.Fs.list(dir)).ok()
     let .Some(all) = all else { fail Unreadable { why: "there is no folder $dir for mods" } }
-    let out = Bundle { path: "", mods: [], files: 0, rows: 0, trouble: [] }
+    let out = Bundle { path: "", mods: [], files: 0, rows: 0, animations: 0, trouble: [] }
     let names = [e.name.clone() for e in all if !e.name.starts_with(".")]
     names.sort_by({ (a: str, b: str) -> Ordering => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) })
 
     let mark = 0xcbf2_9ce4_8422_2325u64
     let files: Map<str, Loose> = Map.new()
     let tables: Vec<(str, str)> = []
+    let dances: Vec<Written> = []
     for mod in names {
         let at = "$dir/$mod/client"
         if !is_folder(at) { continue }
@@ -51,12 +53,13 @@ pub fn bundle(game: archive.Install, dir: str, cache: str, own: str) -> Bundle n
         for f in found {
             stamp(mut mark, "$mod ${f.name} ${how(f.path)}\n")
             if f.name == TABLES { tables.push((mod.clone(), f.path.clone())); continue }
+            if animation_name(mod, f.name) is .Some(name) { dances.push(Written { mod: mod.clone(), path: f.path.clone(), name, place: "mod $mod: client/${f.name.replace("\\", "/")}" }); continue }
             // Notes that lie beside the folders are for people.
             if !f.name.contains("\\") { continue }
             files.insert(std.text.ascii_lower_str(f.name), Loose { path: f.path.clone(), name: f.name.clone() })
         }
     }
-    if files.is_empty() && tables.is_empty() { return out }
+    if files.is_empty() && tables.is_empty() && dances.is_empty() { return out }
 
     let plan = (try game.plan()).ok()
     let .Some(plan) = plan else { fail Unreadable { why: "the game's files in ${game.data} can't be read" } }
@@ -66,7 +69,7 @@ pub fn bundle(game: archive.Install, dir: str, cache: str, own: str) -> Bundle n
     if remembered(path, mut out) { out.path = "$path.mpq"; return out }
 
     let entries: Vec<archive.Entry> = []
-    if !tables.is_empty() { change_tables(plan, tables, mut files, mut entries, mut out)? }
+    if !tables.is_empty() || !dances.is_empty() { make_files(plan, dances, tables, mut files, mut entries, mut out)? }
     for f in files.values_view() { entries.push(archive.Entry { name: f.name.clone(), from: .File(f.path.clone()) }) }
     out.files = entries.len()
     let _ = try std.sys.Fs.make_dir_all(cache)
@@ -100,11 +103,12 @@ priv fn how(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.stat_fol
 priv fn stamp(mut mark: u64, what: str) { for x in std.bytes.of_str(what) { mark = (mark ^ x.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) } }
 priv fn hex(n: u64) -> str { let t = ""; std.text.push_hex_u64(mut t, n, 16); t }
 
-/// Puts the rows of all mods into their tables, and those into the archive.
-priv fn change_tables(plan: archive.Plan, tables: [(str, str)], mut files: Map<str, Loose>, mut entries: Vec<archive.Entry>, mut out: Bundle) needs { std.sys.Fs } fails { Unreadable } {
+/// Makes what isn't simply a file of a mod: animations, and tables with the rows of all mods.
+priv fn make_files(plan: archive.Plan, dances: [Written], tables: [(str, str)], mut files: Map<str, Loose>, mut entries: Vec<archive.Entry>, mut out: Bundle) needs { std.sys.Fs } fails { Unreadable } {
     let chain = (try archive.Chain.open(plan)).ok()
     let .Some(c) = move chain else { fail Unreadable { why: "the game's archives can't be read" } }
     defer archive.Chain.close(move c)
+    let known = add_animations(c, dances, files, mut entries, mut out)
     let un = archive.Unpacker.new()
     let changed: Vec<(str, Vec<u8>)> = []
     for (mod, path) in tables {
@@ -113,6 +117,7 @@ priv fn change_tables(plan: archive.Plan, tables: [(str, str)], mut files: Map<s
         let .Some(text) = text else { out.trouble.push("$place can't be read"); continue }
         let read: Result<Vec<NewRows>, Mistake> = try read_tables(text)
         let adds = match move read { .Ok(x) => move x, .Err(m) => { out.trouble.push("$place:${m.line}: ${m.why}"); continue } }
+        for add in mut adds { if std.text.ascii_lower_str(add.table) == "emotes" { number_animations(mut add, known, place, mut out) } }
         for add in adds {
             let name = "DBFilesClient\\${add.table}.dbc"
             let low = std.text.ascii_lower_str(name)
@@ -130,14 +135,41 @@ priv fn change_tables(plan: archive.Plan, tables: [(str, str)], mut files: Map<s
             match move r { .Ok(b) => { changed[n].1 = move b; out.rows += add.rows.len() }, .Err(m) => out.trouble.push("$place:${m.line}: ${m.why}") }
         }
     }
+    if !known.is_empty() {
+        entries.push(list_animations(mut known, table_now(c, mut un, files, changed, "CreatureDisplayInfo"), table_now(c, mut un, files, changed, "CreatureModelData")))
+    }
     for (name, b) in changed { entries.push(archive.Entry { name: name.clone(), from: .Bytes(b.clone()) }) }
+}
+
+/// A table as clients will find it.
+priv fn table_now(c: archive.Chain, mut un: archive.Unpacker, files: Map<str, Loose>, changed: [(str, Vec<u8>)], table: str) -> Vec<u8> needs { std.sys.Fs } {
+    let name = "DBFilesClient\\$table.dbc"
+    let low = std.text.ascii_lower_str(name)
+    if changed.find_index({ x => std.text.ascii_lower_str(x.0) == low }) is .Some(n) { return changed[n].1.clone() }
+    if files.lookup(low) is .Some(f) { return (try std.sys.Fs.read(f.path)).ok() ?? [] }
+    let b: Vec<u8> = []
+    let _ = try c.read(name, mut un, mut b)
+    b
+}
+
+/// An emote may name an animation of a mod, which has its number only here.
+priv fn number_animations(mut add: NewRows, known: [Known], place: str, mut out: Bundle) {
+    for row in mut add.rows {
+        for x in mut row.cells {
+            if x.0 != "animation" { continue }
+            let .Words(s) = x.1 else { continue }
+            let low = std.text.ascii_lower_str(s)
+            if known.find_index({ k => k.as_told.name == low }) is .Some(n) { x.1 = .Whole(models.NAMED_FROM.to_i64() + n.to_i64()) }
+            else { out.trouble.push("$place:${x.2}: there is no animation \"$s\""); x.1 = .Whole(0) }
+        }
+    }
 }
 
 // ---- what was made before ----
 
 /// Beside each archive lies a note with what was said when it was made.
 priv fn remember(path: str, own: str, b: Bundle) needs { std.sys.Fs } {
-    let note = "${b.files} ${b.rows}\n"
+    let note = "${b.files} ${b.rows} ${b.animations}\n"
     for t in b.trouble { note.push(t.replace("\n", " ")); note.push("\n") }
     let half = "$path.$own.txt"
     if (try std.sys.Fs.write(half, std.bytes.of_str(note).clone())) is .Ok(_) { let _ = try std.sys.Fs.rename(half, "$path.txt") }
@@ -149,12 +181,14 @@ priv fn remembered(path: str, mut b: Bundle) -> bool needs { std.sys.Fs } {
     let lines = note.lines()
     if lines.is_empty() { return false }
     let n = lines[0].split(" ")
-    if n.len() != 2 { return false }
+    if n.len() != 3 { return false }
     let files: Option<u64> = try std.num.parse_u64(n[0])
     let rows: Option<u64> = try std.num.parse_u64(n[1])
-    let (.Some(files), .Some(rows)) = (files, rows) else { return false }
+    let animations: Option<u64> = try std.num.parse_u64(n[2])
+    let (.Some(files), .Some(rows), .Some(animations)) = (files, rows, animations) else { return false }
     b.files = files
     b.rows = rows
+    b.animations = animations
     for l in lines[1..] { if !l.is_empty() { b.trouble.push(l.clone()) } }
     true
 }

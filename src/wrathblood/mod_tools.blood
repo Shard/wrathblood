@@ -1,0 +1,232 @@
+/// `wrathblood mod`: what whoever makes animations wants to know and have. Its answers are JSON on the standard output, so
+/// that a program can read them as well as a person. docs/MODDING.md shows how it goes together.
+///
+/// New here: WrathPlus has nothing like it. The work is in `models` (names of bones, poses) and in `gltf`.
+namespace wrathblood
+
+@derive(cli.Command)
+enum ModCli {
+    @cli.Command(help: "List a model's bones, points and animations, or where they are at moments of one animation.")
+    Bones(BonesArgs),
+    @cli.Command(help: "Write a model with its bones as a .glb file, to animate it in Blender.")
+    Rig(RigArgs),
+    @cli.Command(help: "Make a mod's animation of one from a .glb file.")
+    Convert(ConvertArgs),
+}
+
+@derive(cli.Command)
+struct BonesArgs {
+    @cli.Command(positional: true, value_name: "MODEL", help: "Such as human_male, or a file: Creature/Wolf/Wolf.m2")
+    model: str,
+    @cli.Command(value_name: "NAME", help: "An animation, by its name or number: EmoteDance, 69 or spin/dance")
+    animation: Option<str> = .None,
+    @cli.Command(value_name: "MS,MS", help: "The moments of it, in milliseconds. 0 without this.")
+    at: Option<str> = .None,
+}
+
+@derive(cli.Command)
+struct RigArgs {
+    @cli.Command(positional: true, value_name: "MODEL", help: "Such as human_male, or a file: Creature/Wolf/Wolf.m2")
+    model: str,
+    @cli.Command(positional: true, value_name: "FILE", help: "The .glb to write")
+    file: str,
+    @cli.Command(value_name: "NAME", help: "An animation to put in, by its name or number, as something to begin with")
+    animation: Option<str> = .None,
+}
+
+@derive(cli.Command)
+struct ConvertArgs {
+    @cli.Command(positional: true, value_name: "GLB", help: "The file to read, made from one of `mod rig`")
+    from: str,
+    @cli.Command(positional: true, value_name: "JSON", help: "The file to write, such as mods.d/spin/client/animations/dance.json")
+    to: str,
+    @cli.Command(value_name: "MODEL,MODEL", help: "For whom it is, first the one it was made on")
+    model: str,
+    @cli.Command(value_name: "NAME", help: "Which animation, if the file has several")
+    animation: Option<str> = .None,
+    @cli.Command(long: "loop", help: "It starts over at its end")
+    loops: bool = false,
+    @cli.Command(help: "Hold also the bones that never move. Without this they go on with what the body does")
+    whole: bool = false,
+}
+
+fn mod_tool(args: [str]) -> u8 needs { std.sys.Host } fails { Refused, cli.Usage, std.sys.IoError } {
+    match cli.parse_versioned<ModCli>("wrathblood mod", VERSION, args.to_vec())? {
+        .Bones(a) => {
+            let b = Body.open(a.model)?
+            defer Body.close(move b)
+            to_person(match a.animation { .Some(n) => b.moments(b.row(n)?, moments_of(a.at ?? "0")?), .None => b.told() })
+        },
+        .Rig(a) => {
+            if !a.file.ends_with(".glb") { fail Refused { why: "${a.file}: the file's name has to end in .glb" } }
+            let b = Body.open(a.model)?
+            defer Body.close(move b)
+            let take: Option<gltf.Take> = if a.animation is .Some(n) { .Some(b.take(b.row(n)?)) } else { .None }
+            let file = b.glb(take)?
+            std.sys.Fs.write(a.file, file)?
+            to_person("${a.file}: ${b.title()}, to animate in Blender. Then:  wrathblood mod convert ${a.file} dance.json --model ${a.model}\n")
+        },
+        .Convert(a) => {
+            let who = [x.trim().clone() for x in a.model.split(",") if !x.trim().is_empty()]
+            if who.is_empty() { fail Refused { why: "say for which model it is, such as --model human_male" } }
+            let glb = std.sys.Fs.read(a.from)?
+            let b = Body.open(who[0])?
+            defer Body.close(move b)
+            let text = try { gltf.animation(glb, b.m, b.names, gltf.Wish { name: a.animation ?? "", models: who.clone(), loops: a.loops, whole: a.whole })? } catch { gltf.Trouble { why } => fail Refused { why: "${a.from}: $why" } }
+            // What a client would say to it, for each of the models.
+            if b.says(who, text)? is .Some(why) { fail Refused { why } }
+            std.sys.Fs.write(a.to, std.bytes.of_str(text).clone())?
+            to_person("${a.to}: an animation for ${std.text.join(who, " and ")}\n")
+        },
+    }
+    0
+}
+
+fn moments_of(s: str) -> Vec<u32> fails { Refused } {
+    let out: Vec<u32> = []
+    for x in s.split(",") {
+        let n: Option<u32> = try std.num.parse_u32(x.trim())
+        let .Some(n) = n else { fail Refused { why: "--at takes milliseconds with commas between them, such as 0,500,1000" } }
+        out.push(n)
+    }
+    out
+}
+
+/// A model of the game, with what mods add to it, and the files it came from.
+linear struct Body { c: archive.Chain, u: archive.Unpacker, file: str, m: models.Model, names: Vec<str>, moves: Vec<(str, u16)>, keys: Map<u64, models.Keys> }
+
+fn Body.close(move b: Body) { let Body { c, .. } = move b; archive.Chain.close(move c) }
+
+fn Body.open(who: str) -> Body needs { std.sys.Host } fails { Refused, std.sys.IoError } {
+    let p = Places.known()
+    if p.game.data.is_empty() { fail Refused { why: NOT_SET_UP.clone() } }
+    let game = p.with_mods()?.game
+    let c = (try game.open()).ok()
+    let .Some(c) = move c else { fail Refused { why: "can't read the game's files in ${game.data}" } }
+    let u = archive.Unpacker.new()
+    let file = models.body_file(who)
+    let made: Result<models.Model, models.Fault> = try models.Model.read(file_of(c, mut u, "", file) ?? [])
+    let .Ok(m) = move made else { archive.Chain.close(move c); fail Refused { why: "the game has no model $who. Players are human_male, night_elf_female and so on, and others go by their file" } }
+    if file_of(c, mut u, "", models.added_file(file)) is .Some(b) { m.add_file(b) }
+    let names = m.bone_names()
+    // The game's animations by the names in its table, and those of mods by theirs.
+    let moves: Vec<(str, u16)> = []
+    let d = file_of(c, mut u, "", "DBFilesClient\\AnimationData.dbc") ?? []
+    let ix: Result<gamedata.Index, gamedata.TableError> = try gamedata.Index.of(d, 8)
+    if ix is .Ok(i) { let t = gamedata.Table.of(d, i, 0); for k in 0u64..t.len() { if t.at(k) is .Some(r) { moves.push((std.text.from_utf8_lossy(r.text(1)), r.id().to_u16())) } } }
+    let known = models.read_added_names(file_of(c, mut u, "", models.NAMES_FILE) ?? [])
+    for k in 0u64..known.len() { moves.push((known[k].name.clone(), models.NAMED_FROM + k.to_u16())) }
+    Body { c: move c, u: move u, file, m: move m, names: move names, moves: move moves, keys: Map.new() }
+}
+
+fn Body.title(b: Body) -> str { let at = std.text.rfind(b.file, "\\") ?? 0; b.file[(if b.file.contains("\\") { at + 1 } else { 0 })..b.file.len() - 3].clone() }
+fn Body.name_of(b: Body, id: u16) -> str { if b.moves.find_index({ x => x.1 == id }) is .Some(k) { b.moves[k].0.clone() } else { "$id" } }
+
+/// A sequence by the name or the number of its animation.
+fn Body.row(b: Body, what: str) -> u64 fails { Refused } {
+    let low = std.text.ascii_lower_str(what)
+    let number: Option<u32> = try std.num.parse_u32(what)
+    for i in 0u64..b.m.sequences.len() {
+        let id = b.m.sequences[i].id
+        if number == .Some(id.to_u32()) || std.text.ascii_lower_str(b.name_of(id)) == low { return i }
+    }
+    fail Refused { why: "${b.title()} has no animation $what. `wrathblood mod bones` lists them" }
+}
+
+/// Where each bone takes the points of the model at rest, so many milliseconds into a sequence.
+fn Body.pose(mut b: Body, row: u64, ms: f32) -> Vec<models.Mat> {
+    let p = models.Pose.new()
+    p.start(b.m)
+    let stand: u64 = if b.m.sequence_of.is_empty() || b.m.sequence_of[0] == models.NONE { 0 } else { b.m.sequence_of[0].to_u64() }
+    // A mod's animation lies over what the body does, and here it stands.
+    let added = b.m.sequences[row].is_added()
+    for (k, weight, only) in (if added { [(stand, 1.0f32, 0u8), (row, 10000.0, models.KEYED)] } else { [(row, 1.0f32, 0u8), (row, 0.0, 0u8)] }) {
+        let now = b.m.moment(k, ms, ms.to_f64())
+        b.learn(now.sequence.to_u64())
+        if b.keys.lookup(now.sequence.to_u64()) is .Some(keys) { p.add(b.m, keys, now, weight, only) } else { p.add(b.m, models.Keys.none(), now, weight, only) }
+    }
+    let rows: Vec<f32> = []
+    p.finish(b.m, ms.to_f64(), .None, mut rows)
+    [p.bone(i) for i in 0u64..b.m.bones.len()]
+}
+/// Some sequences have their keys in a file of their own.
+priv fn Body.learn(mut b: Body, row: u64) {
+    if b.keys.lookup(row) is .Some(_) { return }
+    let .Some(file) = b.m.anim_file(b.file, row) else { return }
+    let bytes: Vec<u8> = []
+    if (try b.c.read(file, mut b.u, mut bytes)) is .Err(_) { return }
+    let keys: Result<models.Keys, models.Fault> = try b.m.anim(row, bytes)
+    if move keys is .Ok(k) { let _ = b.keys.insert(row, move k) }
+}
+
+priv fn three(v: models.Vec3) -> str { "[${gltf.short(v.x)}, ${gltf.short(v.y)}, ${gltf.short(v.z)}]" }
+priv fn four(q: models.Quat) -> str { "[${gltf.short(q.x)}, ${gltf.short(q.y)}, ${gltf.short(q.z)}, ${gltf.short(q.w)}]" }
+priv fn word_of(s: str) -> str { std.json.encode(s) }
+priv fn listed(all: [str]) -> str { "[\n    ${std.text.join(all.to_vec(), ",\n    ")}\n  ]" }
+
+/// All there is to know of a model before it moves.
+fn Body.told(b: Body) -> str {
+    let bones = ["{ \"name\": ${word_of(b.names[i])}, \"number\": $i, \"parent\": ${if b.m.bones[i].parent < 0 { "null" } else { word_of(b.names[b.m.bones[i].parent.to_u64()]) }}, \"at\": ${three(b.m.bones[i].pivot)}, \"rotation\": [0, 0, 0, 1] }" for i in 0u64..b.m.bones.len()]
+    let points = ["{ \"name\": ${word_of(models.point_name(a.id))}, \"number\": ${a.id}, \"bone\": ${word_of(b.names[a.bone.to_u64()])}, \"at\": ${three(a.at)} }" for a in b.m.attachments if a.bone.to_u64() < b.names.len()]
+    let moves: Vec<str> = []
+    let seen: Vec<u16> = []
+    for s in b.m.sequences {
+        if seen.contains(s.id) { continue }
+        seen.push(s.id)
+        moves.push("{ \"name\": ${word_of(b.name_of(s.id))}, \"number\": ${s.id}, \"ms\": ${s.ms}, \"loop\": ${s.loops()} }")
+    }
+    "{\n  \"model\": ${word_of(b.file.replace("\\", "/"))},\n  \"bones\": ${listed(bones)},\n  \"points\": ${listed(points)},\n  \"animations\": ${listed(moves)}\n}\n"
+}
+
+/// Where everything is at some moments: `at` and `rotation` as one sees it, and as a track would have it against the bone's parent.
+fn Body.moments(mut b: Body, row: u64, times: [u32]) -> str {
+    let all: Vec<str> = []
+    for ms in times {
+        let mats = b.pose(row, ms.to_f32())
+        let joints = gltf.joints_of(b.m, mats)
+        let bones: Vec<str> = []
+        for i in 0u64..mats.len() {
+            let j = joints[i]
+            let own = "\"rotation\": ${four(j.turn)}, \"translation\": ${three(j.shift)}"
+            bones.push("${word_of(b.names[i])}: { \"at\": ${three(mats[i].point(b.m.bones[i].pivot))}, \"rotation\": ${four(mats[i].quat())}, \"track\": { $own, \"scale\": ${three(j.size)} } }")
+        }
+        let points = ["${word_of(models.point_name(a.id))}: { \"at\": ${three(mats[a.bone.to_u64()].point(a.at))}, \"rotation\": ${four(mats[a.bone.to_u64()].quat())} }" for a in b.m.attachments if a.bone.to_u64() < mats.len()]
+        all.push("{\n    \"ms\": $ms,\n    \"bones\": {\n      ${std.text.join(bones, ",\n      ")}\n    },\n    \"points\": {\n      ${std.text.join(points, ",\n      ")}\n    }\n  }")
+    }
+    let s = b.m.sequences[row]
+    "{\n  \"model\": ${word_of(b.file.replace("\\", "/"))},\n  \"animation\": ${word_of(b.name_of(s.id))},\n  \"duration_ms\": ${s.ms},\n  \"moments\": [${std.text.join(all, ", ")}]\n}\n"
+}
+
+/// A sequence as thirty poses a second, for a file.
+fn Body.take(mut b: Body, row: u64) -> gltf.Take {
+    let long = b.m.sequences[row].ms
+    let t = gltf.Take { name: b.name_of(b.m.sequences[row].id), times: [], poses: [] }
+    let n: u32 = (long + 32) / 33
+    for i in 0u32..n + 1 {
+        let ms = std.num.min(i * 33, long)
+        // The very end of one that starts over is its beginning.
+        let mats = b.pose(row, if ms == long && b.m.sequences[row].loops() { 0.0 } else { ms.to_f32() })
+        t.times.push(ms)
+        t.poses.push(gltf.joints_of(b.m, mats))
+    }
+    t
+}
+
+fn Body.glb(mut b: Body, take: Option<gltf.Take>) -> Vec<u8> fails { Refused } {
+    let bytes: Vec<u8> = []
+    let _ = try b.c.read(b.m.skin_file(b.file, 0), mut b.u, mut bytes)
+    let skin: Result<models.Skin, models.Fault> = try b.m.skin(bytes)
+    let .Ok(skin) = move skin else { fail Refused { why: "the skin of ${b.title()} can't be read" } }
+    gltf.rig(b.m, skin, b.names, b.title(), take)
+}
+
+/// What is wrong with an animation for all of these models, if anything.
+fn Body.says(mut b: Body, who: [str], text: str) -> Option<str> needs { std.sys.Host } fails { Refused } {
+    let all: Vec<models.Model> = []
+    for w in who {
+        let made: Result<models.Model, models.Fault> = try models.Model.read(file_of(b.c, mut b.u, "", models.body_file(w)) ?? [])
+        match move made { .Ok(m) => all.push(move m), .Err(_) => return .Some("the game has no model $w") }
+    }
+    let names = [m.bone_names() for m in all]
+    mods.fault_in(text, [mods.Dressed { who: who[i].clone(), m: all[i], names: names[i] } for i in 0u64..all.len()])
+}

@@ -1,0 +1,234 @@
+/// Sequences that mods add to a model, behind its own. Nothing of the model is replaced.
+///
+/// New here. They come in a file beside the model's, `HumanMale.added`, which `mods` makes of what modders write, so here
+/// it only has to be read. A sequence of a mod has keys for some bones, and moves only those: see `KEYED` in pose.blood.
+namespace models
+
+/// What a track of a bone moves, in the order of the model's own.
+@derive(Copy, Eq, Show)
+pub enum Channel { Shift, Turn, Size }
+pub fn Channel.row(c: Channel) -> u32 { match c { .Shift => 0, .Turn => 1, .Size => 2 } }
+priv fn Channel.numbers(c: Channel) -> u64 { if c is .Turn { 4 } else { 3 } }
+
+/// How one bone moves: milliseconds that always grow, and for each three numbers, or the four of a turn (x, y, z, w).
+/// A turn is about the bone's own point at rest, in the axes of the model: x ahead, y to the left, z up.
+@derive(Eq)
+pub struct AddedTrack { pub bone: u16, pub channel: Channel, pub times: Vec<u32>, pub values: Vec<f32> }
+
+@derive(Eq)
+pub struct AddedSequence {
+    pub id: u16
+    pub ms: u32
+    pub blend_ms: u32
+    pub loops: bool
+    /// It goes on while the unit walks.
+    pub walks: bool
+    pub tracks: Vec<AddedTrack>
+}
+
+/// Animations of mods have names, such as `spin/dance`, and in a client the numbers from here on, in the order of the list in
+/// this file. The game's own end at 505.
+pub const NAMED_FROM: u16 = 0xC000
+pub const NAMES_FILE: str = "wrathblood\\animations.txt"
+
+priv const ADDED: u32 = 0x8000_0000
+priv const WALKS: u32 = 0x4000_0000
+/// A mod brought it.
+pub fn Sequence.is_added(s: Sequence) -> bool { s.flags & ADDED != 0 }
+pub fn Sequence.walks(s: Sequence) -> bool { s.flags & WALKS != 0 }
+
+/// The file with what mods add to a model, by the model's own.
+pub fn added_file(path: str) -> str { if path.len() < 3 { "" } else { "${path[..path.len() - 3]}.added" } }
+
+priv const ADDED_MAGIC: u32 = 0x4444_4157
+priv const ADDED_VERSION: u32 = 1
+
+pub fn added_bytes(all: [AddedSequence]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for n in [ADDED_MAGIC, ADDED_VERSION, all.len().to_u32()] { b.push_u32_le(n) }
+    for s in all {
+        for n in [s.id.to_u32(), s.ms, s.blend_ms, (if s.loops { 1u32 } else { 0 }) | (if s.walks { 2u32 } else { 0 }), s.tracks.len().to_u32()] { b.push_u32_le(n) }
+        for t in s.tracks {
+            for n in [t.bone.to_u32(), t.channel.row(), t.times.len().to_u32()] { b.push_u32_le(n) }
+            for x in t.times { b.push_u32_le(x) }
+            for x in t.values { b.push_u32_le(x.to_bits()) }
+        }
+    }
+    b
+}
+
+pub fn read_added(b: [u8]) -> Vec<AddedSequence> fails { Fault } {
+    let r = std.bytes.Reader.new(b)
+    if whole(mut r)? != ADDED_MAGIC { fail .NotThis }
+    let version = whole(mut r)?
+    if version != ADDED_VERSION { fail .Unknown { number: version } }
+    let out: Vec<AddedSequence> = []
+    for _ in 0u32..whole(mut r)? {
+        let (id, ms, blend_ms, flags, tracks) = (whole(mut r)?, whole(mut r)?, whole(mut r)?, whole(mut r)?, whole(mut r)?)
+        if id >= 0xFFFF || ms == 0 { fail .Bad { part: .Sequences } }
+        let s = AddedSequence { id: id.to_u16(), ms, blend_ms, loops: flags & 1 != 0, walks: flags & 2 != 0, tracks: [] }
+        for _ in 0u32..tracks {
+            let (bone, channel, count) = (whole(mut r)?, whole(mut r)?, whole(mut r)?)
+            if bone >= 0xFFFF || channel > 2 || count == 0 { fail .Bad { part: .Tracks } }
+            let t = AddedTrack { bone: bone.to_u16(), channel: if channel == 0 { .Shift } else if channel == 1 { .Turn } else { .Size }, times: [], values: [] }
+            if count.to_u64() * (1 + t.channel.numbers()) * 4 > r.remaining() { fail .Short { part: .Keys } }
+            for i in 0u64..count.to_u64() {
+                let at = whole(mut r)?
+                if i > 0 { if at <= t.times[i - 1] { fail .Bad { part: .Keys } } }
+                t.times.push(at)
+            }
+            for _ in 0u64..count.to_u64() * t.channel.numbers() {
+                let x = std.f32.from_bits(whole(mut r)?)
+                if !x.is_finite() { fail .Bad { part: .Keys } }
+                t.values.push(x)
+            }
+            s.tracks.push(move t)
+        }
+        out.push(move s)
+    }
+    out
+}
+priv fn whole(mut r: std.bytes.Reader) -> u32 fails { Fault } { let .Some(n) = r.u32_le() else { fail .Short { part: .Keys } }; n }
+
+/// Whether a mod may move this. Some bones, none of a body, move by a clock of their own whatever the model does.
+pub fn Model.is_free(m: Model, bone: u64, c: Channel) -> bool { bone < m.bones.len() && m.tracks[bone * 3 + c.row().to_u64()].clock == NONE }
+
+/// Puts sequences behind the model's own. All of them, or none when something is wrong with one.
+pub fn Model.add(mut m: Model, all: [AddedSequence]) fails { Fault } {
+    for s in all {
+        if m.sequences.any({ x => x.id == s.id }) { fail .Bad { part: .Sequences } }
+        for i in 0u64..s.tracks.len() {
+            let t = s.tracks[i]
+            if !m.is_free(t.bone.to_u64(), t.channel) { fail .Bad { part: .Bones } }
+            if t.times.is_empty() || t.values.len() != t.times.len() * t.channel.numbers() { fail .Bad { part: .Keys } }
+            if i > 0 { if track_of(s.tracks[i - 1]) >= track_of(t) { fail .Bad { part: .Tracks } } }
+        }
+    }
+    // Between the model's sequences and the clocks of the scene, which stay last.
+    let n = m.sequences.len()
+    let first: u64 = m.keys.starts[n].to_u64()
+    let clocks = [r for r in m.keys.runs.view_of()[first..]]
+    m.keys.runs.truncate(first)
+    m.keys.starts.truncate(n + 1)
+    for s in all {
+        for t in s.tracks { m.take_track(t, s.ms) }
+        m.keys.starts.push(m.keys.runs.len().to_u32())
+        m.sequences.push(Sequence {
+            id: s.id, variation: 0, ms: s.ms, speed: 0.0, flags: 0x20 | ADDED | (if s.loops { 0u32 } else { 1 }) | (if s.walks { WALKS } else { 0 }), chance: 32767,
+            replay_low: 0, replay_high: 0, blend_ms: s.blend_ms, low: m.bounds.low, high: m.bounds.high, radius: m.bounds.radius, next: -1,
+            alias: m.sequences.len().to_u16(), source: m.sequences.len().to_u32(),
+        })
+    }
+    for r in clocks { m.keys.runs.push(r) }
+    m.keys.starts.push(m.keys.runs.len().to_u32())
+}
+
+/// The same out of the file beside the model. `mods` has tried it on this very model, so a damaged one is only left out.
+pub fn Model.add_file(mut m: Model, b: [u8]) {
+    let r: Result<Vec<AddedSequence>, Fault> = try read_added(b)
+    if move r is .Ok(all) { let _ = try m.add(all) }
+}
+
+priv fn track_of(t: AddedTrack) -> u32 { t.bone.to_u32() * 3 + t.channel.row() }
+
+/// Between two keys a mod's bones go straight. The model has one way for all keys of a track, so ours are written in that.
+priv fn Model.take_track(mut m: Model, t: AddedTrack, ms: u32) {
+    let id = track_of(t)
+    let i: u64 = id.to_u64()
+    if m.tracks[i].mode == 0 {
+        // Most of these have a single key for each sequence, and don't care how to go to another.
+        if m.keys.runs.any({ r => r.track == id && r.count > 1 }) || m.elsewhere.any({ p => p.track == id && p.count > 1 }) { m.put_track(id, 0, in_steps(t, ms)); return }
+        m.tracks[i].mode = 1
+    }
+    let mode = m.tracks[i].mode
+    m.tracks[i].keyed = true
+    m.put_track(id, mode, t)
+}
+
+/// The same movement for a track that jumps from key to key: thirty of them a second.
+priv fn in_steps(t: AddedTrack, ms: u32) -> AddedTrack {
+    let out = AddedTrack { bone: t.bone, channel: t.channel, times: [], values: [] }
+    let k = 0u64
+    let n = t.channel.numbers()
+    let last: u32 = std.num.min(ms, t.times[t.times.len() - 1])
+    let at = t.times[0]
+    while true {
+        while k + 1 < t.times.len() && t.times[k + 1] <= at { k += 1 }
+        out.times.push(at)
+        let share: f32 = if k + 1 < t.times.len() { (at - t.times[k]).to_f32() / (t.times[k + 1] - t.times[k]).to_f32() } else { 0.0 }
+        if share == 0.0 { for j in 0u64..n { out.values.push(t.values[k * n + j]) } }
+        else if n == 4 { let q = quat_at(t.values, k * 4).mix(quat_at(t.values, k * 4 + 4), share); for x in [q.x, q.y, q.z, q.w] { out.values.push(x) } }
+        else { for j in 0u64..n { out.values.push(t.values[k * n + j] * (1.0 - share) + t.values[k * n + n + j] * share) } }
+        if at >= last { break }
+        at = std.num.min(at + 33, last)
+    }
+    out
+}
+priv fn quat_at(v: [f32], i: u64) -> Quat { Quat { x: v[i], y: v[i + 1], z: v[i + 2], w: v[i + 3] } }
+
+priv fn Model.put_track(mut m: Model, id: u32, mode: u8, t: AddedTrack) {
+    let count = t.times.len()
+    let run = Run { track: id, at: m.keys.times.len().to_u32(), values: 0, count: count.to_u32() }
+    for x in t.times { m.keys.times.push(x) }
+    if t.channel is .Turn {
+        run.values = m.keys.shorts.len().to_u32()
+        for x in t.values { m.keys.shorts.push(pack(x)) }
+        m.keys.runs.push(run)
+        return
+    }
+    run.values = m.keys.floats.len().to_u32()
+    for k in 0u64..count {
+        for j in 0u64..3 { m.keys.floats.push(t.values[k * 3 + j]) }
+        if mode < 2 { continue }
+        // A bending track has how a key comes in and how it goes out. These make it go straight.
+        for (a, b) in [(std.num.max(k, 1) - 1, k), (k, std.num.min(k + 1, count - 1))] {
+            for j in 0u64..3 {
+                let d = t.values[b * 3 + j] - t.values[a * 3 + j]
+                m.keys.floats.push(if mode == 3 { d } else if b == k { t.values[k * 3 + j] - d / 3.0 } else { t.values[k * 3 + j] + d / 3.0 })
+            }
+        }
+    }
+    m.keys.runs.push(run)
+}
+
+/// The other way round than `unpack`.
+priv fn pack(v: f32) -> i16 {
+    let n: i32 = (v.clamp(-1.0, 1.0) * 32767.0).round().to_i32()
+    (if n > 0 { n - 32768 } else { n + 32767 }).to_i16()
+}
+
+/// What a client knows of an animation without its model.
+@derive(Eq, Show)
+pub struct AddedName {
+    pub name: str
+    pub ms: u32
+    pub loops: bool
+    pub walks: bool
+    /// The rows of CreatureDisplayInfo whose model has it, growing.
+    pub shapes: Vec<u32>
+}
+
+pub fn AddedName.fits(a: AddedName, shape: u32) -> bool { (try a.shapes.binary_search(shape)) is .Ok(_) }
+/// Where it is so many milliseconds after its beginning.
+pub fn AddedName.moment(a: AddedName, since: i64) -> i64 { let n = std.num.max(since, 0); if a.loops && a.ms > 0 { n % a.ms.to_i64() } else { std.num.min(n, a.ms.to_i64()) } }
+
+/// The list of all animations: a line for each, in the order of their numbers.
+pub fn names_text(all: [AddedName]) -> str {
+    let lines = ["${a.ms} ${if a.loops { 1u32 } else { 0 }} ${if a.walks { 1u32 } else { 0 }} ${std.text.join(["$s" for s in a.shapes], ",")} ${a.name}" for a in all]
+    std.text.join(lines, "\n")
+}
+/// The same list read. A damaged one ends where the damage is, since every line's place is a number.
+pub fn read_added_names(b: [u8]) -> Vec<AddedName> {
+    let out: Vec<AddedName> = []
+    for line in std.text.from_utf8_lossy(b).lines() {
+        let p = line.split(" ")
+        if p.len() < 5 { break }
+        let ms: Option<u32> = try std.num.parse_u32(p[0])
+        let .Some(ms) = ms else { break }
+        let a = AddedName { name: std.text.join(p[4..].to_vec(), " "), ms, loops: p[1] == "1", walks: p[2] == "1", shapes: [] }
+        for s in p[3].split(",") { let n: Option<u32> = try std.num.parse_u32(s); if n is .Some(n) { a.shapes.push(n) } }
+        a.shapes.sort()
+        out.push(move a)
+    }
+    out
+}

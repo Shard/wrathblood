@@ -25,7 +25,9 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `luavm` | Lua 5.1 for agents, with limits | C |
 | `port` | The control port that agents speak, as in WrathPlus, and the relay before many processes | yes |
 | `wp` | WrathPlus's Lua library for agents, word for word but for the FIXES in tools/gen-wp.py | yes |
-| `models`, `gfx`, `scene`, `viewer` | Drawing. No headless program depends on these | C |
+| `models` | The game's models and pictures, poses, names for bones, and the animations that mods add | yes |
+| `gltf` | Bodies for Blender, and animations back from it | yes |
+| `gfx`, `scene`, `viewer` | Drawing. No headless program depends on these | C |
 | `ui` | The game's own interface of one session: widgets, layout, text, XML, addons, mouse and keys, with the Lua that Blizzard wrote for it | yes |
 | `paint` | Draws that interface: pictures, letters, portraits, the minimap and the pointer | C |
 | `sound` | What the window program plays: the game's kits of sounds, who hears how much of them, the mixer, WAV and MP3, and the speaker. No headless program depends on it | C |

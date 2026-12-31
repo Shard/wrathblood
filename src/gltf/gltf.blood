@@ -1,0 +1,190 @@
+/// Bodies of the game for Blender, and animations back from it, both as glTF 2.0 in one binary file (`.glb`).
+///
+/// New here. `rig` writes a body with its bones, by the names of `models.Model.bone_names`, and one of its animations if that
+/// is wanted. `animation` reads what somebody animated on it, and writes it as mods have it: see mods/animations.blood.
+///
+/// glTF has y up and z ahead, where the game has z up and x ahead. Programs turn bones as they like when they read a file:
+/// Blender lets every bone point along its y. So nothing here looks at how a bone lies. What counts is how far it went from
+/// its own rest, which the file has for each bone as well (the matrices of its skin), and that is what the game wants to know.
+namespace gltf
+
+/// Why it can't be done, for people.
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+priv const MAGIC: u32 = 0x4654_6C67
+priv const JSON_CHUNK: u32 = 0x4E4F_534A
+priv const BIN_CHUNK: u32 = 0x004E_4942
+priv const FLOAT: u32 = 5126
+priv const SHORT: u32 = 5123
+priv const BYTE: u32 = 5121
+
+/// From the game's axes to those of the file, and back.
+priv fn out(v: models.Vec3) -> models.Vec3 { models.Vec3 { x: v.y, y: v.z, z: v.x } }
+priv fn back(v: models.Vec3) -> models.Vec3 { models.Vec3 { x: v.z, y: v.x, z: v.y } }
+priv fn out_turn(q: models.Quat) -> models.Quat { models.Quat { x: q.y, y: q.z, z: q.x, w: q.w } }
+priv fn back_mat(m: models.Mat) -> models.Mat { models.Mat { x: back(m.z), y: back(m.x), z: back(m.y), at: back(m.at) } }
+
+// ---- a body for Blender ----
+
+/// An animation to go with it: its name, and the pose at each moment, in milliseconds.
+pub struct Take { pub name: str, pub times: Vec<u32>, pub poses: Vec<Vec<Joint>> }
+/// How a bone stands against its parent, as tracks have it: how far it is shifted from its rest, turned and stretched.
+@derive(Copy, Show)
+pub struct Joint { pub shift: models.Vec3, pub turn: models.Quat, pub size: models.Vec3 }
+pub const AT_REST: Joint = Joint { shift: models.ZERO, turn: models.STILL, size: models.ONE }
+
+/// The joints out of where the bones took the points of the model, as `models.Pose.bone` tells it.
+pub fn joints_of(m: models.Model, bones: [models.Mat]) -> Vec<Joint> {
+    let all: Vec<Joint> = []
+    for i in 0u64..std.num.min(m.bones.len(), bones.len()) {
+        let b = m.bones[i]
+        let before = if b.parent < 0 { models.UNMOVED } else { bones[b.parent.to_u64()] }
+        all.push(if before.back() is .Some(k) { joint_of(k.after(bones[i]), b.pivot) } else { AT_REST })
+    }
+    all
+}
+priv fn joint_of(own: models.Mat, pivot: models.Vec3) -> Joint {
+    Joint { shift: own.point(pivot).sub(pivot), turn: own.quat(), size: models.Vec3 { x: own.x.length(), y: own.y.length(), z: own.z.length() } }
+}
+
+/// The parts of a naked body: of everything that can be chosen, such as hair or gloves, the first.
+priv fn is_plain_part(part: u16) -> bool { part == 0 || part % 100 == 1 }
+
+priv struct File { bin: Vec<u8>, views: Vec<str>, accessors: Vec<str> }
+/// Numbers for the binary part, and the number that they go by.
+priv fn File.floats(mut f: File, kind: str, wide: u64, v: [f32], bounds: bool) -> u64 {
+    let b: Vec<u8> = []
+    for x in v { b.push_u32_le(x.to_bits()) }
+    let more = ""
+    if bounds && !v.is_empty() {
+        let (low, high): (Vec<f32>, Vec<f32>) = (v[..wide].to_vec(), v[..wide].to_vec())
+        for i in 0u64..v.len() { low[i % wide] = low[i % wide].min(v[i]); high[i % wide] = high[i % wide].max(v[i]) }
+        more = ",\"min\":[${row(low)}],\"max\":[${row(high)}]"
+    }
+    f.bytes(kind, FLOAT, v.len() / wide, b, more)
+}
+priv fn File.bytes(mut f: File, kind: str, what: u32, count: u64, b: [u8], more: str) -> u64 {
+    while f.bin.len() % 4 != 0 { f.bin.push(0) }
+    f.views.push("{\"buffer\":0,\"byteOffset\":${f.bin.len()},\"byteLength\":${b.len()}}")
+    f.bin.push_bytes(b)
+    f.accessors.push("{\"bufferView\":${f.views.len() - 1},\"componentType\":$what,\"count\":$count,\"type\":\"$kind\"$more}")
+    f.accessors.len() - 1
+}
+priv fn row(v: [f32]) -> str { std.text.join(["$x" for x in v], ",") }
+priv fn xyz(v: models.Vec3) -> str { "${v.x},${v.y},${v.z}" }
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// A body as a `.glb`. Only bones that have a name or move some of the skin are in it, and those they hang on.
+pub fn rig(m: models.Model, skin: models.Skin, names: [str], title: str, take: Option<Take>) -> Vec<u8> {
+    let f = File { bin: [], views: [], accessors: [] }
+    // The skin: the points that its plain parts use, in a new order.
+    let place: Map<u16, u64> = Map.new()
+    let rows: Vec<u16> = []
+    let list: Vec<u32> = []
+    let done: Vec<u32> = []
+    for d in skin.draws {
+        if !is_plain_part(d.part) || done.contains(d.first) { continue }
+        done.push(d.first)
+        for i in d.first.to_u64()..std.num.min((d.first + d.count).to_u64(), skin.indices.len()) {
+            let p = skin.indices[i]
+            if p.to_u64() * models.POINT + models.POINT > m.points.len() { continue }
+            if place.lookup(p) is .None { let _ = place.insert(p, rows.len()); rows.push(p) }
+            list.push((place.lookup(p) ?? 0).to_u32())
+        }
+    }
+    list.truncate(list.len() / 3 * 3)
+
+    let used = [!n.starts_with("bone_") for n in names]
+    for p in rows { for k in 0u64..4 {
+        let at = p.to_u64() * models.POINT
+        if m.points[at + models.POINT_WEIGHTS + k] != 0 { used[m.points[at + models.POINT_BONES + k].to_u64()] = true }
+    } }
+    // Parents come first, so going backwards every one is known in time.
+    for i in 0u64..m.bones.len() { let b = m.bones.len() - 1 - i; if used[b] && m.bones[b].parent >= 0 { used[m.bones[b].parent.to_u64()] = true } }
+    let node: Vec<u64> = Vec.filled<u64>(m.bones.len(), 0)
+    let bones: Vec<u64> = []
+    for i in 0u64..m.bones.len() { if used[i] { node[i] = bones.len(); bones.push(i) } }
+
+    let nodes: Vec<str> = []
+    let tops: Vec<str> = []
+    let rests: Vec<f32> = []
+    for i in bones {
+        let b = m.bones[i]
+        let from = if b.parent < 0 { models.ZERO } else { m.bones[b.parent.to_u64()].pivot }
+        if b.parent < 0 { tops.push("${node[i]}") }
+        let below = ["${node[k]}" for k in bones if m.bones[k].parent.to_i64() == i.to_i64()]
+        nodes.push("{\"name\":${quoted(names[i])},\"translation\":[${xyz(out(b.pivot.sub(from)))}]${if below.is_empty() { "" } else { ",\"children\":[${std.text.join(below, ",")}]" }}}")
+        let p = out(b.pivot)
+        for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -p.x, -p.y, -p.z, 1.0] { rests.push(x) }
+    }
+    let rest = f.floats("MAT4", 16, rests, false)
+
+    let mesh = ""
+    if !rows.is_empty() && !list.is_empty() {
+        let (at, normal, uv): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        let (joints, weights): (Vec<u8>, Vec<u8>) = ([], [])
+        for p in rows {
+            let o: u64 = p.to_u64() * models.POINT
+            for from in [4u64, 8, 0] { at.push(float_at(m.points, o + from)); normal.push(float_at(m.points, o + models.POINT_NORMAL + from)) }
+            uv.push(float_at(m.points, o + models.POINT_UV))
+            uv.push(float_at(m.points, o + models.POINT_UV + 4))
+            for k in 0u64..4 {
+                let w = m.points[o + models.POINT_WEIGHTS + k]
+                weights.push(w)
+                joints.push(if w == 0 { 0 } else { node[m.points[o + models.POINT_BONES + k].to_u64()].to_u8() })
+            }
+        }
+        let indices: Vec<u8> = []
+        for x in list { indices.push_u16_le(x.to_u16()) }
+        let (a, b, c) = (f.floats("VEC3", 3, at, true), f.floats("VEC3", 3, normal, false), f.floats("VEC2", 2, uv, false))
+        let (d, e) = (f.bytes("VEC4", BYTE, rows.len(), joints, ""), f.bytes("VEC4", BYTE, rows.len(), weights, ",\"normalized\":true"))
+        let g = f.bytes("SCALAR", SHORT, list.len(), indices, "")
+        mesh = ",\"meshes\":[{\"name\":${quoted(title)},\"primitives\":[{\"attributes\":{\"POSITION\":$a,\"NORMAL\":$b,\"TEXCOORD_0\":$c,\"JOINTS_0\":$d,\"WEIGHTS_0\":$e},\"indices\":$g}]}]"
+    }
+    let holder = nodes.len()
+    nodes.push("{\"name\":${quoted("${title}_rig")},\"children\":[${std.text.join(tops, ",")}]}")
+    let scene: Vec<str> = ["$holder"]
+    if !mesh.is_empty() { nodes.push("{\"name\":${quoted(title)},\"mesh\":0,\"skin\":0}"); scene.push("${holder + 1}") }
+
+    let moves = ""
+    if take is .Some(t) {
+        let times = f.floats("SCALAR", 1, [x.to_f32() / 1000.0 for x in t.times], true)
+        let (samplers, channels): (Vec<str>, Vec<str>) = ([], [])
+        for i in bones {
+            let b = m.bones[i]
+            let from = b.pivot.sub(if b.parent < 0 { models.ZERO } else { m.bones[b.parent.to_u64()].pivot })
+            let (shift, turn, size): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+            for p in t.poses {
+                let j = if i < p.len() { p[i] } else { AT_REST }
+                let (s, q, z) = (out(from.add(j.shift)), out_turn(j.turn), out(j.size))
+                for x in [s.x, s.y, s.z] { shift.push(x) }
+                for x in [q.x, q.y, q.z, q.w] { turn.push(x) }
+                for x in [z.x, z.y, z.z] { size.push(x) }
+            }
+            for (what, kind, wide, v) in [("translation", "VEC3", 3u64, shift), ("rotation", "VEC4", 4, turn), ("scale", "VEC3", 3, size)] {
+                samplers.push("{\"input\":$times,\"output\":${f.floats(kind, wide, v, false)}}")
+                channels.push("{\"sampler\":${samplers.len() - 1},\"target\":{\"node\":${node[i]},\"path\":\"$what\"}}")
+            }
+        }
+        moves = ",\"animations\":[{\"name\":${quoted(t.name)},\"samplers\":[${std.text.join(samplers, ",")}],\"channels\":[${std.text.join(channels, ",")}]}]"
+    }
+    let joints = std.text.join(["$i" for i in 0u64..bones.len()], ",")
+    let text = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"wrathblood\"},\"scene\":0,\"scenes\":[{\"nodes\":[${std.text.join(scene, ",")}]}],\"nodes\":[${std.text.join(nodes, ",")}],\"skins\":[{\"joints\":[$joints],\"skeleton\":$holder,\"inverseBindMatrices\":$rest}]$mesh$moves,\"accessors\":[${std.text.join(f.accessors, ",")}],\"bufferViews\":[${std.text.join(f.views, ",")}],\"buffers\":[{\"byteLength\":${f.bin.len()}}]}"
+    whole_file(text, f.bin)
+}
+
+priv fn float_at(b: [u8], i: u64) -> f32 { if i + 4 <= b.len() { std.f32.from_bits(std.bytes.load_u32_le(b, i)) } else { 0.0 } }
+
+priv fn whole_file(text: str, bin: [u8]) -> Vec<u8> {
+    let j = std.bytes.of_str(text).clone()
+    while j.len() % 4 != 0 { j.push(' ') }
+    let b = bin.to_vec()
+    while b.len() % 4 != 0 { b.push(0) }
+    let out: Vec<u8> = []
+    for n in [MAGIC, 2, (12 + 8 + j.len() + 8 + b.len()).to_u32(), j.len().to_u32(), JSON_CHUNK] { out.push_u32_le(n) }
+    out.push_bytes(j)
+    for n in [b.len().to_u32(), BIN_CHUNK] { out.push_u32_le(n) }
+    out.push_bytes(b)
+    out
+}

@@ -1,0 +1,230 @@
+/// Animations that mods bring: `client/animations/dance.json` of the mod `spin` is the animation `spin/dance`.
+///
+///     {
+///       "models": ["human_male", "human_female"],
+///       "duration_ms": 2000,
+///       "loop": true,
+///       "tracks": {
+///         "pelvis": { "rotation": [[0, 0, 0, 0, 1], [1000, 0, 0, 0.38, 0.92], [2000, 0, 0, 0, 1]] },
+///       },
+///     }
+///
+/// A key is its milliseconds and then x, y, z, for a rotation also w. x is ahead, y to the left and z up, and all of it counts
+/// from how the model stands at rest, where no bone is turned. A bone goes by its name of `models.Model.bone_names`. What no
+/// track names goes on with what the body does. docs/MODDING.md has it for modders.
+///
+/// They go beside their models as `models.added_bytes` has it, so that a client only has to read and append them.
+namespace mods
+
+struct Animation { models: Vec<(str, u64)>, ms: u32, blend_ms: u32, loops: bool, walks: bool, tracks: Vec<NamedTrack> }
+struct NamedTrack { bone: str, line: u64, channel: models.Channel, times: Vec<u32>, values: Vec<f32> }
+
+/// Ten minutes.
+priv const LONGEST: u32 = 600_000
+priv const BLEND_MS: u32 = 200
+priv const MOST_KEYS: u64 = 50_000
+
+fn read_animation(text: str) -> Animation fails { Mistake } {
+    let b = plain_json(text)
+    let c = std.json.Cursor.new(b)
+    let whole: Result<[u8], std.json.Bad> = try c.raw()
+    if whole is .Err(e) { fail Mistake { line: line_at(b, e.offset()), why: "this isn't JSON as it should be: ${e.format()}" } }
+    let r = Reading { at: 0, line: 1 }
+    try { animation_of(c, b, mut r)? } catch {
+        // Within a part a cursor doesn't know where that part is, but the last key does.
+        std.json.Bad { at, field, expected, found } => fail Mistake { line: r.line, why: "this can't stand here: ${std.json.Bad { at, field, expected, found }.format()}" },
+        Mistake { line, why } => fail Mistake { line, why },
+    }
+}
+
+priv fn animation_of(c: std.json.Cursor, b: [u8], mut r: Reading) -> Animation fails { std.json.Bad, Mistake } {
+    let out = Animation { models: [], ms: 0, blend_ms: BLEND_MS, loops: false, walks: false, tracks: [] }
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let name = r.key(b, f.key_raw)
+        match name {
+            "models" | "model" => {
+                if f.value.kind()? is .Str { out.models.push((f.value.as_str()?, r.line)); continue }
+                let each = f.value
+                while each.next_elem()? is .Some(x) { out.models.push((x.as_str()?, r.line)) }
+            },
+            "duration_ms" => out.ms = whole_in(f.value, 1, LONGEST, name, r.line)?,
+            "blend_ms" => out.blend_ms = whole_in(f.value, 0, 10_000, name, r.line)?,
+            "loop" => out.loops = f.value.as_bool()?,
+            "while_moving" => out.walks = f.value.as_bool()?,
+            "tracks" => {
+                let bones = f.value
+                while bones.next_field()? is .Some(x) {
+                    let bone = r.key(b, x.key_raw)
+                    let parts = x.value
+                    while parts.next_field()? is .Some(p) {
+                        let what = r.key(b, p.key_raw)
+                        let channel: models.Channel = match what { "rotation" => .Turn, "translation" => .Shift, "scale" => .Size, _ => fail Mistake { line: r.line, why: "$bone: there is no \"$what\", only rotation, translation and scale" } }
+                        if out.tracks.any({ t => t.bone == bone && t.channel == channel }) { fail Mistake { line: r.line, why: "$bone has its $what twice" } }
+                        let t = NamedTrack { bone: bone.clone(), line: r.line, channel, times: [], values: [] }
+                        t.take(p.value, "$bone: $what")?
+                        out.tracks.push(move t)
+                    }
+                }
+            },
+            "id" | "name" => fail Mistake { line: r.line, why: "\"$name\" isn't needed: an animation goes by its mod and its file, such as spin/dance" },
+            _ => fail Mistake { line: r.line, why: "there is no \"$name\", only models, duration_ms, blend_ms, loop, while_moving and tracks" },
+        }
+    }
+    if out.ms == 0 { fail Mistake { line: 1, why: "\"duration_ms\" is missing" } }
+    if out.models.is_empty() { fail Mistake { line: 1, why: "\"models\" is missing, such as [\"human_male\", \"human_female\"]" } }
+    if out.tracks.is_empty() { fail Mistake { line: 1, why: "\"tracks\" is missing or empty, so nothing would move" } }
+    for t in out.tracks {
+        let last = t.times[t.times.len() - 1]
+        if last > out.ms { fail Mistake { line: t.line, why: "${t.bone}: a key at $last ms is after the end at ${out.ms} ms" } }
+    }
+    out
+}
+
+priv fn whole_in(c: std.json.Cursor, low: u32, high: u32, name: str, line: u64) -> u32 fails { Mistake } {
+    let n: Option<f64> = try c.as_f64()
+    if n is .Some(n) { if n >= low.to_f64() && n <= high.to_f64() { return n.round().to_u32() } }
+    fail Mistake { line, why: "\"$name\" is a number from $low to $high" }
+}
+
+priv fn NamedTrack.take(mut t: NamedTrack, c: std.json.Cursor, what: str) fails { std.json.Bad, Mistake } {
+    let wide: u64 = if t.channel is .Turn { 4 } else { 3 }
+    let keys = c
+    while keys.next_elem()? is .Some(key) {
+        let nth = t.times.len() + 1
+        if nth > MOST_KEYS { fail Mistake { line: t.line, why: "$what has more than $MOST_KEYS keys" } }
+        let row: Vec<f64> = []
+        let each = key
+        while each.next_elem()? is .Some(x) { row.push(x.as_f64()?) }
+        if row.len() != wide + 1 { fail Mistake { line: t.line, why: "$what: key $nth has ${row.len()} numbers, and needs ${wide + 1}: the milliseconds, x, y, z${if wide == 4 { " and w" } else { "" }}" } }
+        if !(row[0] >= 0.0 && row[0] <= LONGEST.to_f64()) { fail Mistake { line: t.line, why: "$what: key $nth is at no moment of the animation" } }
+        let ms = row[0].round().to_u32()
+        if nth > 1 { if ms <= t.times[nth - 2] { fail Mistake { line: t.line, why: "$what: key $nth isn't later than the one before it" } } }
+        for x in row[1..] { if !(x.abs() <= 1000.0) { fail Mistake { line: t.line, why: "$what: key $nth has a number over 1000" } } }
+        t.times.push(ms)
+        if t.channel is .Turn {
+            let long = std.f64.sqrt(row[1] * row[1] + row[2] * row[2] + row[3] * row[3] + row[4] * row[4])
+            if long < 0.01 { fail Mistake { line: t.line, why: "$what: key $nth is no rotation: 0, 0, 0, 1 is none at all" } }
+            for x in row[1..] { t.values.push((x / long).to_f32()) }
+        } else { for x in row[1..] { t.values.push(x.to_f32()) } }
+    }
+    if t.times.is_empty() { fail Mistake { line: t.line, why: "$what has no keys" } }
+}
+
+/// The animation for one model, whose bones have these names. What the model has no bone for is left out of it: a man of
+/// humankind has ten fingers to move, and a woman four.
+fn Animation.fit(a: Animation, id: u16, m: models.Model, names: [str]) -> models.AddedSequence {
+    let out = models.AddedSequence { id, ms: a.ms, blend_ms: a.blend_ms, loops: a.loops, walks: a.walks, tracks: [] }
+    for t in a.tracks {
+        let .Some(bone) = names.find_index({ x => x == t.bone }) else { continue }
+        if m.is_free(bone, t.channel) { out.tracks.push(models.AddedTrack { bone: bone.to_u16(), channel: t.channel, times: t.times.clone(), values: t.values.clone() }) }
+    }
+    out.tracks.sort_by({ (x: models.AddedTrack, y: models.AddedTrack) -> Ordering => (x.bone.to_u32() * 3 + x.channel.row()).cmp(y.bone.to_u32() * 3 + y.channel.row()) })
+    out
+}
+
+/// What is wrong with an animation that is for these models: a bone that none of them has, or that nobody may move.
+fn Animation.doubt(a: Animation, all: [Dressed]) -> Option<Mistake> {
+    let who = std.text.join([x.who.clone() for x in all], " and ")
+    for t in a.tracks {
+        let (there, free) = (false, false)
+        for x in all { if x.names.find_index({ n => n == t.bone }) is .Some(b) { there = true; if x.m.is_free(b, t.channel) { free = true } } }
+        if !there { return .Some(Mistake { line: t.line, why: "$who ${if all.len() == 1 { "has" } else { "have" }} no bone \"${t.bone}\". `wrathblood mod bones ${all[0].who}` lists them" }) }
+        if !free { return .Some(Mistake { line: t.line, why: "${t.bone} of $who moves by itself, whatever the body does" }) }
+    }
+    .None
+}
+/// A model that an animation is for, as the animation names it.
+pub struct Dressed { pub who: str, pub m: view models.Model, pub names: view Vec<str> }
+
+/// What a client would say against an animation for these models, if anything.
+pub fn fault_in(text: str, all: [Dressed]) -> Option<str> {
+    let r: Result<Animation, Mistake> = try read_animation(text)
+    match move r { .Ok(a) => if a.doubt(all) is .Some(m) { .Some(m.why) } else { .None }, .Err(e) => .Some(e.why.clone()) }
+}
+
+/// An animation's file in a mod's folder.
+priv struct Written { mod: str, path: str, name: str, place: str }
+
+/// `spin/dance` for `animations\dance.json` of `spin`, or `.None` for another file.
+priv fn animation_name(mod: str, file: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(file)
+    if !low.starts_with("animations\\") || !low.ends_with(".json") { return .None }
+    let inside: str = low["animations\\".len()..low.len() - ".json".len()].clone()
+    .Some("${std.text.ascii_lower_str(mod)}/${inside.replace("\\", "/")}")
+}
+
+/// Puts the animations of all mods beside their models. Gives them in the order of their numbers, which begin at
+/// `models.NAMED_FROM`, and for each the models that have it.
+priv fn add_animations(c: archive.Chain, all: [Written], files: Map<str, Loose>, mut entries: Vec<archive.Entry>, mut out: Bundle) -> Vec<Known> needs { std.sys.Fs } {
+    let names: Vec<Known> = []
+    let bodies: Vec<Body> = []
+    let un = archive.Unpacker.new()
+    for w in all {
+        let text = (try std.sys.Fs.read_text(w.path)).ok()
+        let .Some(text) = text else { out.trouble.push("${w.place} can't be read"); continue }
+        let read: Result<Animation, Mistake> = try read_animation(text)
+        let a = match move read { .Ok(x) => move x, .Err(m) => { out.trouble.push("${w.place}:${m.line}: ${m.why}"); continue } }
+        if names.len() >= (models.NONE - models.NAMED_FROM).to_u64() { out.trouble.push("${w.place}: there are too many animations"); break }
+        let id = models.NAMED_FROM + names.len().to_u16()
+        let mine: Vec<(str, u64)> = []
+        for (who, line) in a.models {
+            let path = models.body_file(who)
+            let n = bodies.find_index({ x => x.path == path }) ?? bodies.len()
+            if n == bodies.len() { bodies.push(Body.read(c, mut un, files, path)) }
+            if bodies[n].model is .None { out.trouble.push("${w.place}:$line: the game has no model $who") } else { mine.push((who.clone(), n)) }
+        }
+        if mine.is_empty() { continue }
+        if doubt(a, mine, bodies) is .Some(m) { out.trouble.push("${w.place}:${m.line}: ${m.why}"); continue }
+        let fits: Vec<str> = []
+        for (who, n) in mine {
+            let list: Vec<models.AddedSequence> = if bodies[n].model is .Some(m) { [a.fit(id, m, bodies[n].names)] } else { [] }
+            if !bodies[n].takes(list) { out.trouble.push("${w.place}: $who can't take it: it has an animation $id of its own"); continue }
+            bodies[n].adds.append_move(move list)
+            fits.push(std.text.ascii_lower_str(bodies[n].path))
+        }
+        if !fits.is_empty() { names.push(Known { as_told: models.AddedName { name: w.name.clone(), ms: a.ms, loops: a.loops, walks: a.walks, shapes: [] }, files: move fits }) }
+    }
+    for b in bodies { if !b.adds.is_empty() { entries.push(archive.Entry { name: models.added_file(b.path), from: .Bytes(models.added_bytes(b.adds)) }) } }
+    out.animations = names.len()
+    names
+}
+
+/// An animation and the files of the models that have it, in small letters.
+priv struct Known { as_told: models.AddedName, files: Vec<str> }
+
+/// The list of all animations, with the shapes that can do them. `shapes` and `kinds` are CreatureDisplayInfo and
+/// CreatureModelData, with what mods change in them.
+priv fn list_animations(mut all: Vec<Known>, shapes: [u8], kinds: [u8]) -> archive.Entry {
+    let of: Map<u32, str> = Map.new()
+    each_row(kinds, { r => let _ = of.insert(word(r, 0), std.text.ascii_lower_str(models.model_path(text_at(kinds, word(r, 8))))) })
+    for k in mut all {
+        let found: Vec<u32> = []
+        each_row(shapes, { r => if of.lookup(word(r, 4)) is .Some(file) { if k.files.any({ f => f == file }) { found.push(word(r, 0)) } } })
+        k.as_told.shapes = move found
+    }
+    archive.Entry { name: models.NAMES_FILE, from: .Bytes(std.bytes.of_str(models.names_text([k.as_told.clone() for k in all])).clone()) }
+}
+
+/// A model that animations are for.
+priv struct Body { path: str, model: Option<models.Model>, names: Vec<str>, adds: Vec<models.AddedSequence> }
+priv fn Body.read(c: archive.Chain, mut un: archive.Unpacker, files: Map<str, Loose>, path: str) -> Body needs { std.sys.Fs } {
+    let b: Vec<u8> = []
+    // A mod may bring the model too.
+    if files.lookup(std.text.ascii_lower_str(path)) is .Some(f) { b = (try std.sys.Fs.read(f.path)).ok() ?? [] } else { let _ = try c.read(path, mut un, mut b) }
+    let m = (try models.Model.read(b)).ok()
+    let names: Vec<str> = if m is .Some(m) { m.bone_names() } else { [] }
+    Body { path: path.clone(), model: move m, names: move names, adds: [] }
+}
+
+priv fn doubt(a: Animation, mine: [(str, u64)], bodies: [Body]) -> Option<Mistake> {
+    let all: Vec<Dressed> = []
+    for (who, n) in mine { if bodies[n].model is .Some(m) { all.push(Dressed { who: who.clone(), m, names: bodies[n].names }) } }
+    a.doubt(all)
+}
+priv fn Body.takes(mut b: Body, list: [models.AddedSequence]) -> bool {
+    let .Some(m) = b.model.take() else { return false }
+    let r: Result<(), models.Fault> = try m.add(list)
+    b.model = .Some(m)
+    r is .Ok(_)
+}

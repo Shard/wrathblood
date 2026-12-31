@@ -22,6 +22,7 @@ mods.d/
     main.lua, client.lua                        for Leyline: see below
     client/
       tables.json                               new and changed rows of the game's tables
+      animations/dance.json                     a new animation, called spin/dance
       Creature/Wolf/WolfSkinDiseased.blp        any file, under the name the game has for it
       Interface/AddOns/Spin/Spin.toc            an addon that comes with the mod
 ```
@@ -66,7 +67,73 @@ Most mods only need a few rows of a table, so you write just those:
 
 [wowdev.wiki](https://wowdev.wiki/Category:DBC) describes the columns of all tables. Look for version 3.3.5.12340.
 
-An animation can have any number up to 65535, as long as the model has it.
+The `animation` of an emote is a number that the model has, or the name of a mod's animation, such as `"spin/dance"`.
+
+## Animations
+
+A mod can give a model new animations. Nothing of the model is replaced, and one mod can't get in another's way: the file `client/animations/dance.json` of the mod `spin` is the animation `spin/dance`.
+
+```json
+{
+  "models": ["human_male", "human_female"],
+  "duration_ms": 1200,
+  "loop": true,
+  "tracks": {
+    // The right arm goes up, and the hand to and fro.
+    "upper_arm_r": { "rotation": [[0, -0.77, 0, 0, 0.64]] },
+    "forearm_r": { "rotation": [[0, -0.35, 0, 0, 0.94], [600, 0.2, 0, 0, 0.98], [1200, -0.35, 0, 0, 0.94]] },
+  },
+}
+```
+
+- `models`: players' bodies by their short names, `human_male` to `draenei_female`, or any model by its file, such as `Creature/Wolf/Wolf.m2`.
+- `tracks`: for each bone any of `rotation`, `translation` and `scale`. A key is the milliseconds and then x, y, z, and for a rotation also w, as a quaternion. Between two keys it goes evenly.
+- x is ahead, y to the left and z up, in yards. Everything counts from how the model stands at rest, against the bone's parent. At rest no bone is turned: all rotations are 0, 0, 0, 1.
+- **Bones without a track go on with what the body does,** so this wave also works on somebody who sits. A bone that only one of the models has is left out for the others.
+- `blend_ms` is how long it takes to come and to go: 200 unless you say something else.
+- It ends when the unit walks, unless you write `"while_moving": true`.
+
+If something is wrong, wrathblood says which file and line it was and why, and starts without that animation.
+
+### Look at the bones
+
+```sh
+wrathblood mod bones human_male
+wrathblood mod bones human_male --animation EmoteDance --at 0,500,1000
+```
+
+The first lists all bones with their names, parents and places at rest, the points where weapons and the like hang, and all animations. The second says where all of that is at these moments: `at` and `rotation` as you'd see it, and `track` as you'd write it in a file. Both are JSON, for programs and agents too. It also works with your own animations: `--animation spin/dance`.
+
+Names are the same for everybody: `root`, `pelvis`, `spine`, `chest`, `neck`, `head`, `jaw`, and with `_l` or `_r` at the end `shoulder`, `upper_arm`, `forearm`, `hand`, `thumb`, `index`, `middle`, `ring`, `pinky`, `thigh`, `shin`, `foot`, `toe`. Not every body has every bone. The women of the humans, for one, have only `thumb` and `ring`, which moves all the other fingers. A bone without a name goes by its number, as in `bone_24`.
+
+### With Blender
+
+```sh
+wrathblood mod rig human_male human.glb
+wrathblood mod convert human.glb mods.d/spin/client/animations/dance.json --model human_male --loop
+```
+
+The first writes the body with its bones. Import it into Blender as glTF, animate it, and export it as glTF Binary (`.glb`). Don't rename the bones. The second makes a mod's animation of that. `--animation EmoteDance` with `rig` puts one of the game's own in, as something to begin with.
+
+Bones that never move are left out, so they go on with what the body does. `--whole` holds them still.
+
+These files have the game's art in them, so keep them to yourself.
+
+### Play it
+
+In Lua, for you alone:
+
+```lua
+if PlayModAnimation then
+  PlayModAnimation("player", "spin/dance")
+end
+```
+
+- `PlayModAnimation(unit, name [, ms])`: Begins it, or goes in at `ms`. It gives 1, or nil and why not. Any unit will do that you see and whose model has the animation.
+- `StopModAnimation(unit)`: Ends it.
+- `GetModAnimation(unit)`: The name, how many milliseconds it is in, and how long it is, or nothing.
+
+They're only there when a mod brings animations. For everybody to see it, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. On Leyline: `world.emote(player, 600, 10)`. Whoever doesn't have the mod sees no animation then.
 
 ## Mods from the server
 
@@ -99,7 +166,7 @@ Addons get the same Lua as in the game. wrathblood runs the game's own interface
 
 - A file that lies in your client's folder as it is, outside of a mod, isn't loaded. Put it into a mod.
 - The list of addons before you enter the world doesn't show those that come with a mod.
-- A model in a window always plays a sequence from its beginning, whatever `SetSequenceTime` says, and has no fog.
+- A model in a window has no fog.
 
 ## How it works
 
