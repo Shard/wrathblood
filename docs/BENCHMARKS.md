@@ -6,26 +6,29 @@ Measured on 31 December 2026 on a Mac Studio with an M5 Ultra (36 cores, 256 GB)
 
 - `tools/fleet` starts a fresh Leyline, makes new characters of every race, and lets them play with WrathPlus's Lua library: quest, fight, loot, die and come back. Both clients get the same script over the same control port, and are asked for each character's state once a second.
 - Every number is one minute of play, after a warm-up. Where two rounds were run, both are given.
-- WrathPlus runs one process for each character, and always loads the game's interface. wrathblood runs many characters in one process.
 
-## Ten characters
+## Drawing the same
+
+Ten characters, one process for each, in both clients. Both draw whole pictures, the world and the game's interface, where nobody sees them. The view distance is 777 yards and nothing is smoothed.
 
 | | WrathPlus | wrathblood |
 |---|---:|---:|
-| No pictures (WrathPlus: 64x64, once a second) | 62% and 61% | 2.0% and 2.1% |
-| 640x360 at 5 fps | 190% and 266% | 26% and 24% |
-| 1280x720 at 30 fps | 790%, one round | 132% and 133% |
-| Memory, no pictures | 24.5 and 24.7 GB | 0.17 and 0.16 GB |
-| Memory, 640x360 | 25.3 GB, both | 2.9 and 2.5 GB |
-| Memory, 1280x720 | 25.7 GB | 2.7 and 2.6 GB |
+| CPU, 1280x720 at 30 fps | 872% and 872% | 133% and 151% |
+| CPU, 640x360 at 5 fps | 170% and 184% | 36% and 32% |
+| Memory, 1280x720 | 32.2 and 31.9 GB | 12.8 GB, both |
+| Memory, 640x360 | 31.1 and 30.9 GB | 12.5 GB, both |
+| Pictures really made at 30 fps | 24 to 26 | 30 |
 
-With pictures, wrathblood's numbers are for the characters with the game's interface loaded, plus the program that draws them, with one camera for each character and every picture read by another program.
+- **The graphics card's own work isn't measured,** only what the programs take of the processor and of memory.
+- **WrathPlus sees 350 yards by default.** Then it took 832% and 830% at 1280x720 and 30 fps, 195% and 180% at 640x360 and 5 fps, and 25 GB.
 
-What to keep in mind:
+## Without pictures
 
-- **The pictures aren't quite the same.** WrathPlus draws the interface on top of the world, and wrathblood's cameras draw only the world.
-- **Not every picture came in time.** At 30 fps wrathblood's cameras made 25 to 28. What WrathPlus made wasn't counted.
-- **WrathPlus with one picture a second is slow to react.** It takes a second to answer, so its characters fought less.
+An agent that plays by text needs none. wrathblood then runs many characters in one process, without the interface. WrathPlus has nothing like it: it always draws, at least 64x64 once a second, and always loads the interface. Ten of its clients took 62% and 61% that way, and 24.5 and 24.7 GB. Ten of wrathblood's took 2.0% and 2.1%, and 0.17 and 0.16 GB. That compares what each can do at the least, and not the same work.
+
+## Watching with cameras
+
+`wrathblood watch` can draw characters that run without pictures. It draws only the world, not the interface. Ten characters in one process with a camera each took 26% and 24% of a core at 640x360 and 5 fps, and 132% and 133% at 1280x720, where it got to 25 to 28 fps instead of 30. Memory was 2.5 to 2.9 GB for all together.
 
 ## Many characters
 
@@ -55,6 +58,9 @@ Memory grew from 0.23 GB after ten minutes to 0.33 GB. Most of that is the cache
 
 ## Do it yourself
 
+`tools/fleet --help` says what it needs. For the first table:
+
 ```sh
-tools/fleet --help
+FLEET_DRAW=1280x720@30 tools/fleet ours 10 60
+FLEET_DRAW=1280x720@30 FLEET_WRATHPLUS=/path/to/wrathplus tools/fleet theirs 10 60
 ```

@@ -6,19 +6,17 @@ A World of Warcraft 3.3.5a client written in [Blood](https://blood-lang.org), fo
 
 ## Performance
 
-Ten characters questing by themselves, on the same server with the same script:
+Ten characters questing by themselves. Both clients run the same script on the same server, and both draw the world and the game's interface at the same size and view distance:
 
 | | WrathPlus | wrathblood |
 |---|---:|---:|
-| CPU, no pictures | 62%* | 2% |
-| CPU, 640x360 at 5 fps | 228% | 25% |
-| CPU, 1280x720 at 30 fps | 790% | 133% |
-| Memory, no pictures | 25 GB* | 0.2 GB |
-| Memory, with pictures | 25 GB | 2.7 GB |
+| CPU, 1280x720 at 30 fps | 872%* | 142% |
+| CPU, 640x360 at 5 fps | 177% | 34% |
+| Memory | 32 GB | 13 GB |
 
-100% is one full CPU core. *WrathPlus can't turn drawing off, so this is its smallest picture, 64x64 once a second.
+100% is one full CPU core. *It got to 25 fps, and wrathblood to 30.
 
-Without pictures, wrathblood ran 1,000 characters on 2 cores and 1.7 GB, and 2,000 on 5 cores and 4 GB.
+Agents that don't need pictures can go without them in wrathblood, many in one process. That way 1,000 characters took 2 cores and 1.7 GB, and 2,000 took 5 cores and 4 GB.
 
 Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
