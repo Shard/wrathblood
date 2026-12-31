@@ -1,0 +1,202 @@
+/// The far end of a login, for tests of the program. It hands a session the packets that a login brings, each when
+/// the session waits for it: `Far.answer` looks at its stage and gives it one answer.
+///
+/// This is no server. Two doors take the sessions' dials and say nothing, and nobody reads what the sessions send. What
+/// is handed over goes past the sockets, so a dial keeps its place in the limiter: give that room for all. How a
+/// session takes packets in pieces, broken ones and refusals is tested in src/session, and a login to a real server
+/// in tools/check.
+namespace wrathblood
+
+const DOOR: u16 = 3724
+const WORLD: u16 = 8085
+/// The password of every account.
+const WORD: str = "bench"
+const FAR_SALT: [u8; 32] = [7u8; 32]
+/// Where everybody stands: in Northshire.
+const HERE: [f32; 3] = [-8949.95, -132.493, 83.5312]
+/// How often a session in the world hears something, in milliseconds. Without that it takes the server for dead.
+const WORDS_MS: u64 = 20_000
+
+/// What one session has been told.
+struct Line { frames: wire.ServerFrames, key: [u8; 40], place: u32, said_ms: u64, syncs: u32 }
+
+linear struct Far {
+    logon: std.os.Fd,
+    world: std.os.Fd,
+    /// Where the list of realms sends them.
+    address: str,
+    /// The realms and the characters of every account.
+    realms: Vec<(str, u8)>,
+    characters: Vec<str>,
+    /// The place in the line for the realm. Whoever waits is let in once it is 0.
+    queue: u32 = 0,
+    /// Nobody answers this session at this stage.
+    hush: Option<(u64, session.Stage)> = .None,
+    /// Nor anybody who is in the world.
+    still: bool = false,
+    lines: Vec<Line> = [],
+    mont: srp.Mont,
+}
+
+/// A port of 0 takes a free one.
+fn Far.open(logon: u16, world: u16) -> Far needs { std.sys.Net } fails { std.sys.IoError } {
+    let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(logon), .{ backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(world), .{ backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move second)
+    std.sys.Net.set_nonblocking(first, true)?
+    std.sys.Net.set_nonblocking(second, true)?
+    let address = "127.0.0.1:${std.sys.Net.local_port(second)?}"
+    Far { logon: move first, world: move second, address, realms: [("Bench", 0u8)], characters: ["Bench"], mont: srp.prime() }
+}
+
+fn Far.close(move f: Far) needs { std.sys.Net } {
+    let Far { logon, world, .. } = move f
+    std.sys.Net.close_quiet(move logon)
+    std.sys.Net.close_quiet(move world)
+}
+
+/// Hangs up on everybody who has dialled. Then the sockets that are left are the program's own.
+fn Far.hang_up(f: Far) needs { std.sys.Net } { while refuse(f.logon) || refuse(f.world) {} }
+
+/// Hangs up on the first who waits at a door, if somebody does.
+priv fn refuse(door: std.os.Fd) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.accept_nonblocking(door) { .Ok(fd) => { std.sys.Net.close_quiet(move fd); true }, .Err(_) => false }
+}
+
+/// A second realm that is down, and a second character, both first in their lists: so there is a choice.
+fn Far.offer_more(mut f: Far) {
+    f.realms = [("Elsewhere", wire.REALM_OFFLINE), ("Bench", 0u8)]
+    f.characters = ["Decoy", "Bench"]
+}
+
+/// Gives each session one answer, if it waits for one.
+fn Far.answer<E: session.Ear>(mut f: Far, mut s: shard.Shard, limit: shard.Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = now_ms()
+    for i in 0u64..s.len() {
+        while f.lines.len() <= i { f.lines.push(Line { frames: wire.ServerFrames.new(), key: [0u8; 40], place: 0, said_ms: 0, syncs: 0 }) }
+        if f.hush == .Some((i, s.session(i).stage())) { continue }
+        let b = std.bytes.Bytes.new()
+        f.words(i, s.session(i), now, mut b)
+        if !b.is_empty() { hand(i, b, mut s, limit, mut ear) }
+    }
+}
+
+/// Gives a session bytes as its shard would that has read them.
+fn hand<E: session.Ear>(i: u64, d: [u8], mut s: shard.Shard, limit: shard.Limiter, mut ear: E) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    s.act(i, { mut one, now, mut out =>
+        one.bytes_for(i, d, now, mut out, mut ear)
+        one.turn(i, now, mut out, mut ear)
+    })
+    s.sent(i, limit, mut ear)
+}
+
+/// What session `i` hears next.
+priv fn Far.words(mut f: Far, i: u64, one: session.Session, now: u64, mut to: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    match one.stage() {
+        .Challenge => wire.put_challenge(mut to, f.half(one).public(), FAR_SALT, [0u8; 16]),
+        .Proof => {
+            let .Some(p) = one.proof else { return }
+            if f.half(one).accept(f.mont, p.view().a, p.view().m1) is .Some(yes) {
+                f.lines[i].key = yes.key
+                wire.put_proof_reply(mut to, yes.m2)
+            } else { wire.put_proof_refusal(mut to, 4) }
+        },
+        .Realms => {
+            let list: Vec<wire.Realm> = []
+            for (name, flags) in f.realms {
+                list.push(wire.Realm {
+                    icon: 0, locked: false, flags, name: name.clone(), address: f.address.clone(), population: 1.0, characters: 1, timezone: 1,
+                    id: (list.len() + 1).to_u8(), build: .None,
+                })
+            }
+            assert wire.put_realms(mut to, list)
+        },
+        .Seed => {
+            f.lines[i].frames = wire.ServerFrames.new()
+            f.say(i, wire.SMSG_AUTH_CHALLENGE, wire.auth_challenge(1, [0u8; 32]), mut to)
+            f.lines[i].frames.encrypt(srp.client_in(f.lines[i].key), srp.client_out(f.lines[i].key))
+        },
+        .Admission | .Queued => {
+            if f.queue > 0 {
+                if one.stage() is .Queued && f.lines[i].place == f.queue { return }
+                f.lines[i].place = f.queue
+                return f.say(i, wire.SMSG_AUTH_RESPONSE, wire.auth_queue(f.queue, 2), mut to)
+            }
+            f.say(i, wire.SMSG_AUTH_RESPONSE, wire.auth_ok(2), mut to)
+            wire.put_addon_info(mut b)
+            f.say(i, wire.SMSG_ADDON_INFO, b, mut to)
+        },
+        .Characters => {
+            let list: Vec<wire.Character> = []
+            for name in f.characters {
+                list.push(wire.Character {
+                    guid: 0x0001_0001 + list.len(), name: name.clone(), race: 1, class: 1, gender: 0, skin: 1, face: 1, hair: 1, hair_color: 1, beard: 1, level: 1,
+                    zone: 12, map: 0, x: HERE[0], y: HERE[1], z: HERE[2], guild: 0, flags: 0, customise: 0, first_login: false,
+                    pet_display: 0, pet_level: 0, pet_family: 0, gear: [wire.Gear { display: 0, slot: 0, glow: 0 }; 23],
+                })
+            }
+            assert wire.put_characters(mut b, list)
+            f.say(i, wire.SMSG_CHAR_ENUM, b, mut to)
+        },
+        .Entering => {
+            f.say(i, wire.SMSG_LOGIN_VERIFY_WORLD, wire.verify_world(wire.Place { map: 0, x: HERE[0], y: HERE[1], z: HERE[2], o: 0.0 }), mut to)
+            f.say(i, wire.SMSG_LOGIN_SETTIMESPEED, wire.time_speed(wire.GameTime { packed: 0x0c5d_0b40, speed: 0.01666667 }), mut to)
+            b.push_u32_le(2)
+            put_living(mut b, one.guid(), true)
+            put_living(mut b, wire.guid(.Unit, 299, 1), false)
+            f.say(i, wire.SMSG_UPDATE_OBJECT, b, mut to)
+            f.lines[i].said_ms = now
+        },
+        .LoggingOut => {
+            f.say(i, wire.SMSG_LOGOUT_RESPONSE, wire.logout_reply(wire.Logout { reason: 0, instant: true }), mut to)
+            f.say(i, wire.SMSG_LOGOUT_COMPLETE, [], mut to)
+        },
+        .InWorld => {
+            if f.still || now < f.lines[i].said_ms + WORDS_MS { return }
+            f.lines[i].said_ms = now
+            f.ask_time(i, mut to)
+        },
+        _ => (),
+    }
+}
+
+/// The server's half of this session's logon.
+priv fn Far.half(f: Far, one: session.Session) -> srp.Server {
+    srp.Server.new(f.mont, one.login.account, srp.verifier(f.mont, one.login.account, WORD, FAR_SALT), FAR_SALT, [3u8; 32])
+}
+
+/// Writes one packet for session `i`.
+fn Far.say(mut f: Far, i: u64, op: u16, body: [u8], mut to: std.bytes.Bytes) { assert f.lines[i].frames.seal(mut to, op, body) }
+
+fn Far.ask_time(mut f: Far, i: u64, mut to: std.bytes.Bytes) {
+    f.lines[i].syncs += 1
+    f.say(i, wire.SMSG_TIME_SYNC_REQ, wire.time_sync_ask(f.lines[i].syncs), mut to)
+}
+
+/// A block of an update that brings our own character or a creature into view, standing.
+priv fn put_living(mut b: std.bytes.Bytes, guid: u64, own: bool) {
+    b.push_byte(3)
+    wire.put_packed(mut b, guid)
+    b.push_byte(if own { 4 } else { 3 })
+    // It lives, and for our own character that it is us.
+    b.push_u16_le(if own { 0x21 } else { 0x20 })
+    // Movement flags, and a clock.
+    b.push_u32_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    for x in [HERE[0], HERE[1], HERE[2], 0.0] { b.push_u32_le(x.to_bits()) }
+    // How long it has fallen, and its nine speeds.
+    b.push_u32_le(0)
+    for x in [2.5f32, 7.0, 4.5, 4.72, 2.5, 7.0, 4.5, 3.14, 3.14] { b.push_u32_le(x.to_bits()) }
+    let words = [(fields.UNIT_BYTES0, 0x0000_0101u32), (fields.UNIT_HEALTH, 100u32), (fields.UNIT_MAX_HEALTH, 100u32), (fields.UNIT_LEVEL, 1u32)]
+    let blocks = words[3].0 / 32 + 1
+    b.push_byte(blocks.to_u8())
+    for k in 0u16..blocks {
+        let mask: u32 = 0
+        for w in words { if w.0 / 32 == k { mask = mask | (1u32 << (w.0 % 32).to_u32()) } }
+        b.push_u32_le(mask)
+    }
+    for w in words { b.push_u32_le(w.1) }
+}

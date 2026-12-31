@@ -4,7 +4,7 @@ A World of Warcraft 3.3.5a (build 12340) client in Blood, ported from [WrathPlus
 
 - Run `tools/check` before you call something done.
 - **Memory and CPU per client come first.** Anything every session pays for needs a reason. Shared data is loaded once and lent to sessions, never copied into them.
-- **The core is pure.** `srp`, `wire`, `fields`, `proto`, `world`, `session` and `realm` have `caps: []`: no sockets, clock, files or randomness. Time and random bytes come in as arguments. The same input always gives the same result.
+- **The core is pure.** `srp`, `wire`, `fields`, `proto`, `world` and `session` have `caps: []`: no sockets, clock, files or randomness. Time and random bytes come in as arguments. The same input always gives the same result.
 - **Nothing from the network may trap.** A trap ends the whole process and every client in it. Read with `std.bytes.Reader`, never index by a number from the wire, and use `@overflow(wrap)` for clocks and counters. Every decoder has a test that cuts its input at each length and one that feeds it junk.
 - **A bad packet is counted and skipped.** Only broken framing, a stale movement counter or Warden ends a session. One session's trouble never ends its shard.
 - **Port behaviour, not structure.** At the top of a ported file, name the WrathPlus files it comes from and what was left out. Bring their expected values along as tests, and break the port on purpose once to see the test fail.
@@ -14,7 +14,6 @@ A World of Warcraft 3.3.5a (build 12340) client in Blood, ported from [WrathPlus
 - **The lead commits and pushes.** Agents may read git (`git log`, `git diff`, `git show`), and change nothing: no add, commit, stash, checkout, reset or clean, since others have unfinished work in the same folder. Pushing and releasing is the owner's decision.
 - **Don't copy code from leyline or AzerothCore.** They are GPL; wrathblood is MIT or Apache-2.0. Running them as separate servers to test against is fine.
 - **Never use `pkill`, `killall` or a list from `pgrep` to end programs.** End what you started, by its process ID. On a Mac `pkill -f NAME -n` takes `-n` for a second pattern and ends every program of the owner that has "-n" in its command line: it happened here on 30 December 2026.
-- **`bench` only talks to this machine.** It opens thousands of connections, so it refuses any address that isn't loopback.
 
 ## Blood 0.0.26
 

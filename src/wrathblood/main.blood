@@ -1,56 +1,59 @@
-/// The program's command line.
+/// The program's command line. One program is what people start: `play` and `watch` go on in wrathblood-desktop and
+/// wrathblood-cameras beside it, which draw, so that a machine that only runs agents needs no graphics library.
 namespace wrathblood
 
 const VERSION: str = "wrathblood 0.2.0"
 
-/// A 3.3.5a client that runs many sessions in one process.
+const HELP: str = r#"A World of Warcraft 3.3.5a client, for people and for agents.
+
+  wrathblood setup           say where the game is and which server to play on
+  wrathblood play            play in a window
+  wrathblood watch [NAME]    watch a running character, or all of them
+  wrathblood agent           run one character for an agent, without a window
+  wrathblood host            run many characters for agents, behind one port
+
+Each of them takes --help."#
+
+/// What this program does itself. `agent`, `play` and `watch` read their own arguments.
 @derive(cli.Command)
 enum Cli {
-    @cli.Command(help: "Serve a scripted fake realm on 127.0.0.1 until Ctrl-C, then judge its clients.")
-    Realm(RealmArgs),
-    @cli.Command(help: "Log many sessions in to a realm on this machine and measure them.")
-    Bench(BenchArgs),
-    @cli.Command(help: "Log one session in and say what happens, until Ctrl-C.")
-    One(OneArgs),
-    @cli.Command(help: "Play many sessions in several processes, behind one port on 127.0.0.1.")
+    @cli.Command(help: "Say where the game is and which server to play on. Without options it asks.")
+    Setup(SetupArgs),
+    @cli.Command(help: "Run many characters for agents in several processes, behind one port on 127.0.0.1.")
     Host(HostArgs),
     @cli.Command(help: "One of a host's processes. Only a host starts it.")
     Worker(WorkerArgs),
-    @cli.Command(help: "Play one session with an agent's control port, in place of a WrathPlus client.")
-    Play(PlayArgs),
 }
-
-/// `play` has flags of its own: see launch.blood. This one only appears in the list of commands.
-@derive(cli.Command)
-struct PlayArgs {}
 
 /// Something the user can put right. Printed as it is.
 struct Refused { why: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Posix, luavm.Lua, nav.Detour } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys, luavm.Lua, nav.Detour } {
         let given = std.os.args()
-        // These read their own arguments: a flag of WrathPlus's client could hold a password, which must
-        // not come back in an error.
-        if given.len() > 0 && (given[0] == "play" || is_client_flag(given[0])) {
-            return if given[0] == "play" { played(given[1..]) } else { played(given) }
-        }
-        let args = try { cli.parse_versioned<Cli>("wrathblood", VERSION, std.os.args())? } catch {
-            cli.Usage { message, code, .. } => {
-                if code == 0u8 { let _ = try std.sys.Stdio.write_out("$message\n") } else { std.sys.Stdio.eprintln(message) }
-                return code
-            }
-        }
+        let word = if given.is_empty() { "--help" } else { given[0].clone() }
+        if word is "--help" | "-h" | "help" { to_person("$HELP\n"); return 0 }
         try {
-            match args {
-                .Realm(a) => serve(a)?,
-                .Bench(a) => bench(a)?,
-                .One(a) => one(a)?,
-                .Host(a) => host(a)?,
-                .Worker(a) => worker(a)?,
-                .Play(_) => play_one([])?,
+            match word {
+                "--version" | "-V" => { to_person("$VERSION\n"); 0 },
+                "play" => window(given[1..])?,
+                "watch" => hand_over("wrathblood-cameras", watched(given[1..]))?,
+                // Its flags are those of WrathPlus's client, whose launchers put nothing before them. One of them could hold a
+                // password, so what is wrong there is never repeated.
+                "agent" => play_one(given[1..])?,
+                _ if word.starts_with("--") => play_one(given)?,
+                "setup" | "host" | "worker" => match cli.parse_versioned<Cli>("wrathblood", VERSION, given)? {
+                    .Setup(a) => { let code = setup(a)?; to_person("\nNow play with:  wrathblood play\n"); code },
+                    .Host(a) => host(a)?,
+                    .Worker(a) => worker(a)?,
+                },
+                _ => fail Refused { why: "there is no command $word\n\n$HELP" },
             }
         } catch {
+            cli.Usage { message, code, .. } => {
+                if code == 0u8 { to_person("$message\n") } else { std.sys.Stdio.eprintln(message) }
+                code
+            },
             Refused { why } => {
                 std.sys.Stdio.eprintln("wrathblood: $why")
                 2
@@ -63,36 +66,51 @@ pub fn main() -> u8 {
     }
 }
 
-/// Whether this is a flag that WrathPlus's client has. Its launchers put nothing before them, so
-/// `wrathblood --server ..` is `wrathblood play --server ..`.
-priv fn is_client_flag(a: str) -> bool { a.starts_with("--") && a != "--help" && a != "--version" }
-
-priv fn played(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, luavm.Lua, nav.Detour } {
-    try { play_one(args)? } catch {
-        Refused { why } => {
-            std.sys.Stdio.eprintln("wrathblood: $why")
-            2
-        },
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln(if path.is_empty() { "wrathblood: $kind" } else { "wrathblood: $path: $kind" })
-            1
-        },
+/// `play`: the window. Whoever has not said yet where the game is gets asked first.
+priv fn window(args: [str]) -> u8 needs { std.sys.Host, std.sys.ProcSys } fails { Refused, std.sys.IoError } {
+    let asks_nothing = args.any({ a => a is "--help" | "-h" | "--version" })
+    if !asks_nothing && Places.known().data.is_empty() {
+        if !std.sys.Stdio.is_tty(0) { fail Refused { why: NOT_SET_UP.clone() } }
+        to_person("First, where is the game?\n")
+        let _ = setup(SetupArgs {})?
+        to_person("\n")
     }
+    hand_over("wrathblood-desktop", args)?
 }
 
-/// So many seconds after `from`, in nanoseconds. Any number may be typed, and past the end of the
-/// clock means for ever.
-fn after(from: u64, seconds: u64) -> u64 { from.saturating_add(seconds.saturating_mul(1_000_000_000)) }
+/// The flags of the cameras for `watch`: a name is who to look at, and nothing said is everybody. It opens a window, unless
+/// the pictures are to go elsewhere.
+fn watched(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.any({ a => a is "--help" | "-h" | "--version" }) { return args.to_vec() }
+    let named = !args.is_empty() && !args[0].starts_with("--")
+    if named { out.push("--look"); out.push(args[0].clone()) }
+    for a in args[(if named { 1 } else { 0 })..] { out.push(a.clone()) }
+    if args.is_empty() { out.push("--wall"); out.push("*") }
+    // Whoever only names a character, or nobody, wants to see something.
+    if (named || args.is_empty()) && !args.any({ a => a is "--window" | "--pipe" | "--picture" | "--port" }) { out.push("--window") }
+    out
+}
 
-/// The password, which must never be an argument: anyone on the machine can list those.
-fn password(variable: str, file: Option<str>, otherwise: Option<str>) -> str
-    needs { std.sys.Env, std.sys.Fs } fails { Refused } {
-    if file is .Some(path) {
-        let text: Option<str> = try std.sys.Fs.read_text(path)
-        if text is .None { fail Refused { why: "can't read the password file $path" } }
-        return (text ?? "").trim()
+/// Goes on as another program from this one's folder.
+priv fn hand_over(name: str, args: [str]) -> u8 needs { std.sys.Host, std.sys.ProcSys } fails { Refused, std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let whole: str = (try std.sys.Fs.resolve(me)).ok() ?? me
+    let slash = (try whole.rfind("/")).ok() ?? 0
+    let path = "${whole[..slash]}/$name"
+    if !is_file(path) { fail Refused { why: "$path is missing. It belongs beside wrathblood: build it with tools/build" } }
+    let argv: Vec<str> = [path.clone()]
+    for a in args { argv.push(a.clone()) }
+    // What `setup` kept, for a program that only looks at the variables.
+    let places = Places.known()
+    let vars = std.sys.Env.vars()
+    // The last makes macOS give freed memory back at once: some 300 MB less for a window.
+    for (k, v) in [("WOW_DATA", places.data.clone()), ("WOW_LOCALE", places.locale.clone()), ("MallocLargeCache", "0")] {
+        if v.is_empty() || std.sys.Env.var_non_empty(k) is .Some(_) { continue }
+        vars.retain({ x => x.0 != k })
+        vars.push((k.clone(), v.clone()))
     }
-    if std.sys.Env.var(variable) is .Some(p) { return p }
-    if otherwise is .Some(p) { return p.clone() }
-    fail Refused { why: "no password: put it in $$$variable or in a file, and name that with --password-file" }
+    let .Some(env) = (try std.sys.EnvMap.from(vars)).ok() else { fail Refused { why: "a variable of the environment can't be passed on" } }
+    let _ = try std.sys.exec_replace(path, argv, env)
+    fail Refused { why: "can't start $path" }
 }

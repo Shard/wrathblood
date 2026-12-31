@@ -13,7 +13,6 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `motion` | Movement as functions of time: walking, falling, swimming, paths | yes |
 | `world` | What one session knows: objects, and later items, spells and groups | yes |
 | `session` | The life of one client as a state machine: bytes and time in, bytes out | yes |
-| `realm` | A scripted fake realm that checks what clients send | yes |
 | `shard` | Sockets, timers and threads: many sessions on one worker | no |
 | `archive` | The client's MPQ archives and their patch order | files |
 | `gamedata` | Read-only game tables, shared by every session | yes |
@@ -49,7 +48,7 @@ A client talks to servers that somebody else runs, and one bad server must not h
 
 - **Fill the memory.** One packet may be 8 MiB, and a server could begin one for every session. All sessions of a shard together may hold 64 MiB of unfinished packets, and 1 GiB of what they see (`shard.Config.max_unfinished`, `max_objects_bytes`). One session sees at most 8,192 objects. When a limit is passed, the session that holds the most loses its connection and logs in again.
 - **Fill one place of the index.** Objects are found by their GUID through a hash, and the server chooses the GUIDs. Each session's hash starts from 16 secret random bytes, so nobody can choose GUIDs that all fall on the same place and make every lookup slow (`world.Objects.keyed`).
-- **Waste our time with small packets.** Some packets hold many others, packed: one KB can unpack to 350,000 empty ones. Such a packet may have 1,024 in it and 64 KiB unpacked (`src/proto/moves_packed.blood`), and of a path we keep 1,000 points. Servers send a few dozen. Our fake realm at its worst takes a third of a core this way and holds other sessions up for 22 ms.
+- **Waste our time with small packets.** Some packets hold many others, packed: one KB can unpack to 350,000 empty ones. Such a packet may have 1,024 in it and 64 KiB unpacked (`src/proto/moves_packed.blood`), and of a path we keep 1,000 points. Servers send a few dozen. In a trial, a server that did its worst took a third of a core this way and held other sessions up for 22 ms.
 
 ## One turn of a shard
 
@@ -59,7 +58,7 @@ A client talks to servers that somebody else runs, and one bad server must not h
 4. Run the timer of each session that is due.
 5. Send each session's output once. What the socket doesn't take waits in that session's own buffer, up to a limit; past it, the session is dropped.
 
-A session that plays has a listener, `session.Ear`, which hears each packet after `world` and gets one turn after each round. `game.Crew` is that listener for a whole shard. Sessions without one, as `bench` runs them, pay nothing for it. Whoever gives orders, a Lua function or the host, borrows a character between two turns with `Crew.lend`. What needs files or time, such as a route, leaves the shard as a wish and comes back as an answer.
+A session that plays has a listener, `session.Ear`, which hears each packet after `world` and gets one turn after each round. `game.Crew` is that listener for a whole shard. Sessions without one pay nothing for it. Whoever gives orders, a Lua function or the host, borrows a character between two turns with `Crew.lend`. What needs files or time, such as a route, leaves the shard as a wish and comes back as an answer.
 
 **The area under a character's feet** comes from the client's own maps and not from the server, which says it only at login. `game/chart.blood` reads the areas and the roofs of one tile, 1 to 40 KB, on the thread that finds routes, and all sessions of the process share it. For that the client's archives are open, which takes about 35 MB, and they are closed when nobody has needed them for a minute. Between two maps a character keeps its own data, so nobody asks for its level and hears 0.
 
@@ -67,7 +66,7 @@ An idle session wakes only for server data and its ping every 30 seconds. One li
 
 ## The program
 
-`play` and a worker of `host` run the same turn (`src/wrathblood/engine.blood`), for one session or some hundred. It waits once for everything: the game's sockets, the ports' sockets, the earliest deadline, and routes.
+`agent` and a worker of `host` run the same turn (`src/wrathblood/engine.blood`), for one session or some hundred. It waits once for everything: the game's sockets, the ports' sockets, the earliest deadline, and routes.
 
 - **Two threads.** One serves all sessions. The other has the navigation maps, once for the process, and finds routes. Each session has one question there at a time, so nobody waits long for one that asks without end.
 - **Lua runs on the thread of all sessions**, so every run has a limit in instructions, and so have all handlers of one tick together. What takes longer than 20 ms is followed by a rest four times as long, 10 seconds at most, in which the other sessions have the thread. A session whose handlers use their limit up gets half as many turns each time, down to one in ten seconds, and gets them back when it behaves.
@@ -87,10 +86,12 @@ The same parts serve all of these, and each pays only for what it uses.
 | Use | What runs |
 |---|---|
 | Agents, by the hundred | `wrathblood host`: no pictures, no interface |
-| Playing by hand | `wrathblood-desktop`: one session, drawn in the same process on every frame, with the game's own interface |
-| Watching or streaming agents | `wrathblood-cameras` beside a host |
+| Playing by hand | `wrathblood play`: one session, drawn in the same process on every frame, with the game's own interface |
+| Watching or streaming agents | `wrathblood watch` beside a host |
 | Recording agents | A packet recording, which is small and needs no graphics card, drawn later from any angle. Or a camera's pictures, piped into an encoder |
 | Watching a fight between players | A camera on the players that are ours, or on a character of its own that stands there |
+
+People start one program, `wrathblood`. Its `play` and `watch` go on as wrathblood-desktop and wrathblood-cameras from the same folder, because those two contain the graphics library and a machine that only runs agents doesn't need it.
 
 We offer simple outputs and leave the rest to the programs that use them. No video encoder, no overlays, no accounts for streaming sites.
 
@@ -105,7 +106,7 @@ With 1,000 characters that play by themselves in the eight starting areas, some 
 
 ## The interface
 
-Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the pictures and the fonts are read from his install, and his addons from `AddOns` in his folder. What we have written is what lies under them: widgets, events and some 2,500 functions and methods. `wrathblood-desktop` draws it, and `wrathblood play --interface` runs the same without a picture, for agents that want an addon and for tests.
+Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the pictures and the fonts are read from his install, and his addons from `AddOns` in his folder. What we have written is what lies under them: widgets, events and some 2,500 functions and methods. `wrathblood-desktop` draws it, and `wrathblood agent --interface` runs the same without a picture, for agents that want an addon and for tests.
 
 - **Who has none pays little.** The interface of a session is a list that is empty for agents. They keep the light frames of `luavm`, and nobody looks for events that only windows wait for.
 - **An agent's code finds the same names without it.** A session without windows has most of their functions too, the client's texts, and a small stand-in for each window that agents ask about: `StaticPopup1:IsShown()` says whether that question would be open, and nothing is drawn (`agentapi/stand_ins.blood`). That is 8 KB of Lua for a session and 6 to 8 MB for a process.
@@ -141,7 +142,7 @@ Only the window program has sound (`src/sound`, `src/desktop/ears.blood`). For a
 
 ## Cameras
 
-Agents' clients never draw. Their pictures come from a program of their own, `wrathblood-cameras`, that draws what a client sees only while somebody watches. [CAMERAS.md](CAMERAS.md) says how to use it.
+Agents' clients never draw. Their pictures come from `wrathblood watch`, which draws what a client sees only while somebody watches. [CAMERAS.md](CAMERAS.md) says how to use it.
 
 - **One program, any number of cameras.** It opens the graphics card once and loads land, models and textures once for all of its cameras. A camera has a size, a frame rate and something to look at. Adding one near another costs little more than its draws. One thread draws. Others read files, play recordings and send pictures out.
 - **What a camera can look at:** one client, from behind it or from its eyes; a place, seen through whichever clients are near it; a recording; or a wall of many small views in one picture. It can change from one to another while it runs.

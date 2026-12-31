@@ -1,25 +1,23 @@
 # Cameras
 
-`wrathblood-cameras` draws what clients see while somebody watches: a client from behind or through its eyes, a place near one, many in one picture, or a recording. It gives pictures, live streams and plain frames, and leaves the rest to the program that uses them. It is a program of its own, so programs that play characters need no graphics card.
+`wrathblood watch` draws what clients see while somebody watches: a client from behind or through its eyes, a place near one, many in one picture, or a recording. It gives pictures, live streams and plain frames, and leaves the rest to the program that uses them. It is a program of its own, so programs that play characters need no graphics card.
 
 ## Start it
 
 ```sh
-blood build cameras.main -o out/wrathblood-cameras
-export WOW_DATA=~/wow/Data                                            # the Data folder of a 3.3.5a client
-
-out/wrathblood-cameras --look alice --window                          # drag to turn, wheel for distance
-out/wrathblood-cameras --look alice --picture alice.png               # one picture, and done
-out/wrathblood-cameras --recording hunt.azbwrpk --at 60 --window
-out/wrathblood-cameras --look alice --pipe - --bare \
+wrathblood watch                                              # everyone in one picture
+wrathblood watch alice                                        # drag to turn, wheel for distance
+wrathblood watch alice --picture alice.png                    # one picture, and done
+wrathblood watch --recording hunt.azbwrpk --at 60 --window
+wrathblood watch alice --pipe - --bare \
     | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x720 -r 30 -i - alice.mp4
 ```
 
-It finds the clients of `wrathblood host`, `wrathblood play` and `wrathblood-desktop` by itself, and they may come and go. `--help` lists the rest.
+It finds the clients of `wrathblood host`, `wrathblood agent` and `wrathblood play` by itself, and they may come and go. `--help` lists the rest.
 
-- **What a client is called:** in `host` by its name in the roster (`alice`), in `play` and `wrathblood-desktop` by its character's name (`Alice`), once that is in a world.
+- **What a client is called:** in `host` by its name in the roster (`alice`), in `agent` and `play` by its character's name (`Alice`), once that is in a world.
 - **Where they meet:** in a folder that only you can open. `--views DIR` names another, for the clients and for the cameras. A client with `--views none` can't be watched.
-- **To make a recording:** `wrathblood play --record hunt.azbwrpk`, or `wrathblood host --record DIR` for a file of each session. It has a client's whole session, and it is complete once the client has ended.
+- **To make a recording:** `wrathblood agent --record hunt.azbwrpk`, or `wrathblood host --record DIR` for a file of each session. It has a client's whole session, and it is complete once the client has ended.
 
 ## Add cameras while it runs
 
@@ -27,7 +25,7 @@ Its first line of output is `{"port":17990,"streams":17991,"token":".."}`. Set `
 
 ```sh
 export WRATHBLOOD_CAMERAS_TOKEN=$(openssl rand -hex 24)
-out/wrathblood-cameras --port 17990 --stream-port 17991 &
+wrathblood watch --port 17990 --stream-port 17991 &
 api() { curl -s -H "Authorization: Bearer $WRATHBLOOD_CAMERAS_TOKEN" "$@"; }
 
 api localhost:17990/sessions                                          # who can be watched
@@ -50,7 +48,7 @@ While the cameras run, `GET /screenshot` and `GET /stream` on a client's control
 ```sh
 agent() { curl -s -H "Authorization: Bearer $WOW_AGENT_TOKEN" "$@"; }
 
-agent localhost:17980/s/alice/screenshot -o alice.png                 # `host`; with `play` just /screenshot
+agent localhost:17980/s/alice/screenshot -o alice.png                 # `host`; with `agent` just /screenshot
 agent "localhost:17980/s/alice/stream?fps=30"                         # says where the stream is, with a 307
 ```
 

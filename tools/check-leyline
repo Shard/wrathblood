@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Real sessions on a real server: one by itself, and then 60 in two processes behind one port.
+
+  tools/check-leyline PROGRAM DIR
+
+tools/check runs this. PROGRAM is wrathblood, and DIR a folder for the server's state and all logs. The server is a
+leyline of its own on this machine (see tools/leyline.py for the variables), with new accounts and characters.
+What it must see:
+
+  - one character is made, enters the world and leaves it, twice, and none of its packets is misread
+  - 60 sessions of a host go into the world by themselves
+  - one of the two processes is killed: its 30 come back at the same ports, and the other 30 don't notice
+  - the server restarts, and all come back
+  - one session is deleted, and Lua answers another
+  - neither the token nor the password is in a log
+  - all programs end with 0 and leave no process behind
+"""
+import concurrent.futures, json, os, re, secrets, signal, sys, time
+
+sys.dont_write_bytecode = True
+import leyline
+from leyline import P
+
+COUNT, EACH = 60, 30
+KINDS = [("Human", "Warrior"), ("Dwarf", "Hunter"), ("NightElf", "Druid"), ("Draenei", "Shaman"), ("Orc", "Warrior"), ("Scourge", "Warlock"), ("Tauren", "Hunter"), ("BloodElf", "Paladin")]
+
+
+def who(i):
+    return leyline.named("Ck", i)
+
+
+def must(so, why):
+    if not so:
+        raise RuntimeError(why)
+
+
+def is_there(port, name):
+    """Waits until the character of this port is in the world, and is the right one."""
+    port.till(lambda: port.lua("return UnitName('player'), UnitLevel('player')")[:2] == [name, 1], 30, f"{name} isn't in the world")
+
+
+class Check:
+    def __init__(self, program, folder):
+        self.program, self.dir, self.began, self.running = program, folder, time.time(), []
+        # The first token opens the host's port and all sessions there. A session's own port takes only the session's.
+        self.token, self.theirs, self.password = secrets.token_hex(24), secrets.token_hex(24), secrets.token_hex(8)
+        os.makedirs(folder + "/home")
+        logon, world, self.agent_port, self.host_port, *self.ports = leyline.free_ports(4 + COUNT)
+        self.realm = leyline.Leyline(folder, logon, world)
+        # A home of its own, or the programs would read what their owner has set up for himself.
+        self.env = dict(os.environ, WOW_AGENT_TOKEN=self.token, CHECK_TOKEN=self.theirs, CHECK_PASSWORD=self.password, WRATHPLUS_HOME=folder + "/home")
+
+    def say(self, what):
+        print(f"{time.time() - self.began:5.1f} {what}", flush=True)
+
+    def launch(self, name, flags):
+        process, port = P.launch(self.program, flags, self.dir, name, self.realm.address, self.env)
+        self.running.append(process)
+        return process, P.Port(f"http://127.0.0.1:{port}", self.token)
+
+    def end(self, process, name):
+        """Ends a program, which must log its sessions out and give 0."""
+        wrong = leyline.stop(process)
+        self.running.remove(process)
+        must(not wrong, f"{name} {wrong}")
+
+    def log(self, name):
+        with open(f"{self.dir}/{name}.log", errors="replace") as log:
+            return log.read()
+
+    def one(self):
+        """One character by itself. The second time it is there already, and the flags have no command before them, as WrathPlus's launchers write them."""
+        login = ["--account", "CHECK", "--password-env", "CHECK_PASSWORD", "--agent-port", str(self.agent_port)]
+        for name, flags in (("first", ["agent", *login]), ("second", [*login, "--character", "Ckalone", "--enter-world"])):
+            process, port = self.launch(name, flags)
+            if name == "first":
+                leyline.make_character(port, "Ckalone", *KINDS[0])
+                leyline.enter_world(port, "Ckalone")
+            is_there(port, "Ckalone")
+            self.end(process, f"the {name} agent")
+            packets = re.search(r"session: (\d+) packets in \((\d+) malformed\)", self.log(name))
+            must(packets and int(packets[1]) > 20 and packets[2] == "0", f"the {name} agent misread packets: {packets and packets[0]}")
+        self.say(f"one character went into the world and out again, twice: {packets[0]}")
+
+    def host(self, name, characters):
+        """Starts a host whose sessions go into the world by themselves if `characters`, and else wait at the character screen."""
+        sessions = [dict(name=who(i).lower(), account=f"CHECK{i}", password_env="CHECK_PASSWORD", token_env="CHECK_TOKEN", port=self.ports[i], **({"character": who(i)} if characters else {})) for i in range(COUNT)]
+        with open(f"{self.dir}/{name}.json", "w") as f:
+            json.dump({"sessions": sessions}, f)
+        return self.launch(name, ["host", "--port", str(self.host_port), "--roster", f"{self.dir}/{name}.json", "--per-worker", str(EACH), "--home", self.dir + "/home", "--views", "none"])
+
+    def workers(self):
+        """The processes that the host has started, in order."""
+        return [int(x) for x in re.findall(r" host: worker \d+ is process (\d+), for ", self.log("host"))]
+
+    def all_at(self, port, count, where="InWorld", seconds=60, stay=()):
+        """Waits until there are so many sessions and all are in the world, or `where` else. Those of `stay` may never be missing."""
+        end = time.time() + seconds
+        while True:
+            now = {s["name"]: s["state"] for s in port.get("/sessions")["sessions"]}
+            lost = [name for name in stay if now.get(name) != where]
+            must(not lost, f"{len(lost)} sessions of the other process are gone too: {lost[:5]}")
+            there = [name for name, state in now.items() if state == where]
+            if len(there) == len(now) == count:
+                return set(there)
+            if time.time() > end:
+                out = [s for s in port.get("/sessions")["sessions"] if s["state"] != where]
+                raise RuntimeError(f"{len(there)} of {count} sessions are at {where} after {seconds} s, and these aren't: {json.dumps(out)[:1500]}")
+            time.sleep(0.05)
+
+    def many(self):
+        process, port = self.host("maker", False)
+        own = lambda i: P.Port(f"http://127.0.0.1:{self.ports[i]}", self.theirs)
+        self.all_at(port, COUNT, "CharSelect")
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: leyline.make_character(own(i), who(i), *KINDS[i % len(KINDS)], patience=20), range(COUNT)))
+        self.end(process, "the first host")
+        self.say(f"{COUNT} characters are made")
+
+        process, port = self.host("host", True)
+        everybody = self.all_at(port, COUNT)
+        workers = self.workers()
+        must(len(workers) == 2, f"the host has {len(workers)} processes")
+        self.say(f"{COUNT} sessions are in the world, in two processes")
+
+        os.kill(workers[0], signal.SIGKILL)
+        port.till(lambda: sum(s["state"] != "InWorld" for s in port.get("/sessions")["sessions"]) >= EACH, 10, "nobody has noticed the killed process")
+        stay = {s["name"] for s in port.get("/sessions")["sessions"] if s["state"] == "InWorld"}
+        must(len(stay) == COUNT - EACH, f"{len(stay)} sessions are left after one of two processes was killed")
+        self.all_at(port, COUNT, stay=stay)
+        must(len(self.workers()) == 3, "the killed process was not started again")
+        back = next(i for i in range(COUNT) if who(i).lower() not in stay)
+        is_there(own(back), who(back))
+        self.say(f"one process was killed: its {EACH} sessions are back, and the others never left")
+
+        wrong = leyline.stop(self.realm.process)
+        must(not wrong, f"the server {wrong}")
+        port.till(lambda: not any(s["state"] == "InWorld" for s in port.get("/sessions")["sessions"]), 30, "sessions stay in a world that is gone")
+        self.realm.start()
+        self.all_at(port, COUNT)
+        self.say("the server was restarted, and all are back")
+
+        port.ask("DELETE", f"/sessions/{who(7).lower()}")
+        must(self.all_at(port, COUNT - 1) == everybody - {who(7).lower()}, "another session was deleted")
+        must(P.Port(f"{port.base}/s/{who(8).lower()}", self.token).lua("return 6 * 7") == [42], "no answer from Lua")
+        workers = self.workers()
+        self.end(process, "the host")
+        left = [pid for pid in workers if alive(pid)]
+        must(not left, f"the host has left processes behind: {left}")
+        self.say("one session was deleted, Lua answers, and the host has ended")
+
+    def run(self):
+        self.realm.make_accounts(["CHECK", *(f"CHECK{i}" for i in range(COUNT))], self.password)
+        self.realm.start()
+        self.say(f"the server is process {self.realm.process.pid} at {self.realm.address}")
+        self.one()
+        self.many()
+        wrong = leyline.stop(self.realm.process)
+        must(not wrong, f"the server {wrong}")
+        for name in ("first", "second", "maker", "host"):
+            for secret, what in ((self.token, "token"), (self.theirs, "sessions' token"), (self.password, "password")):
+                must(secret not in self.log(name), f"the {what} is in the log of {name}")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1].startswith("-"):
+        P.fail(__doc__)
+    lacking = leyline.lacking("WOW_DATA")
+    if lacking:
+        P.fail(f"set {' and '.join(lacking)}")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    check = Check(sys.argv[1], sys.argv[2])
+    try:
+        check.run()
+    except Exception as why:
+        for name in ("realm", "first", "second", "maker", "host"):
+            if os.path.exists(f"{check.dir}/{name}.log"):
+                print(f"--- the end of {name}.log\n" + "\n".join(check.log(name).splitlines()[-8:]))
+        print(f"FAILED: {why}")
+        return 1
+    finally:
+        for process in [*check.running, check.realm.process]:
+            if process:
+                leyline.stop(process, 20)
+    print(f"one session twice, and {COUNT} through a killed process and a restarted server, all well")
+    return 0
+
+
+sys.exit(main())
