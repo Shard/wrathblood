@@ -86,11 +86,20 @@ Models, textures and tables don't come from the server. Players need the mod's f
 
 Addons get the same Lua as in the game. wrathblood runs the game's own interface files, so what they need is mostly there. The gaps are listed under [What's missing](../README.md#whats-missing).
 
+### Models in windows
+
+`SetModel` shows any model by its file, one from a mod too, as in the original client:
+
+- `PlayerModel` and `DressUpModel` show the whole figure from the front, with light.
+- `Model` looks through one of the file's own cameras: 0 is the portrait and 1 the whole figure. A file without cameras is seen flat, with its middle in the lower left corner of the frame, and `SetModelScale` and `SetPosition` count.
+- A `Model` has no light until you call `SetLight`, so most things in it are black.
+- Most creatures get their skin from a table and are white when loaded by file. `SetCreature` on a `PlayerModel` shows them with it.
+
 ## Not there yet
 
 - A file that lies in your client's folder as it is, outside of a mod, isn't loaded. Put it into a mod.
 - The list of addons before you enter the world doesn't show those that come with a mod.
-- A model that an addon loads by its file name (`SetModel`) isn't drawn. Those of units are.
+- A model in a window always plays a sequence from its beginning, whatever `SetSequenceTime` says, and has no fog.
 
 ## How it works
 
