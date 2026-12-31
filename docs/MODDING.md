@@ -135,9 +135,20 @@ end
 
 - `PlayModAnimation(unit, name [, ms])`: Begins it, or goes in at `ms`. It gives 1, or nil and why not. Any unit will do that you see and whose model has the animation.
 - `StopModAnimation(unit)`: Ends it.
-- `GetModAnimation(unit)`: The name, how many milliseconds it is in, and how long it is, or nothing.
+- `GetModAnimation(unit)`: What it plays, by your addon or by the server: the name, how many milliseconds it is in, and how long it is, or nothing.
 
-They're only there with mods on. For everybody to see it, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. On Leyline: `world.emote(player, 600, 10)`. Whoever doesn't have the mod sees no animation then.
+They're only there with mods on.
+
+For everybody to see it, the server has to play it. On Leyline a mod does that with `world.play`:
+
+```lua
+world.play(player, "spin/dance", { emote = 10 })
+world.play(friend, "spin/dance", { emote = 10, with = player, ahead = 1.4, turn = math.pi })
+```
+
+All see the same moment, also those who come later. The second one is seen in front of the player and turned to them, without going there. That way you can make scenes with two or more. Whoever doesn't have the mod sees the `emote`. Leyline's guide has the rest.
+
+On other servers, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. Whoever doesn't have the mod sees no animation then.
 
 ## Mods from the server
 
