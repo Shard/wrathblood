@@ -78,10 +78,24 @@ uint32_t lv_ui_has_class (uint64_t h, uint32_t class) {
 }
 
 /* A native with a method's name that some other package answers: the one table it returns is the
-   lines of the tooltip, and the interface puts them there. */
+   lines of the tooltip, and the interface puts them there. It hears of it too when there is none. */
+static int no_lines (lua_State *L) {
+  lua_settop(L, 1);
+  lua_pushboolean(L, 0);
+  return lv_ask(L, LV_UI_LINES);
+}
+
 static int lines_native (lua_State *L) {
   int n = lv_native(L);
-  if (n != 1 || !lua_istable(L, -1)) return n;
+  if (n < 0) return n;
+  if (n != 1 || !lua_istable(L, -1)) {
+    if (lua_istable(L, 1) && lua_checkstack(L, 2)) {
+      lua_pushcfunction(L, no_lines);
+      lua_pushvalue(L, 1);
+      lua_call(L, 1, 0);
+    }
+    return n;
+  }
   lua_insert(L, 2);
   lua_settop(L, 2);
   return lv_ask(L, LV_UI_LINES);
