@@ -1,0 +1,176 @@
+/// Lets a server's mods run Lua in the interface, once the player allows it: `wrathblood setup --server-mods on`. What
+/// they send then runs like an addon of the player's, so it's for servers that one trusts.
+///
+/// This is our own reader of what Leyline sends to the addon that it has for Blizzard's client. Everything goes over addon
+/// messages with the prefix LEY, which the server has to whoever gets them seem to whisper to himself:
+///
+/// | From the server | |
+/// |---|---|
+/// | `?` | Is anybody there? |
+/// | `c` mod `\1` i/n `\1` text | Piece i of n of a mod's code, which takes the place of what it had. No code: the mod is gone |
+/// | `s` mod `\1` text | A text for it |
+/// | `t` mod `\1` i/n `\1` text | A piece of a value for it, a table for one |
+///
+/// | To the server | |
+/// |---|---|
+/// | `hello 2` | We are here, and know tables |
+/// | `m` mod `\1` text | A text for the server's half of the mod |
+/// | `u` mod `\1` i/n `\1` text | A piece of a value for it |
+///
+/// A value is `n1.5;` for a number, `"text"`, `T`, `F`, or `{` with each key and its value `}`.
+namespace wrathblood
+
+const SERVER_MODS_CODE: str = r#"
+local PREFIX, MOST_SENT, MOST_PIECES, DEEPEST = "LEY", 16384, 20000, 16
+local mods, coming = {}, {}
+local ear = CreateFrame("Frame")
+
+local function tell(text) SendAddonMessage(PREFIX, text, "WHISPER", UnitName("player")) end
+local function complain(name, why) DEFAULT_CHAT_FRAME:AddMessage("mod " .. name .. ": " .. tostring(why), 1, 0.4, 0.4) end
+
+-- Values as text, and back.
+local MARKS = { ["\\"] = "\\\\", ['"'] = '\\"', ["\0"] = "\\0", ["\1"] = "\\1", ["\n"] = "\\n", ["\r"] = "\\r" }
+local PLAIN = { ["\\"] = "\\", ['"'] = '"', ["0"] = "\0", ["1"] = "\1", n = "\n", r = "\r" }
+local function write(v, out, deep)
+  local kind = type(v)
+  if kind == "boolean" then out[#out + 1] = v and "T" or "F"
+  elseif kind == "string" then out[#out + 1] = '"' .. v:gsub('[%z\1\n\r\\"]', MARKS) .. '"'
+  elseif kind == "number" then
+    if v - v ~= 0 then error("server.send: a number has no value", 0) end
+    out[#out + 1] = "n" .. ((v % 1 == 0 and v > -1e15 and v < 1e15) and ("%d"):format(v) or ("%.17g"):format(v)) .. ";"
+  elseif kind == "table" then
+    if deep == DEEPEST then error("server.send: too many tables within tables", 0) end
+    out[#out + 1] = "{"
+    for k, x in pairs(v) do write(k, out, deep + 1) write(x, out, deep + 1) end
+    out[#out + 1] = "}"
+  else error("server.send: a " .. kind .. " can't be sent", 0) end
+end
+-- The value at a place and where the next one begins, or nothing when there is none.
+local function read(s, at, deep)
+  local first = s:sub(at, at)
+  if first == "T" then return true, at + 1 end
+  if first == "F" then return false, at + 1 end
+  if first == "n" then
+    local stop = s:find(";", at, true)
+    local v = stop and tonumber(s:sub(at + 1, stop - 1))
+    if v and v - v == 0 then return v, stop + 1 end
+  elseif first == '"' then
+    local parts, from = {}, at + 1
+    while true do
+      local stop = s:find('[\\"]', from)
+      if not stop then return end
+      parts[#parts + 1] = s:sub(from, stop - 1)
+      if s:sub(stop, stop) == '"' then return table.concat(parts), stop + 1 end
+      parts[#parts + 1] = PLAIN[s:sub(stop + 1, stop + 1)]
+      from = stop + 2
+    end
+  elseif first == "{" and deep < DEEPEST then
+    local all, k, v = {}
+    at = at + 1
+    while s:sub(at, at) ~= "}" do
+      k, at = read(s, at, deep + 1)
+      if not at then return end
+      v, at = read(s, at, deep + 1)
+      if not at then return end
+      all[k] = v
+    end
+    return all, at + 1
+  end
+end
+
+local function send(name, v)
+  if v == nil then error("server.send(text or table)", 3) end
+  if type(v) ~= "table" then v = tostring(v) end
+  local room = math.min(200, 240 - #name)
+  if type(v) == "string" and #v <= room and not v:find("[%z\1\n\r]") then return tell("m" .. name .. "\1" .. v) end
+  local out = {}
+  write(v, out, 0)
+  local s, cuts, from = table.concat(out), {}, 1
+  if #s > MOST_SENT then error("server.send: that is " .. #s .. " bytes, and " .. MOST_SENT .. " is the most", 3) end
+  while from <= #s do
+    local to = math.min(from + room - 1, #s)
+    -- No letter of several bytes is cut in two.
+    while to > from and to < #s and s:byte(to + 1) >= 128 and s:byte(to + 1) < 192 do to = to - 1 end
+    cuts[#cuts + 1] = s:sub(from, to)
+    from = to + 1
+  end
+  for i, piece in ipairs(cuts) do tell("u" .. name .. "\1" .. i .. "/" .. #cuts .. "\1" .. piece) end
+end
+
+local function stop(name)
+  local m = mods[name]
+  mods[name] = nil
+  for _, f in ipairs(m and m.frames or {}) do f:UnregisterAllEvents() f:SetScript("OnUpdate", nil) f:Hide() end
+end
+-- Each mod has names of its own over those of the game. Only those that slash commands go by have to be everybody's.
+local function start(name, code)
+  stop(name)
+  if code == "" then return end
+  local run, why = loadstring(code, "@" .. name .. "/client.lua")
+  if not run then return complain(name, why) end
+  local m = { hears = {}, frames = {} }
+  setfenv(run, setmetatable({
+    CreateFrame = function(...)
+      local f = CreateFrame(...)
+      m.frames[#m.frames + 1] = f
+      return f
+    end,
+    server = {
+      on = function(f)
+        if type(f) ~= "function" then error("server.on(function)", 2) end
+        m.hears[#m.hears + 1] = f
+      end,
+      send = function(v) send(name, v) end,
+    },
+  }, {
+    __index = _G,
+    __newindex = function(own, k, v) if type(k) == "string" and k:find("^SLASH_") then _G[k] = v else rawset(own, k, v) end end,
+  }))
+  mods[name] = m
+  local ok, wrong = pcall(run)
+  if not ok then complain(name, wrong) end
+end
+local function hear(name, v)
+  for _, f in ipairs(mods[name] and mods[name].hears or {}) do
+    local ok, why = pcall(f, v)
+    if not ok then complain(name, why) end
+  end
+end
+
+-- Pieces come in order. One that is missing spoils the whole.
+local function gather(kind, text)
+  local name, i, n, piece = text:match("^([^\1]+)\1(%d+)/(%d+)\1(.*)$")
+  if not name then return end
+  i, n = tonumber(i), tonumber(n)
+  local key = kind .. name
+  if i == 1 then coming[key] = {} end
+  local had = coming[key]
+  if not had or #had ~= i - 1 or n > MOST_PIECES then coming[key] = nil return end
+  had[i] = piece
+  if i == n then coming[key] = nil return name, table.concat(had) end
+end
+
+ear:RegisterEvent("PLAYER_ENTERING_WORLD")
+ear:RegisterEvent("CHAT_MSG_ADDON")
+ear:SetScript("OnEvent", function(_, event, prefix, text, way, sender)
+  if event == "PLAYER_ENTERING_WORLD" then
+    -- Whoever has the server's own addon needs no second one.
+    if IsAddOnLoaded("Leyline") then return ear:UnregisterAllEvents() end
+    return tell("hello 2")
+  end
+  -- From anybody else it would be a player who wants his code run here.
+  if prefix ~= PREFIX or way ~= "WHISPER" or sender ~= UnitName("player") then return end
+  local kind, rest = text:sub(1, 1), text:sub(2)
+  if text == "?" then return tell("hello 2") end
+  if kind == "s" then
+    local name, said = rest:match("^([^\1]+)\1(.*)$")
+    if name then hear(name, said) end
+  elseif kind == "c" or kind == "t" then
+    local name, whole = gather(kind, rest)
+    if not name then return end
+    if kind == "c" then return start(name, whole) end
+    local v, past = read(whole, 1, 0)
+    if past == #whole + 1 then hear(name, v) end
+  end
+end)
+"#

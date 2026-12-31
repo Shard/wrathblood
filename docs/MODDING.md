@@ -19,10 +19,11 @@ A mod is a folder, and the same one works for [Leyline](https://github.com/Shard
 ```
 mods.d/
   spin/
-    main.lua                                    the server's half, for Leyline
+    main.lua, client.lua                        for Leyline: see below
     client/
       tables.json                               new and changed rows of the game's tables
       Creature/Wolf/WolfSkinDiseased.blp        any file, under the name the game has for it
+      Interface/AddOns/Spin/Spin.toc            an addon that comes with the mod
 ```
 
 A file there takes the place of the game's own, or adds a new one: models, textures, sounds, maps, whole `.dbc` files, the interface's Lua and XML. Letter case doesn't matter.
@@ -67,16 +68,28 @@ Most mods only need a few rows of a table, so you write just those:
 
 An animation can have any number up to 65535, as long as the model has it.
 
+## Mods from the server
+
+A server's mods can run Lua in your interface, if you allow it:
+
+```sh
+wrathblood setup --server-mods on
+```
+
+**It runs like any addon of yours, so only allow it for servers you trust.** It's off unless you turn it on, and `WOW_SERVER_MODS=on` or `off` does so for one start. It works with `--mods` or without it.
+
+On [Leyline](https://github.com/Shard/leyline) that is the `client.lua` in a mod's folder: [its guide](https://github.com/Shard/leyline/blob/master/docs/MODDING.md#client-code) shows how it talks with the server's half. You don't need Leyline's addon for it. If you have it in `~/.wrathblood/AddOns`, it does the work instead.
+
+Models, textures and tables don't come from the server. Players need the mod's folder for those.
+
 ## What an addon can do
 
 Addons get the same Lua as in the game. wrathblood runs the game's own interface files, so what they need is mostly there. The gaps are listed under [What's missing](../README.md#whats-missing).
 
-With Leyline's addon in `~/.wrathblood/AddOns`, mods can also send Lua from the server: see [its guide](https://github.com/Shard/leyline/blob/master/docs/MODDING.md#client-code).
-
 ## Not there yet
 
 - A file that lies in your client's folder as it is, outside of a mod, isn't loaded. Put it into a mod.
-- `client` can't hold an addon. It belongs into `~/.wrathblood/AddOns`.
+- The list of addons before you enter the world doesn't show those that come with a mod.
 - A model that an addon loads by its file name (`SetModel`) isn't drawn. Those of units are.
 
 ## How it works
