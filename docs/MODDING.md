@@ -95,6 +95,10 @@ A mod can give a model new animations. Nothing of the model is replaced, and one
 
 If something is wrong, wrathblood says which file and line it was and why, and starts without that animation.
 
+### Try it out
+
+Type `/reload` in the game after you've changed something. That reads all mods' animations, models and textures anew, new ones too, and the interface with its addons. If something is wrong, the chat says what, and everything stays as it was. Rows in `tables.json`, sounds, icons, buildings and land need a new start.
+
 ### Look at the bones
 
 ```sh
@@ -133,7 +137,7 @@ end
 - `StopModAnimation(unit)`: Ends it.
 - `GetModAnimation(unit)`: The name, how many milliseconds it is in, and how long it is, or nothing.
 
-They're only there when a mod brings animations. For everybody to see it, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. On Leyline: `world.emote(player, 600, 10)`. Whoever doesn't have the mod sees no animation then.
+They're only there with mods on. For everybody to see it, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. On Leyline: `world.emote(player, 600, 10)`. Whoever doesn't have the mod sees no animation then.
 
 ## Mods from the server
 
