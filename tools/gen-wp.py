@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes src/wp from WrathPlus's Lua library for agents, one file for each module, word for word.
+"""Writes src/wp from WrathPlus's Lua library for agents, one file for each module, word for word but for FIXES.
 
 Usage: tools/gen-wp.py WRATHPLUS/crates/wrathplus-agent
 
@@ -8,6 +8,17 @@ The order and the globals come from BUILT_IN in its src/env.rs.
 import os
 import re
 import sys
+
+# Where the library itself is wrong: the module, its text, and ours. Each also has a line in docs/WRATHPLUS-ISSUES.md. When
+# WrathPlus has changed such a place, this stops, and somebody looks whether it is still needed.
+FIXES = [
+    # A shaman below level 4 has only Lightning Bolt, which his rotation keeps for mobs farther than 8 yards. He counts as one
+    # who fights from range and so never swung: with a mob on him he stood there until he was dead or somebody else killed it.
+    ("combat", '(u.distance < 5 and select(2, UnitClass("player")) == "HUNTER")', '(u.distance < 5 and (select(2, UnitClass("player")) == "HUNTER" or select(2, UnitClass("player")) == "SHAMAN"))'),
+    # A spell refused for want of a line of sight was left alone for 4 seconds, then 8, up to 60. `Combat` waits for three such
+    # refusals before it leaves the target, so a caster with one spell stood before a wall for minutes.
+    ("rotation", '"not enough", "moving" }', '"not enough", "moving", "line of sight" }'),
+]
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "wp")
 
@@ -26,10 +37,16 @@ def main():
             os.remove(os.path.join(HERE, old))
     for name, _ in modules:
         text = open(os.path.join(agent, "lua", "wp", name + ".lua"), encoding="utf-8").read()
+        fixed = [f for f in FIXES if f[0] == name]
+        for _, theirs, ours in fixed:
+            if text.count(theirs) != 1:
+                sys.exit(f"{name}.lua has changed where we fix it: {theirs}")
+            text = text.replace(theirs, ours)
         if '"##' in text or "\r" in text:
             sys.exit(f"{name}.lua doesn't fit into a raw string")
         with open(os.path.join(HERE, name + "_lua.blood"), "w", encoding="utf-8") as out:
-            out.write(f"/// `wp.{name}`, word for word from WrathPlus's crates/wrathplus-agent/lua/wp/{name}.lua, MIT or\n")
+            but = " but for FIXES in tools/gen-wp.py," if fixed else ""
+            out.write(f"/// `wp.{name}`, word for word{but} from WrathPlus's crates/wrathplus-agent/lua/wp/{name}.lua, MIT or\n")
             out.write("/// Apache-2.0. Written by tools/gen-wp.py: don't change it here.\n")
             out.write(f'namespace wp\n\nconst {name.upper()}_LUA: str = r##"{text}"##\n')
     rows = "".join(f'        .{{ name: "{n}", global: "{g}", text: {n.upper()}_LUA }},\n' for n, g in modules)
