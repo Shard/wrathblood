@@ -153,7 +153,7 @@ fn get_container_item_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm
     let known = template_of(c, entry)
     if known is .Some(t) { push_icon(vm, goods, t.display) } else { vm.push_nil() }
     vm.push((if entry == 0 { 0u32 } else { c.see.stack(item) }).to_f64())
-    push_flag(vm, c.game.play.bags.locked(at) || is_held(m, at) || letter_has(m, at) || lot_has(c, m, at) || is_paper(m, at))
+    push_flag(vm, is_taken(c, m, at))
     vm.push(if known is .Some(t) && t.worn != 0 { t.quality.to_f64() } else { -1.0 })
     push_flag(vm, c.see.field(item, fields.ITEM_FLAGS) & 0x200 != 0 || (known is .Some(t) && t.page != 0))
     push_flag(vm, known is .Some(t) && t.flags & 4 != 0)
@@ -266,6 +266,41 @@ fn lock_told(mut m: Mind, at: play.At, now: u64) {
     let (bag, slot) = lua_place(at)
     if bag is .Some(b) { m.events.int(b.to_i64()) }
     m.events.int(slot.to_i64())
+    // What lies there `locks_settle` looks up: whoever tells this may not know.
+    if !m.setting.windows { return }
+    m.need_front()
+    if m.agents.front[0].locks.len() < MOST_LOCKS { m.agents.front[0].locks.push((at, 0)) }
+}
+
+/// Far more than a player can lock at once.
+const MOST_LOCKS: u64 = 64
+
+/// Whether something has hold of what lies here, and nothing else may be done with it.
+fn is_taken(c: game.Call, m: Mind, at: play.At) -> bool { c.game.play.bags.locked(at) || is_held(m, at) || letter_has(m, at) || lot_has(c, m, at) || is_paper(m, at) }
+
+/// Says ITEM_UNLOCKED of each thing that was locked, as soon as nothing has hold of it any more, with the place
+/// where it lies by then (0x707020). The game's own sets of equipment wait for it: until then they take neither that
+/// place nor what lies there.
+fn locks_settle(c: game.Call, mut m: Mind) {
+    if m.agents.front.is_empty() || m.agents.front[0].locks.is_empty() { return }
+    let told: Vec<u64> = []
+    for (was, known) in std.mem.take(mut m.agents.front[0].locks) {
+        let item = if known != 0 { known } else { c.see.item_at(was) }
+        if item == 0 || told.contains(item) { continue }
+        let place: Option<play.At> = if c.see.item_at(was) == item { .Some(was) } else { .None }
+        if place is .None { c.see.each_item(.Everywhere, { at, guid => if guid == item { place = .Some(at) }; place is .None }) }
+        // It was used up, sent away or destroyed.
+        let .Some(at) = place else { continue }
+        if is_taken(c, m, at) {
+            if !m.agents.front[0].locks.any({ x => x.1 == item }) { m.agents.front[0].locks.push((at, item)) }
+            continue
+        }
+        told.push(item)
+        m.events.add("ITEM_UNLOCKED", c.now)
+        let (bag, slot) = lua_place(at)
+        if bag is .Some(b) { m.events.int(b.to_i64()) }
+        m.events.int(slot.to_i64())
+    }
 }
 
 /// Whether the wrapping paper that waits for its thing lies here.
@@ -288,6 +323,7 @@ fn drop_held(mut m: Mind, now: u64) {
     m.things.held = .Nothing
     cursor_told(mut m, now)
     if was is .Item { at, .. } { lock_told(mut m, at, now) }
+    if was is .Vault { .. } { m.events.add("GUILDBANK_ITEM_LOCK_CHANGED", now) }
     // Its frame shows what is left of it.
     if was is .VaultMoney(_) { m.events.add("GUILDBANK_UPDATE_MONEY", now) }
 }
@@ -296,6 +332,7 @@ fn hold(mut m: Mind, x: Held, now: u64) {
     m.things.held = x
     cursor_told(mut m, now)
     if x is .Item { at, .. } { lock_told(mut m, at, now) }
+    if x is .Vault { .. } { m.events.add("GUILDBANK_ITEM_LOCK_CHANGED", now) }
 }
 
 fn get_cursor_info(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
@@ -410,8 +447,7 @@ fn click_place(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
         },
         .Vault { tab, place, count, .. } => {
             let _ = c.game.play.bank.take_item(tab, place, .Some(at), count, mut c.kit.tx)
-            m.things.held = .Nothing
-            cursor_told(mut m, c.now)
+            drop_held(mut m, c.now)
             true
         },
         .Nothing => {
@@ -430,6 +466,9 @@ fn click_place(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
 }
 
 priv fn is_worn_place(at: play.At) -> bool { at.bag == play.OURSELVES && (at.slot < play.FIRST_PACK || (at.slot >= play.FIRST_BANK_BAG && at.slot < 74)) }
+
+/// Where a bag itself is worn, in the bank too.
+priv fn is_bag_place(at: play.At) -> bool { is_worn_place(at) && at.slot >= play.FIRST_BAG }
 
 /// Moves an item, or asks first when it would bind.
 priv fn move_or_ask(mut c: game.Call, mut m: Mind, from: play.At, to: play.At, count: u32, sure: bool) -> bool {
@@ -525,7 +564,7 @@ priv fn grips(c: game.Call, spell: u32, t: proto.items.Template) -> bool {
     has_effect(c, spell, 155) && c.see.spell(spell) is .Some(s) && s.item_class() == t.class.to_i32() && t.subclass < 32 && s.item_subclass_mask() & (1u32 << t.subclass) != 0
 }
 
-priv fn has_effect(c: game.Call, spell: u32, kind: u32) -> bool {
+fn has_effect(c: game.Call, spell: u32, kind: u32) -> bool {
     let .Some(s) = c.see.spell(spell) else { return false }
     for i in 0u64..3 { if s.effect(i) is .Some(e) && e.kind() == kind { return true } }
     false
@@ -647,8 +686,9 @@ fn put_item_in_bag(mut c: game.Call, mut m: Mind, vm: luavm.Vm, backpack: bool) 
             vm.push_nil()
             return 1
         }
-        let is_bag = template_of(c, entry) is .Some(t) && t.worn == 18
-        if place == at || is_bag || is_worn_place(at) {
+        // What we wear on us goes into the bag. WrathPlus wants to put it in the bag's place, and the server refuses.
+        let is_bag = (template_of(c, entry) is .Some(t) && t.worn == 18) || is_bag_place(at)
+        if place == at || is_bag {
             if count == 0 { let _ = click_place(mut c, mut m, place) }
             vm.push(1.0)
             return 1
@@ -659,10 +699,11 @@ fn put_item_in_bag(mut c: game.Call, mut m: Mind, vm: luavm.Vm, backpack: bool) 
         }
         bag = place.slot
     }
-    if count == 0 { let _ = c.game.play.bags.store_item(at, bag, c.see, mut c.kit.tx) } else {
-        // Slot 255 lets the server look for one.
-        let _ = c.game.play.bags.split_item(at, play.At { bag, slot: 255 }, count, c.see, mut c.kit.tx)
-    }
+    let inside = if backpack { at.bag == play.OURSELVES && at.slot >= play.FIRST_PACK && at.slot < play.FIRST_BANK } else { at.bag == bag }
+    // Slot 255 lets the server look for one.
+    if count != 0 { let _ = c.game.play.bags.split_item(at, play.At { bag, slot: 255 }, count, c.see, mut c.kit.tx) }
+    // What is there already only goes back: the server would do nothing and say nothing.
+    else if !inside { let _ = c.game.play.bags.store_item(at, bag, c.see, mut c.kit.tx) }
     drop_held(mut m, c.now)
     vm.push(1.0)
     1
