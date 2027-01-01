@@ -88,6 +88,8 @@ fn language_name(id: u32) -> str {
     }
 }
 
+const WHISPERED_KEPT: u64 = 10
+
 /// The word for a channel's news. Empty for what the client doesn't say.
 fn notice_word(what: u8, changed: bool, away: bool) -> str {
     match what {
@@ -165,6 +167,18 @@ priv fn Mind.tell_chat(mut m: Mind, n: play.ChatNote, c: game.Call) {
     }
 }
 
+/// Whom we whisper with, the newest last, for the names that the window completes.
+priv fn Mind.note_whisper(mut m: Mind, name: [u8]) {
+    if !m.setting.windows || m.agents.front.is_empty() || name.is_empty() { return }
+    let who = std.text.from_utf8_lossy(name)
+    m.agents.front[0].whispered.retain({ x => x != who })
+    if m.agents.front[0].whispered.len() >= WHISPERED_KEPT {
+        let oldest = m.agents.front[0].whispered[0].clone()
+        m.agents.front[0].whispered.retain({ x => x != oldest })
+    }
+    m.agents.front[0].whispered.push(who)
+}
+
 priv fn Mind.tell_heard(mut m: Mind, k: play.Kept, c: game.Call) {
     let at = c.now
     let shared: view play.Shared = c.kit.shared
@@ -185,6 +199,10 @@ priv fn Mind.tell_heard(mut m: Mind, k: play.Kept, c: game.Call) {
             let kind = play.kind_name(l.kind)
             if kind.is_empty() { return }
             m.events.add("CHAT_MSG_$kind", at)
+            if kind == "WHISPER" || kind == "WHISPER_INFORM" {
+                // `speaker` says "Unknown" of one whose name we don't know.
+                if !l.name.is_empty() { m.note_whisper(l.name) } else if shared.player(l.sender) is .Some(p) { m.note_whisper(p.name) }
+            }
             // Gestures and the server's own lines are in no language, whatever they say of themselves.
             let language = if l.kind == proto.chat.EMOTE || l.kind == proto.chat.SYSTEM || l.kind == proto.chat.MONSTER_EMOTE || l.kind == proto.chat.BOSS_EMOTE { proto.chat.UNIVERSAL } else { l.language }
             if l.achievement != 0 { m.events.bytes(achievement_words(c, l.text, l.achievement, l.sender).view_of()) } else {
@@ -369,7 +387,8 @@ priv fn Mind.tell_party(mut m: Mind, n: play.PartyNote, last: bool, mut c: game.
             let pet = if has & proto.group.HAS_PET_AURAS != 0 { c.game.play.party.pet_of(who, true) ?? 0 } else { 0 }
             if pet != 0 && !c.see.known(pet) { m.for_tokens("UNIT_AURA", pet, c) }
         },
-        .Chime | .BecameRaid => (),
+        .Chime => (),
+        .BecameRaid => m.events.add("PARTY_CONVERTED_TO_RAID", at),
         .ReadyCheck { who, .. } => {
             m.events.add("READY_CHECK", at)
             let t = tokens_of(c, m, who)
@@ -603,6 +622,19 @@ priv fn Mind.tell_opponent(mut m: Mind, place: u8, what: str, at: u64) {
 /// The word for a place of `play.Opponents`.
 fn opponent_token(place: u8) -> str { if place < 5 { "arena${place + 1}" } else { "arenapet${place - 4}" } }
 
+/// Asks for the names of all on the board, and says whether we have them.
+priv fn ask_board_names(mut c: game.Call) -> bool {
+    let who: Vec<u64> = []
+    c.game.play.battles.with_board({ b =>
+        let (players, fighters) = (b.players, b.fighters)
+        while players.next() is .Some(r) { who.push(r.player) }
+        while fighters.next() is .Some(r) { who.push(r.player) }
+    })
+    let all = true
+    for x in who { if !c.ask(.Player, x, x) { all = false } }
+    all
+}
+
 priv fn Mind.tell_battles(mut m: Mind, n: play.BattleNote, last: bool, mut c: game.Call) -> bool {
     let at = c.now
     match n {
@@ -612,7 +644,12 @@ priv fn Mind.tell_battles(mut m: Mind, n: play.BattleNote, last: bool, mut c: ga
         },
         .Listed(w) => m.events.add(match w { .MasterRandom => "NPC_PVPQUEUE_ANYWHERE", .Anywhere => "PVPQUEUE_ANYWHERE_SHOW", .Master => "BATTLEFIELDS_SHOW" }, at),
         .Closed => m.events.add("BATTLEFIELDS_CLOSED", at),
-        .Score => m.events.add("UPDATE_BATTLEFIELD_SCORE", at),
+        .Score => {
+            // A side shows by a name's race, so the board is told of once all of its names are here. The server sends it
+            // to everybody at the end of a battle: a session that never looked at such things asks for none.
+            if !m.agents.front.is_empty() && !ask_board_names(mut c) && !last { return false }
+            m.events.add("UPDATE_BATTLEFIELD_SCORE", at)
+        },
         .Positions => m.events.add("WORLD_MAP_UPDATE", at),
         .Says(l) => m.line(l.key(), [], at),
         .SaysWho { line, player } => return m.line_about(line.key(), player, true, last, mut c),
@@ -727,24 +764,26 @@ priv fn Mind.tell_finder(mut m: Mind, n: play.FinderNote, last: bool, mut c: gam
     true
 }
 
-/// "Naxxramas (25 Player)" and its kind. WrathPlus has the words of MapDifficulty for the bracket; that
-/// table isn't loaded, so it is the map's name alone.
+/// The welcome and the warnings name a raid with how hard it is, "Naxxramas (25 Player)"; that it was reset, or not,
+/// is said of the map alone. ui_instance.rs.
 priv fn Mind.tell_instances(mut m: Mind, n: play.InstanceNote, c: game.Call) {
     let at = c.now
     match n {
         .Bound => m.events.add("UPDATE_INSTANCE_INFO", at),
         .Difficulty { .. } | .Here { .. } => m.events.add("PLAYER_DIFFICULTY_CHANGED", at),
         .Warned { ms, .. } => m.events.add(if ms > 0 { "INSTANCE_LOCK_START" } else { "INSTANCE_LOCK_STOP" }, at),
-        .Welcome { map, seconds, locked, extended, .. } => {
+        .Welcome { map, difficulty, seconds, locked, extended } => {
             m.events.add("RAID_INSTANCE_WELCOME", at)
-            if c.see.tables.data.map(map) is .Some(x) { m.events.bytes(x.name()) } else { m.events.str("") }
+            if c.see.tables.data.map(map) is .Some(x) { m.events.dungeon(x.name(), difficulty_key(c, map, difficulty)) } else { m.events.str("") }
             m.events.int(seconds.to_i64())
             m.events.int(if locked { 1i64 } else { 0i64 })
             m.events.int(if extended { 1i64 } else { 0i64 })
         },
         .Says(l) => m.line(l.key(), [], at),
-        .SaysMap { line, map, number, .. } => if c.see.tables.data.map(map) is .Some(x) {
-            m.line(line.key(), [.Text(x.name()), .Num(number.to_i64())], at)
+        .SaysMap { line, map, difficulty, number } => if c.see.tables.data.map(map) is .Some(x) {
+            let warns = line is .ResetHours || line is .ResetMinutes || line is .ResetSoon || line is .RaidExpired
+            let key = if warns { difficulty_key(c, map, difficulty) } else { b"" }
+            m.line(line.key(), [.Dungeon(x.name(), key), .Num(number.to_i64())], at)
         },
         .CorpseOutside => m.events.add("CORPSE_IN_INSTANCE", at),
         .Bosses => {

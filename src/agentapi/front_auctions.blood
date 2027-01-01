@@ -6,6 +6,7 @@
 /// Different here: a search carries the order that was chosen, as the game's does (0x59c0dc) and WrathPlus's
 /// doesn't, so the server sorts the whole of it. The page that comes is sorted here again, as in the game
 /// (0x59e449): not every server means the same by each column.
+/// New here: an addon can have the whole house in one answer (getAll), which WrathPlus never asks for.
 namespace agentapi
 
 /// Of a session. Places in the lists are 0 for what was searched, 1 for our bids and 2 for our lots, as Lua's
@@ -19,6 +20,8 @@ struct AuctionMind {
     sells: Option<LotDraft> = .None,
     /// The window shows where lots are made, so a right click on a thing in a bag puts it there.
     selling: bool = false,
+    /// From when the whole house may be asked for again.
+    all_from_ms: u64 = 0,
 }
 
 @derive(Copy)
@@ -28,6 +31,9 @@ struct LotSort { list: u8, key: u8, back: bool }
 struct LotDraft { at: play.At, item: u64, entry: u32 }
 
 const LOT_KEYS: [str; 11] = ["level", "quality", "buyoutthenbid", "duration", "status", "name", "minbidbuyout", "seller", "bid", "quantity", "buyout"]
+
+/// The game lets the whole house be asked for every quarter of an hour.
+const ALL_AGAIN_MS: u64 = 900_000
 
 /// The kinds of the menu on the left by ItemClass, and whether each opens. Names come from that file.
 const LOT_CLASSES: [(u32, bool); 12] = [
@@ -68,8 +74,8 @@ fn AuctionFn.doc(f: AuctionFn) -> str {
         .GetAuctionItemClasses => "GetAuctionItemClasses() -> names",
         .GetAuctionItemSubClasses => "GetAuctionItemSubClasses(classIndex) -> names",
         .GetAuctionInvTypes => "GetAuctionInvTypes(classIndex, subClassIndex) -> token, shown, ...",
-        .CanSendAuctionQuery => "CanSendAuctionQuery([\"type\"]) -> 1 or nil",
-        .QueryAuctionItems => "QueryAuctionItems(\"name\", minLevel, maxLevel, invTypeIndex, classIndex, subClassIndex, page, usable, quality)",
+        .CanSendAuctionQuery => "CanSendAuctionQuery([\"type\"]) -> canQuery, canQueryAll: 1 or nil",
+        .QueryAuctionItems => "QueryAuctionItems(\"name\", minLevel, maxLevel, invTypeIndex, classIndex, subClassIndex, page, usable, quality [, getAll])",
         .GetOwnerAuctionItems => "GetOwnerAuctionItems([page])",
         .GetBidderAuctionItems => "GetBidderAuctionItems([page])",
         .StartAuction => "StartAuction(minBid, buyout, runTime, stackSize, numStacks)",
@@ -119,28 +125,35 @@ priv fn lot_worth(c: game.Call, l: proto.auctions.Lot, key: u8) -> (u64, str) {
     }
 }
 
+/// What a list is sorted by here. More than a page of what was searched is the whole house, which stays as it came:
+/// an addon reads it row by row, and to sort it for each would take for ever. Our lots and bids come without pages.
+priv fn sorts_of(c: game.Call, m: Mind, place: u64) -> Vec<LotSort> {
+    let sorts: Vec<LotSort> = []
+    if place == 0 && lots_of(c, place).0 > proto.auctions.PAGE.to_u64() { return sorts }
+    for s in m.agents.front[0].auction.sorts { if s.list.to_u64() == place { sorts.push(s) } }
+    sorts
+}
+
 /// The rows of a list in the order that the window shows them.
 priv fn lots_shown(c: game.Call, m: Mind, place: u64) -> Vec<u64> {
     let count = lots_of(c, place).0
-    let sorts: Vec<LotSort> = []
-    for s in m.agents.front[0].auction.sorts { if s.list.to_u64() == place { sorts.push(s) } }
+    let sorts = sorts_of(c, m, place)
+    if sorts.is_empty() { return [i for i in 0u64..count] }
     let rows: Vec<(u64, Vec<(u64, str)>)> = Vec.with_capacity(count)
     for i in 0u64..count {
         let worth: Vec<(u64, str)> = []
         if raw_lot(c, place, i) is .Some(l) { for s in sorts { worth.push(lot_worth(c, l, s.key)) } }
         rows.push((i, move worth))
     }
-    if !sorts.is_empty() {
-        rows.sort_by({ (a: (u64, Vec<(u64, str)>), b: (u64, Vec<(u64, str)>)) -> std.Ordering =>
-            let o = std.Ordering.Equal
-            for k in 0u64..std.num.min(sorts.len(), std.num.min(a.1.len(), b.1.len())) {
-                if !(o is .Equal) { break }
-                let x = match a.1[k].0.cmp(b.1[k].0) { .Equal => a.1[k].1.cmp(b.1[k].1), y => y }
-                o = if sorts[k].back { match x { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } else { x }
-            }
-            if o is .Equal { a.0.cmp(b.0) } else { o }
-        })
-    }
+    rows.sort_by({ (a: (u64, Vec<(u64, str)>), b: (u64, Vec<(u64, str)>)) -> std.Ordering =>
+        let o = std.Ordering.Equal
+        for k in 0u64..std.num.min(sorts.len(), std.num.min(a.1.len(), b.1.len())) {
+            if !(o is .Equal) { break }
+            let x = match a.1[k].0.cmp(b.1[k].0) { .Equal => a.1[k].1.cmp(b.1[k].1), y => y }
+            o = if sorts[k].back { match x { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } else { x }
+        }
+        if o is .Equal { a.0.cmp(b.0) } else { o }
+    })
     let out: Vec<u64> = Vec.with_capacity(rows.len())
     for r in rows { out.push(r.0) }
     out
@@ -148,9 +161,9 @@ priv fn lots_shown(c: game.Call, m: Mind, place: u64) -> Vec<u64> {
 
 /// The row and the lot at a place of the window, counted from 1.
 fn lot_at(c: game.Call, m: Mind, place: u64, n: f64) -> Option<(u64, proto.auctions.Lot)> {
-    let rows = lots_shown(c, m, place)
-    if !(n >= 1.0) || n >= rows.len().to_f64() + 1.0 { return .None }
-    let row = rows[n.to_u64() - 1]
+    let count = lots_of(c, place).0
+    if !(n >= 1.0) || n >= count.to_f64() + 1.0 { return .None }
+    let row = if sorts_of(c, m, place).is_empty() { n.to_u64() - 1 } else { lots_shown(c, m, place)[n.to_u64() - 1] }
     let l = raw_lot(c, place, row)?
     .Some((row, l))
 }
@@ -317,7 +330,7 @@ fn AuctionFn.call(f: AuctionFn, mut c: game.Call, mut m: Mind, goods: Goods, vm:
         .CanSendAuctionQuery => {
             let can = place != 0 || (if c.game.play.auctions.house is .Some(h) { h.view_of()[0].may_search(c.now) } else { true })
             push_flag(vm, can)
-            vm.push_nil()
+            push_flag(vm, can && place == 0 && c.game.play.auctions.house is .Some(_) && c.now >= m.agents.front[0].auction.all_from_ms)
             2
         },
         .QueryAuctionItems => {
@@ -336,8 +349,10 @@ fn AuctionFn.call(f: AuctionFn, mut c: game.Call, mut m: Mind, goods: Goods, vm:
                 slot: if row_place(vm, 4, LOT_PLACES.len()) is .Some(i) { LOT_PLACES[i].0 } else { proto.auctions.ANY },
                 class: if class is .Some(i) { LOT_CLASSES[i].0 } else { proto.auctions.ANY }, subclass: kind,
                 quality: if quality >= 0.0 && quality < 8.0 { quality.to_u32() } else { proto.auctions.ANY }, usable: switch_at(vm, 8, false),
+                all: switch_at(vm, 10, false),
             }
-            let _ = c.game.play.auctions.search(s, count_at(vm, 7), c.now, mut c.kit.tx)
+            if s.all && c.now < m.agents.front[0].auction.all_from_ms { return 0 }
+            if c.game.play.auctions.search(s, count_at(vm, 7), c.now, mut c.kit.tx) is .None && s.all { m.agents.front[0].auction.all_from_ms = c.now.saturating_add(ALL_AGAIN_MS) }
             0
         },
         .GetOwnerAuctionItems => { let _ = c.game.play.auctions.ask(.Ours, count_at(vm, 1), mut c.kit.tx); 0 },
