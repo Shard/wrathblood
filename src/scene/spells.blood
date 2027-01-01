@@ -23,9 +23,8 @@
 /// - A missile whose target goes away flies on to where that was last.
 /// - Who starts to cast and is never heard of again stops two seconds after he should have ended.
 /// - What rains on an area is read from its table.
-/// Left out: sounds, shaking cameras, the bending of bows, the arcs of thrown things (the scripts of
-/// SpellMissileMotion), what bounces off a shield, and what shows when somebody gains a level, gets
-/// on a mount or changes his shape.
+/// - Missiles sway as their scripts say (courses.blood), and what is thrown by hand flies in an arc.
+/// Left out: shaking cameras, what bounces off a shield, and what shows when somebody changes his shape.
 namespace scene
 
 @derive(Copy, Eq, Show)
@@ -53,6 +52,8 @@ pub struct SpellNews {
     pub at: Option<[f32; 3]> = .None
     /// What was shot, a row of ItemDisplayInfo.
     pub ammo: u32 = 0
+    /// How steeply it was thrown, in radians, and for how many milliseconds it flies, if the server says so.
+    pub thrown: Option<(f32, u32)> = .None
 }
 fn SpellNews.again(n: SpellNews) -> SpellNews { SpellNews { hits: n.hits.clone(), misses: n.misses.clone(), ..n } }
 
@@ -67,6 +68,8 @@ priv const MOST_NEWS: u64 = 1024
 priv const RELEASE_MS: f64 = 250.0
 /// What should fly farther than so many yards is there at once.
 priv const FARTHEST: f32 = 2000.0
+/// No missile flies for longer, in milliseconds.
+priv const LONGEST_FLIGHT: f64 = 60000.0
 /// The animation of something that flies.
 priv const IN_FLIGHT: u16 = 144
 
@@ -116,6 +119,11 @@ struct Shot {
     impact: u32
     lands: u32
     tones: Tones
+    course: u32
+    /// How steeply it is thrown, as a tangent, or 0.
+    steep: f32
+    /// For how long it flies, if the server said so, or 0.
+    long_ms: u32
 }
 
 /// Something on its way. `target` 0 flies to a place on the ground.
@@ -125,8 +133,12 @@ struct Flight {
     target: u64
     miss: u8
     spell: u32
+    /// Where it is, where it would be if it flew straight, and from where to where that is.
     at: models.Vec3
+    on: models.Vec3
+    start: models.Vec3
     aim: models.Vec3
+    /// Where its nose points.
     way: models.Vec3
     /// When it arrives, when it left, and when it was last moved.
     ends: f64
@@ -139,6 +151,12 @@ struct Flight {
     lands: u32
     serial: u32
     tones: Tones
+    course: u32 = NO_KIT
+    /// Which of those that fly for one target it is. Only the first does something when it arrives.
+    nth: u32 = 0
+    speed: f32 = 0.0
+    faster: f32 = 1.0
+    steep: f32 = 0.0
 }
 
 /// A model that a spell put into the world by itself. The light on it is that of the unit `like`.
@@ -261,6 +279,8 @@ priv fn Cast.heed(mut t: Cast, mut c: Costumes, n: SpellNews, now: f64) {
         return
     }
     let s = t.stages_for(c, l, n.caster)
+    // The next arrow is like this one. Of shots that go off by themselves there is no start.
+    if l.shoots && caster is .Some(i) { t.members[i].bow.ammo = n.ammo }
     if n.step is .Began {
         let .Some(i) = caster else { return }
         t.members[i].spelled.stop_casting(0, now)
@@ -281,12 +301,14 @@ priv fn Cast.heed(mut t: Cast, mut c: Costumes, n: SpellNews, now: f64) {
         t.sings(i, s.tones.cast, !l.channels || under_way)
         if l.channels && !under_way { t.members[i].spelled.channels_by = now + CHANNELS_MS }
     }
+    // What is thrown by hand may have no speed of its own, but the server says how long it flies.
+    let is_thrown = n.at.is_some() && n.thrown is .Some(x) && x.1 > 0 && x.1 < 60_000
     if n.at is .Some(at) {
         t.burst(mut c, s.instant, at, n.spell, n.caster, n.ms)
         t.sings_at(at, s.tones.instant)
-        if l.speed == 0.0 { t.burst(mut c, s.lands, at, n.spell, n.caster, n.ms); t.sings_at(at, s.tones.lands) }
+        if l.speed == 0.0 && !is_thrown { t.burst(mut c, s.lands, at, n.spell, n.caster, n.ms); t.sings_at(at, s.tones.lands) }
     }
-    if l.speed == 0.0 {
+    if l.speed == 0.0 && !is_thrown {
         for who in n.hits {
             let .Some(i) = t.member(who) else { continue }
             t.perform(mut c, i, n.spell, s.impact, [], n.ms)
@@ -304,7 +326,8 @@ priv fn Cast.heed(mut t: Cast, mut c: Costumes, n: SpellNews, now: f64) {
     if t.magic.shots.len() >= MOST_NEWS { return }
     t.magic.shots.push(Shot {
         caster: n.caster, spell: n.spell, from: n.ms, waits: gesture != 0 && caster.is_some(), targets: move targets, aim: n.at, point: if s.at.to_u64() < ARRIVES_AT.len() { ARRIVES_AT[s.at.to_u64()] } else { PLANTED },
-        speed: l.speed, costume, size, impact: s.impact, lands: s.lands, tones: s.tones,
+        speed: l.speed, costume, size, impact: s.impact, lands: s.lands, tones: s.tones, course: s.course,
+        steep: if n.thrown is .Some(x) && x.0.abs() < 1.5 { x.0.tan() } else { c.spells.throws.lookup(n.spell) ?? 0.0 }, long_ms: if is_thrown && n.thrown is .Some(x) { x.1 } else { 0 },
     })
 }
 
@@ -314,11 +337,7 @@ priv fn Cast.missile_of(t: Cast, mut c: Costumes, s: Stages, ammo: u32) -> (Opti
         let (model, size) = { let m = c.spells.missiles[s.missile.to_u64()]; (m.model.clone(), planted_size(m.size, 1.0)) }
         return (.Some(c.prop(Hung { point: 0, model })), size)
     }
-    let h: Option<Hung> = if c.wardrobe.row(ITEM_DISPLAYS, ammo) is .Some(d) {
-        // A thrown weapon has its model in the first column, an arrow in the second.
-        if !d.text(1).is_empty() { hung(0, "Weapon", name_of(d, 1), name_of(d, 3)) } else { hung(0, "Ammo", name_of(d, 2), name_of(d, 4)) }
-    } else { .None }
-    if move h is .Some(x) { (.Some(c.prop(x)), 1.0) } else { (.None, 1.0) }
+    if c.wardrobe.ammo(ammo, 0) is .Some(x) { (.Some(c.prop(x)), 1.0) } else { (.None, 1.0) }
 }
 
 /// Nothing shows any more of a cast of `spell`, or of any if that is 0.
@@ -345,8 +364,8 @@ priv fn Cast.perform(mut t: Cast, mut c: Costumes, i: u64, spell: u32, kit: u32,
 priv fn Cast.burst(mut t: Cast, mut c: Costumes, kit: u32, at: [f32; 3], spell: u32, like: u64, from: f64) {
     if kit == NO_KIT { return }
     for n in 0u64..c.spells.kits[kit.to_u64()].parts.len() {
-        let (row, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.model.clone(), p.size) }
-        t.set_loose(Loose { like, e: Effect { spell, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, why: .Once, size, from, place: at } })
+        let (row, set, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.set, p.model.clone(), p.size) }
+        t.set_loose(Loose { like, e: Effect { spell, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, set, why: .Once, size, from, place: at } })
     }
 }
 priv fn Cast.set_loose(mut t: Cast, x: Loose) { if t.magic.loose.len() < MOST_NEWS { t.magic.loose.push(x) } }
@@ -481,7 +500,7 @@ fn Cast.land(mut t: Cast, mut c: Costumes, now: f64) {
     for f in all {
         if f.ends > now { t.magic.flights.push(f); continue }
         if f.costume is .Some(x) { if c.made[x.to_u64()].model is .Some(m) { t.let_go(0, f.serial, m) } }
-        t.arrive(mut c, f, f.ends)
+        if f.nth == 0 { t.arrive(mut c, f, f.ends) }
     }
 }
 
@@ -496,12 +515,17 @@ priv fn Cast.launch(mut t: Cast, mut c: Costumes, s: Shot, from: Option<models.V
         let .Some(to) = aim else { continue }
         let start = from ?? to
         let far = to.sub(start)
+        let long: f64 = if s.long_ms != 0 { s.long_ms.to_f64() } else { (far.length() / s.speed).to_f64() * 1000.0 }
         let f = Flight {
-            caster: s.caster, target, miss, spell: s.spell, at: start, aim: to, way: far.unit_or(models.UNMOVED.x), ends: s.from + (far.length() / s.speed).to_f64() * 1000.0, since: now, moved: now,
+            caster: s.caster, target, miss, spell: s.spell, at: start, on: start, start, aim: to, way: far.unit_or(models.UNMOVED.x), ends: s.from + long, since: now, moved: now,
             point: s.point, costume: if target == 0 && missiles > 0 { .None } else { s.costume }, size: s.size, impact: s.impact, lands: s.lands, serial: t.next_serial(), tones: s.tones,
+            course: s.course, speed: s.speed, steep: s.steep,
         }
         if !(f.ends > now) || !(far.length() < FARTHEST) || from.is_none() || t.magic.flights.len() >= MOST_NEWS { t.arrive(mut c, f, now); continue }
         t.magic.flights.push(f)
+        // Some fly in a swarm.
+        if f.course == NO_KIT || f.costume is .None { continue }
+        for nth in 1u32..c.spells.courses[f.course.to_u64()].count { if t.magic.flights.len() < MOST_NEWS { t.magic.flights.push(Flight { nth, serial: t.next_serial(), tones: Tones { flies: 0, ..f.tones }, ..f }) } }
     }
 }
 
@@ -563,25 +587,63 @@ priv fn Cast.conjure_one(mut t: Cast, mut c: Costumes, mut p: Painter, chain: ar
     t.only_lamps = !p.sight.sees(e.place, c.shelf[model.to_u64()].reach * size)
     if t.only_lamps && !(c.shelf[model.to_u64()].shines && p.lamp_counts(e.place)) { t.only_lamps = false; return }
     let air = t.air_like(p, like, e.place)
-    t.effect(mut c, mut p, chain, e, upright(e.yaw, 0.0, size, models.ZERO), true, RigDesc { at: to_card(e.place) }, air, now)?
+    t.effect(mut c, mut p, chain, e, c.spells.planted(e, e.own, models.ZERO), true, RigDesc { at: to_card(e.place) }, air, now)?
     t.only_lamps = false
+}
+
+/// Moves a missile beside its straight way, on which it has `left` to go, and gives how it stands and its size.
+priv fn Cast.course_of(t: Cast, c: Costumes, mut f: Flight, left: models.Vec3, now: f64) -> (models.Mat, f32) {
+    if f.course == NO_KIT && f.steep == 0.0 {
+        f.at = f.on
+        f.way = left.unit_or(f.way)
+        return (flying(f.way, 1.0), f.size)
+    }
+    let whole = f.aim.sub(f.start)
+    let (from, to) = (f.on.sub(f.start).length(), f.aim.sub(f.on).length())
+    let progress: f32 = if from + to > 0.0 { from / (from + to) } else { 1.0 }
+    let base = flying(whole.unit_or(f.way), 1.0)
+    let s = if f.course == NO_KIT { Sway {} } else {
+        let luck = luck_of(f.serial)
+        c.spells.courses[f.course.to_u64()].sway([((now - f.since) / 1000.0).to_f32(), progress, whole.length(), whole.length(), from, to, f.nth.to_f32(), c.spells.courses[f.course.to_u64()].count.to_f32(), luck[0], luck[1], luck[2]], f.speed)
+    }
+    f.faster = s.faster
+    // As steep at the start as it was thrown, and down at the end where it should be.
+    let flat = models.Vec3 { x: whole.x, y: whole.y, z: 0.0 }.length()
+    let arc: f32 = if f.steep != 0.0 { (f.steep * flat - whole.z).max(0.0) * progress * (1.0 - progress) } else { 0.0 }
+    let at = f.on.add(base.x.times(s.ahead)).sub(base.y.times(s.right)).add(base.z.times(s.up))
+    at.z += arc
+    let gone = at.sub(f.at)
+    if gone.length() > 0.01 { f.way = gone.unit_or(f.way) }
+    f.at = at
+    (if s.turns() { base.after(tumbled(s.yaw, s.pitch, s.roll, models.ZERO)) } else { flying(f.way, 1.0) }, f.size * s.size)
+}
+/// Three numbers from 0 to 1, which it keeps.
+@overflow(wrap)
+priv fn luck_of(serial: u32) -> [f32; 3] {
+    let d = Rolls { seed: serial * 2654435761 }
+    let _ = d.roll()
+    [d.roll().to_f32() / 32767.0, d.roll().to_f32() / 32767.0, d.roll().to_f32() / 32767.0]
 }
 
 /// Takes one missile on, and draws it.
 priv fn Cast.fly(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, k: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
     let f = t.magic.flights[k]
     if f.target != 0 { if t.spot(f.target, .Point(f.point)) is .Some(at) { f.aim = at } }
-    let left = f.aim.sub(f.at)
-    let (by, rest) = (now - f.moved, f.ends - f.moved)
-    if by > 0.0 && rest > 0.0 { f.at = f.at.add(left.times((by / rest).clamp(0.0, 1.0).to_f32())) }
-    f.way = left.unit_or(f.way)
+    let left = f.aim.sub(f.on)
+    let (by, rest) = ((now - f.moved) * f.faster.to_f64(), f.ends - f.moved)
+    if by > 0.0 && rest > 0.0 {
+        f.on = f.on.add(left.times((by / rest).clamp(0.0, 1.0).to_f32()))
+        // Whatever its script says, it gets there.
+        f.ends = if now - f.since > LONGEST_FLIGHT { now } else { now + (rest - by).max(0.0) }
+    }
     f.moved = now
+    let (stands, size) = t.course_of(c, mut f, left, now)
     t.magic.flights[k] = f
     let .Some(costume) = f.costume else { return }
     if !c.is_whole(costume) { t.waits += 1; return }
     let .Some(model) = c.made[costume.to_u64()].model else { return }
     let at = list_of(f.at)
-    t.only_lamps = !p.sight.sees(at, c.shelf[model.to_u64()].reach * f.size)
+    t.only_lamps = !p.sight.sees(at, c.shelf[model.to_u64()].reach * size)
     if !t.only_lamps || (c.shelf[model.to_u64()].shines && p.lamp_counts(at)) {
         let m = c.shelf[model.to_u64()].m
         t.layers.clear()
@@ -594,7 +656,7 @@ priv fn Cast.fly(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Ch
         t.nth = serial_place(f.serial)
         let air = t.air_like(p, f.caster, at)
         t.opened = f.since
-        let _ = t.body(mut c, mut p, chain, costume, model, flying(f.way, f.size), (0.0, 0.0), RigDesc { at: to_card(at) }, air, false)?
+        let _ = t.body(mut c, mut p, chain, costume, model, resized(stands, size), (0.0, 0.0), RigDesc { at: to_card(at) }, air, false)?
         t.opened = 0.0
     }
     t.only_lamps = false
@@ -620,8 +682,8 @@ fn Cast.mark_out(mut t: Cast, mut c: Costumes, u: Unit, now: f64) {
         if tone != 0 { t.says(.Spell { who: u.guid, kit: tone, at: u.at, lasts: true, fresh: true, once: false }) }
         if kit != NO_KIT {
             for n in 0u64..c.spells.kits[kit.to_u64()].parts.len() {
-                let (row, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.model.clone(), p.size) }
-                a.effects.push(Effect { spell: u.display, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, size, from: now, place: u.at })
+                let (row, set, model, size) = { let p = c.spells.kits[kit.to_u64()].parts[n]; (p.effect, p.set, p.model.clone(), p.size) }
+                a.effects.push(Effect { spell: u.display, costume: c.prop(Hung { point: 0, model }), point: PLANTED, row, set, size, from: now, place: u.at })
             }
             if c.spells.kits[kit.to_u64()].rain is .Some((n, rate)) {
                 let file = if n.to_u64() < c.spells.rains.len() { c.spells.rains[n.to_u64()].clone() } else { "" }
