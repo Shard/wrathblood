@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Puts mods' Blood code into a copy of wrathblood's source, so that it can be built with them. tools/build --mods and
+tools/check use it.
+
+  tools/with-mods DIR COPY     makes or freshens COPY from this source, with the code of the mods in DIR
+
+A mod's folder with .blood files in client/blood becomes a package of the folder's name, with "-" as "_". It gets no
+capabilities, and so can't touch files, the network or the clock. Its own package.blood would not count: this writes one.
+Prints the names of the mods that are in."""
+import filecmp, os, re, shutil, subprocess, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def fail(why): sys.exit(f'with-mods: {why}')
+def write(path, text):
+    """Only when it is new, so that the compiler has less to do."""
+    try:
+        with open(path) as f:
+            if f.read() == text: return
+    except FileNotFoundError: pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f: f.write(text)
+
+def mark(code, files):
+    """A mark of the code, by which wrathblood sees that a mod's folder has other code than is built in: see src/mods/folders.blood."""
+    h = 0xcbf29ce484222325
+    for f in files:
+        with open(f'{code}/{f}', 'rb') as x: body = x.read()
+        for b in f.encode() + b'\n' + body + b'\n': h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return h
+
+def mods_in(folder):
+    out = []
+    for name in sorted(os.listdir(folder), key=str.lower):
+        code = os.path.join(folder, name, 'client', 'blood')
+        if name.startswith('.') or not os.path.isdir(code): continue
+        files = sorted(f for f in os.listdir(code) if f.endswith('.blood') and f != 'package.blood' and not f.startswith('.'))
+        if not files: continue
+        package = name.lower().replace('-', '_')
+        if not re.fullmatch(r'[a-z][a-z0-9_]*', package): fail(f'the folder {name} has code, so its name may only have letters, digits and "-", and begins with a letter')
+        if os.path.isdir(os.path.join(ROOT, 'src', package)) or package in ('std', 'core'): fail(f'a mod with code can\'t be called {name}: wrathblood has a package of that name')
+        if any(package == p for _, p, _, _ in out): fail(f'two mods would be the package {package}')
+        for f in files:
+            with open(os.path.join(code, f), encoding='utf-8') as x: text = x.read()
+            m = re.search(r'^\s*namespace\s+([\w.]+)', text, re.M)
+            if not m or m[1].split('.')[0] != package: fail(f'{name}/client/blood/{f} must begin with "namespace {package}"')
+        out.append((name, package, code, files))
+    return out
+
+def main():
+    if len(sys.argv) != 3: fail('tools/with-mods DIR COPY')
+    folder, copy = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+    if not os.path.isdir(folder): fail(f'there is no folder {folder}')
+    if os.path.exists(copy) and os.listdir(copy) and not os.path.exists(f'{copy}/.with-mods'): fail(f'{copy} is there and isn\'t such a copy')
+    mods = mods_in(folder)
+    os.makedirs(f'{copy}/src', exist_ok=True); write(f'{copy}/.with-mods', 'tools/with-mods made this folder, and may change all of it.\n')
+    keep = [f'--exclude=/{p}' for _, p, _, _ in mods] + ['--exclude=/modset', '--exclude=.DS_Store']
+    subprocess.run(['rsync', '-a', '--delete', *keep, f'{ROOT}/src/', f'{copy}/src/'], check=True)
+    for f in ('workspace.blood', 'package.blood', 'package.lock'): shutil.copy2(f'{ROOT}/{f}', f'{copy}/{f}')
+    for d in ('docs', 'tools', 'examples'):
+        at = f'{copy}/{d}'
+        if not os.path.islink(at) and not os.path.exists(at): os.symlink(f'{ROOT}/{d}', at)
+    for name, package, code, files in mods:
+        at = f'{copy}/src/{package}'; os.makedirs(at, exist_ok=True)
+        for old in os.listdir(at):
+            if old not in files and old != 'package.blood': os.remove(f'{at}/{old}')
+        for f in files:
+            if not os.path.exists(f'{at}/{f}') or not filecmp.cmp(f'{code}/{f}', f'{at}/{f}', shallow=False): shutil.copyfile(f'{code}/{f}', f'{at}/{f}')
+        write(f'{at}/package.blood', f'// Written by tools/with-mods.\nPackage {{\n    name: "{package}"\n    caps: []\n    deps: [Dep {{ name: "modkit" }}]\n    test_caps: [.Stdio]\n}}\n')
+    deps = ', '.join(['Dep { name: "modkit" }'] + [f'Dep {{ name: "{p}" }}' for _, p, _, _ in mods])
+    write(f'{copy}/src/modset/package.blood', f'// Written by tools/with-mods.\nPackage {{\n    name: "modset"\n    caps: []\n    deps: [{deps}]\n}}\n')
+    feel = '|[f32; 3], [f32; 3]| -> Option<modkit.Touch>'
+    lines = ['/// The mods whose code is in this build. Written by tools/with-mods.', 'namespace modset', '', f'pub const COUNT: u64 = {len(mods)}']
+    if mods:
+        lines += ['pub fn name(n: u64) -> str { match n { ' + ', '.join(f'{i} => "{m[0]}"' for i, m in enumerate(mods)) + ', _ => "" } }',
+                  'pub fn mark(n: u64) -> u64 { match n { ' + ', '.join(f'{i} => {mark(m[2], m[3]):#x}' for i, m in enumerate(mods)) + ', _ => 0 } }', '',
+                  'pub struct Set { ' + ', '.join(f'm{i}: {m[1]}.Mod = {m[1]}.Mod {{}}' for i, m in enumerate(mods)) + ' }', '',
+                  f'pub fn Set.step(mut s: Set, n: u64, sees: modkit.Sees, mut does: modkit.Does, feel: {feel}) {{',
+                  '    match n { ' + ', '.join(f'{i} => s.m{i}.step(sees, mut does, feel)' for i in range(len(mods))) + ', _ => () }', '}']
+    else:
+        with open(f'{ROOT}/src/modset/modset.blood') as f: lines = f.read().rstrip('\n').split('\n')
+    write(f'{copy}/src/modset/modset.blood', '\n'.join(lines) + '\n')
+    print(' '.join(m[0] for m in mods))
+main()

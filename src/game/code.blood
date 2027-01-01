@@ -1,0 +1,296 @@
+/// Mods' code in a session that moves by hand: 60 times a second it sees where we are, which buttons are down and who is near,
+/// and says how we move until the next time. `modkit` is what it is written against, and `modset` has the mods of this build.
+///
+/// A build without mods has none of this at work: `CODED` is false, and the compiler leaves it out. With mods nothing
+/// happens either until their Lua presses a button or says something (`ModButton`, `ModSend`).
+///
+/// New here: the game and WrathPlus have nothing like it.
+namespace game
+
+pub const CODED: bool = modset.COUNT > 0
+
+/// Foes farther away aren't shown to mods, and no more than so many.
+const FOES_YARDS: f32 = 30.0
+const MOST_FOES: u64 = 16
+/// How often others hear where we are while a mod moves us.
+const BID_TOLD_MS: u64 = 100
+/// Nobody talks faster than this between two frames.
+const MOST_WORDS: u64 = 256
+
+/// What one mod has for its next step.
+struct Ear { held: u32 = 0, pressed: u32 = 0, words: Vec<str> = [] }
+
+/// What a mod's code has us show, and since when. `turn` counts the poses that were another than before.
+pub struct Posed { pub pose: modkit.Pose, pub at: u64, pub turn: u32 }
+
+pub struct Code {
+    set: modset.Set = modset.Set {},
+    ears: Vec<Ear> = [],
+    /// Step `next` is due at `from + modkit.moment(next)`.
+    from: u64 = 0,
+    next: u64 = 0,
+    count: u64 = 0,
+    /// What holds until then.
+    go: modkit.Go = .Keys,
+    pose: Option<Posed> = .None,
+    poses: u32 = 0,
+    /// Which way we would face by our own keys and mouse alone. The camera goes by that.
+    steady: f32 = 0.0,
+    look: Option<f32> = .None,
+    stick: [f32; 2] = [0.0, 0.0],
+    /// A mod turned us in its last step.
+    turned: bool = false,
+    /// Where the last step wants us to face, until we do.
+    face: Option<f32> = .None,
+    /// A mod has thrown us into the air, and no key changes where to.
+    hurled: bool = false,
+    /// When others heard last where we are.
+    told: u64 = 0,
+    sees: modkit.Sees = modkit.Sees {},
+    /// For Lua: whose, and what.
+    tells: Vec<(u64, str)> = [],
+}
+
+// --- What Lua and the host ask for ------------------------------------------------------------------
+
+/// The number of a mod whose code is in this build.
+pub fn coded(name: str) -> Option<u64> { for n in 0u64..modset.COUNT { if std.text.eq_ignore_ascii_case(modset.name(n), name) { return .Some(n) } }; .None }
+
+/// Presses a button of a mod or lets it go: `n` from 0 to 31.
+pub fn Call.mod_button(mut c: Call, mod: u64, n: u32, on: bool) -> Option<MoveRefusal> {
+    c.wake_code({ mut x =>
+        if n < 32 && mod < x.ears.len() {
+            let bit = 1u32 << n
+            if on { x.ears[mod].pressed = x.ears[mod].pressed | bit; x.ears[mod].held = x.ears[mod].held | bit } else { x.ears[mod].held = x.ears[mod].held & ~bit }
+        }
+    })
+}
+/// Says something to a mod's code, which hears it in its next step.
+pub fn Call.mod_word(mut c: Call, mod: u64, text: str) -> Option<MoveRefusal> {
+    c.wake_code({ mut x => if mod < x.ears.len() && x.ears[mod].words.len() < MOST_WORDS { x.ears[mod].words.push(text.clone()) } })
+}
+/// What mods' code has for its Lua since the last time.
+pub fn Call.mod_tells(mut c: Call) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if CODED && c.game.hand is .Some(_) { c.game.on_code({ mut x => out = std.mem.take(mut x.tells) }) }
+    out
+}
+/// The camera's way, for mods, and where a gamepad's left stick is: to the right and ahead, from -1 to 1. A host that draws
+/// says it before each picture.
+pub fn Call.mod_view(mut c: Call, yaw: f32, stick: [f32; 2] = [0.0, 0.0]) {
+    if CODED && yaw.is_finite() && c.game.hand is .Some(_) { c.game.on_code({ mut x => x.look = .Some(yaw); x.stick = [sane(stick[0]), sane(stick[1])] }) }
+}
+fn sane(x: f32) -> f32 { if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 } }
+
+priv fn Call.wake_code(mut c: Call, on: |mut Code| -> ()) -> Option<MoveRefusal> {
+    if !CODED || !c.game.is_here() { return .Some(.Nowhere) }
+    if c.land is .None { return .Some(.NoLand) }
+    let b = c.game.take_hand()
+    let h = b.view_of_mut()
+    let fresh = h[0].code is .None
+    if fresh {
+        let x = Code { from: c.now, steady: c.game.body.base.facing }
+        for _n in 0u64..modset.COUNT { x.ears.push(Ear {}) }
+        h[0].code = .Some(Box.new(move x))
+    }
+    c.game.hand = .Some(move b)
+    if fresh { c.game.put_by_hand(.Walked); c.game.wake = .Some(c.now) } else { c.game.rouse_code(c.now) }
+    c.game.on_code(on)
+    .None
+}
+/// A root, a path of the server's or a walk has taken the body from the hand. Once that is over its steps go on.
+fn Game.rouse_code(mut g: Game, now_ms: u64) {
+    if !CODED || g.body.steered || g.walk.is_on() || g.body.is_riding() || g.body.is_led() || g.body.is_walking() { return }
+    let .Some(h) = g.hand else { return }
+    if h.view().code is .None { return }
+    let b = g.take_hand()
+    let y = b.view_of_mut()
+    g.take_over(mut y[0], now_ms)
+    g.hand = .Some(move b)
+    g.wake = .Some(now_ms)
+}
+fn Game.on_code(mut g: Game, on: |mut Code| -> ()) {
+    if g.hand is .None { return }
+    let b = g.take_hand()
+    let h = b.view_of_mut()
+    if std.mem.take(mut h[0].code) is .Some(y) {
+        let x = y.view_of_mut()
+        on(mut x[0])
+        h[0].code = .Some(move y)
+    }
+    g.hand = .Some(move b)
+}
+
+/// The pose that a mod's code has us in.
+pub fn Game.posed(g: Game) -> Option<Posed> {
+    if CODED && g.hand is .Some(h) && h.view().code is .Some(x) && x.view().pose is .Some(p) { return .Some(Posed { pose: p.pose.clone(), at: p.at, turn: p.turn }) }
+    .None
+}
+/// Which way the camera thinks that we face: turns that a mod gave us don't take it round.
+pub fn Game.seems_to_face(g: Game) -> f32 {
+    if CODED && g.hand is .Some(h) && h.view().code is .Some(x) { return x.view().steady }
+    g.play.stand.facing
+}
+
+// --- A step -----------------------------------------------------------------------------------------
+
+/// What a mod sees of us. The rest of it changes from step to step.
+fn Game.seen_by_mods(g: Game, h: Hand, see: play.See) -> modkit.Me {
+    let me = see.me()
+    let most = see.field(me, fields.UNIT_MAX_HEALTH)
+    modkit.Me {
+        who: me,
+        class: see.field(me, fields.UNIT_BYTES0) >> 8 & 0xff,
+        level: see.field(me, fields.UNIT_LEVEL),
+        health: if most == 0 { 0.0 } else { see.field(me, fields.UNIT_HEALTH).to_f32() / most.to_f32() },
+        speed: g.body.speeds[1],
+        alive: g.play.death.life == .Alive && g.mover(see.objects) == me,
+        may_go: g.may_go(see) && !h.waits && !h.mute && h.guide == 0 && g.body.carrier() == 0 && g.stance(see) == 0u32,
+        may_turn: g.may_turn(see),
+        ..modkit.Me {}
+    }
+}
+
+/// What doesn't change while a step of ours lasts.
+fn Game.ready_code(g: Game, mut h: Hand, see: play.See, from_ms: u64) {
+    let (me, foes) = (g.seen_by_mods(h, see), g.foes(see, spot(g.body.base)))
+    if std.mem.take(mut h.code) is .Some(y) {
+        let x = y.view_of_mut()
+        x[0].catch_up(from_ms)
+        x[0].sees.me = me
+        x[0].sees.foes = move foes
+        h.code = .Some(move y)
+    }
+}
+/// Whether a mod has us face some way, whatever the mouse says.
+fn Game.code_turns(g: Game) -> bool { if g.hand is .Some(h) && h.view().code is .Some(x) { x.view().turned || !(x.view().go is .Keys) } else { false } }
+
+/// Those near whom we may attack, the nearest first.
+fn Game.foes(g: Game, see: play.See, at: [f32; 3]) -> Vec<modkit.Foe> {
+    let out: Vec<(f32, modkit.Foe)> = []
+    for kind in [fields.Kind.Unit, .Player] {
+        see.objects.each(kind, { who =>
+            if see.objects.position(who) is .Some(p) {
+                let far = motion.distance(at, [p.x, p.y, p.z])
+                if far <= FOES_YARDS && !see.looks_dead(who) && g.play.can_attack(who, see) {
+                    let most = see.field(who, fields.UNIT_MAX_HEALTH)
+                    let wide = std.f32.from_bits(see.field(who, fields.UNIT_BOUNDINGRADIUS))
+                    out.push((far, modkit.Foe {
+                        who, at: [p.x, p.y, p.z], facing: p.facing, wide: if wide > 0.0 && wide < 50.0 { wide } else { 0.4 },
+                        // Only whoever draws knows how tall a body is. Reach grows with it, and a person's is a yard and a half.
+                        tall: (std.f32.from_bits(see.field(who, fields.UNIT_COMBATREACH)) / 1.5 * 2.0).clamp(1.0, 20.0),
+                        health: if most == 0 { 0.0 } else { see.field(who, fields.UNIT_HEALTH).to_f32() / most.to_f32() },
+                    }))
+                }
+            }
+        })
+    }
+    out.sort_by({ (a: (f32, modkit.Foe), b: (f32, modkit.Foe)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    out.truncate(MOST_FOES)
+    [x.1 for x in out]
+}
+
+/// How long what was said last holds, or what will be said now if a step is due.
+fn Code.span(x: Code, at_ms: u64) -> u64 { if x.due() > at_ms { x.due() - at_ms } else { modkit.moment(x.next + 1) - modkit.moment(x.next) } }
+/// When the next step is due.
+fn Code.due(x: Code) -> u64 { x.from + modkit.moment(x.next) }
+
+/// Time was lost, by a pause or by land that wasn't there. Mods don't catch up with it.
+fn Code.catch_up(mut x: Code, now_ms: u64) { if x.due() < now_ms { x.from = now_ms - std.num.min(now_ms, modkit.moment(x.next)) } }
+
+/// Lets each mod take its step. The first that wants to move or turn us, or an animation, has all of it.
+fn Code.step(mut x: Code, i: proto.movement.Info, keys: motion.keys.Keys, feel: |[f32; 3], [f32; 3]| -> Option<modkit.Touch>) {
+    let s = std.mem.replace(mut x.sees, modkit.Sees {})
+    s.step = x.count
+    s.me.at = spot(i)
+    s.me.facing = i.facing
+    s.me.falls = i.has(proto.movement.FALLING)
+    s.me.up = if s.me.falls { motion.fall.velocity(i.arc.up, i.fall_ms.to_u64(), i.has(proto.movement.FEATHER_FALL)) } else { 0.0 }
+    s.me.afloat = i.has(proto.movement.AFLOAT)
+    s.look = x.look ?? x.steady
+    let (ahead, aside) = (std.num.clamp(keys.ahead(), -1, 1), std.num.clamp(keys.across(), -1, 1))
+    s.keys = (if ahead > 0 { modkit.AHEAD } else if ahead < 0 { modkit.BACK } else { 0 }) | (if aside > 0 { modkit.RIGHT } else if aside < 0 { modkit.LEFT } else { 0 })
+    s.push = if ahead == 0 && aside == 0 { 0.0 } else { 1.0 }
+    s.way = if ahead == 0 && aside == 0 { .None } else { .Some(motion.facing(s.look - aside.to_f32().atan2(ahead.to_f32()))) }
+    // A stick says more than the keys that it holds.
+    let far = x.stick[0].hypot(x.stick[1])
+    if far > 0.0 { s.push = far.min(1.0); s.way = .Some(motion.facing(s.look - x.stick[0].atan2(x.stick[1]))) }
+    x.go = .Keys
+    let was = std.mem.take(mut x.pose)
+    x.turned = false
+    let face: Option<f32> = .None
+    let led = false
+    for n in 0u64..modset.COUNT {
+        s.held = x.ears[n].held
+        s.pressed = x.ears[n].pressed
+        s.words = std.mem.take(mut x.ears[n].words)
+        x.ears[n].pressed = 0
+        let d = modkit.Does {}
+        x.set.step(n, s, mut d, feel)
+        for t in std.mem.take(mut d.tells) { if x.tells.len() < MOST_WORDS { x.tells.push((n, t.clone())) } }
+        if led || d.go is .Keys && d.face is .None && d.plays is .None { continue }
+        led = true
+        x.go = d.go
+        if d.face is .Some(f) && f.is_finite() { face = .Some(motion.facing(f)) }
+        if std.mem.take(mut d.plays) is .Some(p) {
+            if !(was is .Some(w) && w.pose.name == p.name) { x.poses += 1 }
+            x.pose = .Some(Posed { pose: p.clone(), at: x.due(), turn: x.poses })
+        }
+    }
+    s.words = []
+    x.sees = move s
+    x.face = face
+    x.next += 1
+    x.count += 1
+}
+
+/// What the feet are bid, or `.None` when they go by the keys or fall as anybody would.
+fn Code.bid(x: Code, i: proto.movement.Info) -> Option<motion.foot.Bid> {
+    if !x.sees.me.may_go || i.has(proto.movement.AFLOAT | proto.movement.ROOT) { return .None }
+    match x.go {
+        .Fly { v } => .Some(.Fly { v }),
+        .Stand => if i.has(proto.movement.FALLING) { .None } else { .Some(.Stand) },
+        .Slide { v } => if i.has(proto.movement.FALLING) { .None } else { .Some(.Slide { v }) },
+        .Keys | .Leap { .. } => .None,
+    }
+}
+
+/// A step that is due: the mods have their say, and we turn or leap as they want. True when others should hear of it at once.
+fn Code.take_step(mut x: Code, mut i: proto.movement.Info, mut foot: motion.foot.Foot, keys: motion.keys.Keys, at_ms: u64, feel: |[f32; 3], [f32; 3]| -> Option<modkit.Touch>) -> bool {
+    let (was, faced) = (x.go, i.facing)
+    x.step(i, keys, feel)
+    if !x.sees.me.may_go || i.has(proto.movement.AFLOAT | proto.movement.ROOT) { x.go = .Keys }
+    if x.face is .Some(to) && x.sees.me.may_turn { i.facing = to; x.turned = true }
+    x.face = .None
+    if x.go is .Leap { v, up } {
+        let w = motion.foot.within([v[0], v[1], up])
+        i = foot.hurl(i, [w[0], w[1]], w[2])
+        x.hurled = true
+    }
+    if x.go is .Fly { .. } { x.hurled = true } else if !i.has(proto.movement.FALLING) { x.hurled = false }
+    if x.flags(i) is .Some(f) { i.flags = (i.flags & ~motion.keys.FLAGS) | f }
+    else if !(was is .Keys) { i.flags = (i.flags & ~motion.keys.FLAGS) | keys.flags(x.sees.me.may_go, x.sees.me.may_turn) }
+    let other = match (was, x.go) { (.Keys, .Keys) | (.Stand, .Stand) | (.Slide { .. }, .Slide { .. }) | (.Fly { .. }, .Fly { .. }) => false, _ => true }
+    let beat = !(x.go is .Keys | .Stand) || x.turned && modkit.turn(faced, i.facing).abs() > 0.01
+    if other || beat && at_ms.saturating_sub(x.told) >= BID_TOLD_MS { x.told = at_ms; return true }
+    false
+}
+
+/// The movement flags for others of one who does what he is bid, or `.None` while the keys count.
+fn Code.flags(x: Code, i: proto.movement.Info) -> Option<u32> {
+    match x.go {
+        .Keys => if i.has(proto.movement.FALLING) && x.hurled { .Some(if i.arc.speed > 0.0 { proto.movement.FORWARD } else { 0 }) } else { .None },
+        .Stand => .Some(0),
+        .Slide { v } => .Some(ways(i.facing, v)),
+        .Leap { v, .. } => .Some(ways(i.facing, v)),
+        .Fly { v } => .Some(ways(i.facing, [v[0], v[1]])),
+    }
+}
+/// The keys that would take one there who looks that way.
+priv fn ways(facing: f32, v: [f32; 2]) -> u32 {
+    if !(v[0].hypot(v[1]) > 0.1) { return 0 }
+    let to = modkit.turn(facing, v[1].atan2(v[0]))
+    let eighth = (to / (std.f32.PI / 4.0)).round().to_i32()
+    (match eighth { -1 | 0 | 1 => proto.movement.FORWARD, 3 | 4 | -3 | -4 => proto.movement.BACKWARD, _ => 0 })
+        | (match eighth { 1 | 2 | 3 => proto.movement.STRAFE_LEFT, -1 | -2 | -3 => proto.movement.STRAFE_RIGHT, _ => 0 })
+}
