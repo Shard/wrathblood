@@ -2,10 +2,14 @@
 ///
 /// From WrathPlus: wrathplus-ui/src/script/tradeskill, wrathplus-app-ui/src/ui_tradeskill. Every
 /// number that Lua gives is a row of the list, counted from 1. The rows are made once for each run of
-/// a script and kept while the window is open. Left out: links to a whole book,
-/// `GetTradeSkillListLink`, and books of others.
+/// a script and kept while the window is open.
 ///
-/// A window opens when a spell with effect 47 is cast: `open_craft`.
+/// A window opens when a spell with effect 47 is cast: `open_craft`. It also opens on a link to somebody's
+/// recipes: `open_linked`. The link is `trade:spell:rank:most:guid:mask`, from WrathPlus's
+/// wrathplus-formats/src/skill_lines/trade_link.rs. The mask has a bit for each row of `SkillLineAbility`
+/// that is of the skill, in the table's order, six to a letter of base 64, the lowest first. Masks of real clients
+/// from before patch 4 fit that order: things_install_tests.blood. Difference: a recipe with two rows, as those of
+/// First Aid have for death knights, is listed once.
 namespace agentapi
 
 pub struct Crafts {
@@ -34,6 +38,11 @@ pub struct Crafts {
     /// What is made again and again, and how often still.
     again: u32 = 0,
     left: u32 = 0,
+    /// Whose recipes a link shows, 0 for our own, with his rank and what his mask marks.
+    linked: u64 = 0,
+    rank: u32 = 0,
+    most: u32 = 0,
+    theirs: Vec<u32> = [],
 }
 
 @derive(Copy)
@@ -54,12 +63,12 @@ pub fn want_craft(mut m: Mind, spell: u32) { m.things.crafts.wants = spell }
 fn open_craft(mut c: game.Call, mut m: Mind, goods: Goods, spell: u32) {
     let skill = goods.skill_of(c.see.tables, spell)
     if skill == 0 { return }
-    if m.things.crafts.skill == skill {
+    if m.things.crafts.skill == skill && m.things.crafts.linked == 0 {
         shut_craft(mut m, c.now)
         return
     }
     let before = m.things.crafts.skill
-    if m.things.crafts.last != skill {
+    if m.things.crafts.last != skill || m.things.crafts.linked != 0 {
         m.things.crafts = Crafts { last: skill, only_useful: m.things.crafts.only_useful }
     }
     m.things.crafts.skill = skill
@@ -70,19 +79,131 @@ fn open_craft(mut c: game.Call, mut m: Mind, goods: Goods, spell: u32) {
     // Their names make the list, so all are asked for at once.
     for i in 0u64..c.game.play.spells.count() {
         let s = c.game.play.spells.all()[i]
-        if goods.skill_of(c.see.tables, s) != skill { continue }
-        let _ = has_template(mut c, makes(c, s))
-        for k in 0u64..8u64 { let _ = has_template(mut c, if c.see.spell(s) is .Some(x) { x.reagent(k) } else { 0 }) }
+        if goods.skill_of(c.see.tables, s) == skill { want_parts(mut c, s) }
     }
+}
+
+/// Asks for what a recipe makes and takes.
+priv fn want_parts(mut c: game.Call, spell: u32) {
+    let _ = has_template(mut c, makes(c, spell))
+    for k in 0u64..8u64 { let _ = has_template(mut c, if c.see.spell(spell) is .Some(x) { x.reagent(k) } else { 0 }) }
 }
 
 fn shut_craft(mut m: Mind, now: u64) {
     if m.things.crafts.skill == 0 { return }
     m.things.crafts.skill = 0
     m.things.crafts.left = 0
+    m.things.crafts.linked = 0
+    m.things.crafts.theirs = []
     m.things.crafts.rows = []
     m.things.crafts.heads = []
     m.events.add("TRADE_SKILL_CLOSE", now)
+}
+
+// --- Links to a whole book ----------------------------------------------------------------------
+
+const MASK_LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// A recipe of a skill, with the races and classes that may learn it, by bits. 0 stands for all.
+@derive(Copy)
+struct LineRow { spell: u32, races: u32, classes: u32 }
+
+/// The rows of `SkillLineAbility` that are of a skill, in the table's order: a mask counts them so.
+fn line_rows(tables: play.Tables, skill: u32) -> Vec<LineRow> {
+    let t = tables.table(.SkillAbilities)
+    let rows: Vec<LineRow> = []
+    for i in 0u64..t.len() {
+        if t.at(i) is .Some(r) && r.u32(1) == skill { rows.push(LineRow { spell: r.u32(2), races: r.u32(3), classes: r.u32(4) }) }
+    }
+    rows
+}
+
+/// A bit for each row whose spell is among `known` and that a character of this race and class may learn.
+fn trade_mask(rows: [LineRow], known: [u32], race: u32, class: u32) -> std.bytes.Bytes {
+    let letters = std.bytes.of_str(MASK_LETTERS)
+    let out = std.bytes.Bytes.new()
+    let six: u32 = 0
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let fits = (r.races == 0 || r.races & bit_of(race) != 0) && (r.classes == 0 || r.classes & bit_of(class) != 0)
+        if fits && known.any({ x => x == r.spell }) { six |= 1u32 << (i % 6).to_u32() }
+        if i % 6 == 5 || i + 1 == rows.len() {
+            out.push_byte(letters[six.to_u64()])
+            six = 0
+        }
+    }
+    out
+}
+
+/// The bit of a race or a class, which are counted from 1.
+priv fn bit_of(n: u32) -> u32 { if n >= 1 && n <= 32 { 1u32 << (n - 1) } else { 0 } }
+
+/// The spells that a mask marks. `.None` for a mask that isn't as long as the rows need. A byte that is
+/// no letter of the base marks nothing.
+fn trade_marked(rows: [LineRow], mask: [u8]) -> Option<Vec<u32>> {
+    if mask.len() != (rows.len() + 5) / 6 { return .None }
+    let letters = std.bytes.of_str(MASK_LETTERS)
+    let spells: Vec<u32> = []
+    for i in 0u64..rows.len() {
+        let six: u32 = 0
+        for k in 0u64..letters.len() { if letters[k] == mask[i / 6] { six = k.to_u32() } }
+        if six & (1u32 << (i % 6).to_u32()) != 0 && !spells.contains(rows[i].spell) { spells.push(rows[i].spell) }
+    }
+    .Some(move spells)
+}
+
+/// Whether a spell opens a profession whose recipes can be linked, and which skill that is.
+priv fn linking_skill(c: game.Call, goods: Goods, spell: u32) -> Option<u32> {
+    if !(c.see.spell(spell) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 47) { return .None }
+    let skill = goods.skill_of(c.see.tables, spell)
+    if c.see.tables.data.skill(skill) is .Some(s) && s.can_link() { .Some(skill) } else { .None }
+}
+
+/// The link to our recipes of a profession, by the spell that opens it. `.None` for a spell that isn't one of
+/// ours, and for a skill that gives no link.
+fn list_link(c: game.Call, goods: Goods, spell: u32) -> Option<std.bytes.Bytes> {
+    let skill = linking_skill(c, goods, spell)?
+    let (rank, most) = rank_of(c.see, skill, false)
+    if most == 0 || !c.game.play.spells.has(spell) { return .None }
+    let me = c.see.me()
+    let b = std.bytes.Bytes.new()
+    b.push_str("|cffffd000|Htrade:$spell:$rank:$most:")
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    let started = false
+    for i in 0u32..16u32 {
+        let d = (me >> (60 - 4 * i)) & 0xf
+        if d != 0 || started || i == 15 {
+            b.push_byte(digits[d])
+            started = true
+        }
+    }
+    b.push_str(":")
+    b.push_bytes(trade_mask(line_rows(c.see.tables, skill), c.game.play.spells.all(), c.see.race(me), c.see.class(me)).view_of())
+    b.push_str("|h[")
+    b.push_bytes(spell_name(c, spell))
+    b.push_str("]|h|r")
+    .Some(move b)
+}
+
+/// Opens the window on the recipes that a link tells of. Nothing happens for a link that doesn't hold.
+fn open_linked(mut c: game.Call, mut m: Mind, goods: Goods, spell: u32, rank: u32, most: u32, who: u64, mask: [u8]) {
+    let .Some(skill) = linking_skill(c, goods, spell) else { return }
+    if who == 0 { return }
+    let .Some(theirs) = trade_marked(line_rows(c.see.tables, skill), mask) else { return }
+    for s in theirs { want_parts(mut c, s) }
+    // The name for the window's title.
+    let _ = c.ask(.Player, who, 0)
+    m.things.crafts = Crafts {
+        skill, spell, linked: who, rank: std.num.min(rank, most), most, theirs: move theirs, only_useful: m.things.crafts.only_useful,
+    }
+    m.events.add("TRADE_SKILL_SHOW", c.now)
+}
+
+/// The link to the recipes of the open window, when they are ours.
+fn get_trade_skill_list_link(c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let link: Option<std.bytes.Bytes> = if m.things.crafts.skill == 0 || m.things.crafts.linked != 0 { .None } else { list_link(c, goods, m.things.crafts.spell) }
+    if link is .Some(l) { vm.push_bytes(l) } else { vm.push_nil() }
+    1
 }
 
 /// Our rank in a skill and how far it goes. `bonus` adds what gear gives.
@@ -136,10 +257,11 @@ const NO_GROUP: u32 = 0xffff_ffff
 fn fresh_crafts(mut c: game.Call, mut m: Mind, goods: Goods) {
     let skill = m.things.crafts.skill
     if skill == 0 || (m.things.crafts.made == c.now && c.now != 0) { return }
-    let rank = rank_of(c.see, skill, false).0
+    let rank = if m.things.crafts.linked != 0 { m.things.crafts.rank } else { rank_of(c.see, skill, false).0 }
+    let book: Vec<u32> = if m.things.crafts.linked != 0 { [s for s in m.things.crafts.theirs] } else { [s for s in c.game.play.spells.all()] }
     let all: Vec<Recipe> = []
     let present = 0u32
-    for spell in c.game.play.spells.all() {
+    for spell in book {
         let .Some(s) = c.see.spell(spell) else { continue }
         if s.attributes(0) & 0x20 == 0 { continue }
         let .Some(row) = goods.skill_row(c.see.tables, spell) else { continue }
@@ -203,7 +325,7 @@ fn recipe_at(mut c: game.Call, mut m: Mind, goods: Goods, n: i32) -> u32 { if cr
 fn get_trade_skill_line(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let skill = m.things.crafts.skill
     if skill == 0 { vm.push_text("UNKNOWN") } else if c.see.tables.data.skill(skill) is .Some(s) { vm.push_bytes(s.name()) } else { vm.push_text("Skill $skill") }
-    let (rank, most) = rank_of(c.see, skill, true)
+    let (rank, most) = if m.things.crafts.linked != 0 { (m.things.crafts.rank, m.things.crafts.most) } else { rank_of(c.see, skill, true) }
     vm.push(rank.to_f64())
     vm.push(most.to_f64())
     3
@@ -310,7 +432,7 @@ fn get_trade_skill_num_made(mut c: game.Call, mut m: Mind, goods: Goods, vm: lua
 /// Seconds until it can be made again, or nil.
 fn get_trade_skill_cooldown(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let spell = recipe_at(mut c, mut m, goods, whole_at(vm, 1) ?? 0)
-    let left = if spell == 0 { 0u64 } else { c.game.play.cooldowns.of(spell, 0, 0, c.now, c.see).left_ms.to_u64() }
+    let left = if spell == 0 || m.things.crafts.linked != 0 { 0u64 } else { c.game.play.cooldowns.of(spell, 0, 0, c.now, c.see).left_ms.to_u64() }
     if left == 0 { vm.push_nil() } else { vm.push(((left + 999) / 1000).to_f64()) }
     1
 }
@@ -431,7 +553,7 @@ fn get_trade_skill_selection_index(mut c: game.Call, mut m: Mind, goods: Goods, 
 fn do_trade_skill(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: DoTradeSkill(index [, repeat])") }
     let spell = recipe_at(mut c, mut m, goods, n)
-    if spell == 0 { return 0 }
+    if spell == 0 || m.things.crafts.linked != 0 { return 0 }
     let want = std.num.max(whole_at(vm, 2) ?? 1, 0).to_u32()
     m.things.crafts.again = spell
     m.things.crafts.left = std.num.max(std.num.min(want, times(c.see, spell)), 1u32)
@@ -615,9 +737,15 @@ fn trade_skill_only_show(mut c: game.Call, mut m: Mind, vm: luavm.Vm, useful: bo
     0
 }
 
-/// Nobody's book but our own can be open.
-fn is_trade_skill_linked(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    vm.push_nil()
-    vm.push_nil()
+/// `IsTradeSkillLinked() -> 1, name` of whose recipes these are, or nil, nil for our own.
+fn is_trade_skill_linked(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    if m.things.crafts.skill == 0 || m.things.crafts.linked == 0 {
+        vm.push_nil()
+        vm.push_nil()
+    } else {
+        let name = called(mut c, vm, m.things.crafts.linked)
+        vm.push(1.0)
+        vm.push_text(name)
+    }
     2
 }

@@ -1,0 +1,317 @@
+/// The files of `/chatlog` and `/combatlog`, in a window's session: `WoWChatLog.txt` with the lines of chat
+/// as the chat window composes them, and `WoWCombatLog.txt` with one event a line, as 3.3.5a writes it for
+/// the tools that read fights. Lines wait here, and the host writes many at a time.
+///
+/// From WrathPlus's ui_chat/logging.rs (the files, the time in front of each line, the switches) and
+/// ui_chat/frames.rs (`compose`). WrathPlus writes the combat window's sentences into the combat file, which
+/// the tools can't read: here it has the events. Left out: lines that addons and the interface print.
+namespace agentapi
+
+/// What is switched on, and the lines that no file has yet. Each line ends in a newline.
+struct ChatLogs {
+    chat_on: bool = false, combat_on: bool = false, chat: Vec<u8> = [], combat: Vec<u8> = [],
+    /// From UTC to local time, in seconds, and the language whose lines don't say it.
+    offset_s: i64 = 0, tongue: Vec<u8> = [],
+    /// When the oldest line that waits was added.
+    since_ms: u64 = 0,
+}
+
+/// Lines wait until they are this old, or this many bytes.
+const LOG_WAIT_MS: u64 = 1_000
+const LOG_BLOCK: u64 = 16_384
+
+pub const CHAT_LOG_FILE: str = "WoWChatLog.txt"
+pub const COMBAT_LOG_FILE: str = "WoWCombatLog.txt"
+
+fn Mind.logging(m: Mind, combat: bool) -> bool {
+    !m.agents.front.is_empty() && (if combat { m.agents.front[0].logs.combat_on } else { m.agents.front[0].logs.chat_on })
+}
+
+priv fn Mind.set_logging(mut m: Mind, combat: bool, on: bool) {
+    m.need_front()
+    if combat { m.agents.front[0].logs.combat_on = on } else { m.agents.front[0].logs.chat_on = on }
+}
+
+/// Before events are handed out: whether any file wants them, and what their lines need.
+fn Mind.logs_on(mut m: Mind, c: game.Call) -> bool needs { luavm.Lua } {
+    if !m.logging(false) && !m.logging(true) { return false }
+    let now = (c.now.to_i64() + m.units.ahead_ms) / 1000
+    m.agents.front[0].logs.offset_s = luavm.Lua.utc_offset(now)
+    let tongue: Vec<u8> = []
+    if c.see.tables.data.race(c.see.race(c.see.me())) is .Some(race) && c.see.tables.table(.Languages).find(race.language()) is .Some(row) {
+        tongue.push_bytes(row.local(1))
+    }
+    m.agents.front[0].logs.tongue = move tongue
+    true
+}
+
+/// Writes down event `i` if it belongs into a file that is switched on.
+fn Mind.log_to_file(mut m: Mind, e: Events, i: u64, goods: Goods) {
+    let name = std.text.from_utf8_lossy(e.name(i))
+    let combat = name == "COMBAT_LOG_EVENT_UNFILTERED"
+    if !(if combat { m.logging(true) } else { name.starts_with("CHAT_MSG_") && m.logging(false) }) { return }
+    let line = if combat { combat_line(e, i, goods) } else { chat_text(e, i, name[9..name.len()].clone(), m.agents.front[0].logs.tongue, goods) }
+    if line.is_empty() { return }
+    let at_ms = e.heads[i].at_ms
+    let stamp = log_stamp(at_ms.to_i64() + e.ahead_ms + m.agents.front[0].logs.offset_s * 1000)
+    if m.agents.front[0].logs.chat.is_empty() && m.agents.front[0].logs.combat.is_empty() { m.agents.front[0].logs.since_ms = at_ms }
+    let to: [u8] = line.view_of()
+    if combat { add_line(mut m.agents.front[0].logs.combat, stamp.view_of(), to) } else { add_line(mut m.agents.front[0].logs.chat, stamp.view_of(), to) }
+}
+
+priv fn add_line(mut file: Vec<u8>, stamp: [u8], line: [u8]) {
+    file.push_bytes(stamp)
+    // A line is a line, whatever a name or a text has in it.
+    for x in line { file.push(if x == 0x0au8 || x == 0x0du8 { 0x20u8 } else { x }) }
+    file.push(0x0au8)
+}
+
+/// `M/D HH:MM:SS.mmm` and two spaces, of a moment in milliseconds that are local already.
+fn log_stamp(ms: i64) -> std.bytes.Bytes {
+    let since = std.num.clamp(ms, 0, 250_000_000_000_000)
+    let date = std.time.civil_from_days(since / 86_400_000)
+    let day_ms = since % 86_400_000
+    let out = std.bytes.Bytes.new()
+    // "2027-01-31", of which the file wants "1/31".
+    let text = std.time.format_date(date)
+    for (from, after) in [(5u64, "/"), (8u64, " ")] {
+        if text.byte(from) != 0x30u8 { out.push_byte(text.byte(from)) }
+        out.push_byte(text.byte(from + 1))
+        out.push_str(after)
+    }
+    for (n, after) in [(day_ms / 3_600_000, ":"), (day_ms / 60_000 % 60, ":"), (day_ms / 1000 % 60, ".")] {
+        if n < 10 { out.push_str("0") }
+        out.push_str("$n")
+        out.push_str(after)
+    }
+    let milli = day_ms % 1000
+    if milli < 100 { out.push_str("0") }
+    if milli < 10 { out.push_str("0") }
+    out.push_str("$milli  ")
+    out
+}
+
+// --- The combat file ----------------------------------------------------------------------------
+
+/// Words of the log that stand bare. Names stand in quotes.
+priv fn is_log_word(t: [u8]) -> bool {
+    let word = std.text.from_utf8_lossy(t)
+    word == "BUFF" || word == "DEBUFF" || (!word.is_empty() && (MISSES.any({ w => w == word }) || HAZARDS.any({ w => w == word })))
+}
+
+priv fn put_hex(mut out: std.bytes.Bytes, x: u64, places: u32) {
+    out.push_str("0x")
+    let digits = places
+    while digits < 16 && (x >> (digits * 4)) != 0 { digits += 1 }
+    let k = digits
+    while k > 0 {
+        k -= 1
+        out.push_byte(b"0123456789ABCDEF"[(x >> (k * 4)) & 15])
+    }
+}
+
+priv fn quoted(mut out: std.bytes.Bytes, t: [u8]) {
+    out.push_byte(0x22u8)
+    for x in t { out.push_byte(if x == 0x22u8 { 0x27u8 } else { x }) }
+    out.push_byte(0x22u8)
+}
+
+/// Flags and schools are written in hexadecimal, small letters.
+priv fn put_low_hex(mut out: std.bytes.Bytes, n: i64) {
+    let x = std.num.max(n, 0).to_u64()
+    out.push_str("0x")
+    let digits = 1u32
+    while digits < 16 && (x >> (digits * 4)) != 0 { digits += 1 }
+    let k = digits
+    while k > 0 {
+        k -= 1
+        out.push_byte(b"0123456789abcdef"[((x >> (k * 4)) & 15)])
+    }
+}
+
+/// The line of an entry, from the arguments of its event: the time, the event, who, at whom, the spell, and
+/// what is the event's own.
+priv fn combat_line(e: Events, i: u64, goods: Goods) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let (from, end) = (e.heads[i].args.to_u64(), e.heads[i].end.to_u64())
+    if end < from + 8 { return out }
+    let word = text_arg(e, from + 1)
+    let name = std.text.from_utf8_lossy(word)
+    out.push_bytes(word)
+    for side in [from + 2, from + 5] {
+        let guid = if e.args[side] is .Guid(g) { g } else { 0u64 }
+        out.push_str(",")
+        put_hex(mut out, guid, 16)
+        out.push_str(",")
+        if e.args[side + 1] is .Text { .. } { quoted(mut out, text_arg(e, side + 1)) } else { out.push_str("nil") }
+        out.push_str(",")
+        // Nobody has a flag of its own in the file.
+        put_low_hex(mut out, if guid == 0 { 0x8000_0000 } else if e.args[side + 2] is .Int(f) { f } else { 0 })
+    }
+    let at = from + 8
+    if at + 2 < end && e.args[at] is .Int(id) && e.args[at + 1] is .Text { .. } {
+        out.push_str(",$id,")
+        quoted(mut out, text_arg(e, at + 1))
+        out.push_str(",")
+        put_low_hex(mut out, if e.args[at + 2] is .Int(school) { school } else { 0 })
+        at += 3
+    }
+    let environment = name == "ENVIRONMENTAL_DAMAGE"
+    let damage = environment || name.ends_with("_DAMAGE") || name == "DAMAGE_SHIELD" || name == "DAMAGE_SPLIT"
+    let leech = name.ends_with("_DRAIN") || name.ends_with("_LEECH")
+    // The hazard stands before the figures of what it did.
+    let figures = if environment { at + 1 } else { at }
+    for k in at..end {
+        out.push_str(",")
+        match e.args[k] {
+            .Int(x) => out.push_str("$x"),
+            .Text { .. } => { let t = text_arg(e, k); if is_log_word(t) { out.push_bytes(t) } else { quoted(mut out, t) } },
+            .Say { .. } => { let t = e.said(k, goods); quoted(mut out, t.view_of()) },
+            // What was resisted, blocked, absorbed or taken along is 0 in the file, not nil.
+            _ => out.push_str(if (damage && k >= figures + 3 && k < figures + 6) || (leech && k == at + 2) { "0" } else { "nil" }),
+        }
+    }
+    out
+}
+
+priv fn text_arg(e: Events, i: u64) -> [u8] { if e.args[i] is .Text { from, to } { e.text[from.to_u64()..to.to_u64()] } else { b"" } }
+
+// --- The chat file ------------------------------------------------------------------------------
+
+/// Argument `k` of a line of chat, as text.
+priv fn chat_arg(e: Events, i: u64, k: u64, goods: Goods) -> std.bytes.Bytes {
+    let at = e.heads[i].args.to_u64()
+    let end = e.heads[i].end.to_u64()
+    let seen = 0u64
+    let out = std.bytes.Bytes.new()
+    while at < end {
+        // The fills of a text belong to it and are no arguments of the event.
+        let fills = if e.args[at] is .Say { fills, .. } { fills.to_u64() } else { 0 }
+        if seen == k {
+            match e.args[at] {
+                .Text { .. } => out.push_bytes(text_arg(e, at)),
+                .Say { .. } => { let said = e.said(at, goods); out.push_bytes(said.view_of()) },
+                .Int(x) => out.push_str("$x"),
+                _ => (),
+            }
+            break
+        }
+        seen += 1
+        at += 1 + fills
+    }
+    out
+}
+
+/// The line that the chat window makes of event `CHAT_MSG_$kind`, or nothing.
+fn chat_text(e: Events, i: u64, kind: str, tongue: [u8], goods: Goods) -> std.bytes.Bytes {
+    let none = std.bytes.Bytes.new()
+    if kind == "ADDON" || kind == "CHANNEL_NOTICE_USER" && chat_arg(e, i, 0, goods).view_of().to_vec() == std.bytes.of_str("MODE_CHANGE") { return none }
+    let text = chat_arg(e, i, 0, goods)
+    if kind == "SYSTEM" || kind == "TEXT_EMOTE" || kind == "SKILL" || kind == "LOOT" || kind == "MONEY" || kind == "OPENING" || kind == "TRADESKILLS"
+        || kind == "PET_INFO" || kind == "TARGETICONS" || kind.starts_with("BG_SYSTEM_") || kind.starts_with("COMBAT_") || kind.starts_with("SPELL_") {
+        return text
+    }
+    let sender = chat_arg(e, i, 1, goods)
+    let linked = std.bytes.Bytes.new()
+    linked.push_str("|Hplayer:")
+    linked.push_bytes(sender.view_of())
+    linked.push_str("|h[")
+    linked.push_bytes(sender.view_of())
+    linked.push_str("]|h")
+    if kind == "ACHIEVEMENT" || kind == "GUILD_ACHIEVEMENT" { return fill_text(text.view_of(), [.Text(linked.view_of())]) }
+    if kind == "IGNORED" || kind == "FILTERED" { return fill_text(goods.text("CHAT_$kind"), [.Text(sender.view_of())]) }
+    let channel = chat_arg(e, i, 3, goods)
+    let number = std.text.from_utf8_lossy(chat_arg(e, i, 7, goods).view_of())
+    let number = (try std.num.parse_i64(number)).ok() ?? 0
+    if kind == "CHANNEL_LIST" {
+        if channel.is_empty() { return text }
+        let pattern = std.bytes.Bytes.new()
+        pattern.push_bytes(goods.text("CHAT_CHANNEL_LIST_GET"))
+        pattern.push_bytes(text.view_of())
+        return fill_text(pattern.view_of(), [.Num(number), .Text(channel.view_of())])
+    }
+    if kind == "CHANNEL_NOTICE" || kind == "CHANNEL_NOTICE_USER" {
+        let token = std.text.from_utf8_lossy(text.view_of())
+        let pattern = goods.text("CHAT_${token}_NOTICE_BN")
+        if pattern.is_empty() { pattern = goods.text("CHAT_${token}_NOTICE") }
+        let target = chat_arg(e, i, 4, goods)
+        let (n, ch, who): (Fill, Fill, Fill) = (.Num(number), .Text(channel.view_of()), .Text(sender.view_of()))
+        if kind == "CHANNEL_NOTICE" { return fill_text(pattern, [n, ch]) }
+        if !target.is_empty() { return fill_text(pattern, [n, ch, who, .Text(target.view_of())]) }
+        return if token == "INVITE" { fill_text(pattern, [ch, who]) } else { fill_text(pattern, [n, ch, who]) }
+    }
+    let monster = kind.starts_with("MONSTER_") || kind.starts_with("RAID_BOSS_")
+    let mark = std.text.from_utf8_lossy(chat_arg(e, i, 5, goods).view_of())
+    let named = std.bytes.Bytes.new()
+    if !sender.is_empty() {
+        if mark == "GM" || mark == "DEV" { named.push_str("|TInterface\\ChatFrame\\UI-ChatIcon-Blizz.blp:0:2:0:-3|t ") }
+        else if !mark.is_empty() { named.push_bytes(goods.text("CHAT_FLAG_$mark")) }
+        if monster || kind == "EMOTE" { named.push_bytes(sender.view_of()) } else { named.push_bytes(linked.view_of()) }
+    }
+    let out = std.bytes.Bytes.new()
+    if !channel.is_empty() {
+        // "2. Trade - City" is "2. Trade" in front of what is said there.
+        let shown = std.text.from_utf8_lossy(channel.view_of())
+        let cut = (try shown.find(" - ")).ok() ?? shown.len()
+        out.push_str("|Hchannel:channel:$number|h[")
+        out.push_str(shown[0..cut].clone())
+        out.push_str("]|h ")
+    }
+    let language = chat_arg(e, i, 2, goods)
+    let foreign = !language.is_empty() && !same_bytes(language.view_of(), tongue)
+    // A creature's words may have a place of their own for its name.
+    let pattern = std.bytes.Bytes.new()
+    pattern.push_bytes(goods.text("CHAT_${kind}_GET"))
+    if monster {
+        pattern.push_bytes(text.view_of())
+        out.push_bytes(fill_text(pattern.view_of(), [.Text(named.view_of()), .Text(named.view_of())]).view_of())
+        return out
+    }
+    out.push_bytes(fill_text(pattern.view_of(), [.Text(named.view_of())]).view_of())
+    if foreign {
+        out.push_str("[")
+        out.push_bytes(language.view_of())
+        out.push_str("] ")
+    }
+    out.push_bytes(text.view_of())
+    out
+}
+
+// --- Writing ------------------------------------------------------------------------------------
+
+/// The lines that are due, by file: after a second, a block's worth, or `all` of them. The host appends them.
+pub fn Agent.take_log_lines(mut a: Agent, now_ms: u64, all: bool) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    if a.mind.agents.front.is_empty() { return out }
+    let (chat, combat, since) = (a.mind.agents.front[0].logs.chat.len(), a.mind.agents.front[0].logs.combat.len(), a.mind.agents.front[0].logs.since_ms)
+    if chat + combat == 0 || !all && chat + combat < LOG_BLOCK && now_ms.saturating_sub(since) < LOG_WAIT_MS { return out }
+    if chat != 0 { out.push((CHAT_LOG_FILE.clone(), std.mem.take(mut a.mind.agents.front[0].logs.chat))) }
+    if combat != 0 { out.push((COMBAT_LOG_FILE.clone(), std.mem.take(mut a.mind.agents.front[0].logs.combat))) }
+    out
+}
+
+/// `LoggingChat([on])` and `LoggingCombat([on])`: any argument, nil too, sets the switch. WrathPlus's
+/// ui/script/chat_misc.rs and binding_abi.rs, `bool_or_default`.
+fn logging(mut m: Mind, vm: luavm.Vm, combat: bool) -> i32 needs { luavm.Lua } {
+    if vm.kind(1) != .None {
+        let on = match vm.kind(1) {
+            .Nil => false,
+            .Bool => vm.truth(1),
+            .Num => (vm.num(1) ?? 0.0) >= 1.0 || (vm.num(1) ?? 0.0) <= -1.0,
+            _ => logging_word(std.text.from_utf8_lossy(vm.bytes(1) ?? std.bytes.Bytes.new())),
+        }
+        if on && !m.setting.windows { return vm.fail("wrathblood writes logs only for one who plays in a window: GET /events has it all") }
+        if on || m.logging(combat) { m.set_logging(combat, on) }
+    }
+    if m.logging(combat) { vm.push(1.0) } else { vm.push_nil() }
+    1
+}
+
+/// What a text says as yes or no. Whatever says neither is yes.
+fn logging_word(t: str) -> bool {
+    if t.is_empty() { return true }
+    match t.byte(0) {
+        0x30u8 | 0x46u8 | 0x4eu8 | 0x66u8 | 0x6eu8 => false,
+        _ => !std.text.eq_ignore_ascii_case(t, "off") && !std.text.eq_ignore_ascii_case(t, "disabled"),
+    }
+}

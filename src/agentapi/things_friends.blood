@@ -1,7 +1,8 @@
 /// Friends, those we ignore, and who is online.
 ///
 /// From WrathPlus: wrathplus-ui/src/script/{social,unit/wrath_queries}.rs and wrathplus-app-ui/src/
-/// ui_social. Left out: sorting the answer of `SendWho`, muting, and recruited friends.
+/// ui_social. The order of the answer to `SendWho` is that of wrathplus-ui/src/script/who_sort.rs. Left out:
+/// muting, and recruited friends.
 namespace agentapi
 
 priv fn push_unknown(goods: Goods, vm: luavm.Vm) needs { luavm.Lua } { vm.push_bytes(goods.text("UNKNOWN")) }
@@ -132,6 +133,97 @@ fn send_who(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     0
 }
 
+// --- The order of those found -------------------------------------------------------------------
+
+/// The columns of `SortWho`, in the order that they stand in at first. "group" orders nothing.
+const WHO_ZONE: u8 = 0
+const WHO_LEVEL: u8 = 1
+const WHO_CLASS: u8 = 2
+const WHO_NAME: u8 = 4
+const WHO_RACE: u8 = 5
+const WHO_GUILD: u8 = 6
+const WHO_WORDS: [str; 7] = ["zone", "level", "class", "group", "name", "race", "guild"]
+
+/// A column of the chain that sorts, and whether it runs backwards.
+@derive(Copy)
+struct WhoKey { column: u8, back: bool }
+
+/// The chain as it is before anybody clicked.
+fn who_chain() -> [WhoKey; 7] {
+    [WhoKey { column: 0, back: false }, WhoKey { column: 1, back: false }, WhoKey { column: 2, back: false }, WhoKey { column: 3, back: false }, WhoKey { column: 4, back: false }, WhoKey { column: 5, back: false }, WhoKey { column: 6, back: false }]
+}
+
+/// Puts a column at the front. Only one that was there already turns round. Any other word is "name".
+fn promote_who(mut chain: [WhoKey; 7], word: [u8]) {
+    let column = WHO_NAME
+    for i in 0u64..7u64 { if same_word(std.bytes.of_str(WHO_WORDS[i]), word) { column = i.to_u8() } }
+    let at = 0u64
+    for i in 0u64..7u64 { if chain[i].column == column { at = i } }
+    let back = if at == 0 { !chain[0].back } else { chain[at].back }
+    let k = at
+    while k > 0 {
+        chain[k] = chain[k - 1]
+        k -= 1
+    }
+    chain[0] = WhoKey { column, back }
+}
+
+/// Names of the tables: one that no row of them has goes last.
+priv fn table_order(a: [u8], b: [u8]) -> std.Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => .Equal,
+        (true, false) => .Greater,
+        (false, true) => .Less,
+        (false, false) => play.in_order(a, b),
+    }
+}
+
+priv fn who_class(t: play.Tables, id: u32) -> [u8] { if t.data.class(id) is .Some(x) { x.name() } else { b"" } }
+priv fn who_race(t: play.Tables, id: u32) -> [u8] { if t.data.race(id) is .Some(x) { x.name() } else { b"" } }
+priv fn who_area(t: play.Tables, id: u32) -> [u8] { if t.data.area(id) is .Some(x) { x.name() } else { b"" } }
+
+/// Which of two comes first: by the first column of the chain that tells them apart.
+fn who_order(chain: [WhoKey; 7], tables: play.Tables, a: proto.social.Person, b: proto.social.Person) -> std.Ordering {
+    for key in chain {
+        let by: std.Ordering = match key.column {
+            WHO_NAME => play.in_order(a.name, b.name),
+            WHO_GUILD => play.in_order(a.guild, b.guild),
+            WHO_LEVEL => a.level.cmp(b.level),
+            WHO_CLASS => table_order(who_class(tables, a.class), who_class(tables, b.class)),
+            WHO_RACE => table_order(who_race(tables, a.race), who_race(tables, b.race)),
+            WHO_ZONE => table_order(who_area(tables, a.zone), who_area(tables, b.zone)),
+            _ => .Equal,
+        }
+        if by != .Equal { return if !key.back { by } else if by == .Less { .Greater } else { .Less } }
+    }
+    .Equal
+}
+
+/// A server sends some 50. Of more than this the order is the answer's own, or sorting them would take long.
+const MOST_SORTED: u64 = 1_000
+
+/// Sorts the last answer, unless that is done.
+priv fn fresh_who(c: game.Call, mut m: Mind, found: proto.social.Found) {
+    if m.things.who_answer == c.game.play.friends.answers && !m.things.who_rows.is_empty() { return }
+    let rows = found.all
+    let people: Vec<proto.social.Person> = []
+    while rows.next() is .Some(x) { people.push(x) }
+    let order: Vec<u32> = [i for i in 0u32..people.len().to_u32()]
+    let chain = m.things.who_sort
+    if people.len() <= MOST_SORTED { order.sort_by({ a, b => who_order(chain, c.see.tables, people[a.to_u64()], people[b.to_u64()]) }) }
+    m.things.who_rows = move order
+    m.things.who_answer = c.game.play.friends.answers
+}
+
+/// `SortWho(column)`.
+fn sort_who(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(word) = vm.bytes(1) else { return vm.fail("Usage: SortWho(\"type\")") }
+    promote_who(mut m.things.who_sort, word.view_of())
+    m.things.who_rows = []
+    m.events.add("WHO_LIST_UPDATE", c.now)
+    0
+}
+
 /// Those listed, and all the server found.
 fn get_num_who_results(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let (n, total) = (0i32, 0u32)
@@ -146,14 +238,16 @@ fn get_num_who_results(mut c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua 
 }
 
 /// name, guild, level, race, class, zone, CLASS.
-fn get_who_info(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+fn get_who_info(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetWhoInfo(index)") }
     if c.game.play.friends.found() is .Some(f) {
+        fresh_who(c, mut m, f)
+        let want = if n >= 1 && n.to_u64() <= m.things.who_rows.len() { m.things.who_rows[(n - 1).to_u64()] } else { 0xffff_ffffu32 }
         let rows = f.all
-        let k = 0i32
+        let k = 0u32
         while rows.next() is .Some(x) {
             k += 1
-            if k != n { continue }
+            if want != k - 1 { continue }
             vm.push_bytes(x.name)
             vm.push_bytes(x.guild)
             vm.push(x.level.to_f64())
