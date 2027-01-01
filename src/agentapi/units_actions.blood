@@ -10,6 +10,7 @@
 /// Blizzard's RestrictedEnvironment.lua and SecureHandlers.lua know both, and wowwiki their answers. Nor does it have
 /// the bar of whoever steers a vehicle or a creature: `GetBonusBarOffset()` is 5 then, and the buttons from 121 on, which
 /// the vehicle's own bar shows, are those of the pet's bar. Macros ask for it with `[bonusbar:5]`.
+/// And of all units it presses a button only for ourselves.
 namespace agentapi
 
 /// The bar of whoever steers a vehicle or a creature, and its first button.
@@ -76,7 +77,11 @@ fn action_question(mut c: game.Call, m: Mind, vm: luavm.Vm, f: str, ask: ActionA
         .Attack => s is .Some(x) && is_attack(x),
         .Current => button_lit(c, b),
         .Repeats => is_spell && c.game.play.casting.repeat == id,
-        .HasRange => s is .Some(x) && has_range(c, x),
+        // A button of an item has the range of what the item does.
+        .HasRange => {
+            let cast = button_spell(mut c, b)
+            c.see.spell(cast) is .Some(x) && has_range(c, x)
+        },
         .Equipped => b.kind == play.BUTTON_ITEM && c.see.find_item(id, .Worn) is .Some(_),
         .Consumable => if s is .Some(x) { consumes(x) } else { b.kind == play.BUTTON_ITEM && c.ask(.Item, id.to_u64(), 0) && is_used_up(c, id) },
         .Stackable => b.kind == play.BUTTON_ITEM && c.ask(.Item, id.to_u64(), 0) && c.kit.shared.item(id) is .Some(t) && t.stack > 1,
@@ -209,11 +214,15 @@ fn button_lit(c: game.Call, b: play.Button) -> bool {
 
 /// `IsActionInRange(slot) -> 1 | 0`, nil without a target or a range
 fn is_action_in_range(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    if action_slot(vm) is .Some(n) && button_at(c, n) is .Some(held) && face_of(m, held) is .Of(b) && b.kind == play.BUTTON_SPELL && c.see.spell(b.id) is .Some(s) && has_range(c, s) {
+    if action_slot(vm) is .Some(n) && button_at(c, n) is .Some(held) && face_of(m, held) is .Of(b) {
+        let cast = button_spell(mut c, b)
         // A macro may name another unit than our target.
         let named = macro_target(m, held)
         let whom = if named != 0 { named } else { c.game.play.targets.now }
-        if whom != 0 && fits_range(c, s, whom) is .Some(yes) { return number(vm, if yes { 1.0 } else { 0.0 }) }
+        if whom != 0 && c.see.spell(cast) is .Some(s) && has_range(c, s) {
+            // An item answers as `IsItemInRange` does: only for whom its spell takes.
+            if (if b.kind == play.BUTTON_ITEM { in_range(c, s, whom) } else { fits_range(c, s, whom) }) is .Some(yes) { return number(vm, if yes { 1.0 } else { 0.0 }) }
+        }
     }
     vm.push_nil()
     1
@@ -245,7 +254,8 @@ fn get_action_autocast(vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     2
 }
 
-/// `UseAction(slot[, unit[, button]])`. The unit "player" casts on ourselves. What the cursor holds is put there
+/// `UseAction(slot[, unit[, button]])`. With a unit the button is for it, and a token that names nobody presses
+/// nothing; "target" without a target is as no unit, and "none" waits for a click. What the cursor holds is put there
 /// instead.
 fn use_action(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let .Some(n) = action_slot(vm) else { return usage(vm, "UseAction(slot)") }
@@ -253,7 +263,15 @@ fn use_action(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.
         let _ = place_held(mut c, mut m, vm, n)
         return 0
     }
-    if rein(c, n) != 0 { return press_pet_button(mut c, mut m, rein(c, n), 0) }
+    let (whom, aim) = (0u64, play.Aim.Selected)
+    // A number there, as addons of older games write it, is no unit.
+    if vm.kind(2) == .Text && vm.bytes(2) is .Some(t) && !t.is_empty() {
+        let u = resolve(c, m, t)
+        whom = u.unit()
+        if whom == 0 && u.guid != NONE && !same_text(t, std.bytes.of_str("target")) { return 0 }
+        if whom != 0 { aim = if whom == c.see.me() { .Ourselves } else { .Unit(whom) } } else if u.guid == NONE { aim = .Clicked }
+    }
+    if rein(c, n) != 0 { return press_pet_button(mut c, mut m, rein(c, n), whom) }
     let .Some(b) = button_at(c, n) else { return 0 }
     // With an interface its Lua runs them: front_macros_code.blood.
     if macro_on(b) is .Some(_) { return vm.fail("UseAction: there are no macros without the interface, and slot $n holds one") }
@@ -266,9 +284,11 @@ fn use_action(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.
     }
     let spell = button_spell(mut c, b)
     if spell != 0 && m.keeps_from(spell, c) { return 0 }
-    let aim: play.Aim = if vm.bytes(2) is .Some(t) && same_text(t, std.bytes.of_str("player")) { .Ourselves } else { .Selected }
+    let item = if b.kind == play.BUTTON_ITEM && c.see.find_item(b.id, .OnUs) is .Some(i) { i.1 } else { 0u64 }
+    m.heed_self_cast(mut c)
     match c.game.play.press((n - 1).to_u8(), aim, c.now, c.see, mut c.kit.shared, mut c.kit.notes, mut c.kit.tx) {
-        .Cast(x) => cast_told(x, button_spell(mut c, b), mut c, mut m),
+        // What waits for a click then is the item, and not a spell of ours.
+        .Cast(x) => if item != 0 { told_of_use(x, item, mut c, mut m) } else { cast_told(x, spell, mut c, mut m) },
         .Attack(.Some(why)) => attack_refused(why, mut c, mut m),
         _ => (),
     }
