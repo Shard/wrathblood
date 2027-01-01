@@ -7,13 +7,16 @@
 /// What somebody aboard a ship or a lift lets go stays in the axes of the deck, so that it moves with that.
 /// What the ship itself lets go, such as the spray of a paddle wheel, stays behind it.
 ///
-/// From wrathplus-world/src/particles/{emit,sim,quads}.rs, particles.rs and ride_frame.rs. Left out:
-/// sources that each particle carries, and setting them on the ground at birth (0x2000). Those that are
-/// models are in shards.blood.
+/// From wrathplus-world/src/particles/{emit,sim,quads}.rs, particles.rs and ride_frame.rs. Those that are
+/// models are in shards.blood, and sources that each particle carries in carried.blood.
 namespace scene
 
 @derive(Copy)
-priv struct Grain { at: models.Vec3, way: models.Vec3, age: f32, life: f32, seed: u32, fresh: bool }
+priv struct Grain {
+    at: models.Vec3, way: models.Vec3, age: f32, life: f32, seed: u32, fresh: bool
+    /// It was born in this picture and has to lie on the ground. It shows from the next one on: see `Smoke.settle`.
+    sinks: bool = false
+}
 
 /// The particles of one source.
 struct Swarm {
@@ -26,12 +29,19 @@ struct Swarm {
     stood: models.Mat
     /// For particles that are models and go into the world: how the source stood when each was born.
     turns: Vec<models.Quat> = []
+    /// How high over the ground those lie that do.
+    lift: f32 = 0.0
+    /// What its particles leave behind, for each source that they carry. And of such a swarm whether it is in the
+    /// model's own axes, which goes by who carries it.
+    kids: Vec<Swarm> = []
+    stays: Option<bool> = .None
 }
 priv fn no_swarm() -> Swarm { Swarm { grains: [], owed: 0.0, was_on: false, was_at: .None, gathered: 0.0, carried: models.ZERO, stood: models.UNMOVED } }
 
 /// All sources and ribbons of one model in one place, and how they were last drawn. `deck` is the ship
 /// that has it aboard, or 0, and `rides` how that stood then.
-struct Cloud { swarms: Vec<Swarm>, bands: Vec<Band>, art: Option<Smoking>, dice: u32, now: f64, turn: u64, deck: u64, rides: models.Mat }
+/// `step`: how many seconds the last one took. `sinks`: some particles wait for the ground.
+struct Cloud { swarms: Vec<Swarm>, bands: Vec<Band>, art: Option<Smoking>, dice: u32, now: f64, turn: u64, deck: u64, rides: models.Mat, step: f32 = 0.0, sinks: bool = false }
 
 /// A ship or a lift, and where it is in a picture.
 @derive(Copy)
@@ -48,6 +58,7 @@ fn Cloud.boards(mut c: Cloud, m: models.Model, deck: u64, stands: models.Mat) {
             // Those in the model's own axes go with the model.
             if m.particles[i].flags & 0x10 != 0 { continue }
             for g in mut c.swarms[i].grains { g.at = over.point(g.at); g.way = over.turn(g.way) }
+            for w in mut c.swarms[i].kids { for g in mut w.grains { g.at = over.point(g.at); g.way = over.turn(g.way) } }
             if c.swarms[i].was_at is .Some(v) { c.swarms[i].was_at = .Some(over.point(v)) }
             c.swarms[i].carried = over.turn(c.swarms[i].carried)
             for q in mut c.swarms[i].turns { q = over.after(models.Mat.of(models.ONE, q, models.ZERO)).quat() }
@@ -58,7 +69,7 @@ fn Cloud.boards(mut c: Cloud, m: models.Model, deck: u64, stands: models.Mat) {
     c.rides = stands
 }
 /// Nothing of it hangs in the air.
-priv fn is_blown(c: Cloud) -> bool { c.swarms.all({ w => w.grains.is_empty() }) }
+priv fn is_blown(c: Cloud) -> bool { c.swarms.all({ w => w.grains.is_empty() && w.kids.all({ v => v.grains.is_empty() }) }) }
 
 /// No more than so many at once from one source.
 priv const MOST_GRAINS: u64 = 1024
@@ -151,28 +162,7 @@ priv fn puff(mut w: Swarm, q: models.Particles, n: models.Source, at: models.Mat
     }
     // Those that die when they fly away from the source, and where that is for them.
     let middle: Option<models.Vec3> = if q.flags & 0x80 != 0 { .Some(if own { q.at } else { here }) } else { .None }
-    let slows = (dt * q.drag).min(1.0)
-    let kept = 0u64
-    for k in 0u64..w.grains.len() {
-        let g = w.grains[k]
-        g.age += dt
-        let dead = !(g.age < g.life)
-        if g.fresh { g.fresh = false } else { g.at = g.at.add(follow) }
-        let way = g.way
-        g.at = g.at.add(way.times(dt))
-        g.at.z -= 0.5 * n.gravity * dt * dt
-        g.way.z -= n.gravity * dt
-        if q.drag != 0.0 { g.way = g.way.times(1.0 - slows) }
-        if middle is .Some(m) { if way.dot(g.at.sub(m)) > 0.0 { dead = true } }
-        // The order stays, for it is seen where they mix.
-        if !dead {
-            w.grains[kept] = g
-            if k < w.turns.len() { w.turns[kept] = w.turns[k] }
-            kept += 1
-        }
-    }
-    w.grains.truncate(kept)
-    w.turns.truncate(kept)
+    fly(mut w, q.drag, n.gravity, follow, middle, dt)
     owe(mut w, q.flags & 0x8000 != 0, n.rate, n.on, share, dt)
     while w.owed >= 1.0 && w.grains.len() < MOST_GRAINS {
         w.owed -= 1.0
@@ -186,11 +176,68 @@ priv fn puff(mut w: Swarm, q: models.Particles, n: models.Source, at: models.Mat
         let seed = roll(mut dice)
         // So that those of one step don't fly as one.
         let age: f32 = if q.flags & 0x8000 != 0 { 0.0 } else { roll_one(mut dice) * dt }
-        w.grains.push(Grain { at: p, way, age, life: n.lifespan, seed, fresh: true })
+        w.grains.push(Grain { at: p, way, age, life: n.lifespan, seed, fresh: true, sinks: !own && q.flags & 0x2000 != 0 })
         if !own && !q.model.is_empty() { w.turns.push(at.quat()) }
     }
     // More than fits is lost, or it would all come later.
     w.owed = w.owed.min(1.0)
+}
+
+/// Takes the particles there are `dt` seconds on. Those that fly away from `middle` die.
+priv fn fly(mut w: Swarm, drag: f32, gravity: f32, follow: models.Vec3, middle: Option<models.Vec3>, dt: f32) {
+    let slows = (dt * drag).min(1.0)
+    let kept = 0u64
+    for k in 0u64..w.grains.len() {
+        let g = w.grains[k]
+        g.age += dt
+        let dead = !(g.age < g.life)
+        // Nobody had a ground for it.
+        g.sinks = false
+        if g.fresh { g.fresh = false } else { g.at = g.at.add(follow) }
+        let way = g.way
+        g.at = g.at.add(way.times(dt))
+        g.at.z -= 0.5 * gravity * dt * dt
+        g.way.z -= gravity * dt
+        if drag != 0.0 { g.way = g.way.times(1.0 - slows) }
+        if middle is .Some(m) { if way.dot(g.at.sub(m)) > 0.0 { dead = true } }
+        // The order stays, for it is seen where they mix.
+        if !dead {
+            w.grains[kept] = g
+            if k < w.turns.len() { w.turns[kept] = w.turns[k] }
+            kept += 1
+        }
+    }
+    w.grains.truncate(kept)
+    w.turns.truncate(kept)
+}
+
+/// The last ones are the youngest.
+fn Swarm.has_sinking(w: Swarm) -> bool { !w.grains.is_empty() && w.grains[w.grains.len() - 1].sinks }
+
+/// How far below its birth the ground may be for a particle that has to lie on it.
+priv const GRAIN_FALLS: f32 = 20.0
+/// Sets down what was born with flag 0x2000 since the last picture: as high over the ground as it is large at its birth.
+/// `near` has the ships and lifts.
+fn Smoke.settle(mut k: Smoke, map: u32, l: ground.Land, near: ground.Nearby) {
+    if k.sinks { k.settle_on({ at => if l.floor_near(map, at, GRAIN_FALLS, near) is .Some(f) { .Some(f.z) } else { .None } }) }
+}
+/// `floor` gives the height of the ground below a place.
+fn Smoke.settle_on(mut k: Smoke, floor: ([f32; 3]) -> Option<f32>) {
+    k.sinks = false
+    for i in 0u64..k.all.len() {
+        if !k.all[i].sinks { continue }
+        k.all[i].sinks = false
+        let (rides, aboard) = (k.all[i].rides, k.all[i].deck != 0)
+        for n in 0u64..k.all[i].swarms.len() {
+            let lift = k.all[i].swarms[n].lift
+            for g in mut k.all[i].swarms[n].grains {
+                if !g.sinks { continue }
+                g.sinks = false
+                let at = if aboard { rides.point(g.at) } else { g.at }
+                if floor([at.x, at.y, at.z]) is .Some(z) { at.z = z + lift; g.at = if aboard { backwards(rides).point(at) } else { at } }
+            }
+        }
+    }
 }
 
 /// A way in the world, in the axes of a model that is turned and has one size.
@@ -215,7 +262,7 @@ priv fn turned_by(spin: f32, age: f32, seed: u32) -> f32 {
 
 /// The squares of a swarm: six words a point, in yards from the eye. `rides` is the ship that has them aboard.
 priv fn put_swarm(mut out: Vec<u32>, w: Swarm, q: models.Particles, at: models.Mat, rides: Option<models.Mat>, s: Sight, twinkle: [f32; 128], alpha: f32, tint: [f32; 3]) {
-    let own = q.flags & 0x10 != 0
+    let own = w.stays ?? (q.flags & 0x10 != 0)
     let (right, up) = (vec_of(s.right), vec_of(s.up))
     let size: f32 = if q.flags & 0x20 != 0 { at.x.length().max(1.0e-4) } else { 1.0 }
     // Some lie flat in the plane of their source.
@@ -224,6 +271,7 @@ priv fn put_swarm(mut out: Vec<u32>, w: Swarm, q: models.Particles, at: models.M
     let eye = vec_of(s.at)
     let (moved, of) = (own || rides is .Some(_), if own { at } else { rides ?? models.UNMOVED })
     for g in w.grains {
+        if g.sinks { continue }
         let noise = twinkle[((q.twinkle_speed * g.age).clamp(0.0, 255.0).to_u32() + (g.seed & 127)).to_u64() & 127]
         if q.twinkle_share < 1.0 && noise > q.twinkle_share { continue }
         let now = q.life.at(if g.life > 0.0 { g.age / g.life } else { 1.0 })
