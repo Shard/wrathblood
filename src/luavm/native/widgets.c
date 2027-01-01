@@ -149,6 +149,17 @@ void lv_ui_class (uint64_t h, uint32_t class, const uint8_t *chain, size_t n, ui
   lua_settop(L, base);
 }
 
+/* Push the table with the methods of a class, or nil when it isn't made. */
+void lv_ui_methods (uint64_t h, uint32_t class) {
+  lua_State *L = VM(h)->cur;
+  const TValue *o;
+  if (!VM(h)->ui || VM(h)->overflow || !lua_checkstack(L, 4)) return;
+  o = luaH_getnum(slot_table(L, LV_KIND_METAS), (int)class + 1);
+  if (ttistable(o)) o = luaH_getstr(hvalue(o), luaS_newliteral(L, "__index"));
+  setobj2s(L, L->top, o);
+  incr_top(L);
+}
+
 /* The handle at t[0] of the value at i. 0 when it is no table, 1 when it is one without a handle:
    no widget has that number. */
 uint32_t lv_ui_self (uint64_t h, int32_t i) {

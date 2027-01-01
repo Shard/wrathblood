@@ -32,6 +32,7 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `ui` | The game's own interface of one session: widgets, layout, text, XML, addons, mouse and keys, with the Lua that Blizzard wrote for it | yes |
 | `paint` | Draws that interface: pictures, letters, portraits, the minimap and the pointer | C |
 | `sound` | What the window program plays: the game's kits of sounds, who hears how much of them, the mixer, WAV and MP3, and the speaker. No headless program depends on it | C |
+| `pads` | Game pads: what the system tells of them, and which of several counts. Only `desktop` depends on it, and the system's framework is loaded when a window opens | C |
 | `view` | What one session sees, as messages for a camera, and the smooth movement in between | yes |
 | `record` | Packet recordings and playing them, and the socket at which a host lets cameras in | no |
 | `feed` | Pictures on their way out: JPEG, PNG, MJPEG streams and plain frames | no |
