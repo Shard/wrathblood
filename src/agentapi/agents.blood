@@ -21,7 +21,7 @@ pub enum AgentsFn {
     GetCurrentMapContinent, GetCurrentMapAreaID, GetCurrentMapZone, SetMapToCurrentZone, IsInInstance, GetInstanceInfo,
     // The session.
     Logout, ForceLogout, Quit, ForceQuit, CancelLogout, IsLoggedIn, GetRealmName, GetNetStats, GetFramerate, ReloadUI,
-    StopCinematic, InCinematic, GetCVar, GetCVarBool, SetCVar, RegisterCVar,
+    StopCinematic, InCinematic, OpeningCinematic, GetCVar, GetCVarBool, SetCVar, RegisterCVar,
     // Keys.
     JumpOrAscendStart, Jump, AscendStop, SitStandOrDescendStart, DescendStop, ToggleRun, FollowUnit, FollowByName,
     MoveForwardStart, MoveForwardStop, MoveBackwardStart, MoveBackwardStop, StrafeLeftStart, StrafeLeftStop, StrafeRightStart, StrafeRightStop,
@@ -32,6 +32,7 @@ pub enum AgentsFn {
     SetSelectedRace, SetSelectedClass, SetSelectedSex, GetFactionForRace, GetNameForRace, IsRaceClassValid, ResetCharCustomize,
     CycleCharCustomization, RandomizeCharCustomization, CreateCharacter, GetRandomName, SetGlueScreen, SetCurrentScreen,
     GetCharacterCreateFacing, SetCharacterCreateFacing,
+    CustomizeExistingCharacter, PaidChange_GetName, PaidChange_GetCurrentRaceIndex, PaidChange_GetCurrentClassIndex,
 }
 
 /// What these functions remember for Lua.
@@ -134,11 +135,17 @@ fn AgentsFn.call(f: AgentsFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: l
         .GetNetStats => get_net_stats(c, vm),
         .GetFramerate => not_here(vm, "GetFramerate", "it draws no frames"),
         .ReloadUI => not_here(vm, "ReloadUI", "there is no interface to reload; AgentReload(name) loads a module of yours anew"),
-        // Films end before they begin.
-        .StopCinematic => 0,
+        .StopCinematic => {
+            m.end_film()
+            0
+        },
         .InCinematic => {
-            vm.push_nil()
+            if m.in_film() { vm.push(1.0) } else { vm.push_nil() }
             1
+        },
+        .OpeningCinematic => {
+            if c.game.is_here() { play.send_empty(mut c.kit.tx, wire.CMSG_OPENING_CINEMATIC) }
+            0
         },
         .GetCVar => get_cvar(m, vm, false),
         .GetCVarBool => get_cvar(m, vm, true),
@@ -184,17 +191,23 @@ fn AgentsFn.call(f: AgentsFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: l
         .GetSelectedRace => get_selected_race(m, vm),
         .GetSelectedClass => get_selected_class(c, m, vm),
         .GetSelectedSex => get_selected_sex(m, vm),
-        .SetSelectedRace => set_selected_race(c, mut m, vm),
-        .SetSelectedClass => set_selected_class(c, mut m, vm),
-        .SetSelectedSex => set_selected_sex(c, mut m, vm),
+        .SetSelectedRace | .SetSelectedClass | .SetSelectedSex => {
+            let was = m.agents.glue.look()
+            let n = match f { .SetSelectedRace => set_selected_race(c, mut m, vm), .SetSelectedClass => set_selected_class(c, mut m, vm), _ => set_selected_sex(c, mut m, vm) }
+            // Nobody loses what he has from a barber because his own race was chosen again.
+            if m.agents.glue.look() != was { m.fit_look(goods) }
+            n
+        },
         .GetFactionForRace => get_faction_for_race(vm),
         .GetNameForRace => get_name_for_race(c, m, vm),
         .IsRaceClassValid => is_race_class_valid(vm),
-        .ResetCharCustomize => reset_char_customize(c, mut m),
-        .CycleCharCustomization => not_here(vm, "CycleCharCustomization", "every character is made with the first face and hair"),
-        .RandomizeCharCustomization => not_here(vm, "RandomizeCharCustomization", "every character is made with the first face and hair"),
+        .ResetCharCustomize => reset_char_customize(c, mut m, goods),
+        .CycleCharCustomization => cycle_char_customization(mut m, goods, vm),
+        .RandomizeCharCustomization => randomize_char_customization(mut m, goods),
         .CreateCharacter => create_character(mut c, mut m, vm),
-        .GetRandomName => not_here(vm, "GetRandomName", "think of a name yourself: 2 to 12 letters"),
+        .GetRandomName => get_random_name(mut m, goods, vm),
+        .CustomizeExistingCharacter => customize_existing_character(c, mut m, vm),
+        .PaidChange_GetName | .PaidChange_GetCurrentRaceIndex | .PaidChange_GetCurrentClassIndex => paid_change(c, m, f, vm),
         .SetGlueScreen => set_glue_screen(c, mut m, vm, true),
         .SetCurrentScreen => set_glue_screen(c, mut m, vm, false),
         .GetCharacterCreateFacing => {
@@ -229,8 +242,9 @@ fn AgentsFn.doc(f: AgentsFn) -> str {
         .GetRealmName => "GetRealmName() -> name",
         .GetServerName => "GetServerName() -> name of the realm, nil, nil",
         .GetNetStats => "GetNetStats() -> 0, 0, milliseconds to the realm and back",
-        .StopCinematic => "StopCinematic(): does nothing, since films are over at once here",
-        .InCinematic => "InCinematic() -> nil",
+        .StopCinematic => "StopCinematic(): ends the film that a window shows; without a window films are over at once",
+        .InCinematic => "InCinematic() -> 1 while a window shows a film, else nil",
+        .OpeningCinematic => "OpeningCinematic(): asks for the film of our race again, which a realm shows only to new characters",
         .GetCVar | .GetCVarBool => "GetCVar(name) -> text. There are autoLootDefault, autoSelfCast, autoDismount and those that RegisterCVar made; others raise",
         .SetCVar => "SetCVar(name, value): for this session. CVAR_UPDATE",
         .RegisterCVar => "RegisterCVar(name[, value])",
@@ -257,6 +271,13 @@ fn AgentsFn.doc(f: AgentsFn) -> str {
         .GetNameForRace => "GetNameForRace() -> name, file of the selected race",
         .IsRaceClassValid => "IsRaceClassValid(race, class) -> 1 or nil",
         .ResetCharCustomize => "ResetCharCustomize(): the first race, a man",
+        .CycleCharCustomization => "CycleCharCustomization(which, step): the next (1) or the last (-1) skin (1), face (2), hair (3), colour of the hair (4) or beard, tusks, earrings (5) that the chosen race and sex can have. CreateCharacter(name) makes the new one so",
+        .RandomizeCharCustomization => "RandomizeCharCustomization(): all five by lot",
+        .GetRandomName => "GetRandomName() -> a name that sounds like one of the chosen race and sex, \"\" if there is none",
+        .CustomizeExistingCharacter => "CustomizeExistingCharacter(i): begins with the looks of a character that the realm lets be made over: see the last three of GetCharacterInfo. CreateCharacter(name) then changes that one. ResetCharCustomize() or SetGlueScreen(..) forgets it",
+        .PaidChange_GetName => "PaidChange_GetName() -> the name of the one who is made over, or \"\"",
+        .PaidChange_GetCurrentRaceIndex => "PaidChange_GetCurrentRaceIndex() -> the place of his race, or 0",
+        .PaidChange_GetCurrentClassIndex => "PaidChange_GetCurrentClassIndex() -> the place of his class, or 0",
         .CreateCharacter => "CreateCharacter(name): with the selected race, class and sex. CHARACTER_LIST_UPDATE, or UPDATE_STATUS_DIALOG with the reason",
         .SetGlueScreen | .SetCurrentScreen => "SetGlueScreen(name): SET_GLUE_SCREEN",
         .GetCharacterCreateFacing | .SetCharacterCreateFacing => "SetCharacterCreateFacing(degrees)",
@@ -265,7 +286,7 @@ fn AgentsFn.doc(f: AgentsFn) -> str {
             "MoveForwardStart() holds the key until MoveForwardStop() in a later call; Backward, StrafeLeft, StrafeRight, TurnLeft, TurnRight, PitchUp and PitchDown too. Ends a walk",
         .ToggleAutoRun => "ToggleAutoRun(): runs on by itself, or no longer",
         .AscendStop | .DescendStop => "AscendStop(): lets the key of JumpOrAscendStart go; DescendStop that of SitStandOrDescendStart",
-        .GetCurrentMapZone | .GetFramerate | .ReloadUI | .CycleCharCustomization | .RandomizeCharCustomization | .GetRandomName => "Not built: raises",
+        .GetCurrentMapZone | .GetFramerate | .ReloadUI => "Not built: raises",
         _ => "",
     }
 }
