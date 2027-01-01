@@ -264,7 +264,7 @@ fn get_quest_log_item_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm
         push_icon(vm, goods, t.display)
         vm.push(s.count.to_f64())
         vm.push(t.quality.to_f64())
-        vm.push(1.0)
+        push_flag(vm, item_usable(c, t))
         return 5
     }
     vm.push_nil()
@@ -286,16 +286,20 @@ fn get_quest_log_item_link(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs
     1
 }
 
-/// icon, name, isTradeskill, isLearned of a spell that a quest casts or teaches, or four nils.
-fn push_reward_spell(c: game.Call, vm: luavm.Vm, spell: u32) -> i32 needs { luavm.Lua } {
+/// icon, name, isTradeskill, isLearned of the spell that a quest shows as its reward, or four nils. Whether it is
+/// learned says the other spell, which is `cast`: one that teaches us or our pet.
+fn push_reward_spell(c: game.Call, vm: luavm.Vm, spell: u32, cast: i32) -> i32 needs { luavm.Lua } {
     if c.see.spell(spell) is .Some(s) && spell != 0 {
         push_spell_icon(c, vm, s)
         vm.push_bytes(s.name())
         push_flag(vm, s.attributes(0) & 0x20 != 0)
-        vm.push_nil()
+        push_flag(vm, cast > 0 && (has_effect(c, cast.to_u32(), LEARN_SPELL) || has_effect(c, cast.to_u32(), LEARN_PET_SPELL)))
     } else { for _ in 0..4 { vm.push_nil() } }
     4
 }
+
+const LEARN_SPELL: u32 = 36
+const LEARN_PET_SPELL: u32 = 57
 
 /// The path of a spell's icon, or nil.
 fn push_spell_icon(c: game.Call, vm: luavm.Vm, s: gamedata.Spell) needs { luavm.Lua } {
@@ -303,7 +307,7 @@ fn push_spell_icon(c: game.Call, vm: luavm.Vm, s: gamedata.Spell) needs { luavm.
 }
 
 fn get_quest_log_reward_spell(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    push_reward_spell(c, vm, if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) { t.spell } else { 0 })
+    if c.kit.shared.quest(chosen_quest(c, m)) is .Some(t) { push_reward_spell(c, vm, t.spell, t.cast) } else { push_reward_spell(c, vm, 0, 0) }
 }
 
 /// The title one earns, or nil.
@@ -581,20 +585,79 @@ fn is_on_quest(see: play.See, who: u64, quest: u32) -> bool {
 
 const MOST_WATCHED: u64 = 25
 
-fn add_quest_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
-    if quest != 0 && !m.things.watched.contains(quest) && m.things.watched.len() < MOST_WATCHED { m.things.watched.push(quest) }
+/// A quest in the tracker, and when it leaves it again: 0 for one that stays.
+@derive(Copy)
+pub struct Watch { quest: u32, ends: u64 }
+
+/// The place of a quest among the watched.
+fn ThingsMind.watch_of(t: ThingsMind, quest: u32) -> Option<u64> { if quest == 0 { .None } else { t.watched.find_index({ w => w.quest == quest }) } }
+
+/// The seconds count from the last call with them. One without them makes a quest stay, and nothing takes that
+/// back (0x5e64d0). Without an index it is the selected quest. A new one goes to its place at once.
+fn add_quest_watch(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = quest_arg(c, m, vm, 1)
+    let s = cut_number(vm.num(2) ?? 0.0)
+    // Below 0 it is over at once.
+    let ends = if s == 0 { 0u64 } else { c.now.saturating_add(std.num.max(s, 0).to_u64().saturating_mul(1000)) }
+    if quest == 0 { return 0 }
+    if m.things.watch_of(quest) is .Some(i) {
+        if m.things.watched[i].ends != 0 { m.things.watched[i].ends = ends }
+    } else if m.things.watched.len() < MOST_WATCHED {
+        m.things.watched.push(Watch { quest, ends })
+        let _ = sort_watched(c, mut m, goods)
+    }
     0
 }
 
 fn remove_quest_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
-    let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
-    m.things.watched.retain({ q => q != quest })
+    let quest = quest_arg(c, m, vm, 1)
+    m.things.watched.retain({ w => w.quest != quest })
     0
 }
 
-/// Quests that left the log are no longer watched.
-priv fn prune_watched(c: game.Call, mut m: Mind) { m.things.watched.retain({ q => play.log_slot(q, c.see) is .Some(_) }) }
+/// Those whose time is over leave the tracker, and the log's windows look again for each (0x5dfef0).
+fn end_watches(mut m: Mind, now: u64) {
+    let n = m.things.watched.len()
+    if n == 0 { return }
+    m.things.watched.retain({ w => w.ends == 0 || w.ends > now })
+    for _ in m.things.watched.len()..n { m.events.add("QUEST_LOG_UPDATE", now) }
+}
+
+/// Quests that left the log are no longer watched. While we are in no world nobody knows what is in it.
+priv fn prune_watched(c: game.Call, mut m: Mind) { if c.see.me() != 0 { m.things.watched.retain({ w => play.log_slot(w.quest, c.see) is .Some(_) }) } }
+
+/// The level that `SortQuestWatches` goes by: a quest without one of its own is for ours.
+priv fn watch_level(c: game.Call, quest: u32) -> i32 {
+    let .Some(t) = c.kit.shared.quest(quest) else { return 0 }
+    if t.level == -1 { c.see.level(c.see.me()).to_i32() } else { t.level }
+}
+
+/// Puts the watched quests in the order that the player has chosen (0x5e5c10): the nearest first, or by level. True
+/// when the tracker has to be drawn anew. By level the game says so always.
+fn sort_watched(c: game.Call, mut m: Mind, goods: Goods) -> bool {
+    let (how, n) = (m.setting("trackerSorting", 0.0), m.things.watched.len())
+    if !(how == 1.0 || how == 2.0 || how == 3.0) || n < 2 { return false }
+    let keys: Vec<(f32, Watch)> = []
+    for w in m.things.watched {
+        let level = if how == 1.0 { 0.0f32 } else { watch_level(c, w.quest).to_f32() }
+        keys.push((if how == 1.0 { quest_distance(c, m, goods.atlas, w.quest) } else if how == 2.0 { 0.0 - level } else { level }, w))
+    }
+    let moved = false
+    for i in 1u64..n { if keys[i].0 < keys[i - 1].0 { moved = true } }
+    if how == 1.0 && !moved { return false }
+    // Few, and mostly in order already. Equal ones go by their numbers, or stay when it is by distance.
+    for i in 1u64..n {
+        let k = i
+        while k > 0 && (keys[k].0 < keys[k - 1].0 || (how != 1.0 && keys[k].0 == keys[k - 1].0 && keys[k].1.quest < keys[k - 1].1.quest)) {
+            let x = keys[k]
+            keys[k] = keys[k - 1]
+            keys[k - 1] = x
+            k -= 1
+        }
+    }
+    for i in 0u64..n { m.things.watched[i] = keys[i].1 }
+    true
+}
 
 fn get_num_quest_watches(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     prune_watched(c, mut m)
@@ -604,14 +667,14 @@ fn get_num_quest_watches(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 nee
 
 fn is_quest_watched(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let quest = if vm.num(1) is .Some(_) { quest_arg(c, m, vm, 1) } else { 0u32 }
-    push_flag(vm, quest != 0 && m.things.watched.contains(quest))
+    push_flag(vm, m.things.watch_of(quest) is .Some(_))
     1
 }
 
 fn get_quest_index_for_watch(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     prune_watched(c, mut m)
     let n = whole_at(vm, 1) ?? 0
-    let row = if n >= 1 && n.to_u64() <= m.things.watched.len() { row_of_quest(c, m.things.watched[(n - 1).to_u64()]) } else { 0u32 }
+    let row = if n >= 1 && n.to_u64() <= m.things.watched.len() { row_of_quest(c, m.things.watched[(n - 1).to_u64()].quest) } else { 0u32 }
     if row == 0 { vm.push_nil() } else { vm.push(row.to_f64()) }
     1
 }
