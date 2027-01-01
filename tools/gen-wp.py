@@ -25,6 +25,8 @@ FIXES = [
         local u = C.ranged and C.auto_reach and C.active and find(C.active)
         if u then C.reach = math.max(3, math.min(C.reach, u.distance or C.reach) / 2) end
       end"""),
+    # Who flies over hostile mobs was asked whether to go round them or fight through, and then sent off anew.
+    ("avoid", 'if walk.status ~= "walking" or not walk.route or not me then return end', 'if walk.status ~= "walking" or not walk.route or not me or IsFlying() then return end'),
 ]
 
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "wp")
