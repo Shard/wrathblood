@@ -150,6 +150,14 @@ All see the same moment, also those who come later. The second one is seen in fr
 
 On other servers, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. Whoever doesn't have the mod sees no animation then.
 
+## Moving, carrying and steering
+
+A server's mod can walk somebody somewhere, have one carry another, or let a player steer someone else. wrathblood needs nothing for that: it all comes in the game's own messages, also from servers other than Leyline. On Leyline they are `world.move`, `world.carry` and `world.control`.
+
+- While the server walks you, and while somebody else steers you, your keys do nothing. Your window shows you where you are all the same.
+- A rider is exactly where the server says, counted from the carrier's feet, and your own camera turns with you. So somebody who lies across another's arms looks sideways.
+- The jump key lets you off whoever carries you, if the server allows it. In a real vehicle it still doesn't. Addons see a rider as one in a vehicle: `UnitInVehicle("player")`, `CanExitVehicle()` and `VehicleExit()` work.
+
 ## Mods from the server
 
 A server's mods can run Lua in your interface, if you allow it:
