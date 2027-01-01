@@ -5,7 +5,11 @@
 /// frame. So does this, ten times a second at most, with a number for each event instead of a snapshot:
 /// a token that names somebody takes 112 bytes, and one that names nobody takes none.
 ///
-/// Left out: the transitions of raid members, and UNIT_ATTACK for weapon skills. What only windows need, such as
+/// A raid has up to 80 more units. Only a session with windows or with a frame that waits for such events looks at
+/// them, and an unchanged one costs it some thirty words. WrathPlus tells everything of somebody who gets another
+/// row; here that is left to RAID_ROSTER_UPDATE, as in the game.
+///
+/// Left out: UNIT_ATTACK for weapon skills. What only windows need, such as
 /// the bank's places, is in notes_front.blood. Which skills are announced is judged by their category,
 /// not by SkillRaceClassInfo.dbc.
 namespace agentapi
@@ -20,6 +24,9 @@ const UNIT_EVENTS: [str; 22] = [
     "UNIT_MANA", "UNIT_MAXMANA", "UNIT_RAGE", "UNIT_MAXRAGE", "UNIT_FOCUS", "UNIT_MAXFOCUS", "UNIT_ENERGY", "UNIT_MAXENERGY",
     "UNIT_HAPPINESS", "UNIT_MAXHAPPINESS", "UNIT_RUNIC_POWER", "UNIT_MAXRUNIC_POWER", "UNIT_NAME_UPDATE", "UNIT_CLASSIFICATION_CHANGED", "UNIT_FACTION",
 ]
+
+/// Where among them the powers are, each with its most: 0 to 4, and then 6.
+const POWERS_FROM: u64 = 7
 
 /// The first and last of those that only an edge of the field itself fires, not another unit's value.
 const FLAGS_FROM: u64 = 4
@@ -112,6 +119,7 @@ fn Mind.look(mut m: Mind, mut c: game.Call) {
     let login = m.agents.entering && !m.agents.mine.known
     m.look_at_me(c)
     m.look_at_units(c)
+    m.look_at_raid(c)
     // With windows these are looked at below, by `look_for_windows`.
     if !m.setting.windows { m.look_at_corpse(c) }
     if m.agents.entering {
@@ -374,42 +382,56 @@ priv fn Mind.look_at_skills(mut m: Mind, first: bool, c: game.Call) {
     if moved { m.events.add("SKILL_LINES_CHANGED", at) }
 }
 
+/// The name of a watched token. The bosses come after `WATCHED`.
+fn watched_name(token: u64) -> str { if token < WATCHED.len() { WATCHED[token] } else { "boss${token - WATCHED.len() + 1}" } }
+
 /// Whom each watched token names now.
 fn watched_unit(c: game.Call, m: Mind, token: u64) -> u64 {
     match token {
         0 => c.see.me(),
-        1 => pet_guid(c, c.see.me()),
+        1 => my_pet_of(c, c.see.me()),
         2 => c.game.play.targets.now,
         3 => if c.game.play.targets.now == 0 { 0 } else if c.game.play.targets.now == c.see.me() { c.see.me() } else { c.see.guid(c.game.play.targets.now, fields.UNIT_TARGET) },
         4 => m.units.focus,
         5 | 6 | 7 | 8 => c.game.play.party.slot(token - 5) ?? 0,
-        _ => {
-            let owner = c.game.play.party.slot(token - 9) ?? 0
-            if owner == 0 { 0 } else { pet_guid(c, owner) }
-        },
+        9 | 10 | 11 | 12 => my_pet_of(c, c.game.play.party.slot(token - 9) ?? 0),
+        _ => c.game.play.instances.boss(token - 13),
     }
 }
 
-priv fn pet_guid(c: game.Call, who: u64) -> u64 {
-    let g = c.see.guid(who, fields.UNIT_SUMMON)
-    if g != 0 { return g }
-    let charmed = c.see.guid(who, fields.UNIT_CHARM)
-    if charmed != 0 { charmed } else { c.game.play.party.pet_of(who, true) ?? 0 }
+/// The power that somebody far away uses. Of his others nothing is told.
+priv fn put_power(mut out: [u32; 22], kind: u8, now: u16, most: u16) {
+    out[3] = kind.to_u32()
+    if kind > 6u8 || kind == 5u8 { return }
+    let i = POWERS_FROM + (if kind == 6u8 { 5u64 } else { kind.to_u64() }) * 2
+    out[i] = now.to_u32()
+    out[i + 1] = most.to_u32()
 }
 
-/// The numbers behind `UNIT_EVENTS`. `.None` for somebody nothing is known of.
-priv fn unit_look(c: game.Call, who: u64) -> Option<[u32; 22]> {
+/// Of `PLAYER_FLAGS`, no flag of the game's: a member whom we can't see is offline.
+const OFFLINE: u32 = 0x8000_0000
+
+/// The numbers behind `UNIT_EVENTS`. `.None` for somebody nothing is known of. `before` is what they were when he bore
+/// the token already: of one who is far away the server tells less, and the rest stays as it was.
+priv fn unit_look(c: game.Call, who: u64, before: Option<[u32; 22]>) -> Option<[u32; 22]> {
     let see = c.see
     let out: [u32; 22] = [0; 22]
     if !see.known(who) {
-        // A member who is far away has a record in the party.
-        let l = c.game.play.party.look(who)?
-        out[0] = l.health
-        out[1] = l.max_health
-        out[2] = l.level.to_u32()
-        out[5] = if l.online { 1u32 } else { 0u32 }
-        out[7] = l.power.to_u32()
-        out[8] = l.max_power.to_u32()
+        // A member who is far away has a record in the party, and so has his pet.
+        if before is .Some(b) { out = b }
+        if c.game.play.party.look(who) is .Some(l) {
+            out[0] = l.health
+            out[1] = l.max_health
+            out[2] = l.level.to_u32()
+            out[5] = if l.online { out[5] & ~OFFLINE } else { out[5] | OFFLINE }
+            if c.game.play.party.record(who) is .Some(r) { put_power(mut out, r.power_kind, r.power, r.max_power) }
+            out[19] = mix((who & 0xffff_ffff).to_u32(), 1)
+            return .Some(out)
+        }
+        let r = c.game.play.party.record(c.game.play.party.pet_owner(who)?)?
+        out[0] = r.pet[0].health
+        out[1] = r.pet[0].max_health
+        put_power(mut out, r.pet[0].power_kind, r.pet[0].power, r.pet[0].max_power)
         return .Some(out)
     }
     let dynamic = see.field(who, fields.UNIT_DYNAMIC_FLAGS)
@@ -437,18 +459,30 @@ priv fn unit_look(c: game.Call, who: u64) -> Option<[u32; 22]> {
 
 /// Compares every unit with a token with what it was.
 fn Mind.look_at_units(mut m: Mind, c: game.Call) {
-    for t in 0u64..WATCHED.len() {
+    // A bit for each member of the party who sits where another one sat.
+    let moved: u32 = 0
+    let bosses: u64 = 0
+    while c.game.play.instances.boss(bosses) != 0 { bosses += 1 }
+    m.agents.watched.retain({ w => w.token.to_u64() < WATCHED.len() + bosses })
+    for t in 0u64..WATCHED.len() + bosses {
         let who = watched_unit(c, m, t)
         let k = m.agents.watched.find_index({ w => w.token.to_u64() == t })
-        let now: Option<[u32; 22]> = if who == 0 { .None } else { unit_look(c, who) }
+        let old: Option<Watched> = if k is .Some(i) { .Some(m.agents.watched[i]) } else { .None }
+        let same = old is .Some(o) && o.who == who
+        if t >= 5 && t < 9 && !same { moved = moved | 1 << (t - 5).to_u32() }
+        // The windows ask who has a pet, and whose is there already.
+        if t >= 9 && t < 13 && moved >> (t - 9).to_u32() & 1 == 0 && (if old is .Some(o) { o.who } else { 0 }) != who {
+            m.events.add("UNIT_PET", c.now)
+            m.events.str(WATCHED[t - 4])
+        }
+        let now: Option<[u32; 22]> = if who == 0 { .None } else { unit_look(c, who, if old is .Some(o) && same { .Some(o.look) } else { .None }) }
         let .Some(look) = now else {
             if k is .Some(i) { let _ = try m.agents.watched.remove(i) }
             continue
         }
-        let old: Option<Watched> = if k is .Some(i) { .Some(m.agents.watched[i]) } else { .None }
         let entry = Watched { token: t.to_u8(), who, look }
         // Somebody else bears the token now. Our own buffs were told as we came.
-        if t != 0 && !(old is .Some(o) && o.who == who) {
+        if t != 0 && !same {
             // Leyline sends a pet's bar before the pet, and the windows look for it when the bar comes.
             if t == 1 && m.setting.windows && c.game.play.pets.guid() == who {
                 m.events.add("UNIT_PET", c.now)
@@ -456,16 +490,126 @@ fn Mind.look_at_units(mut m: Mind, c: game.Call) {
                 m.events.add("PET_BAR_UPDATE", c.now)
             }
             m.events.add("UNIT_AURA", c.now)
-            m.events.str(WATCHED[t])
+            m.events.str(watched_name(t))
         }
         if k is .Some(i) { m.agents.watched[i] = entry } else { m.agents.watched.push(entry) }
         for i in 0u64..UNIT_EVENTS.len() {
-            let same = if old is .Some(o) { o.look[i] == look[i] } else { false }
-            if same { continue }
-            if i >= FLAGS_FROM && i <= FLAGS_TO && !(old is .Some(o) && o.who == who) { continue }
+            if old is .Some(o) && o.look[i] == look[i] { continue }
+            if i >= FLAGS_FROM && i <= FLAGS_TO && !same { continue }
             m.events.add(UNIT_EVENTS[i], c.now)
-            m.events.str(WATCHED[t])
+            m.events.str(watched_name(t))
         }
+    }
+}
+
+// --- The raid -----------------------------------------------------------------------------------
+
+/// One of the raid, or the pet of one, as it was last.
+struct RaidRow {
+    who: u64 = 0,
+    /// His pet. Of a pet nothing.
+    pet: u64 = 0,
+    /// A number for all of him that is looked at, or 0 while we can't see him.
+    sum: u64 = 0,
+    /// Where the world had him.
+    spot: u32 = 0,
+    /// Whom he looks at.
+    aim: u32 = 0,
+    look: [u32; 22] = [0; 22],
+    /// Of a pet its owner's row, from 0.
+    row: u8 = 0,
+}
+
+/// "raid1" and on, 40 at most, and behind them only those pets that there are.
+struct RaidLook { rows: Vec<RaidRow> = [], pets: Vec<RaidRow> = [] }
+
+/// Whether a frame of a session without windows waits for any of what `look_at_raid` tells.
+fn hears_raid(vm: luavm.Vm) -> bool needs { luavm.Lua } {
+    for e in UNIT_EVENTS { if vm.hears(e) { return true } }
+    vm.hears("UNIT_PET") || vm.hears("UNIT_TARGET")
+}
+
+/// A number for all that is looked at of somebody in view: `unit_look`, his pet and whom he looks at.
+priv fn sum_of(w: [u32]) -> u64 {
+    // A server could give a member's number to a door.
+    if w.len() <= fields.UNIT_BYTES2.to_u64() { return 1 }
+    let h: u64 = 1
+    for i in [fields.OBJECT_ENTRY, fields.UNIT_CHARM, fields.UNIT_CHARM + 1, fields.UNIT_SUMMON, fields.UNIT_SUMMON + 1, fields.UNIT_TARGET, fields.UNIT_TARGET + 1, fields.UNIT_LEVEL, fields.UNIT_FACTION_TEMPLATE, fields.UNIT_FLAGS, fields.UNIT_DYNAMIC_FLAGS, fields.UNIT_BYTES2] {
+        h = blend(h, w[i.to_u64()].to_u64())
+    }
+    // The kind of power, health, seven powers, and the most of each.
+    for i in fields.UNIT_BYTES0.to_u64()..fields.UNIT_MAX_POWER.to_u64() + 7 { h = blend(h, w[i].to_u64()) }
+    if w.len() > fields.PLAYER_FLAGS.to_u64() { h = blend(h, w[fields.PLAYER_FLAGS.to_u64()].to_u64()) }
+    std.num.max(h, 1)
+}
+
+/// Compares everybody in the raid with what he was, if somebody listens. Whoever has another row than before is told
+/// of by RAID_ROSTER_UPDATE, and so this is called with it: what changes from then on counts.
+fn Mind.look_at_raid(mut m: Mind, c: game.Call) {
+    let told = std.mem.replace(mut m.agents.raid_told, false)
+    if !m.agents.raid_heard || !c.game.play.party.is_raid() {
+        m.agents.raid = .None
+        return
+    }
+    let me = c.see.me()
+    let raid = std.mem.take(mut m.agents.raid) ?? Box.new(RaidLook {})
+    let box = raid.view_of_mut()
+    let r = std.mem.replace(mut box[0], RaidLook {})
+    let n = c.game.play.party.members.len() + 1
+    r.rows.truncate(n)
+    let pets = false
+    for i in 0u64..n {
+        if i == r.rows.len() { r.rows.push(RaidRow {}) }
+        let had = r.rows[i].pet
+        m.look_at_row(mut r.rows[i], c.game.play.party.raid_slot(me, i) ?? 0, "raid${i + 1}", told, c)
+        if r.rows[i].pet != had { pets = true }
+    }
+    if pets || r.pets.any({ p => p.row.to_u64() >= n }) {
+        let left: Vec<RaidRow> = []
+        for i in 0u64..n {
+            if r.rows[i].pet == 0 { continue }
+            let row = i.to_u8()
+            left.push(if r.pets.find_index({ p => p.row == row }) is .Some(k) { std.mem.replace(mut r.pets[k], RaidRow {}) } else { RaidRow { row } })
+        }
+        r.pets = move left
+    }
+    for k in 0u64..r.pets.len() {
+        let row = r.pets[k].row.to_u64()
+        m.look_at_row(mut r.pets[k], my_pet_of(c, r.rows[row].who), "raidpet${row + 1}", told, c)
+    }
+    let back = raid.view_of_mut()
+    back[0] = move r
+    m.agents.raid = .Some(move raid)
+}
+
+/// `told`: the server has told of somebody whom we can't see.
+priv fn Mind.look_at_row(mut m: Mind, mut r: RaidRow, who: u64, token: str, told: bool, c: game.Call) {
+    let same = r.who == who
+    let spot = if who == 0 { 0u32 } else { c.see.objects.spot_of(who, r.spot) }
+    let sum = if spot == 0 { 0u64 } else { sum_of(c.see.objects.words_at(spot)) }
+    r.spot = spot
+    if same && sum == r.sum && (sum != 0 || !told) { return }
+    let was = r
+    r.who = who
+    r.sum = sum
+    // A pet has none of its own.
+    let member = c.game.play.party.has(who)
+    r.pet = if spot != 0 || !member { my_pet_of(c, who) } else { c.game.play.party.pet_of(who, false) ?? 0 }
+    r.aim = if spot == 0 { was.aim } else { mix(c.see.field(who, fields.UNIT_TARGET), c.see.field(who, fields.UNIT_TARGET + 1)) }
+    if unit_look(c, who, if same { .Some(was.look) } else { .None }) is .Some(look) { r.look = look }
+    if !same { return }
+    if member && r.pet != was.pet {
+        m.events.add_unlogged("UNIT_PET", c.now)
+        m.events.str(token)
+    }
+    for i in 0u64..UNIT_EVENTS.len() {
+        if r.look[i] == was.look[i] { continue }
+        m.events.add_unlogged(UNIT_EVENTS[i], c.now)
+        m.events.str(token)
+    }
+    if r.aim != was.aim {
+        m.events.add_unlogged("UNIT_TARGET", c.now)
+        m.events.str(token)
     }
 }
 
@@ -473,14 +617,28 @@ fn Mind.look_at_units(mut m: Mind, c: game.Call) {
 fn Mind.unit_named(mut m: Mind, key: u64, what: play.What, c: game.Call) {
     for i in 0u64..m.agents.watched.len() {
         let w = m.agents.watched[i]
-        let his = match what {
-            .Player => w.who,
-            .Creature => c.see.entry(w.who).to_u64(),
-            _ => (wire.pet_number(w.who) ?? 0).to_u64(),
-        }
-        if his != key || his == 0 { continue }
+        if named_by(w.who, what, c) != key || key == 0 { continue }
         m.events.add("UNIT_NAME_UPDATE", c.now)
-        m.events.str(WATCHED[w.token.to_u64()])
+        m.events.str(watched_name(w.token.to_u64()))
+    }
+    let .Some(raid) = std.mem.take(mut m.agents.raid) else { return }
+    let r = raid.view_of()
+    for i in 0u64..r[0].rows.len() + r[0].pets.len() {
+        let pet = i >= r[0].rows.len()
+        let x = if pet { r[0].pets[i - r[0].rows.len()] } else { r[0].rows[i] }
+        if named_by(x.who, what, c) != key || key == 0 { continue }
+        m.events.add_unlogged("UNIT_NAME_UPDATE", c.now)
+        m.events.str(if pet { "raidpet${x.row + 1}" } else { "raid${i + 1}" })
+    }
+    m.agents.raid = .Some(move raid)
+}
+
+/// What the server is asked for by, when it is asked for the name of this unit.
+priv fn named_by(who: u64, what: play.What, c: game.Call) -> u64 {
+    match what {
+        .Player => who,
+        .Creature => c.see.entry(who).to_u64(),
+        _ => (wire.pet_number(who) ?? 0).to_u64(),
     }
 }
 
@@ -488,23 +646,43 @@ fn Mind.unit_named(mut m: Mind, key: u64, what: play.What, c: game.Call) {
 fn tokens_of(c: game.Call, m: Mind, who: u64) -> Vec<str> {
     let out: Vec<str> = []
     if who == 0 { return out }
-    if who == c.see.me() { out.push("player") }
-    if who == pet_guid(c, c.see.me()) { out.push("pet") }
+    let me = c.see.me()
+    if who == me { out.push("player") }
+    if who == my_pet_of(c, me) { out.push("pet") }
     let p: view play.Party = c.game.play.party
     if p.grouped() {
         for i in 0u64..4 {
             if p.slot(i) is .Some(g) {
-                if g == who { out.push("party${i + 1}") } else if pet_guid(c, g) == who { out.push("partypet${i + 1}") }
+                if g == who { out.push("party${i + 1}") } else if my_pet_of(c, g) == who { out.push("partypet${i + 1}") }
             }
         }
         if p.is_raid() {
-            for i in 0u64..40 { if p.raid_slot(c.see.me(), i) is .Some(g) && g == who { out.push("raid${i + 1}"); break } }
+            if raid_place(c, who) is .Some(i) { out.push("raid${i + 1}") }
+            else if keeper_of(c, who) is .Some(i) { out.push("raidpet${i + 1}") }
         }
     }
     if c.game.play.battles.opponents() is .Some(o) { for i in 0u8..10 { if o.who[i.to_u64()] == who { out.push(opponent_token(i)) } } }
+    if c.game.play.instances.boss_place(who) is .Some(i) { out.push("boss${i + 1}") }
     if who == c.game.play.targets.now { out.push("target") }
     if who == m.units.focus { out.push("focus") }
     out
+}
+
+/// The row of somebody in the raid, from 0.
+priv fn raid_place(c: game.Call, who: u64) -> Option<u64> {
+    if who == c.see.me() { return .Some(0) }
+    .Some(c.game.play.party.members.find_index({ x => x.who == who })? + 1)
+}
+
+/// The row of the one in the raid whose pet this is. A creature says whose it is, so that nobody has to go through all
+/// of the raid for each wolf.
+priv fn keeper_of(c: game.Call, who: u64) -> Option<u64> {
+    if !c.see.known(who) { return raid_place(c, c.game.play.party.pet_owner(who)?) }
+    for f in [fields.UNIT_CHARMEDBY, fields.UNIT_SUMMONEDBY, fields.UNIT_CREATEDBY] {
+        let owner = c.see.guid(who, f)
+        if owner != 0 && raid_place(c, owner) is .Some(i) && my_pet_of(c, owner) == who { return .Some(i) }
+    }
+    .None
 }
 
 /// An event for each token of a unit.

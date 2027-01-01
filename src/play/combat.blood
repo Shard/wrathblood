@@ -20,7 +20,9 @@ pub enum CombatNote {
     /// `Combat.complaint`.
     Trouble(proto.combat.Trouble),
     Combo { target: u64, points: u8 },
+    /// The list of a creature changed, and how near somebody is to being whom a creature goes for.
     Threat { unit: u64 },
+    Hated { who: u64 },
     Killed { victim: u64 },
 }
 
@@ -62,36 +64,111 @@ pub fn Combat.swing_trouble(c: Combat) -> Option<proto.combat.Trouble> { if c.vi
 
 // --- Threat -------------------------------------------------------------------------------------
 
-/// How much a creature hates one player or pet, 0 when it isn't known. The server's numbers are a
-/// hundred times what it counts with.
-pub fn Combat.threat(c: Combat, unit: u64, of: u64) -> u32 {
-    for t in c.threats { if t.unit == unit { for (who, value) in t.rows { if who == of { return value } } } }
-    0
-}
-
-/// Whom the creature attacks by its threat, or 0.
-pub fn Combat.hates_most(c: Combat, unit: u64) -> u64 {
-    for t in c.threats { if t.unit == unit { return t.highest } }
-    0
-}
+/// How a creature sees one of its enemies: whether it goes for him, how near he is to that, from 0 for far to 3 for
+/// his alone, his threat as a part of the first one's in per cent, and as the server counts it: in hundredths.
+@derive(Copy, Eq, Show)
+pub struct Hate { pub first: bool, pub status: u8, pub raw: u32, pub value: i32 }
 
 /// Creatures whose lists we keep, and names on one of them.
 const MAX_THREATS: u64 = 64
 const MAX_HATED: u64 = 128
 
-priv fn Combat.set_threats(mut c: Combat, t: proto.combat.Threats) {
-    let rows: Vec<(u64, u32)> = Vec.with_capacity(std.num.min(t.count, MAX_HATED))
-    let (highest, most) = (0u64, 0u32)
-    t.each({ x =>
-        if rows.len() < MAX_HATED { rows.push((x.victim, x.value)) }
-        if x.value >= most {
-            highest = x.victim
-            most = x.value
+/// One value as a part of the first one's, 250 per cent at most. Both can be negative.
+priv fn threat_part(value: i32, first: i32) -> u32 {
+    if first == 0 { return 100 }
+    if value <= 0 { return 0 }
+    let q = value.to_i64() * 100 / first.to_i64()
+    if q < 0 { (q & 0xff).to_u32() } else { std.num.min(q, 250).to_u32() }
+}
+
+/// The threat of the one it goes for, and whether somebody else has as much.
+priv fn ThreatList.top(t: ThreatList) -> (i32, bool) {
+    let most: i32 = 0
+    for (who, value) in t.rows { if who == t.highest { most = value.to_i32() } }
+    (most, t.highest != 0 && t.rows.any({ r => r.0 != t.highest && threat_part(r.1.to_i32(), most) >= 100 }))
+}
+
+priv fn ThreatList.sees(t: ThreatList, who: u64, value: u32, top: (i32, bool)) -> Hate {
+    // Nobody is said to be the first: he is on the list, and that's all.
+    if t.highest == 0 { return Hate { first: false, status: 0u8, raw: 0, value: 0 } }
+    if who == t.highest { return Hate { first: true, status: if top.1 { 2u8 } else { 3u8 }, raw: 100, value: value.to_i32() } }
+    let raw = threat_part(value.to_i32(), top.0)
+    Hate { first: false, status: if raw >= 100 { 1u8 } else { 0u8 }, raw, value: value.to_i32() }
+}
+
+/// How a creature sees somebody, `.None` when he isn't on its list.
+pub fn Combat.hate(c: Combat, unit: u64, of: u64) -> Option<Hate> {
+    for t in c.threats {
+        if t.unit != unit { continue }
+        for (who, value) in t.rows { if who == of { return .Some(t.sees(who, value, t.top())) } }
+    }
+    .None
+}
+
+/// The worst of it over all creatures, `.None` when none hates him.
+pub fn Combat.danger(c: Combat, of: u64) -> Option<u8> {
+    let worst: Option<u8> = .None
+    for t in c.threats {
+        for (who, value) in t.rows {
+            if who != of { continue }
+            let s = t.sees(who, value, t.top()).status
+            if worst is .None || (worst is .Some(w) && s > w) { worst = .Some(s) }
         }
+    }
+    worst
+}
+
+/// Where everyone on a creature's list stands, in the list's order.
+priv fn Combat.standings(c: Combat, unit: u64) -> Vec<(u64, u8)> {
+    for t in c.threats {
+        if t.unit != unit { continue }
+        let top = t.top()
+        return [(who, t.sees(who, value, top).status) for (who, value) in t.rows]
+    }
+    []
+}
+
+/// Notes whoever stands otherwise than before, and then the creature. A list keeps its order, and new names come last.
+priv fn Combat.tell_threat(c: Combat, unit: u64, was: [(u64, u8)], mut notes: Notes) {
+    let now = c.standings(unit)
+    let j: u64 = 0
+    for (who, status) in was {
+        if j < now.len() && now[j].0 == who {
+            if now[j].1 != status { notes.add(.Combat(.Hated { who })) }
+            j += 1
+        } else { notes.add(.Combat(.Hated { who })) }
+    }
+    while j < now.len() { notes.add(.Combat(.Hated { who: now[j].0 })); j += 1 }
+    notes.add(.Combat(.Threat { unit }))
+}
+
+/// An update names whoever's threat changed. The others stay, and so does whom it goes for, unless it says so. From
+/// `ThreatStore` in wrath_threat.rs.
+priv fn Combat.set_threats(mut c: Combat, t: proto.combat.Threats, mut notes: Notes) {
+    let was = c.standings(t.unit)
+    let at = c.threats.find_index({ x => x.unit == t.unit }) ?? c.threats.len()
+    if at == c.threats.len() {
+        if t.count == 0 || at >= MAX_THREATS { return }
+        c.threats.push(ThreatList { unit: t.unit, highest: 0, rows: Vec.with_capacity(std.num.min(t.count, MAX_HATED)) })
+    }
+    let list = std.mem.replace(mut c.threats[at], ThreatList { unit: t.unit, highest: 0, rows: [] })
+    let changed = t.highest is .Some(h) && h != list.highest
+    if t.highest is .Some(h) { list.highest = h }
+    t.each({ x =>
+        if list.rows.find_index({ r => r.0 == x.victim }) is .Some(i) {
+            if list.rows[i].1 != x.value { list.rows[i].1 = x.value; changed = true }
+        } else if list.rows.len() < MAX_HATED { list.rows.push((x.victim, x.value)); changed = true }
     })
-    if t.highest is .Some(h) { highest = h }
-    c.threats.retain({ old => old.unit != t.unit })
-    if rows.len() > 0 && c.threats.len() < MAX_THREATS { c.threats.push(ThreatList { unit: t.unit, highest, rows: move rows }) }
+    c.threats[at] = move list
+    if changed { c.tell_threat(t.unit, was, mut notes) }
+}
+
+/// A creature that hates nobody any more.
+priv fn Combat.forget_threats(mut c: Combat, unit: u64, mut notes: Notes) {
+    if !c.threats.any({ t => t.unit == unit }) { return }
+    let was = c.standings(unit)
+    c.threats.retain({ t => t.unit != unit })
+    c.tell_threat(unit, was, mut notes)
 }
 
 // --- Orders -------------------------------------------------------------------------------------
@@ -268,23 +345,19 @@ pub fn Play.combat_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: Se
         wire.SMSG_THREAT_UPDATE | wire.SMSG_HIGHEST_THREAT_UPDATE => {
             let read = if op == wire.SMSG_THREAT_UPDATE { proto.combat.read_threats(body) } else { proto.combat.read_highest_threat(body) }
             let .Some(t) = read else { return notes.spoiled() }
-            p.combat.set_threats(t)
-            notes.add(.Combat(.Threat { unit: t.unit }))
+            p.combat.set_threats(t, mut notes)
         },
         wire.SMSG_THREAT_CLEAR => {
             let .Some(unit) = proto.combat.read_threat_clear(body) else { return notes.spoiled() }
-            p.combat.threats.retain({ t => t.unit != unit })
-            notes.add(.Combat(.Threat { unit }))
+            p.combat.forget_threats(unit, mut notes)
         },
         wire.SMSG_THREAT_REMOVE => {
             let .Some(f) = proto.combat.read_threat_remove(body) else { return notes.spoiled() }
-            for i in 0u64..p.combat.threats.len() {
-                if p.combat.threats[i].unit == f.unit {
-                    p.combat.threats[i].rows.retain({ r => r.0 != f.victim })
-                    if p.combat.threats[i].highest == f.victim { p.combat.threats[i].highest = 0 }
-                }
-            }
-            notes.add(.Combat(.Threat { unit: f.unit }))
+            let .Some(i) = p.combat.threats.find_index({ t => t.unit == f.unit && t.rows.any({ r => r.0 == f.victim }) }) else { return true }
+            let was = p.combat.standings(f.unit)
+            p.combat.threats[i].rows.retain({ r => r.0 != f.victim })
+            if p.combat.threats[i].highest == f.victim { p.combat.threats[i].highest = 0 }
+            p.combat.tell_threat(f.unit, was, mut notes)
         },
         wire.SMSG_PARTYKILLLOG => {
             let .Some(k) = proto.combat.read_kill(body) else { return notes.spoiled() }
@@ -303,7 +376,11 @@ pub fn Combat.settle(mut c: Combat, see: See, mut notes: Notes) {
         let guid = c.attackers[i].guid
         if !see.known(guid) || see.is_dead(guid) { c.left_by(guid, mut notes) }
     }
-    if c.threats.len() > 0 { c.threats.retain({ t => see.known(t.unit) }) }
+    let j = c.threats.len()
+    while j > 0 {
+        j -= 1
+        if !see.known(c.threats[j].unit) { c.forget_threats(c.threats[j].unit, mut notes) }
+    }
 }
 
 /// The bytes it holds beside itself.
