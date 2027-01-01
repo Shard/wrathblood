@@ -1,0 +1,225 @@
+/// Game pads: what the system tells of them, and what they come to together.
+///
+/// The host opens `System` once, fetches what happened with `next` before each picture, and gives it to a `Hub`. The `Hub` is
+/// pure: it keeps the state of every pad, and of several the one counts that was used last. Tests give it events of
+/// their own, right where those of a real pad come in.
+///
+/// New here: WrathPlus has nothing for pads, and neither has the game of 3.3.5a. The names are those of today's retail
+/// client, which addons such as ConsolePort are built on.
+namespace pads
+
+/// What native/pd.h says.
+@repr(C) @derive(Copy)
+pub struct RawEvent { pub kind: u32, pub pad: u32, pub number: u32, pub x: f32, pub y: f32 }
+
+/// The calls into C: `provide { pads.System } { .. }`. Only the program's first thread may make them.
+pub extern service System {
+    fn open() -> i32 = "pd_open"
+    fn close() = "pd_close"
+    fn next(mut e: RawEvent) -> i32 = "pd_next"
+    fn name(pad: u32, mut to: [u8]) -> u64 = "pd_name"
+    fn power(pad: u32) -> i32 = "pd_power"
+    fn rumble(pad: u32, motor: u32, strength: f32) -> i32 = "pd_rumble"
+    fn calm(pad: u32) = "pd_calm"
+    fn light(pad: u32, r: f32, g: f32, b: f32) -> i32 = "pd_light"
+    fn rehearse(what: u32, number: u32, x: f32, y: f32) -> i32 = "pd_rehearse"
+}
+
+/// What stands on the buttons. It changes nothing but their names: `PAD1` is always the lowest of the four.
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// A, B, X, Y: an Xbox pad, and whatever isn't one of the others.
+    Letters
+    /// Cross, circle, square, triangle.
+    Shapes
+    /// Nintendo's, where A and B, and X and Y, have changed places.
+    Swapped
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Came { pad: u32, style: Style }
+    Gone { pad: u32 }
+    /// How far a button is pressed, from 0 to 1. Only triggers know anything in between.
+    Button { pad: u32, button: u32, value: f32 }
+    /// Stick 0 is the left one and 1 the right, `x` to the right and `y` up, from -1 to 1.
+    Stick { pad: u32, stick: u32, x: f32, y: f32 }
+    /// One came whose buttons the system doesn't know.
+    Strange
+}
+
+/// The next thing that happened; `None` when that was all. While no pad is there this reads one number.
+pub fn next() -> Option<Event> needs { System } {
+    let e = RawEvent { kind: 0, pad: 0, number: 0, x: 0.0, y: 0.0 }
+    while System.next(mut e) != 0 { if event_of(e) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+fn event_of(e: RawEvent) -> Option<Event> {
+    match e.kind {
+        1 => .Some(.Came { pad: e.pad, style: match e.number { 1 => .Shapes, 2 => .Swapped, _ => .Letters } }),
+        2 => .Some(.Gone { pad: e.pad }),
+        3 => if e.number < BUTTONS { .Some(.Button { pad: e.pad, button: e.number, value: clean(e.x).max(0.0) }) } else { .None },
+        4 => if e.number < 2 { .Some(.Stick { pad: e.pad, stick: e.number, x: clean(e.x), y: clean(e.y) }) } else { .None },
+        5 => .Some(.Strange),
+        _ => .None,
+    }
+}
+priv fn clean(x: f32) -> f32 { if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 } }
+
+pub fn name_of(pad: u32) -> str needs { System } {
+    let b = Vec.filled(128, 0u8)
+    let n = std.num.min(System.name(pad, mut b), 128)
+    std.text.from_utf8_lossy(b.view_of()[0..n])
+}
+
+// The buttons by number, which is also their place in retail's lists: see `ui.PAD_KEYS` for their names.
+pub const BUTTONS: u32 = 32
+pub const UP: u32 = 0
+pub const RIGHT: u32 = 1
+pub const DOWN: u32 = 2
+pub const LEFT: u32 = 3
+/// The four on the right: the lowest, the right one, the left one, the highest.
+pub const FACE: u32 = 4
+pub const LEFT_STICK: u32 = 10
+pub const RIGHT_STICK: u32 = 11
+pub const LEFT_SHOULDER: u32 = 12
+pub const RIGHT_SHOULDER: u32 = 13
+pub const LEFT_TRIGGER: u32 = 14
+pub const RIGHT_TRIGGER: u32 = 15
+/// The sticks as buttons: up, right, down and left of the left one, and then those of the right one.
+pub const STICK_WAYS: u32 = 16
+
+/// How the player wants his pad to feel.
+@derive(Copy)
+pub struct Feel {
+    /// The part of the way that a stick goes before it counts, the left one and the right one.
+    pub dead: [f32; 2] = [0.2, 0.15]
+    /// From here on a trigger is down. Going up it stays down a little longer.
+    pub trigger: f32 = 0.35
+    /// The ways of the sticks are buttons too.
+    pub ways: bool = false
+}
+/// A trigger is up again at so much of the way at which it went down, and a stick's way too.
+const RELEASE: f32 = 0.7
+const WAY: f32 = 0.5
+/// Whoever moves a stick that far uses this pad from now on. A stick that is worn doesn't rest in its middle.
+const TAKES: f32 = 0.35
+
+@derive(Copy)
+priv struct One { id: u32, style: Style, sticks: [[f32; 2]; 2] = [[0.0, 0.0], [0.0, 0.0]], triggers: [f32; 2] = [0.0, 0.0], down: u32 = 0 }
+
+/// What became of an event.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    Down(u32)
+    Up(u32)
+    /// Another pad counts now, or the first one came.
+    Takes(u32)
+    Came(u32)
+    Gone(u32)
+}
+
+/// What the pad in use is at now, for whoever wants numbers: the sticks after their dead zones, `x` to the right and `y` up,
+/// each and the length of both from 0 to 1; the triggers from 0 to 1; and a bit for each button that is down.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub there: bool = false
+    pub left: [f32; 2] = [0.0, 0.0]
+    pub right: [f32; 2] = [0.0, 0.0]
+    pub triggers: [f32; 2] = [0.0, 0.0]
+    pub buttons: u32 = 0
+}
+pub fn Now.holds(n: Now, button: u32) -> bool { button < BUTTONS && n.buttons & (1u32 << button) != 0 }
+
+pub struct Hub { pads: Vec<One> = [], active: u32 = 0 }
+
+/// The number of the pad that counts, or 0.
+pub fn Hub.active(h: Hub) -> u32 { h.active }
+pub fn Hub.all(h: Hub) -> Vec<u32> { [p.id for p in h.pads] }
+pub fn Hub.style(h: Hub) -> Style { if h.place(h.active) is .Some(i) { h.pads[i].style } else { .Letters } }
+priv fn Hub.place(h: Hub, id: u32) -> Option<u64> { h.pads.find_index({ p => p.id == id }) }
+
+/// Takes what happened. What is down changes only by what this answers.
+pub fn Hub.hear(mut h: Hub, e: Event, f: Feel) -> Vec<Change> {
+    let out: Vec<Change> = []
+    match e {
+        .Came { pad, style } => {
+            if h.place(pad) is .Some(_) { return out }
+            h.pads.push(One { id: pad, style })
+            out.push(.Came(pad))
+            if h.active == 0 { h.take(pad, mut out) }
+        },
+        .Gone { pad } => {
+            let .Some(i) = h.place(pad) else { return out }
+            if h.active == pad { h.release(mut out) }
+            let _ = try { h.pads.remove(i)? }
+            out.push(.Gone(pad))
+            if h.active == pad { h.active = 0; if !h.pads.is_empty() { h.take(h.pads[h.pads.len() - 1].id, mut out) } }
+        },
+        .Button { pad, button, value } => {
+            let .Some(i) = h.place(pad) else { return out }
+            if button >= BUTTONS { return out }
+            if button == LEFT_TRIGGER || button == RIGHT_TRIGGER { h.pads[i].triggers[(button - LEFT_TRIGGER).to_u64()] = value }
+            let least = if button == LEFT_TRIGGER || button == RIGHT_TRIGGER { f.trigger } else { 0.5 }
+            h.press(i, button, value, least, mut out)
+        },
+        .Stick { pad, stick, x, y } => {
+            let .Some(i) = h.place(pad) else { return out }
+            if stick > 1 { return out }
+            h.pads[i].sticks[stick.to_u64()] = [x, y]
+            if x.hypot(y) >= TAKES { h.take(pad, mut out) }
+            let from = STICK_WAYS + stick * 4
+            for (k, v) in [(0u32, y), (1, x), (2, -y), (3, -x)] { h.press(i, from + k, if f.ways { v } else { 0.0 }, WAY, mut out) }
+        },
+        .Strange => (),
+    }
+    out
+}
+
+/// A button of pad `i` is at `value`: down from `least` on.
+priv fn Hub.press(mut h: Hub, i: u64, button: u32, value: f32, least: f32, mut out: Vec<Change>) {
+    let bit = 1u32 << button
+    let was = h.pads[i].down & bit != 0
+    let down = value >= if was { least * RELEASE } else { least }
+    if down == was { return }
+    let id = h.pads[i].id
+    if down { h.take(id, mut out) }
+    h.pads[i].down = h.pads[i].down ^ bit
+    if h.active == id { out.push(if down { .Down(button) } else { .Up(button) }) }
+}
+
+/// This pad counts from now on. What another one held is let go.
+priv fn Hub.take(mut h: Hub, id: u32, mut out: Vec<Change>) {
+    if h.active == id { return }
+    h.release(mut out)
+    h.active = id
+    out.push(.Takes(id))
+}
+
+/// All buttons of the pad in use are up.
+priv fn Hub.release(mut h: Hub, mut out: Vec<Change>) {
+    let .Some(i) = h.place(h.active) else { return }
+    for b in 0u32..BUTTONS { if h.pads[i].down & (1u32 << b) != 0 { out.push(.Up(b)) } }
+    h.pads[i].down = 0
+}
+
+/// Another window has the pads now: everything is at rest, until something changes.
+pub fn Hub.rest(mut h: Hub) { for p in mut h.pads { p.down = 0; p.sticks = [[0.0, 0.0], [0.0, 0.0]]; p.triggers = [0.0, 0.0] } }
+
+pub fn Hub.now(h: Hub, f: Feel) -> Now {
+    let .Some(i) = h.place(h.active) else { return Now {} }
+    let p = h.pads[i]
+    Now { there: true, left: past_dead(p.sticks[0], f.dead[0]), right: past_dead(p.sticks[1], f.dead[1]), triggers: p.triggers, buttons: p.down }
+}
+
+/// A stick without its dead zone, which is round: it begins at 0 where that ends, and keeps its direction. Nothing is longer than
+/// 1, although some sticks reach farther in their corners.
+pub fn past_dead(at: [f32; 2], dead: f32) -> [f32; 2] {
+    let long = at[0].hypot(at[1])
+    let dead = dead.clamp(0.0, 0.9)
+    if !(long > dead) || long == 0.0 { return [0.0, 0.0] }
+    // The last twentieth of the way is lost on many pads.
+    let to = ((long - dead) / (0.95 - dead).max(0.05)).min(1.0)
+    [at[0] / long * to, at[1] / long * to]
+}
