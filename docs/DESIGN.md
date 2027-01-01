@@ -19,6 +19,7 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `gamedata` | Read-only game tables, shared by every session | yes |
 | `play` | What a character has and does: bags, spells, quests, groups, talk | yes |
 | `game` | One played character: packets to `play`, the server's orders, walking, and what happened as news | yes |
+| `modkit`, `modset` | What mods' own code for the client is written against, and the list of such mods in this build, which is empty unless `tools/build --mods` made it | yes |
 | `agentapi` | The functions an agent's Lua calls, and the events it hears | yes |
 | `ground` | Heights, water, areas and solid surfaces, shared by every session | yes |
 | `nav` | Routes over the server's navigation mesh, with Detour | files, C++ |

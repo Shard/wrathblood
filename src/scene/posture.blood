@@ -1,0 +1,197 @@
+/// Poses that a mod's code puts a body into, moment by moment: an animation at a place in it that the code names, and the
+/// whole body leaning or turning over.
+///
+/// New here. It covers what the body does by itself, which goes on underneath, so that the body is in the right place of its
+/// walk or its fall when the pose ends. The code runs 60 times a second and pictures may come more often: in between, a pose
+/// goes on as fast as it went between the last two steps. See `Pose` of modkit, and game/code.blood.
+namespace scene
+
+/// What the code wants, as often as it says it.
+@derive(Copy)
+pub struct Posture {
+    /// Animations and which of their variations. The first that the model has is it.
+    pub ways: [Option<(u16, u8)>; 4] = [.None; 4]
+    pub at: modkit.Beat = .Ms { ms: 0.0 }
+    pub lean: [f32; 3] = [0.0f32; 3]
+    pub pivot: f32 = 1.0
+    pub blend_ms: f32 = 60.0
+    /// Another number for each pose that is begun anew, and for each step of the code.
+    pub turn: u32 = 0
+    pub step: u64 = 0
+}
+
+/// What the variations and animations in `name` are, several with "|" between them. `added` are the names of mods' own, "" for one that is gone.
+pub fn Moves.ways(v: Moves, name: str, added: [str]) -> [Option<(u16, u8)>; 4] {
+    let out: [Option<(u16, u8)>; 4] = [.None; 4]
+    let n = 0u64
+    for one in name.split("|") {
+        if n >= 4 { break }
+        if one.is_empty() { continue }
+        if added.find_index({ x => x == one }) is .Some(i) { out[n] = .Some((models.NAMED_FROM + i.to_u16(), 0)); n += 1; continue }
+        if v.names.find_index({ x => x == one }) is .Some(i) { out[n] = .Some((i.to_u16(), 0)); n += 1; continue }
+        // "Attack1H_1" is the second way to do "Attack1H".
+        let b = std.bytes.of_str(one)
+        if b.len() < 3 || b[b.len() - 2] != 95 || b[b.len() - 1] < 48 || b[b.len() - 1] > 57 { continue }
+        let way = b[b.len() - 1] - 48
+        let stem = one[0..b.len() - 2]
+        if v.names.find_index({ x => x == stem }) is .Some(i) { out[n] = .Some((i.to_u16(), way)); n += 1 }
+    }
+    out
+}
+
+/// One that shows, or did until another covered it.
+@derive(Copy)
+struct Posed { row: u32, long: f32, blow: f32, ms: f32, age: f32 = 0.0, blend: f32 }
+
+struct Poise {
+    turn: u32
+    step: u64 = 0
+    /// Oldest first.
+    shown: Vec<Posed> = []
+    at: modkit.Beat = .Ms { ms: 0.0 }
+    /// How fast that goes on, and the lean, for each millisecond.
+    pace: f32 = 0.0
+    turns: [f32; 3] = [0.0f32; 3]
+    lean: [f32; 3] = [0.0f32; 3]
+    /// What was left of the lean before, which goes while this one comes.
+    rest: [f32; 3] = [0.0f32; 3]
+    pivot: f32 = 1.0
+    /// Milliseconds since the last step, and since it ended.
+    since: f32 = 0.0
+    leaves: Option<f32> = .None
+}
+
+/// A blow's moment in an animation: `$CAH`.
+priv const LANDS: u32 = 0x4841_4324
+/// How long after a step a pose goes on by itself: a little more than until the next.
+priv const ON_MS: f32 = 20.0
+/// How long the body takes to go on with what it does by itself.
+priv const OUT_MS: f32 = 120.0
+
+priv fn of_beat(b: modkit.Beat) -> f32 { match b { .Ms { ms } => ms, .Part { part } => part, .Blow { blow } => blow } }
+priv fn is_same_kind(a: modkit.Beat, b: modkit.Beat) -> bool { match a { .Ms { .. } => b is .Ms { .. }, .Part { .. } => b is .Part { .. }, .Blow { .. } => b is .Blow { .. } } }
+/// A number that a mod made, and 0 for what is none.
+priv fn given(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
+
+/// Where in the sequence that is.
+priv fn Posed.place(p: Posed, b: modkit.Beat, x: f32, loops: bool) -> f32 {
+    match b {
+        .Ms { .. } => if loops && p.long > 0.0 { x.rem_euclid(p.long) } else { x.clamp(0.0, p.long) },
+        .Part { .. } => x.clamp(0.0, 1.0) * p.long,
+        .Blow { .. } => if x <= 1.0 { x.max(0.0) * p.blow } else { p.blow + (x.min(2.0) - 1.0) * (p.long - p.blow) },
+    }
+}
+
+/// An angle the short way round.
+priv fn short(a: f32) -> f32 { let x = given(a).rem_euclid(std.f32.TAU); if x > std.f32.PI { x - std.f32.TAU } else { x } }
+
+/// Which sequence it is in this model.
+priv fn row_of(m: models.Model, v: Moves, ways: [Option<(u16, u8)>; 4]) -> Option<u64> {
+    let first: Option<u16> = .None
+    for w in ways {
+        let .Some((id, way)) = w else { continue }
+        if first is .None { first = .Some(id) }
+        let .Some(head) = head_of(m, id) else { continue }
+        let row = head
+        for _ in 0u8..way {
+            let next = m.sequences[row].next
+            if next < 0 || next.to_u64() >= m.sequences.len() { break }
+            row = next.to_u64()
+        }
+        return .Some(row)
+    }
+    if first is .Some(id) { v.find(m, id) } else { .None }
+}
+
+/// Puts the body into the pose, or lets it out of the one it had. After `Actor.step`, with the time since the last.
+fn Actor.pose(mut a: Actor, m: models.Model, keys: [Option<models.Keys>], v: Moves, p: Option<Posture>, d: Doing, dt: f32) {
+    if a.poise is .None && p is .None { return }
+    let b = std.mem.take(mut a.poise) ?? Box.new(Poise { turn: 0 })
+    let y = b.view_of_mut()
+    for x in mut y[0].shown { x.age += dt }
+    y[0].since += dt
+    if p is .Some(q) {
+        y[0].leaves = .None
+        if y[0].shown.is_empty() || q.turn != y[0].turn {
+            let row = row_of(m, v, q.ways)
+            if row is .Some(r) {
+                let long = m.sequences[r].ms.to_f32()
+                let source = m.sequences[r].source.to_u64()
+                let lands = if source < keys.len() && keys[source] is .Some(k) { m.when(k, r, LANDS) } else { m.when(models.Keys.none(), r, LANDS) }
+                let blow = (lands ?? (long * 0.5)).clamp(0.0, long)
+                // What lies under one that covers it wholly is gone.
+                let whole = 0u64
+                for k in 0u64..y[0].shown.len() { if y[0].shown[k].age >= y[0].shown[k].blend { whole = k } }
+                if whole > 0 { y[0].shown = [x for x in y[0].shown.view_of()[whole..]] }
+                if y[0].shown.len() >= 4 { y[0].shown = [x for x in y[0].shown.view_of()[1..]] }
+                y[0].shown.push(Posed { row: r.to_u32(), long, blow, ms: 0.0, blend: given(q.blend_ms).clamp(0.0, 1000.0) })
+                a.weapons_for(v, d, m.sequences[r].id)
+            }
+            for k in 0u64..3 { y[0].rest[k] = short(y[0].lean[k] - given(q.lean[k])) }
+            y[0].turn = q.turn
+            y[0].step = q.step
+            y[0].at = q.at
+            y[0].lean = [given(q.lean[0]), given(q.lean[1]), given(q.lean[2])]
+            y[0].pivot = given(q.pivot)
+            y[0].pace = 0.0
+            y[0].turns = [0.0f32; 3]
+            y[0].since = 0.0
+        } else if q.step != y[0].step {
+            let ms = ((q.step - std.num.min(y[0].step, q.step)).to_f32()).max(1.0)
+            let near = ms <= 100.0
+            y[0].pace = if near && is_same_kind(y[0].at, q.at) { (of_beat(q.at) - of_beat(y[0].at)) / ms } else { 0.0 }
+            for k in 0u64..3 { y[0].turns[k] = if near { (given(q.lean[k]) - y[0].lean[k]) / ms } else { 0.0 }; y[0].lean[k] = given(q.lean[k]) }
+            y[0].step = q.step
+            y[0].at = q.at
+            y[0].pivot = given(q.pivot)
+            y[0].since = 0.0
+        }
+        let n = y[0].shown.len()
+        if n > 0 {
+            let x = of_beat(y[0].at) + given(y[0].pace) * y[0].since.min(ON_MS)
+            let s = y[0].shown[n - 1]
+            y[0].shown[n - 1].ms = s.place(y[0].at, given(x), m.sequences[s.row.to_u64()].loops())
+        }
+    } else {
+        y[0].leaves = .Some((y[0].leaves ?? -dt) + dt)
+    }
+    if (y[0].leaves ?? 0.0) < OUT_MS { a.poise = .Some(move b) }
+}
+
+/// How much of the body it has, and how it leans now.
+priv fn Poise.stays(p: Poise) -> f32 { if p.leaves is .Some(t) { 1.0 - ease(t / OUT_MS) } else { 1.0 } }
+priv fn Posed.share(x: Posed) -> f32 { if x.blend > 0.0 { ease(x.age / x.blend) } else { 1.0 } }
+
+/// Whether nothing of what the body does by itself shows.
+fn Actor.is_covered(a: Actor) -> bool {
+    let .Some(b) = a.poise else { return false }
+    b.view().leaves is .None && b.view().shown.any({ x => x.share() >= 1.0 })
+}
+
+fn Actor.pose_layers(a: Actor, mut out: Vec<Strand>) {
+    let .Some(b) = a.poise else { return }
+    let all = b.view().stays()
+    for x in b.view().shown { out.push(Strand { row: x.row, ms: x.ms, share: x.share() * all }) }
+}
+
+/// The body turned over as the pose has it. `middle` is how high its middle is above its feet, as the model's file has it.
+fn Actor.tilted(a: Actor, stands: models.Mat, middle: f32) -> models.Mat {
+    let .Some(b) = a.poise else { return stands }
+    let p = b.view()
+    let (stays, left) = (p.stays(), if p.shown.is_empty() { 0.0f32 } else { 1.0 - p.shown[p.shown.len() - 1].share() })
+    let turn = [0.0f32; 3]
+    for k in 0u64..3 {
+        let to: f32 = p.lean[k] + p.turns[k] * p.since.min(ON_MS)
+        // On the way out a whole turn is none.
+        turn[k] = if p.leaves is .Some(_) { short(to) * stays } else { to + p.rest[k] * left }
+    }
+    if turn == [0.0f32; 3] { return stands }
+    let (sf, cf, sr, cr, sl, cl) = (turn[0].sin(), turn[0].cos(), turn[1].sin(), turn[1].cos(), turn[2].sin(), turn[2].cos())
+    let forward = models.Mat { x: vec(cf, 0.0, -sf), y: vec(0.0, 1.0, 0.0), z: vec(sf, 0.0, cf), at: models.ZERO }
+    let right = models.Mat { x: vec(1.0, 0.0, 0.0), y: vec(0.0, cr, sr), z: vec(0.0, -sr, cr), at: models.ZERO }
+    let round = models.Mat { x: vec(cl, sl, 0.0), y: vec(-sl, cl, 0.0), z: vec(0.0, 0.0, 1.0), at: models.ZERO }
+    let r = forward.after(right).after(round)
+    let pivot = vec(0.0, 0.0, p.pivot * middle)
+    stands.after(models.Mat { at: pivot.sub(r.turn(pivot)), ..r })
+}
+priv fn vec(x: f32, y: f32, z: f32) -> models.Vec3 { models.Vec3 { x, y, z } }

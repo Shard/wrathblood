@@ -25,6 +25,7 @@ mods.d/
       animations/dance.json                     a new animation, called spin/dance
       Creature/Wolf/WolfSkinDiseased.blp        any file, under the name the game has for it
       Interface/AddOns/Spin/Spin.toc            an addon that comes with the mod
+      blood/spin.blood                          code inside the client: see below
 ```
 
 A file there takes the place of the game's own, or adds a new one: models, textures, sounds, maps, whole `.dbc` files, the interface's Lua and XML. Letter case doesn't matter.
@@ -158,6 +159,57 @@ A server's mod can walk somebody somewhere, have one carry another, or let a pla
 - A rider is exactly where the server says, counted from the carrier's feet, and your own camera turns with you. So somebody who lies across another's arms looks sideways.
 - The jump key lets you off whoever carries you, if the server allows it. In a real vehicle it still doesn't. Addons see a rider as one in a vehicle: `UnitInVehicle("player")`, `CanExitVehicle()` and `VehicleExit()` work.
 
+## Code of its own
+
+Lua can't make a character roll, run up a wall or hang in the air, since none of that is in the game. For this a mod can bring code in [Blood](https://blood-lang.org), the language that wrathblood is written in. It runs 60 times a second inside your character's movement, and says where you go and what your body does.
+
+Such code is built into wrathblood, so you need the source and a build of your own:
+
+```sh
+tools/build --mods examples/mods
+out/wrathblood setup --mods examples/mods
+out/wrathblood play
+```
+
+No file of wrathblood changes for it. Without mods nothing of this is in the program, and it plays like the stock client.
+
+[`examples/mods/dash`](../examples/mods/dash) is a small one: a key that shoots you eight yards ahead in a somersault. The key is under Key Bindings once the mod is on. This is most of it:
+
+```blood
+namespace dash
+
+pub struct Mod {
+    left: u64 = 0,
+    way: f32 = 0.0,
+}
+
+pub fn Mod.step(mut m: Mod, s: modkit.Sees, mut d: modkit.Does, _feel: |[f32; 3], [f32; 3]| -> Option<modkit.Touch>) {
+    if s.pressed & 1 != 0 && m.left == 0 && s.me.may_go && !s.me.falls {
+        m.left = 15
+        m.way = s.way ?? s.look
+        d.tells.push("dash")
+    }
+    if m.left == 0 { return }
+    m.left -= 1
+    d.go = .Slide { v: modkit.toward(m.way, 32.0) }
+    d.face = .Some(m.way)
+}
+```
+
+- **The package has the name of the mod's folder,** with "_" for "-", and a `Mod` with a default for every field. What it remembers from step to step is in there. Each character has one of its own.
+- **`Sees` is what you get:** where you are, your buttons, which way the keys point and the camera looks, and the enemies within 30 yards. `feel(feet, by)` says what stops you on a way, such as a wall, and how it stands.
+- **`Does` is what you want:** to go by the keys as always, to stand, `Slide` along the ground, `Leap`, or `Fly` at any speed. wrathblood does the walls, steps, slopes and edges, and tells the server where you are as it does for a run.
+- **`plays` is a pose:** an animation of a mod's or of the game's own, such as `Attack1H`, at any moment of it. `.Blow` counts from its start to where the blow falls and on to its end, so a swing lands when you want it to. `lean` turns the whole body over, for flips and spins.
+- **Everything else is Lua's.** `ModButton(mod, n, down)` presses your buttons, `ModSend(mod, text)` sends the code a word, and what it puts into `tells` comes out as the event `MOD_CODE` with the mod's name and the text. `GetModCode(i)` names the mods that are built in. They are only there if any is.
+
+It's all in [`src/modkit/modkit.blood`](../src/modkit/modkit.blood), which is short. Tests go beside the code, in files that end with `_tests.blood`.
+
+**The code can't touch your files, the network or the clock:** the compiler refuses it. Other than that it has your character, so read what you build.
+
+Whoever is rooted, stunned, dead, swimming, or led by the server goes by the game's rules, whatever a mod says. The server has the last word on where you are. Leyline takes what it's sent, as long as it makes sense; other servers may throw out somebody who moves faster than they should.
+
+Others see you where you go, but not your poses. For them, have the server play an animation with `world.play`.
+
 ## Mods from the server
 
 A server's mods can run Lua in your interface, if you allow it:
@@ -190,6 +242,7 @@ Addons get the same Lua as in the game. wrathblood runs the game's own interface
 - A file that lies in your client's folder as it is, outside of a mod, isn't loaded. Put it into a mod.
 - The list of addons before you enter the world doesn't show those that come with a mod.
 - A model in a window has no fog.
+- A mod's own code isn't loaded while you play. You build it in, and wrathblood tells you at the start when it isn't there or has changed.
 
 ## How it works
 
