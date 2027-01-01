@@ -1,8 +1,9 @@
 /// The quest log.
 ///
 /// From WrathPlus: wrathplus-ui/src/script/{quest_log,wrath_quest_queries,wrath_quests_completed}.rs,
-/// quest_log/quest_watch.rs, and wrathplus-app-ui/src/{ui_quest_log,quest_rewards}.rs. Left out: time
-/// limits, since nothing here knows the server's clock, reputation rewards, and quest items as buttons.
+/// quest_log/quest_watch.rs, wrathplus-app-ui/src/{ui_quest_log,quest_rewards}.rs and
+/// wrathplus-app-core/src/quest_reputation.rs. Time limits and quest items as buttons are in
+/// things_rest.blood.
 ///
 /// The rows are those of `play.QuestLog.rows`: zones by name with their quests under them, then the
 /// quests of folded zones. They are listed anew for each question, and what is selected is a quest, not
@@ -75,6 +76,10 @@ fn select_quest_log_entry(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 ne
         let ids: Vec<u32> = []
         for x in t.rewards { ids.push(x.item) }
         for x in t.choices { ids.push(x.item) }
+        // Which of these goes with the quest when it is given up depends on what they are.
+        ids.push(t.given)
+        for x in t.items { ids.push(x.item) }
+        for g in t.goals { ids.push(g.drop.item) }
         for id in ids { let _ = has_template(mut c, id) }
     }
     0
@@ -340,6 +345,133 @@ fn fold_quest_header(mut c: game.Call, mut m: Mind, vm: luavm.Vm, shut: bool) ->
     }
     m.events.add("QUEST_LOG_UPDATE", c.now)
     0
+}
+
+// --- Reputation ---------------------------------------------------------------------------------
+
+/// The upper bound of each rank, Hated through Exalted: a spill stays below that of its cap.
+priv const RANK_UPPER: [i32; 8] = [-6000, -3000, 0, 3000, 9000, 21000, 42000, 43000]
+/// The client keeps no more.
+priv const MOST_PAID: u64 = 10
+
+/// One faction's change, and what spills from it into the faction above it and those below, but never
+/// back to where it came from. `amount` is in hundredths of a point.
+priv fn pay_faction(c: game.Call, mut out: Vec<(u32, i32)>, faction: u32, amount: i64, cap: Option<u32>, origin: u32, spills: bool) {
+    let .Some(f) = c.see.tables.data.faction(faction) else { return }
+    let now = if c.game.play.progress.reputation(faction, c.see) is .Some(r) { r.1.to_i64() * 100 } else { 0 }
+    let next = now + amount
+    if amount >= 1 && cap is .Some(rank) && rank < 8 {
+        let top = RANK_UPPER[rank.to_u64()].to_i64() * 100 - 100
+        if std.num.max(now, top) <= next {
+            if top < now { return }
+            next = top
+        }
+    }
+    if next == now || out.len() >= MOST_PAID { return }
+    out.push((faction, std.num.clamp(amount, -2147483648i64, 2147483647i64).to_i32()))
+    if !spills { return }
+    let above = f.parent()
+    let up = share_of(amount, f.parent_share(1))
+    if above != 0 && above != origin && up != 0 { pay_faction(c, mut out, above, up, .Some(f.parent_cap(1)), faction, true) }
+    let below: Vec<u32> = []
+    let t = c.see.tables.data.table(.Faction)
+    for i in 0u64..t.len() {
+        if t.at(i) is .Some(r) && c.see.tables.data.faction(r.id()) is .Some(k) && k.parent() == faction { below.push(r.id()) }
+    }
+    // By falling number.
+    let k = below.len()
+    while k > 0 {
+        k -= 1
+        let child = below[k]
+        let .Some(x) = c.see.tables.data.faction(child) else { continue }
+        let down = share_of(amount, x.parent_share(0))
+        if child != origin && down != 0 { pay_faction(c, mut out, child, down, .Some(x.parent_cap(0)), faction, true) }
+    }
+}
+
+/// A part of an amount, rounded. 0 for a share that is no number of a sensible size.
+priv fn share_of(amount: i64, share: f32) -> i64 {
+    let x = (amount.to_f64() * share.to_f64()).round()
+    if x >= -2.0e9 && x <= 2.0e9 { x.to_i64() } else { 0 }
+}
+
+/// Faction and amount of all that the processed quest changes, spills included.
+priv fn reward_factions(c: game.Call, m: Mind, goods: Goods) -> Vec<(u32, i32)> {
+    let out: Vec<(u32, i32)> = []
+    let .Some(t) = c.kit.shared.quest(m.things.paying) else { return out }
+    for k in 0u64..5u64 {
+        let s = t.reputation[k]
+        let by_table = goods.faction_pay(s.value)
+        if by_table == 0 { continue }
+        // The exact amount counts over the table's.
+        let amount = if s.exact != 0 { s.exact.to_i64() } else { by_table.to_i64() * 100 }
+        pay_faction(c, mut out, s.faction, amount, .None, 0, t.reputation_mask & (1u32 << k.to_u32()) == 0)
+    }
+    out
+}
+
+/// A quest whose template isn't here leaves the list as it was.
+priv fn process_reward_factions(c: game.Call, mut m: Mind) -> i32 {
+    let quest = chosen_quest(c, m)
+    if c.kit.shared.quest(quest) is .Some(_) { m.things.paying = quest }
+    0
+}
+
+priv fn get_num_reward_factions(c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    vm.push(reward_factions(c, m, goods).len().to_f64())
+    1
+}
+
+priv fn get_reward_faction_info(c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole_at(vm, 1) else { return vm.fail("Usage: GetQuestLogRewardFactionInfo(index)") }
+    let all = reward_factions(c, m, goods)
+    let (faction, amount) = if n >= 1 && n.to_u64() <= all.len() { all[(n - 1).to_u64()] } else { (0u32, 0i32) }
+    vm.push(faction.to_f64())
+    vm.push(amount.to_f64())
+    2
+}
+
+// --- Giving up ----------------------------------------------------------------------------------
+
+/// Whether a quest hands us an item or wants it. What only drops for it doesn't count.
+priv fn needs_item(t: proto.quest.Template, item: u32) -> bool { t.given == item || t.items.any({ x => x.item == item }) }
+
+/// The items that go with a quest when it is given up, as the client picks them (0x5e3d60): what it wants and
+/// what its giver handed us, if that is bound to quests, and what drops for it. Only what we have, the bank
+/// included, and nothing that another quest of the log needs.
+priv fn lost_items(c: game.Call, quest: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(t) = c.kit.shared.quest(quest) else { return out }
+    let all: Vec<(u32, bool)> = []
+    for x in t.items { all.push((x.item, false)) }
+    all.push((t.given, false))
+    for g in t.goals { all.push((g.drop.item, true)) }
+    for (item, dropped) in all {
+        if item == 0 || out.contains(item) || c.see.count_item(item, .Everywhere) == 0 { continue }
+        if template_of(c, item) is .Some(x) && (dropped || x.binds == QUEST_BOUND) { out.push(item) }
+    }
+    for slot in 0u8..play.LOG_SLOTS {
+        if out.is_empty() { break }
+        if play.logged(slot, c.see) is .Some(l) && l.quest != quest && c.kit.shared.quest(l.quest) is .Some(other) { out.retain({ item => !needs_item(other, item) }) }
+    }
+    out
+}
+
+/// `Template.binds` of what is bound to quests.
+priv const QUEST_BOUND: u32 = 4
+
+/// The names of what goes with the quest that is about to be given up.
+priv fn get_abandon_quest_items(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let quest = m.things.abandoned
+    let lost: Vec<u32> = if play.log_slot(quest, c.see) is .Some(_) { lost_items(c, quest) } else { [] }
+    if lost.is_empty() { vm.push_nil(); return 1 }
+    let out = std.bytes.Bytes.new()
+    for item in lost {
+        if !out.is_empty() { out.push_str(", ") }
+        if template_of(c, item) is .Some(t) { out.push_bytes(t.name) }
+    }
+    vm.push_bytes(out.view_of())
+    1
 }
 
 fn set_abandon_quest(mut c: game.Call, mut m: Mind) -> i32 {

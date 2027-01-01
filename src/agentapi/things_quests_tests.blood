@@ -1,0 +1,271 @@
+/// What a quest shows beside its words: reputation, the items that go with it, its paper, its button and
+/// its time, and the words of creatures. The reputation's values are those of WrathPlus's quest_reputation.rs.
+namespace agentapi
+
+/// A template: an item the giver hands over, reputation as (faction, number, exact), the bits of the slots
+/// that don't spill, items that are wanted, its flags, and an item that drops for it.
+priv fn quest_body(id: u32, given: u32, pays: [(u32, i32, i32)], mask: u32, wants: [(u32, u32)], flags: u32 = 0, drops: u32 = 0) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.words([id, 2, 1, 1])
+    p.zeros(15)
+    p.words([given, flags])
+    p.zeros(4)
+    p.words([mask])
+    p.zeros(8 + 12)
+    for i in 0u64..5u64 { p.words([if i < pays.len() { pays[i].0 } else { 0 }]) }
+    for i in 0u64..5u64 { p.words([if i < pays.len() { pays[i].1.to_u32() } else { 0 }]) }
+    for i in 0u64..5u64 { p.words([if i < pays.len() { pays[i].2.to_u32() } else { 0 }]) }
+    p.zeros(4)
+    for t in ["Rags", "", "", "", ""] { p.text(t) }
+    for i in 0u32..4 { p.words([0, 0, if i == 2 { drops } else { 0 }, 0]) }
+    for i in 0u64..6u64 { if i < wants.len() { p.words([wants[i].0, wants[i].1]) } else { p.zeros(2) } }
+    for _ in 0u32..4 { p.text("") }
+    p.b
+}
+
+/// Quest `id` in the first place of the log, known and selected.
+priv fn Rig.take(mut r: Rig, mut crew: game.Crew, id: u32, body: std.bytes.Bytes, ends: u32) needs { luavm.Lua } {
+    r.fields(mut crew, ME, [(fields.PLAYER_QUEST_LOG, id), (fields.PLAYER_QUEST_LOG + 1, 0), (fields.PLAYER_QUEST_LOG + 4, ends)])
+    let _ = r.lua(mut crew, "GetNumQuestLogEntries()")
+    r.feed(mut crew, wire.SMSG_QUEST_QUERY_RESPONSE, body)
+    let _ = r.lua(mut crew, "SelectQuestLogEntry(2)")
+}
+
+/// 169 is above 21, which is above 22. Half of 21's goes up, stopping short of Exalted, and a quarter of it
+/// down to 22, stopping short of Friendly. 22 starts with `standing`.
+priv fn reputation_tables(standing: u32) -> play.Tables {
+    let assert .Some(d) = gamedata.Data.new("enUS")
+    let assert .Ok(_) = try d.load(.Faction, table_of(57, [
+        (21, [(1, .W(1)), (18, .W(169)), (20, .F(0.5)), (22, .W(7))]),
+        (22, [(1, .W(2)), (2, .W(0xffff_ffff)), (10, .W(standing)), (18, .W(21)), (19, .F(0.25)), (21, .W(4))]),
+        (169, [(1, .W(3))]),
+    ]))
+    play.Tables.new(move d)
+}
+
+const PAID: str = "(function() ProcessQuestLogRewardFactions() local t = {} for i = 1, GetNumQuestLogRewardFactions() do local f, a = GetQuestLogRewardFactionInfo(i) t[#t + 1] = f .. ' ' .. a end return table.concat(t, ', ') end)()"
+
+priv fn paid(standing: u32, pays: [(u32, i32, i32)], mask: u32) -> str needs { luavm.Lua } {
+    let tables = reputation_tables(standing)
+    let crew = game.Crew.new(tables)
+    let r = rig()
+    let by: Vec<(u64, UnitCell)> = []
+    let lose: Vec<(u64, UnitCell)> = []
+    let amounts: [i32; 10] = [0, 10, 25, 75, 150, 250, 350, 500, 1000, 0]
+    for i in 0u64..10u64 {
+        by.push((i + 1, .W(amounts[i].to_u32())))
+        lose.push((i + 1, .W((-amounts[i]).to_u32())))
+    }
+    assert r.v.names.goods.load(.FactionPay, table_of(11, [(1, move by), (2, move lose)]))
+    r.arrive(mut crew)
+    // Nothing is processed yet.
+    assert r.lua(mut crew, "GetNumQuestLogRewardFactions(), GetQuestLogRewardFactionInfo(1)") == "[0,0,0]"
+    r.take(mut crew, 7, quest_body(7, 0, pays, mask, []), 0)
+    let said = r.lua(mut crew, PAID)
+    assert r.lua(mut crew, "GetQuestLogRewardFactionInfo(4)") == "[0,0]" && r.lua(mut crew, "GetQuestLogRewardFactionInfo()").contains("Usage: GetQuestLogRewardFactionInfo")
+    r.shut()
+    said
+}
+
+test "the reputation of a quest spills up and down, up to its caps" {
+    provide { luavm.Lua } {
+        assert paid(0, [(21, 5, 0)], 0) == r#"["21 25000, 169 12500, 22 6250"]"#
+        // The slot's bit stops the spill, and an exact amount counts over the table's.
+        assert paid(0, [(21, 5, 0)], 1) == r#"["21 25000"]"#
+        assert paid(0, [(21, 5, 300)], 1) == r#"["21 300"]"#
+        // A loss, from the table's second row.
+        assert paid(0, [(21, -5, 0)], 1) == r#"["21 -25000"]"#
+        // 22 is past its cap already.
+        assert paid(9500, [(21, 5, 0)], 0) == r#"["21 25000, 169 12500"]"#
+        // No such faction, no such number, and a number that stands for nothing.
+        assert paid(0, [(999, 5, 0), (21, 77, 0), (21, 0, 500)], 0) == r#"[""]"#
+    }
+}
+
+test "giving up a quest names what goes with it" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        // Entry, name, what it is bound by, and where we have it: two in the pack, one in the bank, one worn.
+        for (entry, name, binds, slot) in [
+            (25u32, "Torch", 4u32, 23u16), (2589, "Linen", 4, 24), (2590, "Wool", 0, 25), (2591, "Horn", 0, 26), (2592, "Banner", 4, 39), (2593, "Sash", 4, 5),
+        ] {
+            r.ware(mut crew, Ware { entry, name: name.clone(), binds })
+            r.item(mut crew, SWORD + entry.to_u64(), entry, slot, 1, [])
+        }
+        let gives_up = "SetAbandonQuest() return GetAbandonQuestItems()"
+        // What is wanted, then what was handed over, both only if they are quest items, then what drops,
+        // whatever it is. 2996 isn't here.
+        r.take(mut crew, 783, quest_body(783, 25, [], 0, [(2589, 3), (2590, 3), (2592, 1), (2593, 1), (2996, 1)], 0, 2591), 0)
+        // Before it was chosen to be given up there is nothing.
+        assert r.lua(mut crew, "GetAbandonQuestItems()") == "[null]"
+        assert r.lua(mut crew, gives_up) == r#"["Linen, Banner, Sash, Torch, Horn"]"#
+        // What another quest of the log was given for or wants stays, whether it is folded or not.
+        r.fields(mut crew, ME, [(fields.PLAYER_QUEST_LOG + 5, 784), (fields.PLAYER_QUEST_LOG + 10, 785)])
+        let _ = r.lua(mut crew, "GetNumQuestLogEntries()")
+        r.feed(mut crew, wire.SMSG_QUEST_QUERY_RESPONSE, quest_body(784, 25, [], 0, [(2592, 1)]))
+        r.feed(mut crew, wire.SMSG_QUEST_QUERY_RESPONSE, quest_body(785, 0, [], 0, [(2591, 1)], 0, 2589))
+        assert r.lua(mut crew, gives_up) == r#"["Linen, Sash"]"#
+        // One that nobody hands anything over for.
+        r.take(mut crew, 786, quest_body(786, 2590, [], 0, []), 0)
+        assert r.lua(mut crew, gives_up) == "[null]"
+        r.shut()
+    }
+}
+
+test "a quest from an object or an item has its paper" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        assert r.v.names.goods.load(.Materials, table_of(2, [(3, [(1, .T("Stone"))])]))
+        r.arrive(mut crew)
+        assert r.lua(mut crew, "GetQuestBackgroundMaterial()") == "[null]"
+        let tablet: u64 = 0xf110_0000_4400_0009
+        r.feed(mut crew, wire.SMSG_QUESTGIVER_QUEST_DETAILS, offer_body(tablet, 783))
+        // The object isn't known yet, and is asked for.
+        assert r.lua(mut crew, "GetQuestBackgroundMaterial()") == "[null]" && r.count(wire.CMSG_GAMEOBJECT_QUERY) == 1
+        let p = Pen.new()
+        p.words([68, 2, 1])
+        p.text("Tablet")
+        for _ in 0u32..6 { p.byte(0) }
+        p.words([0, 0, 3])
+        p.zeros(21)
+        p.float(1.0)
+        p.zeros(6)
+        r.feed(mut crew, wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, p.b)
+        assert r.lua(mut crew, "GetQuestBackgroundMaterial()") == r#"["Stone"]"#
+        // A creature's is plain parchment.
+        r.feed(mut crew, wire.SMSG_QUESTGIVER_QUEST_DETAILS, offer_body(WOLF, 783))
+        assert r.lua(mut crew, "GetQuestBackgroundMaterial()") == "[null]"
+        r.shut()
+    }
+}
+
+test "the button of a quest item, and whether the item reaches the target" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        // A spell for any unit, with a reach of 35 yards.
+        let _ = try tables.data.load(.Spell, table_of(234, [(FIREBALL, [(46, .W(35)), (71, .W(3)), (86, .W(25))])]))
+        let _ = try tables.load(.Ranges, table_of(40, [(35, [(3, .F(35.0)), (4, .F(35.0))])]))
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        r.ware(mut crew, Ware { entry: 25, name: "Torch", stack: 1, uses: FIREBALL })
+        r.ware(mut crew, Ware { entry: 2589, name: "Letter" })
+        r.item(mut crew, SWORD, 25, 23, 1, [])
+        r.item(mut crew, CLOTH, 2589, 24, 1, [])
+        r.take(mut crew, 783, quest_body(783, 25, [], 0, []), 0)
+        assert r.lua(mut crew, "select(3, GetQuestLogSpecialItemInfo(2))") == "[1]"
+        assert r.lua(mut crew, "IsQuestLogSpecialItemInRange(2)") == "[null]"
+        assert r.lua(mut crew, "AgentTarget('${guid_text(WOLF)}') return IsQuestLogSpecialItemInRange(2)") == r#"[1]"#
+        assert r.lua(mut crew, "IsQuestLogSpecialItemInRange(2, 'target')") == r#"[1]"#
+        r.create(mut crew, WOLF, [60.0, 20.0, 30.0], [(fields.OBJECT_ENTRY, WOLF_ENTRY), (fields.UNIT_HEALTH, 42), (fields.UNIT_MAX_HEALTH, 42)])
+        assert r.lua(mut crew, "IsQuestLogSpecialItemInRange(2)") == r#"[0]"#
+        assert r.lua(mut crew, "IsQuestLogSpecialItemInRange(1)") == "[null]" && r.lua(mut crew, "IsQuestLogSpecialItemInRange()").contains("Usage: IsQuestLogSpecialItemInRange")
+        // What is only to be handed on gets no button.
+        r.take(mut crew, 784, quest_body(784, 2589, [], 0, []), 0)
+        assert r.lua(mut crew, "GetQuestLogSpecialItemInfo(2)") == "[]"
+        // What drops for a quest gets one only if the quest says so, and after what was handed over.
+        r.take(mut crew, 785, quest_body(785, 2589, [], 0, [], 0, 25), 0)
+        assert r.lua(mut crew, "GetQuestLogSpecialItemInfo(2)") == "[]"
+        r.take(mut crew, 786, quest_body(786, 2589, [], 0, [], proto.quest.FLAG_DROP_BUTTON, 25), 0)
+        assert r.lua(mut crew, "(GetQuestLogSpecialItemInfo(2))").contains("Torch")
+        r.shut()
+    }
+}
+
+test "the time of a quest is by the realm's clock" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        r.take(mut crew, 783, quest_body(783, 0, [], 0, []), 1_700_000_100)
+        // This machine's clock until the realm has said its own, which is asked for.
+        assert r.lua(mut crew, "GetQuestLogTimeLeft()") == "[99]" && r.count(wire.CMSG_WORLD_STATE_UI_TIMER_UPDATE) == 1
+        let p = Pen.new()
+        p.words([1_700_000_040])
+        r.feed(mut crew, wire.SMSG_WORLD_STATE_UI_TIMER_UPDATE, p.b)
+        assert r.lua(mut crew, "GetQuestLogTimeLeft(), GetQuestTimers()") == "[59,59]"
+        assert r.lua(mut crew, "GetQuestIndexForTimer(1), GetQuestIndexForTimer(2)") == "[2,null]"
+        // The last second reads 0. After it the list drops the quest, and its own line stays at 0.
+        r.take(mut crew, 783, quest_body(783, 0, [], 0, []), 1_700_000_041)
+        assert r.lua(mut crew, "GetQuestLogTimeLeft(), GetQuestTimers()") == "[0,0]"
+        r.take(mut crew, 783, quest_body(783, 0, [], 0, []), 1_700_000_040)
+        assert r.lua(mut crew, "GetQuestLogTimeLeft(), GetQuestIndexForTimer(1), select('#', GetQuestTimers())") == "[0,null,0]"
+        // One that failed has none, whatever the server puts there.
+        r.take(mut crew, 783, quest_body(783, 0, [], 0, []), 1_700_000_100)
+        r.fields(mut crew, ME, [(fields.PLAYER_QUEST_LOG + 1, play.STATE_FAILED)])
+        assert r.lua(mut crew, "GetQuestLogTimeLeft(), GetQuestIndexForTimer(1), select('#', GetQuestTimers())") == "[null,null,0]"
+        r.shut()
+    }
+}
+
+/// SMSG_MESSAGECHAT of a creature, to `to`.
+priv fn creature_says(kind: u8, to: u64, text: str) -> std.bytes.Bytes {
+    let p = Pen.new()
+    p.byte(kind)
+    p.words([0])
+    p.guid(WOLF)
+    p.words([0, 5])
+    p.text("Wolf")
+    p.guid(to)
+    p.words([text.len().to_u32() + 1])
+    p.text(text)
+    p.byte(0)
+    p.b
+}
+
+test "what creatures say has the name of whom it is about" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let _ = try tables.data.load(.ChrRaces, table_of(69, [(1, [(14, .T("Human"))]), (2, [(14, .T("Orc"))])]))
+        let _ = try tables.data.load(.ChrClasses, table_of(60, [(1, [(4, .T("Warrior"))])]))
+        let crew = game.Crew.new(tables)
+        let r = rig()
+        r.arrive(mut crew)
+        let _ = r.lua(mut crew, WATCH)
+        let _ = r.told_later(mut crew)
+        r.feed(mut crew, wire.SMSG_MESSAGECHAT, creature_says(0x0c, ME, "Hail, $$N the $$c, a $$r $$g lad : lass;."))
+        r.hear(mut crew)
+        assert r.told_later(mut crew).contains("CHAT_MSG_MONSTER_SAY Hail, Thrall the warrior, a human lad. Wolf")
+        // About nobody, the words stay as they came.
+        r.feed(mut crew, wire.SMSG_MESSAGECHAT, creature_says(0x0e, 0, "Run, $$N!"))
+        r.hear(mut crew)
+        assert r.told_later(mut crew).contains("CHAT_MSG_MONSTER_YELL Run, $$N! Wolf")
+        // Nor do they with a word that nobody knows.
+        r.feed(mut crew, wire.SMSG_MESSAGECHAT, creature_says(0x0c, ME, "$$N pays 5$$."))
+        r.hear(mut crew)
+        assert r.told_later(mut crew).contains("CHAT_MSG_MONSTER_SAY $$N pays 5$$. Wolf")
+        // Cut anywhere it is still a line.
+        let odd = "$$99999999999999999999w$$7N$$g  :;$$G a:$$t$$E$$"
+        for n in 1u64..=odd.len() {
+            r.feed(mut crew, wire.SMSG_MESSAGECHAT, creature_says(0x29, ME, std.text.from_utf8_lossy(std.bytes.of_str(odd).view_of()[0..n])))
+            r.hear(mut crew)
+            assert r.told_later(mut crew).contains("CHAT_MSG_RAID_BOSS_EMOTE ")
+        }
+        r.shut()
+    }
+}
+
+test "a quest link whose quest comes later has itself set again" {
+    provide { luavm.Lua } {
+        let tables = no_tables()
+        let crew = game.Crew.new(tables)
+        let r = tips_rig()
+        assert r.v.names.goods.load(.Texts, b"QUEST_TOOLTIP_REQUIREMENTS = \"Requirements:\";\nQUEST_ITEMS_NEEDED = \"%s: %d/%d\";\n")
+        r.arrive(mut crew)
+        let shown = "local t = GameTooltip_SetHyperlink(nil, 'quest:783:5') local o = {} for _, l in ipairs(t) do o[#o + 1] = type(l) == 'table' and l[1] or l end return table.concat(o, '/'), t.quest, t.waits"
+        // Nothing is here yet: an empty line holds the tooltip open, and no handler runs.
+        assert r.lua(mut crew, shown) == r#"[" ",null,"quest:783"]"# && r.count(wire.CMSG_QUEST_QUERY) == 1
+        r.feed(mut crew, wire.SMSG_QUEST_QUERY_RESPONSE, quest_body(783, 0, [], 0, [(2589, 3)]))
+        // The quest is, but not the name of what it wants.
+        assert r.lua(mut crew, shown) == r#"["Rags/ // /Requirements:/ - ...: 0/3",true,"quest:783"]"#
+        r.ware(mut crew, Ware { entry: 2589, name: "Linen Cloth" })
+        assert r.lua(mut crew, shown) == r#"["Rags/ // /Requirements:/ - Linen Cloth: 0/3",true,null]"#
+        r.shut()
+    }
+}
