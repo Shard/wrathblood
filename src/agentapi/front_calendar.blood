@@ -3,8 +3,11 @@
 /// From wrathplus-ui/src/script/wrath_calendar/{mod,date,bindings}.rs with bindings/{context,dates,sends,
 /// setters}.rs and wrathplus-app-ui/src/ui_calendar.rs. `play.Calendar` knows the events and asks the realm.
 ///
-/// Left out: weekly resets of raids, which the realm doesn't tell, the pictures of raids and dungeons for an
-/// event, sorting the guests, and copying. A holiday shows its next time only, as `play` keeps it.
+/// What shows follows the five settings of the window's filters (calendarShowResets and its like), which WrathPlus
+/// doesn't look at. The alarm is for every event of the list, also one that came after the calendar as a whole. For its
+/// sake a session with windows asks for the calendar when it comes in; WrathPlus asks when the window opens.
+///
+/// Left out: the guests' notes, so sorting by them is sorting by name.
 namespace agentapi
 
 /// A row of Holidays.dbc with its texts.
@@ -21,7 +24,7 @@ fn holiday_names(rows: [u8], names: [u8], texts: [u8]) -> Vec<HolidayName> {
 
 /// One thing on one day.
 @derive(Copy, Eq)
-enum DayKind { Event(u64), Lockout(u64), Holiday(u32) }
+enum DayKind { Event(u64), Lockout(u64), Holiday(u32), Reset(u32) }
 
 @derive(Copy, Eq)
 struct DaySlot { year: u16, month: u8, day: u8, row: u64 }
@@ -50,7 +53,20 @@ struct CalendarMind {
     context: Option<DaySlot> = .None,
     draft: Vec<EventDraft> = [],
     guest: u64 = 0,
+    /// By which column the guests are sorted, as a place in `CRITERIA`, and whether it is turned round.
+    sort: u8 = 3,
+    reverse: bool = false,
+    /// The event that was copied, and the packed time it has.
+    clipboard: Option<(u64, u32)> = .None,
+    /// The last minute of the realm's clock that the alarms were looked at.
+    minute: u64 = 0,
 }
+
+const CRITERIA: [str; 6] = ["name", "level", "class", "status", "party", "notes"]
+/// How the game sorts the statuses: confirmed first and invited last.
+const STATUS_ORDER: [u8; 9] = [9, 3, 6, 1, 7, 4, 2, 8, 5]
+/// So long before an event its alarm goes off.
+const ALARM_SECONDS: u64 = 900
 
 const MONTH_WORDS: [str; 12] = [
     "MONTH_JANUARY", "MONTH_FEBRUARY", "MONTH_MARCH", "MONTH_APRIL", "MONTH_MAY", "MONTH_JUNE", "MONTH_JULY", "MONTH_AUGUST", "MONTH_SEPTEMBER",
@@ -116,19 +132,23 @@ priv fn held_page(page: i64) -> i64 { if page >= 2031 * 12 { 2030 * 12 + page % 
 
 priv fn month_of(page: i64) -> (u16, u8) { let p = held_page(page); ((p / 12).to_u16(), (p % 12 + 1).to_u8()) }
 
-/// What is on a day, holidays first.
-priv fn on_day(c: game.Call, year: u16, month: u8, day: u8) -> Vec<DayKind> {
+/// What is on a day: holidays, events, raids we are saved to, and those that open anew. The filters of the window
+/// hide some, and as the settings start battlegrounds and what opens anew.
+priv fn on_day(c: game.Call, m: Mind, year: u16, month: u8, day: u8) -> Vec<DayKind> {
     let out: Vec<DayKind> = []
     let .Some(b) = c.game.play.calendar.page() else { return out }
     let from = proto.calendar.Moment { year, month, day, hour: 0, minute: 0 }
     if !from.exists() { return out }
     let (first, last) = (from.seconds(), from.seconds() + 86_400)
-    for h in b.holidays {
-        let .Some(at) = proto.calendar.Moment.of(h.begins) else { continue }
-        if at.seconds() < last && at.seconds() + h.hours.to_u64() * 3600 > first { out.push(.Holiday(h.id)) }
-    }
+    let shows = [m.setting("calendarShowWeeklyHolidays", 1.0) != 0.0, m.setting("calendarShowDarkmoon", 1.0) != 0.0, m.setting("calendarShowBattlegrounds", 0.0) != 0.0]
+    for h in b.holidays { if (h.filter > 2 || shows[h.filter.to_u64()]) && h.over(first, last) is .Some(_) { out.push(.Holiday(h.id)) } }
     for e in b.events { if proto.calendar.Moment.of(e.time) is .Some(at) && at.year == year && at.month == month && at.day == day { out.push(.Event(e.event)) } }
-    for l in b.lockouts { if l.opens.year == year && l.opens.month == month && l.opens.day == day { out.push(.Lockout(l.instance)) } }
+    if m.setting("calendarShowLockouts", 1.0) != 0.0 {
+        for l in b.lockouts { if l.opens.year == year && l.opens.month == month && l.opens.day == day { out.push(.Lockout(l.instance)) } }
+    }
+    if m.setting("calendarShowResets", 0.0) != 0.0 {
+        for i in 0u64..b.resets.len() { if b.resets[i].on(first) is .Some(_) { out.push(.Reset(i.to_u32())) } }
+    }
     out
 }
 
@@ -142,9 +162,66 @@ priv fn slot_at(c: game.Call, m: Mind, vm: luavm.Vm, row: bool = true) -> Option
     .Some(DaySlot { year, month, day: day.to_u8(), row: at.to_u64() - 1 })
 }
 
-priv fn what_at(c: game.Call, s: DaySlot) -> Option<DayKind> {
-    let all = on_day(c, s.year, s.month, s.day)
+priv fn what_at(c: game.Call, m: Mind, s: DaySlot) -> Option<DayKind> {
+    let all = on_day(c, m, s.year, s.month, s.day)
     if s.row < all.len() { .Some(all[s.row]) } else { .None }
+}
+
+/// A raid that opens anew on that day, and when.
+priv fn reset_of(c: game.Call, i: u32, s: DaySlot) -> Option<(play.CalendarReset, proto.calendar.Moment)> {
+    let b = c.game.play.calendar.page()?
+    if i.to_u64() >= b.resets.len() { return .None }
+    let r = b.resets[i.to_u64()]
+    .Some((r, r.on(proto.calendar.Moment { year: s.year, month: s.month, day: s.day, hour: 0, minute: 0 }.seconds())?))
+}
+
+// --- The raids and dungeons an event can be for ---------------------------------------------------
+
+/// The kind of LFGDungeons.dbc for a kind of event: raids for 0, dungeons for 1, nothing for the others.
+priv fn lfg_kind(event_kind: u8) -> u32 { if event_kind == 0 { 2 } else if event_kind == 1 { 1 } else { 0 } }
+
+/// A kind's list, as places in the table: the newest expansion first, and within one the table's order. The
+/// window puts a header wherever the expansion changes, and WrathPlus, which keeps the table's order, gets
+/// several of each.
+priv fn dungeon_list(c: game.Call, kind: u32) -> Vec<u64> {
+    let table = c.see.tables.table(.FinderDungeons)
+    let all: Vec<(u32, u64)> = []
+    if kind == 0 { return [] }
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if r.u32(26) == kind { all.push((r.u32(29), i)) }
+    }
+    all.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    [x.1 for x in all]
+}
+
+/// Pushes "10 Player" or its like: the words that MapDifficulty.dbc names.
+priv fn push_difficulty(c: game.Call, goods: Goods, vm: luavm.Vm, map: u32, difficulty: u32) needs { luavm.Lua } {
+    let table = c.see.tables.table(.MapDifficulties)
+    for i in 0u64..table.len() {
+        let .Some(r) = table.at(i) else { break }
+        if r.u32(1) == map && r.u32(2) == difficulty {
+            // Without GlobalStrings the words are their name.
+            let key = text_of(r.text(22))
+            if !key.is_empty() { let words = goods.text(key); vm.push_bytes(if words.is_empty() { r.text(22) } else { words }); return }
+        }
+    }
+    vm.push_text("")
+}
+
+/// Title, picture, expansion and, for a raid, difficulty of every row: `CalendarEventGetTextures`.
+priv fn push_textures(c: game.Call, goods: Goods, vm: luavm.Vm, event_kind: u8) -> i32 needs { luavm.Lua } {
+    let table = c.see.tables.table(.FinderDungeons)
+    let n = 0i32
+    for i in dungeon_list(c, lfg_kind(event_kind)) {
+        let .Some(r) = table.at(i) else { continue }
+        vm.push_bytes(r.local(1))
+        vm.push_bytes(r.text(28))
+        vm.push(r.u32(29).to_f64())
+        if event_kind == 0 { push_difficulty(c, goods, vm, r.u32(23), r.u32(24)) } else { vm.push_text("") }
+        n += 4
+    }
+    n
 }
 
 /// The word of the game for whose event it is.
@@ -154,10 +231,11 @@ priv fn owner_word(flags: u32) -> str {
 
 /// On which of its days a holiday is, counted from 0, and how many it has.
 priv fn holiday_days(h: play.CalendarHoliday, s: DaySlot) -> (u32, u32) {
-    let .Some(at) = proto.calendar.Moment.of(h.begins) else { return (0, 1) }
+    let from = proto.calendar.Moment { year: s.year, month: s.month, day: s.day, hour: 0, minute: 0 }.seconds()
+    let .Some(at) = h.over(from, from + 86_400) else { return (0, 1) }
     let first = proto.calendar.Moment { hour: 0, minute: 0, ..at }.seconds() / 86_400
     let last = (at.seconds() + std.num.max(h.hours, 1).to_u64() * 3600 - 1) / 86_400
-    let here = proto.calendar.Moment { year: s.year, month: s.month, day: s.day, hour: 0, minute: 0 }.seconds() / 86_400
+    let here = from / 86_400
     ((here.saturating_sub(first)).to_u32(), (last - first + 1).to_u32())
 }
 
@@ -183,21 +261,26 @@ priv fn sequence_word(at: (u32, u32)) -> str { if at.1 <= 1 { "" } else if at.0 
 priv fn rank_word(p: play.CalendarPart) -> str { if p.creator { "CREATOR" } else if p.moderator { "MODERATOR" } else { "" } }
 
 /// The fifteen answers of `CalendarGetDayEvent`.
-priv fn push_day_event(mut c: game.Call, goods: Goods, vm: luavm.Vm, s: DaySlot) -> i32 needs { luavm.Lua } {
+priv fn push_day_event(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm, s: DaySlot) -> i32 needs { luavm.Lua } {
     let (title, hour, minute, owner, texture, by): (str, u8, u8, str, str, str) = ("", 0, 0, "", "", "")
     let (kind, status, difficulty, sort, order, rank): (u32, u32, u32, u32, (u32, u32), str) = (0, 1, 0, 1, (0, 0), "")
-    match what_at(c, s) {
+    match what_at(c, m, s) {
         .None => {
             vm.push_nil()
             for n in ["0", "0", "", "", "0", "", "", "0", "", "0", "0", "0", "0", ""] { if n.is_empty() { vm.push_text("") } else { vm.push(0.0) } }
             return 15
+        },
+        .Some(.Reset(i)) => {
+            owner = "RAID_RESET"
+            if reset_of(c, i, s) is .Some(x) { title = map_name(c, x.0.map); hour = x.1.hour; minute = x.1.minute; difficulty = 1 }
         },
         .Some(.Holiday(id)) => {
             owner = "HOLIDAY"
             for h in goods.atlas.holidays { if h.id == id { title = h.name.clone(); texture = h.texture.clone() } }
             if holiday_of(c, id) is .Some(h) {
                 order = holiday_days(h, s)
-                if proto.calendar.Moment.of(h.begins) is .Some(at) {
+                let from = proto.calendar.Moment { year: s.year, month: s.month, day: s.day, hour: 0, minute: 0 }.seconds()
+                if h.over(from, from + 86_400) is .Some(at) {
                     // On its last day it is the minute before it ends, and in between midnight.
                     let end = proto.calendar.Moment.from_seconds(at.seconds() + std.num.max(h.hours, 1).to_u64() * 3600 - 60)
                     if order.0 == 0 { hour = at.hour; minute = at.minute } else if order.0 + 1 == order.1 { hour = end.hour; minute = end.minute }
@@ -219,6 +302,7 @@ priv fn push_day_event(mut c: game.Call, goods: Goods, vm: luavm.Vm, s: DaySlot)
                 sort = if e.flags & proto.calendar.OF_GUILD != 0 && p.signs_up { 2 } else { 1 }
                 rank = rank_word(p)
                 if proto.calendar.Moment.of(e.time) is .Some(at) { hour = at.hour; minute = at.minute }
+                if e.flags & 0x543 != 0 && e.dungeon >= 0 && c.see.tables.table(.FinderDungeons).find(e.dungeon.to_u32()) is .Some(r) { texture = text_of(r.text(28)) }
                 from = e.creator
             }
             by = known_name(mut c, from)
@@ -260,7 +344,7 @@ priv fn push_month(vm: luavm.Vm, page: i64) -> i32 needs { luavm.Lua } {
 }
 
 priv fn push_slot(c: game.Call, m: Mind, vm: luavm.Vm, s: Option<DaySlot>) -> i32 needs { luavm.Lua } {
-    if s is .Some(x) && what_at(c, x) is .Some(_) {
+    if s is .Some(x) && what_at(c, m, x) is .Some(_) {
         let offset = x.year.to_i64() * 12 + x.month.to_i64() - 1 - page_of(c, m)
         if offset >= -1 && offset <= 1 {
             vm.push(offset.to_f64())
@@ -287,6 +371,31 @@ priv fn calendar_waits(mut m: Mind, waits: bool, now: u64) {
     m.events.bool(waits)
 }
 
+/// CALENDAR_EVENT_ALARM a quarter of an hour before each event we accepted or are confirmed for, by the realm's
+/// clock. Only the calendar as a whole tells which those are, so without it there are none. Only a window's
+/// session looks.
+fn Mind.look_for_alarms(mut m: Mind, c: game.Call) {
+    if m.agents.front.is_empty() { return }
+    let .Some(now) = c.game.play.calendar.now(c.now) else { return }
+    let minute = now.seconds() / 60
+    let last = m.agents.front[0].calendar.minute
+    if minute <= last { return }
+    m.agents.front[0].calendar.minute = minute
+    let .Some(b) = c.game.play.calendar.page() else { return }
+    if !b.whole { return }
+    for e in b.events {
+        if e.invite == 0 || (e.status != proto.calendar.ACCEPTED && e.status != proto.calendar.CONFIRMED) { continue }
+        let .Some(at) = proto.calendar.Moment.of(e.time) else { continue }
+        // A minute that was skipped while the program stood still doesn't lose its alarm.
+        let rings = at.seconds().saturating_sub(ALARM_SECONDS) / 60
+        if rings != minute && (last == 0 || rings <= last || rings > minute || minute - last > 5) { continue }
+        m.events.add("CALENDAR_EVENT_ALARM", c.now)
+        m.events.str(e.title)
+        m.events.int(at.hour.to_i64())
+        m.events.int(at.minute.to_i64())
+    }
+}
+
 /// The news of the calendar. ui_calendar.rs.
 fn Mind.tell_calendar(mut m: Mind, n: play.CalendarNote, mut c: game.Call) {
     if m.agents.front.is_empty() { return }
@@ -303,10 +412,11 @@ fn Mind.tell_calendar(mut m: Mind, n: play.CalendarNote, mut c: game.Call) {
         .Opened { event } => {
             let draft = m.draft_of(c)
             m.agents.front[0].calendar.draft = draft
+            m.sort_anew()
             let owner = if c.game.play.calendar.opened() is .Some(o) { owner_word(o.flags) } else { "PLAYER" }
             // The page may have been turned meanwhile, so the event's own day counts.
             if c.game.play.calendar.opened() is .Some(o) && proto.calendar.Moment.of(o.time) is .Some(d) {
-                let all = on_day(c, d.year, d.month, d.day)
+                let all = on_day(c, m, d.year, d.month, d.day)
                 if all.find_index({ x => x == DayKind.Event(event) }) is .Some(row) { m.agents.front[0].calendar.chosen = .Some(DaySlot { year: d.year, month: d.month, day: d.day, row }) }
             }
             m.events.add("CALENDAR_OPEN_EVENT", at)
@@ -386,7 +496,7 @@ fn CalendarFn.call(f: CalendarFn, mut c: game.Call, mut m: Mind, goods: Goods, v
         .CalendarGetNumDayEvents | .CalendarGetFirstPendingInvite => {
             if vm.num(1) is .None || vm.num(2) is .None { return vm.fail("Usage: ${name_of(f)}([-1,0,1], monthDay)") }
             let all: Vec<DayKind> = []
-            if slot_at(c, m, vm, false) is .Some(s) { all = on_day(c, s.year, s.month, s.day) }
+            if slot_at(c, m, vm, false) is .Some(s) { all = on_day(c, m, s.year, s.month, s.day) }
             if f is .CalendarGetNumDayEvents { vm.push(all.len().to_f64()); return 1 }
             let at = 0u64
             for i in 0u64..all.len() {
@@ -397,25 +507,32 @@ fn CalendarFn.call(f: CalendarFn, mut c: game.Call, mut m: Mind, goods: Goods, v
         },
         .CalendarGetDayEvent => {
             if vm.num(1) is .None || vm.num(2) is .None || vm.num(3) is .None { return vm.fail(day_usage) }
-            push_day_event(mut c, goods, vm, slot_at(c, m, vm) ?? DaySlot { year: 0, month: 0, day: 0, row: 0 })
+            push_day_event(mut c, m, goods, vm, slot_at(c, m, vm) ?? DaySlot { year: 0, month: 0, day: 0, row: 0 })
         },
         .CalendarGetDayEventSequenceInfo => {
             let order = (0u32, 0u32)
-            if slot_at(c, m, vm) is .Some(s) && what_at(c, s) is .Some(.Holiday(id)) && holiday_of(c, id) is .Some(h) { order = holiday_days(h, s) }
+            if slot_at(c, m, vm) is .Some(s) && what_at(c, m, s) is .Some(.Holiday(id)) && holiday_of(c, id) is .Some(h) { order = holiday_days(h, s) }
             vm.push(order.0.to_f64())
             vm.push(order.1.to_f64())
             vm.push_text(sequence_word(order))
             3
         },
         .CalendarGetHolidayInfo => {
-            if slot_at(c, m, vm) is .Some(s) && what_at(c, s) is .Some(.Holiday(id)) {
+            if slot_at(c, m, vm) is .Some(s) && what_at(c, m, s) is .Some(.Holiday(id)) {
                 for h in goods.atlas.holidays { if h.id == id { vm.push_text(h.name); vm.push_text(h.text); vm.push_text(h.texture); return 3 } }
             }
             for _ in 0u32..3 { vm.push_nil() }
             3
         },
         .CalendarGetRaidInfo => {
-            if slot_at(c, m, vm) is .Some(s) && what_at(c, s) is .Some(.Lockout(id)) && lockout_of(c, id) is .Some(l) {
+            if slot_at(c, m, vm) is .Some(s) && what_at(c, m, s) is .Some(.Reset(i)) && reset_of(c, i, s) is .Some(x) {
+                vm.push_text(map_name(c, x.0.map))
+                vm.push_text("RAID_RESET")
+                for n in [0.0f64, x.1.hour.to_f64(), x.1.minute.to_f64(), 1.0] { vm.push(n) }
+                vm.push_text("")
+                return 7
+            }
+            if slot_at(c, m, vm) is .Some(s) && what_at(c, m, s) is .Some(.Lockout(id)) && lockout_of(c, id) is .Some(l) {
                 vm.push_text(map_name(c, l.map))
                 vm.push_text("RAID_LOCKOUT")
                 for n in [l.instance.to_f64(), l.opens.hour.to_f64(), l.opens.minute.to_f64(), l.difficulty.to_f64() + 1.0] { vm.push(n) }
@@ -434,12 +551,12 @@ fn CalendarFn.call(f: CalendarFn, mut c: game.Call, mut m: Mind, goods: Goods, v
         .CalendarOpenEvent => {
             if vm.num(1) is .None || vm.num(2) is .None || vm.num(3) is .None { return vm.fail(day_usage) }
             let .Some(s) = slot_at(c, m, vm) else { return 0 }
-            match what_at(c, s) {
+            match what_at(c, m, s) {
                 .Some(.Event(id)) => calendar_says(c.game.play.calendar.open(id, c.now, mut c.kit.tx), mut m, goods, c.now),
                 .Some(k) => {
                     m.agents.front[0].calendar.chosen = .Some(s)
                     m.events.add("CALENDAR_OPEN_EVENT", c.now)
-                    m.events.str(if k is .Holiday(_) { "HOLIDAY" } else { "RAID_LOCKOUT" })
+                    m.events.str(match k { .Holiday(_) => "HOLIDAY", .Reset(_) => "RAID_RESET", _ => "RAID_LOCKOUT" })
                 },
                 .None => (),
             }
@@ -460,6 +577,7 @@ fn CalendarFn.call(f: CalendarFn, mut c: game.Call, mut m: Mind, goods: Goods, v
             c.game.play.calendar.unpick(.None, mut c.kit.notes)
             m.agents.front[0].calendar.chosen = .None
             m.agents.front[0].calendar.draft = [EventDraft { title: "", text: "", at: now, locks: now, flags }]
+            m.sort_anew()
             0
         },
         .CalendarAddEvent | .CalendarUpdateEvent => {
@@ -512,7 +630,9 @@ priv fn push_open_event(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { 
     vm.push(d.kind.to_f64() + 1.0)
     vm.push(d.repeats.to_f64() + 1.0)
     vm.push(d.most.to_f64())
-    vm.push(0.0)
+    let table = c.see.tables.table(.FinderDungeons)
+    let place = dungeon_list(c, lfg_kind(d.kind)).find_index({ i => table.at(i) is .Some(r) && r.id().to_i32() == d.dungeon })
+    vm.push(if place is .Some(at) { at.to_f64() + 1.0 } else { 0.0 })
     for x in [d.at, d.locks] {
         let _ = push_day(vm, x)
         vm.push(x.hour.to_f64())
@@ -541,12 +661,47 @@ priv fn guests_of(c: game.Call, m: Mind) -> Vec<play.CalendarGuest> {
     let out: Vec<play.CalendarGuest> = []
     if m.agents.front[0].calendar.draft[0].event != 0 {
         if c.game.play.calendar.opened() is .Some(o) { for g in o.guests { out.push(g) } }
+        sort_guests(c, m, mut out)
         return out
     }
     out.push(play.CalendarGuest { who: c.see.me(), invite: 0, answered: 0, level: std.num.min(c.see.level(c.see.me()), 255).to_u8(), status: proto.calendar.CONFIRMED, rank: proto.calendar.CREATOR, signed_up: false })
     if c.game.play.calendar.page() is .Some(b) { for g in b.picks { out.push(g) } }
+    sort_guests(c, m, mut out)
     out
 }
+
+/// The guests of each event are sorted by status at first.
+priv fn Mind.sort_anew(mut m: Mind) { m.agents.front[0].calendar.sort = 3; m.agents.front[0].calendar.reverse = false }
+
+/// What a guest is sorted by.
+priv struct SortedGuest { guest: play.CalendarGuest, name: str, class: str, alone: bool }
+
+/// By the column that was clicked, and among equals by name. A name that isn't known yet counts as equal.
+priv fn sort_guests(c: game.Call, m: Mind, mut all: Vec<play.CalendarGuest>) {
+    let (by, back) = (m.agents.front[0].calendar.sort, m.agents.front[0].calendar.reverse)
+    let rows: Vec<SortedGuest> = []
+    for g in all {
+        let (name, id): (str, u32) = if c.kit.shared.player(g.who) is .Some(p) { (text_of(p.name).lower(), p.class.to_u32()) } else { ("", 0) }
+        let class = if c.see.tables.data.class(id) is .Some(r) { text_of(r.name()).lower() } else { "" }
+        rows.push(SortedGuest { guest: g, name, class, alone: !c.game.play.party.has(g.who) })
+    }
+    rows.sort_by({ a, b =>
+        let o = match by {
+            0 => by_words(a.name, b.name),
+            1 => a.guest.level.cmp(b.guest.level),
+            2 => by_words(a.class, b.class),
+            3 => STATUS_ORDER[std.num.min(a.guest.status, 8).to_u64()].cmp(STATUS_ORDER[std.num.min(b.guest.status, 8).to_u64()]),
+            4 => a.alone.cmp(b.alone),
+            // The guests' notes aren't kept.
+            _ => std.Ordering.Equal,
+        }
+        let o = if back { o.reverse() } else { o }
+        if o == .Equal && by != 0 { by_words(a.name, b.name) } else { o }
+    })
+    for i in 0u64..all.len() { all[i] = rows[i].guest }
+}
+
+priv fn by_words(a: str, b: str) -> std.Ordering { if a.is_empty() || b.is_empty() { .Equal } else { a.cmp(b) } }
 
 priv fn guest_at(c: game.Call, m: Mind, n: f64) -> Option<play.CalendarGuest> {
     let all = guests_of(c, m)
@@ -581,7 +736,23 @@ fn CalendarEventFn.call(f: CalendarEventFn, mut c: game.Call, mut m: Mind, goods
         },
         .CalendarEventGetTypes => { for w in EVENT_WORDS { push_word(vm, w) }; 5 },
         .CalendarEventGetRepeatOptions => { for w in REPEAT_WORDS { push_word(vm, w) }; 4 },
-        .CalendarEventGetTextures => 0,
+        .CalendarEventGetTextures => {
+            if n is .None { return vm.fail("Usage: CalendarEventGetTextures(eventType)") }
+            // 1 is a raid and 2 a dungeon.
+            if x == 1.0 { push_textures(c, goods, vm, 0) } else if x == 2.0 { push_textures(c, goods, vm, 1) } else { 0 }
+        },
+        .CalendarEventSetTextureID => {
+            if n is .None { return vm.fail("Usage: CalendarEventSetTextureID(textureIndex)") }
+            if !edits(c, m) { return 0 }
+            let (kind, was) = (m.agents.front[0].calendar.draft[0].kind, m.agents.front[0].calendar.draft[0].dungeon)
+            let list = dungeon_list(c, lfg_kind(kind))
+            let at = cut_number(x).to_i64() - 1
+            if at >= 0 && at.to_u64() < list.len() && c.see.tables.table(.FinderDungeons).at(list[at.to_u64()]) is .Some(r) && r.id().to_i32() != was {
+                m.agents.front[0].calendar.draft[0].dungeon = r.id().to_i32()
+                m.agents.front[0].calendar.draft[0].changed = true
+            }
+            0
+        },
         .CalendarEventGetStatusOptions => {
             if n is .None { return vm.fail("Usage: CalendarEventGetStatusOptions(index)") }
             let .Some(g) = guest_at(c, m, x) else { return 0 }
@@ -637,9 +808,25 @@ fn CalendarEventFn.call(f: CalendarEventFn, mut c: game.Call, mut m: Mind, goods
             vm.push(if guests_of(c, m).find_index({ g => g.who == who }) is .Some(i) { i.to_f64() + 1.0 } else { 0.0 })
             1
         },
-        .CalendarEventSortInvites => { m.events.add("CALENDAR_UPDATE_INVITE_LIST", c.now); 0 },
-        .CalendarEventGetInviteSortCriterion => { vm.push_text("status"); vm.push_bool(false); 2 },
-        .CalendarEventSetTitle | .CalendarEventSetDescription | .CalendarEventSetType | .CalendarEventSetRepeatOption | .CalendarEventSetSize | .CalendarEventSetTextureID
+        .CalendarEventSortInvites => {
+            let .Some(name) = vm.text(1) else { return vm.fail("Usage: CalendarEventSortInvites(\"criteria\", reverse)") }
+            if m.agents.front[0].calendar.draft.is_empty() { return 0 }
+            let by = name.lower()
+            let criterion = (CRITERIA.find_index({ w => w == by }) ?? 3).to_u8()
+            let flip = vm.count() < 2 || vm.truth(2)
+            let kept = m.agents.front[0].calendar.sort == criterion && m.agents.front[0].calendar.reverse
+            m.agents.front[0].calendar.sort = criterion
+            m.agents.front[0].calendar.reverse = kept != flip
+            m.events.add("CALENDAR_UPDATE_INVITE_LIST", c.now)
+            0
+        },
+        .CalendarEventGetInviteSortCriterion => {
+            let open = !m.agents.front[0].calendar.draft.is_empty()
+            vm.push_text(if open { CRITERIA[m.agents.front[0].calendar.sort.to_u64()] } else { "" })
+            vm.push_bool(open && m.agents.front[0].calendar.reverse)
+            2
+        },
+        .CalendarEventSetTitle | .CalendarEventSetDescription | .CalendarEventSetType | .CalendarEventSetRepeatOption | .CalendarEventSetSize
         | .CalendarEventSetDate | .CalendarEventSetLockoutDate | .CalendarEventSetTime | .CalendarEventSetLockoutTime | .CalendarEventSetLocked | .CalendarEventClearLocked
         | .CalendarEventSetAutoApprove | .CalendarEventClearAutoApprove => { if edits(c, m) { change_draft(f, mut m, vm) }; 0 },
         .CalendarEventInvite => {
@@ -729,7 +916,7 @@ fn CalendarMenuFn.doc(f: CalendarMenuFn) -> str { "${name_of(f)}([monthOffset, m
 fn CalendarMenuFn.call(f: CalendarMenuFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     m.need_front()
     let slot = if vm.num(3) is .Some(_) { slot_at(c, m, vm) } else { m.agents.front[0].calendar.context }
-    let what: Option<DayKind> = if slot is .Some(s) { what_at(c, s) } else { .None }
+    let what: Option<DayKind> = if slot is .Some(s) { what_at(c, m, s) } else { .None }
     let id = if what is .Some(.Event(e)) { e } else { 0u64 }
     let (flags, status, invited, part, creator) = if c.game.play.calendar.event(id) is .Some(e) { (e.flags, e.status, e.invite != 0, e.part(c.see.me(), c.game.play.calendar.now(c.now)), e.creator) }
         else { (0u32, 0u8, false, play.CalendarPart { unanswered: false, moderator: false, creator: false, signs_up: false }, 0u64) }
@@ -742,14 +929,34 @@ fn CalendarMenuFn.call(f: CalendarMenuFn, mut c: game.Call, mut m: Mind, goods: 
         .CalendarContextDeselectEvent => { m.agents.front[0].calendar.context = .None; 0 },
         .CalendarContextGetEventIndex => push_slot(c, m, vm, slot),
         .CalendarContextEventGetCalendarType => {
-            match what { .Some(.Event(_)) => vm.push_text(owner_word(flags)), .Some(.Holiday(_)) => vm.push_text("HOLIDAY"), .Some(.Lockout(_)) => vm.push_text("RAID_LOCKOUT"), .None => vm.push_nil() }
+            match what { .Some(.Event(_)) => vm.push_text(owner_word(flags)), .Some(.Holiday(_)) => vm.push_text("HOLIDAY"), .Some(.Lockout(_)) => vm.push_text("RAID_LOCKOUT"), .Some(.Reset(_)) => vm.push_text("RAID_RESET"), .None => vm.push_nil() }
             1
         },
         .CalendarContextEventCanEdit => { vm.push_bool(id != 0 && c.game.play.calendar.may_remove(id, c.game.play.guild, c.see)); 1 },
         .CalendarContextEventCanComplain => { vm.push_bool(id != 0 && flags & 0x6cc == 0 && creator != c.see.me()); 1 },
         .CalendarContextEventComplain => { if id != 0 { calendar_says(c.game.play.calendar.complain(id, c.see, c.now, mut c.kit.tx), mut m, goods, c.now) }; 0 },
-        .CalendarContextEventClipboard => { vm.push_bool(false); 1 },
-        .CalendarContextEventCopy | .CalendarContextEventPaste => 0,
+        .CalendarContextEventClipboard => { vm.push_bool(m.agents.front[0].calendar.clipboard is .Some(_)); 1 },
+        .CalendarContextEventCopy => {
+            if what is .None { return 0 }
+            let may = id != 0 && c.game.play.calendar.may_remove(id, c.game.play.guild, c.see)
+            m.agents.front[0].calendar.clipboard = if may && c.game.play.calendar.event(id) is .Some(e) { .Some((id, e.time)) } else { .None }
+            if !may {
+                m.events.add("CALENDAR_UPDATE_ERROR", c.now)
+                m.events.bytes(goods.text("CALENDAR_ERROR_PERMISSIONS"))
+            }
+            0
+        },
+        .CalendarContextEventPaste => {
+            if vm.num(1) is .None || vm.num(2) is .None { return vm.fail("Usage: CalendarContextEventPaste([-1,0,1], monthDay)") }
+            let .Some(copied) = m.agents.front[0].calendar.clipboard else { return 0 }
+            if c.game.play.calendar.is_waiting(c.now) { return 0 }
+            // On the day that is pointed at, at the time the copied one has.
+            if slot_at(c, m, vm, false) is .Some(s) && proto.calendar.Moment.of(copied.1) is .Some(at) {
+                let to = proto.calendar.Moment { year: s.year, month: s.month, day: s.day, hour: at.hour, minute: at.minute }
+                calendar_says(c.game.play.calendar.add_copy(copied.0, to, c.game.play.guild, c.see, c.now, mut c.kit.tx), mut m, goods, c.now)
+            }
+            0
+        },
         .CalendarContextEventRemove => { if id != 0 { calendar_says(c.game.play.calendar.remove(id, c.game.play.guild, c.see, c.now, mut c.kit.tx), mut m, goods, c.now) }; 0 },
         .CalendarContextEventSignUp => { if id != 0 { calendar_says(c.game.play.calendar.sign_up(id, false, c.now, mut c.kit.tx), mut m, goods, c.now) }; 0 },
         .CalendarContextInviteAvailable | .CalendarContextInviteDecline | .CalendarContextInviteTentative => {

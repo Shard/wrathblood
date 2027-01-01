@@ -1,0 +1,329 @@
+/// The first-time hints: which have been shown, the moments at which one comes, and what the game's window asks
+/// of them. The window is TutorialFrame of the game's own interface, which hears TUTORIAL_TRIGGER.
+///
+/// The server keeps a bit for each hint of the account and sends them once: `game.Kit.hints` has them.
+/// Only a session with windows keeps anything here. A hint has two bits: it is shown once since we came in, and it
+/// is seen for good once the window has shown it or we have done what it teaches.
+///
+/// From wrathplus-ui/src/script/wrath_tutorial.rs, wrathplus-app-ui/src/tutorial.rs and
+/// wrathplus-app-core/src/app_core/tutorial.rs, with the places that call them.
+///
+/// Left out, as WrathPlus leaves them out: the hints whose moments no part of it finds.
+namespace agentapi
+
+const HINT_QUESTGIVERS: u64 = 0x00
+const HINT_MOVEMENT: u64 = 0x01
+const HINT_CAMERAS: u64 = 0x02
+const HINT_TARGETING: u64 = 0x03
+const HINT_LOOTING: u64 = 0x06
+const HINT_BACKPACK: u64 = 0x07
+const HINT_TRAINERS: u64 = 0x0d
+const HINT_GROUPING: u64 = 0x11
+const HINT_VENDORS: u64 = 0x13
+const HINT_QUEST_LOG: u64 = 0x14
+const HINT_FRIENDS: u64 = 0x15
+const HINT_CHATTING: u64 = 0x16
+const HINT_EQUIPPABLE: u64 = 0x17
+const HINT_DEATH: u64 = 0x18
+const HINT_RESTED: u64 = 0x19
+const HINT_FATIGUE: u64 = 0x1a
+const HINT_SWIMMING: u64 = 0x1b
+const HINT_BREATH: u64 = 0x1c
+const HINT_RESTING: u64 = 0x1d
+const HINT_HEARTHSTONES: u64 = 0x1e
+const HINT_PVP: u64 = 0x1f
+const HINT_TRAVEL: u64 = 0x22
+const HINT_WELCOME: u64 = 0x29
+const HINT_RANGED: u64 = 0x2b
+const HINT_RAIDS: u64 = 0x2d
+const HINT_BATTLE_QUEUE: u64 = 0x2f
+const HINT_BATTLE_PORT: u64 = 0x30
+const HINT_KEYRING: u64 = 0x31
+
+/// How many hints there are.
+const HINTS: u64 = 60
+/// The hint about moving comes to one who hasn't moved for this long, and the one about targets this long after
+/// he has.
+const STILL_MS: u64 = 90_000
+const TARGET_MS: u64 = 10_000
+const HEARTHSTONE: u32 = 6948
+/// The setting with the order in which hints were seen, for the window's arrows.
+const HISTORY_SETTING: str = "flaggedTutorials"
+
+struct Hints {
+    /// A bit for each hint by its number from 0: shown since we came in, and seen for good.
+    shown: u64,
+    done: u64,
+    /// The seen ones by their number from 1, first seen first.
+    history: Vec<u8>,
+    /// The body has been looked at once, so a change of it is news.
+    armed: bool = false,
+    level: u32 = 0,
+    flags: u32 = 0,
+    unit_flags: u32 = 0,
+    rest: u32 = 0,
+    swimming: bool = false,
+    raid: bool = false,
+    /// When the hint about moving comes to one who still stands. And when the one about targets is due.
+    still_until: u64 = 0,
+    moved: bool = false,
+    target_due: u64 = 0,
+}
+
+// --- Bits and history ---------------------------------------------------------------------------
+
+fn add_seen(mut history: Vec<u8>, id: u8) { if id >= 1u8 && id.to_u64() <= HINTS && !history.contains(id) { history.push(id) } }
+
+/// The hint seen after this one. The last of the sixty ends the walk, as in the client.
+fn next_seen(history: [u8], id: i64) -> Option<u8> {
+    let at = history.find_index({ x => x.to_i64() == id })?
+    if at + 1 >= history.len() || history[at + 1].to_u64() == HINTS { .None } else { .Some(history[at + 1]) }
+}
+
+/// The hint seen before this one. 256 stands behind the last.
+fn prev_seen(history: [u8], id: i64) -> Option<u8> {
+    let at = if id == 256 { history.len() } else { history.find_index({ x => x.to_i64() == id })? }
+    if at == 0 { .None } else { .Some(history[at - 1]) }
+}
+
+/// The history as the client writes it into its setting: "v", a byte 1, and three digits of base 93 for each.
+fn write_history(history: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x76u8)
+    b.push_byte(1u8)
+    for id in history {
+        b.push_byte(35u8)
+        b.push_byte(35u8 + id / 93u8)
+        b.push_byte(35u8 + id % 93u8)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Reads it, as far as it makes sense. It is from the player's file.
+fn read_history(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if text.len() < 2 || text[0] != 0x76u8 { return out }
+    let i: u64 = 2
+    while i + 3 <= text.len() && out.len() < HINTS {
+        if text[i] != 35u8 || text[i + 1] < 35u8 || text[i + 2] < 35u8 { break }
+        let n = (text[i + 1] - 35u8).to_u64() * 93 + (text[i + 2] - 35u8).to_u64()
+        if n == 0 || n > HINTS { break }
+        add_seen(mut out, n.to_u8())
+        i += 3
+    }
+    out
+}
+
+// --- The moments --------------------------------------------------------------------------------
+
+/// Whether hints are kept: a session with windows, once the server has said which are seen.
+fn Mind.has_hints(mut m: Mind, c: game.Call) -> bool {
+    if !m.setting.windows { return false }
+    m.need_front()
+    if !m.agents.front[0].hints.is_empty() { return true }
+    let .Some(bits) = c.kit.hints(c.game.who) else { return false }
+    let history = if m.settings().is_empty() { [] } else { read_history(std.bytes.of_str(m.settings()[0].get(HISTORY_SETTING) ?? "")) }
+    m.agents.front[0].hints.push(Hints { shown: bits, done: bits, history })
+    true
+}
+
+/// A character comes in.
+fn Mind.forget_hints(mut m: Mind) { if !m.agents.front.is_empty() { m.agents.front[0].hints.clear() } }
+
+/// The moment for a hint has come. It is shown once, unless the player wants none.
+fn Mind.hint(mut m: Mind, c: game.Call, id: u64) {
+    if id >= HINTS || !m.has_hints(c) { return }
+    let bit = 1u64 << id.to_u32()
+    if m.agents.front[0].hints[0].shown & bit != 0 { return }
+    m.agents.front[0].hints[0].shown |= bit
+    if m.setting("showTutorials", 1.0) == 0.0 { return }
+    m.sounds_line("TUTORIAL_TRIGGER")
+    m.events.add("TUTORIAL_TRIGGER", c.now)
+    m.events.int(id.to_i64() + 1)
+}
+
+/// The window has shown a hint, or we have done what it teaches. The server hears of it.
+fn Mind.hint_done(mut m: Mind, mut c: game.Call, id: u64) {
+    if id >= HINTS || !m.has_hints(c) { return }
+    let bit = 1u64 << id.to_u32()
+    if m.agents.front[0].hints[0].done & bit != 0 { return }
+    m.agents.front[0].hints[0].done |= bit
+    m.agents.front[0].hints[0].shown |= bit
+    if id == HINT_TARGETING { m.agents.front[0].hints[0].target_due = 0 }
+    add_seen(mut m.agents.front[0].hints[0].history, (id + 1).to_u8())
+    m.keep_history()
+    // The server doesn't send them again, so what we tell it is kept as well.
+    if c.kit.hints(c.game.who) is .Some(said) { c.kit.keep_hints(c.game.who, said | bit) }
+    let at = play.begin(mut c.kit.tx, wire.CMSG_TUTORIAL_FLAG)
+    c.kit.tx.push_u32_le(id.to_u32())
+    play.end(mut c.kit.tx, at)
+}
+
+/// The player looks round with the mouse. The host says so, which is the one that knows.
+pub fn Mind.looked_round(mut m: Mind, mut c: game.Call) { m.hint_done(mut c, HINT_CAMERAS) }
+
+priv fn Mind.keep_history(mut m: Mind) {
+    if m.agents.front[0].hints.is_empty() { return }
+    let text = write_history(m.agents.front[0].hints[0].history)
+    let _ = m.set(HISTORY_SETTING, text)
+}
+
+/// The hints that the news of `play` brings.
+fn Mind.hint_of(mut m: Mind, n: play.Note, mut c: game.Call) {
+    if !m.setting.windows { return }
+    match n {
+        .Shop(.Opened) => m.hint(c, HINT_VENDORS),
+        .Training(.Opened) => m.hint_done(mut c, HINT_TRAINERS),
+        .Flights(.Opened) => m.hint(c, HINT_TRAVEL),
+        .QuestLog(.Accepted { .. }) => m.hint(c, HINT_QUEST_LOG),
+        .Battles(.Place { status, .. }) => {
+            if status == proto.battlefield.QUEUED { m.hint(c, HINT_BATTLE_QUEUE) }
+            if status == proto.battlefield.INVITED { m.hint(c, HINT_BATTLE_PORT) }
+        },
+        .Condition(.TimerStarted { kind }) => {
+            if kind.to_u64() == play.EXHAUSTION { m.hint(c, HINT_FATIGUE) }
+            if kind.to_u64() == play.BREATH { m.hint(c, HINT_BREATH) }
+        },
+        .Bags(.Got { item, bag, slot, .. }) => {
+            m.hint(c, HINT_BACKPACK)
+            if template_of(c, item) is .Some(t) {
+                if t.worn != 0u32 { m.hint(c, HINT_EQUIPPABLE) }
+                // A hunter knows what a bow is for.
+                if t.worn == 15u32 && c.see.class(c.see.me()) != 3 { m.hint(c, HINT_RANGED) }
+            }
+            if item == HEARTHSTONE { m.hint(c, HINT_HEARTHSTONES) }
+            if bag == 255u8 && slot >= 81 && slot <= 112 { m.hint(c, HINT_KEYRING) }
+        },
+        _ => (),
+    }
+}
+
+/// The hints about our own body and what lies about, by comparing with the last look. Called from
+/// `look_for_windows`, at most eleven times a second.
+fn Mind.look_for_hints(mut m: Mind, mut c: game.Call) {
+    if !m.has_hints(c) { return }
+    let me = c.see.me()
+    let armed = m.agents.front[0].hints[0].armed
+    let (level0, flags0, units0, rest0) = (m.agents.front[0].hints[0].level, m.agents.front[0].hints[0].flags, m.agents.front[0].hints[0].unit_flags, m.agents.front[0].hints[0].rest)
+    let (swam, raid0) = (m.agents.front[0].hints[0].swimming, m.agents.front[0].hints[0].raid)
+    let level = c.see.level(me)
+    let flags = c.see.field(me, fields.PLAYER_FLAGS)
+    let unit_flags = c.see.field(me, fields.UNIT_FLAGS)
+    let rest = c.see.field(me, fields.PLAYER_BYTES2) >> 24
+    let pose = c.game.play.stand.flags
+    let swimming = pose & 0x20_0000 != 0
+    let raid = c.game.play.party.is_raid()
+    m.agents.front[0].hints[0].armed = true
+    m.agents.front[0].hints[0].level = level
+    m.agents.front[0].hints[0].flags = flags
+    m.agents.front[0].hints[0].unit_flags = unit_flags
+    m.agents.front[0].hints[0].rest = rest
+    m.agents.front[0].hints[0].swimming = swimming
+    m.agents.front[0].hints[0].raid = raid
+    if !armed {
+        m.agents.front[0].hints[0].still_until = c.now.saturating_add(STILL_MS)
+        m.hint(c, HINT_WELCOME)
+        m.hint(c, HINT_QUESTGIVERS)
+        return
+    }
+    if level > level0 {
+        for (from, id) in [(3u32, HINT_CHATTING), (4, HINT_TRAINERS), (4, HINT_CAMERAS), (5, 0x26), (7, HINT_FRIENDS), (7, 0x25), (8, 0x20), (10, 0x0c)] { if level >= from { m.hint(c, id) } }
+    }
+    let rose = flags & (flags ^ flags0)
+    if rose & 0x10 != 0 { m.hint(c, HINT_DEATH) }
+    if rose & 0x20 != 0 { m.hint(c, HINT_RESTING) }
+    if unit_flags & (unit_flags ^ units0) & 0x1000 != 0 { m.hint(c, HINT_PVP) }
+    if rest != rest0 && rest == 1 { m.hint(c, HINT_RESTED) }
+    if swimming && !swam { m.hint(c, HINT_SWIMMING) }
+    if raid && !raid0 { m.hint(c, HINT_RAIDS) }
+    // Forward, backward and to either side.
+    if !m.agents.front[0].hints[0].moved {
+        if pose & 0xf != 0 {
+            m.agents.front[0].hints[0].moved = true
+            m.hint_done(mut c, HINT_MOVEMENT)
+            m.agents.front[0].hints[0].target_due = c.now.saturating_add(TARGET_MS)
+        } else if c.now >= m.agents.front[0].hints[0].still_until { m.hint(c, HINT_MOVEMENT) }
+    }
+    let due = m.agents.front[0].hints[0].target_due
+    if due != 0 && c.now >= due {
+        m.agents.front[0].hints[0].target_due = 0
+        m.hint(c, HINT_TARGETING)
+    }
+    if m.agents.front[0].hints[0].shown & (1u64 << HINT_LOOTING.to_u32()) == 0 && sparkles(c) { m.hint(c, HINT_LOOTING) }
+}
+
+/// Whether a corpse in view has something for us.
+priv fn sparkles(c: game.Call) -> bool {
+    let found = false
+    let see = c.see
+    see.objects.each(.Unit, { guid => if see.field(guid, fields.UNIT_DYNAMIC_FLAGS) & 1 != 0 && see.field(guid, fields.UNIT_HEALTH) == 0 { found = true } })
+    found
+}
+
+// --- What Lua asks ------------------------------------------------------------------------------
+
+/// `FrontFn`'s own for the hints. A session without windows is told that every hint is seen.
+fn tutorial_call(f: FrontFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let kept = m.has_hints(c)
+    let n = long_at(vm, 1)
+    match f {
+        .TutorialsEnabled => {
+            if !kept { return 0 }
+            push_flag(vm, m.setting("showTutorials", 1.0) != 0.0)
+            1
+        },
+        .IsTutorialFlagged => {
+            if !m.setting.windows { vm.push(1.0); return 1 }
+            let .Some(n) = n else { return vm.fail("Usage: IsTutorialFlagged(\"tutorial\")") }
+            if n < 1 || n > HINTS.to_i64() { return 0 }
+            push_flag(vm, kept && m.agents.front[0].hints[0].done & (1u64 << (n - 1).to_u32()) != 0)
+            1
+        },
+        .TriggerTutorial => {
+            if !m.setting.windows { return 0 }
+            let .Some(n) = n else { return vm.fail("Usage: TriggerTutorial(\"tutorial\")") }
+            if n >= 1 && n <= HINTS.to_i64() { m.hint(c, (n - 1).to_u64()) }
+            0
+        },
+        .FlagTutorial => {
+            let .Some(n) = n else { return vm.fail("Usage: FlagTutorial(\"tutorial\")") }
+            if n < 1 || n > HINTS.to_i64() { return 0 }
+            if m.setting.windows { m.hint_done(mut c, (n - 1).to_u64()) } else {
+                let at = play.begin(mut c.kit.tx, wire.CMSG_TUTORIAL_FLAG)
+                c.kit.tx.push_u32_le(n.to_u32() - 1)
+                play.end(mut c.kit.tx, at)
+            }
+            0
+        },
+        .ClearTutorials | .ResetTutorials => {
+            let clear = f is .ClearTutorials
+            if kept {
+                let bits = if clear { (1u64 << HINTS.to_u32()) - 1 } else { 0u64 }
+                m.agents.front[0].hints[0].shown = bits
+                m.agents.front[0].hints[0].done = bits
+                if clear { m.agents.front[0].hints[0].target_due = 0 } else {
+                    m.agents.front[0].hints[0].history.clear()
+                    m.keep_history()
+                }
+            }
+            if kept { c.kit.keep_hints(c.game.who, if clear { std.u64.MAX } else { 0 }) }
+            play.send_empty(mut c.kit.tx, if clear { wire.CMSG_TUTORIAL_CLEAR } else { wire.CMSG_TUTORIAL_RESET })
+            0
+        },
+        .CanResetTutorials => {
+            if !kept { return 0 }
+            push_flag(vm, m.agents.front[0].hints[0].shown != 0)
+            1
+        },
+        .GetNextCompleatedTutorial | .GetPrevCompleatedTutorial => {
+            if !kept { return 0 }
+            let back = f is .GetPrevCompleatedTutorial
+            let .Some(n) = n else { return vm.fail(if back { "Usage: GetPrevCompleatedTutorial(\"tutorial\")" } else { "Usage: GetNextCompleatedTutorial(\"tutorial\")" }) }
+            let found = if back { prev_seen(m.agents.front[0].hints[0].history, n) } else { next_seen(m.agents.front[0].hints[0].history, n) }
+            let .Some(id) = found else { return 0 }
+            vm.push(id.to_f64())
+            1
+        },
+        _ => 0,
+    }
+}
