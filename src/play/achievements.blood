@@ -3,13 +3,13 @@
 /// From wrathplus-app-ui/src/ui_native/wrath_achievements.rs, wrathplus-ui/src/script/wrath_achievement*.rs
 /// and wrathplus-formats/src/achievements.rs. The server sends the whole list at login, up to 10 KB
 /// for an old character. Here it is let go unless `follow` was called, and `follow` can ask for it at
-/// any time later. Left out: the clocks of timed parts, lists by category, and the game's own texts
-/// about progress.
+/// any time later. Left out: lists by category, and the game's own texts about progress. The clocks of
+/// timed parts are the window's, in agentapi/front_feats.blood.
 ///
 /// Columns of Achievement: 1 faction (0 Horde, 1 Alliance, -1 both), 3 the one before it in a series,
 /// 4 name, 21 description, 38 category, 39 points, 40 order, 41 flags, 43 reward, 60 how many parts are
 /// enough, 61 the achievement whose parts count. Of Achievement_Criteria: 1 achievement, 2 kind, 3 what,
-/// 4 how many, 9 description, 26 flags.
+/// 4 how many, 9 description, 26 flags, 29 in how many seconds.
 namespace play
 
 @derive(Copy, Eq, Show)
@@ -19,6 +19,8 @@ pub enum AchievementNote {
     /// Somebody is the first of the realm. `player` is 0 when it is a guild.
     First { player: u64, id: u32 },
     TakenBack { id: u32 },
+    /// A timed part of our own list, which comes next, runs already, for so many seconds.
+    Running { part: u32, elapsed: u32 },
     /// Our own list is here: see `Achievements.follow`.
     Listed,
     /// The other's list is here: see `Achievements.compare`.
@@ -39,6 +41,9 @@ priv struct Feats {
     done: Vec<proto.achievements.Done>,
     /// By id, so that one is found by halving.
     parts: Vec<Feat>,
+    /// Of the parts that count towards a figure for a day and began a day or more ago: when, in seconds of the
+    /// same clock that times the packets.
+    since: Vec<(u32, i64)>,
 }
 
 priv struct FeatBook {
@@ -52,12 +57,17 @@ priv struct FeatBook {
 
 /// More parts than there are, so that a broken server can't fill the memory.
 const MOST_FEATS: u64 = 20_000
+/// More clocks than anybody has running at once.
+const MOST_CLOCKS: u32 = 64
 
 /// Achievement.41: it only counts something and is never earned. It is hidden.
 pub const COUNTS_ONLY: u32 = 1
 pub const HIDDEN: u32 = 2
 
-priv fn no_feats() -> Feats { Feats { done: [], parts: [] } }
+/// Achievement.41: what it counts is shown for a day.
+const PER_DAY: u32 = 0x40
+
+priv fn no_feats() -> Feats { Feats { done: [], parts: [], since: [] } }
 
 /// Keeps our achievements from now on. The list came at login and is gone by now, so the server is
 /// asked for it as for somebody else's. The note `Listed` says that it is here. Before the login it
@@ -96,15 +106,15 @@ pub fn Achievements.packet(mut a: Achievements, op: u16, body: [u8], now_ms: u64
         wire.SMSG_ALL_ACHIEVEMENT_DATA => {
             if a.book is .None { return true }
             let .Some(l) = proto.achievements.read_all(body) else { return notes.spoiled() }
-            a.keep_ours(l, see, mut notes)
+            a.keep_ours(l, see, now_ms, mut notes)
         },
         wire.SMSG_RESPOND_INSPECT_ACHIEVEMENTS => {
             let .Some((who, l)) = proto.achievements.read_of(body) else { return notes.spoiled() }
-            if who == see.me() { a.keep_ours(l, see, mut notes) } else {
+            if who == see.me() { a.keep_ours(l, see, now_ms, mut notes) } else {
                 let ours = false
                 alter(mut a.book, { mut b =>
                     if b.other == who {
-                        b.theirs = feats_of(l, see)
+                        b.theirs = feats_of(l, see, now_ms)
                         b.other_known = true
                         ours = true
                     }
@@ -137,18 +147,33 @@ pub fn Achievements.packet(mut a: Achievements, op: u16, body: [u8], now_ms: u64
 }
 
 /// `Progress` reads SMSG_CRITERIA_UPDATE, counts a bad one and tells of it. We only write it down.
-fn Achievements.feat(mut a: Achievements, body: [u8]) {
+fn Achievements.feat(mut a: Achievements, body: [u8], see: See, now_ms: u64) {
     if a.book is .None { return }
     let .Some(c) = proto.progress.read_criterion(body) else { return }
-    alter(mut a.book, { mut b => if b.known { b.ours.count(Feat { id: c.id, date: c.date, counter: c.counter }) } })
+    alter(mut a.book, { mut b =>
+        if b.known {
+            b.ours.count(Feat { id: c.id, date: c.date, counter: c.counter })
+            b.ours.began(c.id, c.age, see, now_ms)
+        }
+    })
 }
 
-priv fn Achievements.keep_ours(mut a: Achievements, l: proto.achievements.List, see: See, mut notes: Notes) {
+priv fn Achievements.keep_ours(mut a: Achievements, l: proto.achievements.List, see: See, now_ms: u64, mut notes: Notes) {
     if a.book is .None { return }
     alter(mut a.book, { mut b =>
-        b.ours = feats_of(l, see)
+        b.ours = feats_of(l, see, now_ms)
         b.known = true
     })
+    let parts = l.parts
+    let clocks = 0u32
+    while clocks < MOST_CLOCKS && parts.next() is .Some(c) {
+        // A server that doesn't say how long says 0, and no clock had begun in that very second.
+        if c.elapsed == 0 { continue }
+        if see.tables.table(.AchievementParts).find(c.id) is .Some(p) && c.elapsed < p.u32(29) {
+            clocks += 1
+            notes.add(.Achievements(.Running { part: c.id, elapsed: c.elapsed }))
+        }
+    }
     notes.add(.Achievements(.Listed))
 }
 
@@ -157,16 +182,32 @@ priv fn feat_order(id: u32, see: See) -> u32 {
     if see.tables.table(.Achievements).find(id) is .Some(r) { r.u32(40) } else { 0 }
 }
 
-priv fn feats_of(l: proto.achievements.List, see: See) -> Feats {
-    let f = Feats { done: Vec.with_capacity(l.done.len()), parts: Vec.with_capacity(l.parts.len()) }
+priv fn feats_of(l: proto.achievements.List, see: See, now_ms: u64) -> Feats {
+    let f = Feats { done: Vec.with_capacity(l.done.len()), parts: Vec.with_capacity(l.parts.len()), since: [] }
     let done = l.done
     while done.next() is .Some(d) { f.done.push(d) }
     // The newest first, and among those of one minute the one with the higher order.
     f.done.sort_by({ x, y => if x.date != y.date { y.date.cmp(x.date) } else { feat_order(y.id, see).cmp(feat_order(x.id, see)) } })
     let parts = l.parts
-    while parts.next() is .Some(c) { f.parts.push(Feat { id: c.id, date: c.date, counter: c.counter }) }
+    while parts.next() is .Some(c) {
+        f.parts.push(Feat { id: c.id, date: c.date, counter: c.counter })
+        f.began(c.id, c.age, see, now_ms)
+    }
     f.parts.sort_by({ x, y => x.id.cmp(y.id) })
     f
+}
+
+/// Remembers when a part began to count, if that makes its figure one for a day. What the server said last counts.
+priv fn Feats.began(mut f: Feats, part: u32, age: u32, see: See, now_ms: u64) {
+    if age < 86_400 || f.since.len() >= MOST_FEATS {
+        if !f.since.is_empty() { f.since.retain({ x => x.0 != part }) }
+        return
+    }
+    let .Some(p) = see.tables.table(.AchievementParts).find(part) else { return }
+    let .Some(r) = see.tables.table(.Achievements).find(p.u32(1)) else { return }
+    if r.u32(41) & PER_DAY == 0 { return }
+    let from = (now_ms / 1000).to_i64() - age.to_i64()
+    if f.since.find_index({ x => x.0 == part }) is .Some(i) { f.since[i].1 = from } else { f.since.push((part, from)) }
 }
 
 /// One more. What is there already keeps its place and gets the new date.
@@ -228,6 +269,28 @@ pub fn Achievements.date(a: Achievements, whose: Whose, id: u32) -> Option<u32> 
     let date: Option<u32> = .None
     a.each(whose, { d => if d.id == id { date = .Some(d.date) } })
     date
+}
+
+/// For how many whole days a part has counted, if its figure is one for a day: 0 else.
+pub fn Achievements.days(a: Achievements, whose: Whose, part: u32, now_ms: u64) -> u64 {
+    let .Some(b) = a.book else { return 0 }
+    let f = b.view_of()[0]
+    let all = if whose is .Ours { f.ours.since } else { f.theirs.since }
+    if all.find_index({ x => x.0 == part }) is .Some(i) { std.num.max((now_ms / 1000).to_i64() - all[i].1, 0).to_u64() / 86_400 } else { 0 }
+}
+
+/// How many parts somebody has counted on, and the one at a place among them, by id.
+pub fn Achievements.counted(a: Achievements, whose: Whose) -> u64 {
+    let .Some(b) = a.book else { return 0 }
+    let f = b.view_of()[0]
+    if whose is .Ours { f.ours.parts.len() } else { f.theirs.parts.len() }
+}
+
+pub fn Achievements.counted_at(a: Achievements, whose: Whose, i: u64) -> u32 {
+    let .Some(b) = a.book else { return 0 }
+    let f = b.view_of()[0]
+    let all = if whose is .Ours { f.ours.parts } else { f.theirs.parts }
+    if i < all.len() { all[i].id } else { 0 }
 }
 
 /// What a part has come to.

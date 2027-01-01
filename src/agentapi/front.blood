@@ -1,5 +1,5 @@
 /// Functions that the game's own windows call and an agent only now and then: ranges of settings, time, video,
-/// who owns the land, lines at the top of the screen, tutorials, and a few deeds from menus.
+/// who owns the land, lines at the top of the screen, and a few deeds from menus.
 ///
 /// `Names.add_front` puts them into the list for sessions with an interface, and `Names.add_beside` for all
 /// others. `Mind.setting.windows` tells the two apart.
@@ -7,11 +7,12 @@
 /// always gets the same answer in front_plain.blood.
 ///
 /// From wrathplus-ui/src/script/{cvars,wrath_options,video_pairs,wrath_session,clock,zone_text,worldstate,
-/// wrath_engine_constants,wrath_kb,tutorial,summon,worn_display,wrath_unit_popup,client}.rs and
+/// wrath_engine_constants,wrath_kb,summon,worn_display,wrath_unit_popup,client}.rs and
 /// `wrath_zone_pvp` of wrathplus-app-core/src/area.rs.
 ///
-/// Left out: setting the resolution, and which tutorials an account has seen. The server says so in a packet
-/// that nobody reads here, so tutorials are off.
+/// The first-time hints, and their Lua functions, are in front_tutorial.blood.
+///
+/// Left out: setting the resolution.
 namespace agentapi
 
 /// What a session remembers for these functions, from the first call on.
@@ -70,6 +71,8 @@ struct FrontMind {
     rate: f64 = 0.0,
     /// What lies under the mouse in the world: `mouseover`.
     over: u64 = 0,
+    /// The first-time hints, once a session with windows knows which are seen: front_tutorial.blood.
+    hints: Vec<Hints> = [],
     /// Of a state that is one of the login and character screens: see screens.blood.
     screens: Vec<ScreensMind> = [],
     /// What lay there when the button went down that lets go of what the cursor has.
@@ -120,6 +123,10 @@ pub fn Mind.begin_login(mut m: Mind) {
 pub fn Mind.tell_login(mut m: Mind, mut c: game.Call) {
     // Its answer brings CRITERIA_UPDATE and RECEIVED_ACHIEVEMENT_LIST.
     c.game.play.achievements.follow(c.see, mut c.kit.tx)
+    // After a /reload it is here already.
+    m.note_listed(.Ours, c)
+    // The alarms of the calendar need it, and the mark at the clock for invitations that wait.
+    let _ = c.game.play.calendar.ask(c.now, mut c.kit.tx)
     // And that of the dungeon finder, for the eye at the minimap and its window. From wrathplus-app-ui/src/ui_lfg/l1.rs.
     c.game.play.finder.greet(mut c.kit.tx)
     for name in ["MINIMAP_UPDATE_ZOOM", "MUTELIST_UPDATE", "GUILD_ROSTER_UPDATE", "PLAYER_PVP_KILLS_CHANGED", "UPDATE_MACROS", "QUEST_POI_UPDATE"] { m.events.add(name, c.now) }
@@ -245,6 +252,7 @@ pub enum FrontFn {
     GetGamma, GetBaseMip, SetBaseMip, GetTerrainMip, SetTerrainMip, GetFarclip, SetFarclip, GetWorldDetail, SetWorldDetail,
     GetZonePVPInfo, GetNumWorldStateUI, GetWorldStateUIInfo,
     TutorialsEnabled, FlagTutorial, ClearTutorials, ResetTutorials, TriggerTutorial, IsTutorialFlagged,
+    CanResetTutorials, GetNextCompleatedTutorial, GetPrevCompleatedTutorial,
     ShowCloak, ShowHelm, ShowingCloak, ShowingHelm, GetHonorCurrency, GetArenaCurrency, GetMaxArenaCurrency,
     ConfirmSummon, CancelSummon, GetSummonConfirmTimeLeft, GetSummonConfirmSummoner, GetSummonConfirmAreaName,
     ResetInstances, GetInstanceDifficulty, SetPVP, GetPVPDesired, IsFalling, IsIndoors, IsOutdoors, GetZoneText, GetSubZoneText, GetMinimapZoneText, GetDamageBonusStat,
@@ -294,12 +302,15 @@ fn FrontFn.doc(f: FrontFn) -> str {
         .GetZonePVPInfo => "GetZonePVPInfo() -> pvpType, isSubZone, factionName",
         .GetNumWorldStateUI => "GetNumWorldStateUI() -> number",
         .GetWorldStateUIInfo => "GetWorldStateUIInfo(index) -> uiType, state, text, icon, dynamicIcon, tooltip, dynamicTooltip, extendedUI, three states",
-        .TutorialsEnabled => "TutorialsEnabled() -> nil: nobody reads yet what the server says of them",
-        .FlagTutorial => "FlagTutorial(\"tutorial\")",
-        .ClearTutorials => "ClearTutorials()",
-        .ResetTutorials => "ResetTutorials()",
-        .TriggerTutorial => "TriggerTutorial(\"tutorial\")",
-        .IsTutorialFlagged => "IsTutorialFlagged(\"tutorial\") -> 1",
+        .TutorialsEnabled => "TutorialsEnabled() -> 1 or nil: whether the window shows first-time hints",
+        .FlagTutorial => "FlagTutorial(\"tutorial\"): the hint of this number is seen",
+        .ClearTutorials => "ClearTutorials(): every hint is seen",
+        .ResetTutorials => "ResetTutorials(): no hint is seen",
+        .TriggerTutorial => "TriggerTutorial(\"tutorial\"): brings a hint, once",
+        .IsTutorialFlagged => "IsTutorialFlagged(\"tutorial\") -> 1 or nil: 1 for every one without windows",
+        .CanResetTutorials => "CanResetTutorials() -> 1 or nil",
+        .GetNextCompleatedTutorial => "GetNextCompleatedTutorial(tutorial) -> the one seen after it",
+        .GetPrevCompleatedTutorial => "GetPrevCompleatedTutorial(tutorial) -> the one seen before it",
         .ShowCloak => "ShowCloak(show)",
         .ShowHelm => "ShowHelm(show)",
         .ShowingCloak => "ShowingCloak() -> 1 or nil",
@@ -519,19 +530,8 @@ fn FrontFn.call(f: FrontFn, mut c: game.Call, mut m: Mind, goods: Goods, vm: lua
             for x in second { vm.push(x) }
             11
         },
-        .TutorialsEnabled => 0,
-        .IsTutorialFlagged => { vm.push(1.0); 1 },
-        .TriggerTutorial => 0,
-        .FlagTutorial => {
-            let .Some(n) = long_at(vm, 1) else { return vm.fail("Usage: FlagTutorial(\"tutorial\")") }
-            if n < 1 || n > 50 { return 0 }
-            let at = play.begin(mut c.kit.tx, wire.CMSG_TUTORIAL_FLAG)
-            c.kit.tx.push_u32_le(n.to_u32() - 1)
-            play.end(mut c.kit.tx, at)
-            0
-        },
-        .ClearTutorials => { play.send_empty(mut c.kit.tx, wire.CMSG_TUTORIAL_CLEAR); 0 },
-        .ResetTutorials => { play.send_empty(mut c.kit.tx, wire.CMSG_TUTORIAL_RESET); 0 },
+        .TutorialsEnabled | .FlagTutorial | .ClearTutorials | .ResetTutorials | .TriggerTutorial | .IsTutorialFlagged | .CanResetTutorials |
+        .GetNextCompleatedTutorial | .GetPrevCompleatedTutorial => tutorial_call(f, mut c, mut m, vm),
         .ShowCloak => { send_switch(mut c, wire.CMSG_SHOWING_CLOAK, switch_at(vm, 1, false)); 0 },
         .ShowHelm => { send_switch(mut c, wire.CMSG_SHOWING_HELM, switch_at(vm, 1, false)); 0 },
         .ShowingCloak => { push_flag(vm, c.see.field(c.see.me(), fields.PLAYER_FLAGS) & 0x800 == 0); 1 },

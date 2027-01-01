@@ -3,9 +3,8 @@
 /// From wrathplus-app-ui/src/combat_log/{native,native_miss}.rs. Names, the flags of both sides and the
 /// rules about which spells may show belong to whoever tells it: see units_log.blood in `agentapi`.
 ///
-/// Left out: WrathPlus sees every unit whose health falls to 0. The world doesn't say here what has
-/// changed, so only units that were hurt before our eyes are watched until they die or are well again.
-/// A unit that a script kills without a blow is missing.
+/// A unit has died when its health goes to 0, whoever did it: world/objects.blood notes that as it writes
+/// the value. One that is first seen dead says nothing.
 namespace game
 
 /// The events of the log, by the names that Lua has for them.
@@ -52,19 +51,15 @@ pub struct Blow { pub kind: BlowKind, pub by: u64, pub to: u64, pub spell: u32, 
 
 priv fn blow(kind: BlowKind, by: u64, to: u64, spell: u32) -> Blow { Blow { kind, by, to, spell, n: [0u32; 6], marks: 0 } }
 
-/// How many hurt units are watched at once.
-const MOST_HURT: u64 = 64
-
 /// Hears a packet before `play` does, because it compares auras with those from before.
-fn Game.strike(mut g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_ms: u64) {
+fn Game.strike(g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_ms: u64) {
     match op {
-        wire.SMSG_UPDATE_OBJECT | wire.SMSG_COMPRESSED_UPDATE_OBJECT => if !g.hurt.is_empty() { g.dying(see, mut k, now_ms) },
-        wire.SMSG_ATTACKERSTATEUPDATE => if proto.combat.read_swing(body) is .Some(s) { g.struck(swing(s), see, mut k, now_ms) },
+        wire.SMSG_ATTACKERSTATEUPDATE => if proto.combat.read_swing(body) is .Some(s) { g.log(swing(s), mut k) },
         wire.SMSG_SPELLNONMELEEDAMAGELOG => if proto.combat_log.read_damage(body) is .Some(d) {
             let b = blow(if d.hit & 0x8 != 0 { .Split } else if d.periodic { .Periodic } else { .Spell }, d.attacker, d.target, d.spell)
             b.n = [d.damage, d.overkill, d.school.to_u32(), std.num.max(d.resisted, 0).to_u32(), d.blocked, d.absorbed]
             if d.hit & 0x2 != 0 { b.marks = CRITICAL }
-            g.struck(b, see, mut k, now_ms)
+            g.log(b, mut k)
         },
         wire.SMSG_PERIODICAURALOG => if proto.combat_log.read_ticks(body) is .Some(t) {
             t.each({ x =>
@@ -88,7 +83,7 @@ fn Game.strike(mut g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_
                         b.n = [amount, power, gained(amount, multiplier), 0, 0, 0]
                     },
                 }
-                g.struck(b, see, mut k, now_ms)
+                g.log(b, mut k)
             })
         },
         wire.SMSG_SPELLHEALLOG => if proto.combat_log.read_heal(body) is .Some(h) {
@@ -107,7 +102,7 @@ fn Game.strike(mut g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_
             // WrathPlus has them the other way round.
             let b = blow(.Shield, s.victim, s.attacker, s.spell)
             b.n = [s.damage, s.overkill, s.school, 0, 0, 0]
-            g.struck(b, see, mut k, now_ms)
+            g.log(b, mut k)
         },
         // The client takes both of these for a shield that hurt nobody, unless the second says otherwise.
         wire.SMSG_SPELLLOGMISS => if proto.combat_log.read_misses(body) is .Some(m) {
@@ -141,16 +136,13 @@ fn Game.strike(mut g: Game, op: u16, body: [u8], see: play.See, mut k: Kit, now_
             })
         },
         wire.SMSG_SPELLLOGEXECUTE => if proto.combat_log.read_deeds(body) is .Some(d) { d.each({ x => g.done_deed(d.caster, d.spell, x, mut k) }) },
-        wire.SMSG_SPELLINSTAKILLLOG => if proto.combat_log.read_execution(body) is .Some(e) {
-            g.log(blow(.Instakill, e.caster, e.victim, e.spell), mut k)
-            g.watch(e.victim, see, now_ms)
-        },
+        wire.SMSG_SPELLINSTAKILLLOG => if proto.combat_log.read_execution(body) is .Some(e) { g.log(blow(.Instakill, e.caster, e.victim, e.spell), mut k) },
         wire.SMSG_PARTYKILLLOG => if proto.combat.read_kill(body) is .Some(x) { g.log(blow(.PartyKill, x.killer, x.victim, 0), mut k) },
         wire.SMSG_ENVIRONMENTAL_DAMAGE_LOG => if proto.combat_log.read_hazard(body) is .Some(h) {
             // No school comes with it: physical.
             let b = blow(.World, 0, h.victim, if h.kind > 5u8 { 0 } else { h.kind.to_u32() })
             b.n = [h.damage, 0, 1, h.resisted, 0, h.absorbed]
-            g.struck(b, see, mut k, now_ms)
+            g.log(b, mut k)
         },
         wire.SMSG_ENCHANTMENTLOG => if proto.combat_log.read_enchantment(body) is .Some(e) {
             let b = blow(if e.caster == 0 { .EnchantRemoved } else { .EnchantApplied }, e.caster, e.owner, 0)
@@ -172,43 +164,9 @@ priv fn Game.log(g: Game, move b: Blow, mut k: Kit) {
     k.news.push((g.who, .Blow(b)))
 }
 
-/// Somebody was hurt.
-priv fn Game.struck(mut g: Game, b: Blow, see: play.See, mut k: Kit, now_ms: u64) {
-    g.log(b, mut k)
-    if b.n[0] != 0 { g.watch(b.to, see, now_ms) }
-}
-
-/// Watches a unit that may die of it.
-priv fn Game.watch(mut g: Game, who: u64, see: play.See, now_ms: u64) {
-    if !see.is_unit(who) || see.field(who, fields.UNIT_HEALTH) == 0 { return }
-    for i in 0u64..g.hurt.len() {
-        if g.hurt[i].0 == who {
-            g.hurt[i].1 = now_ms
-            return
-        }
-    }
-    if g.hurt.len() < MOST_HURT { g.hurt.push((who, now_ms)) }
-}
-
-/// The blow is told before the health that it leaves. Until then the unit seems well.
-const BLOW_MS: u64 = 5_000
-
-/// Says which of the watched units have died, and lets go of those that are gone or well.
-priv fn Game.dying(mut g: Game, see: play.See, mut k: Kit, now_ms: u64) {
-    let i: u64 = 0
-    while i < g.hurt.len() {
-        let (who, at) = g.hurt[i]
-        let health = see.field(who, fields.UNIT_HEALTH)
-        if see.is_unit(who) && health != 0 && (health < see.field(who, fields.UNIT_MAX_HEALTH) || now_ms < at.saturating_add(BLOW_MS)) {
-            i += 1
-            continue
-        }
-        if see.is_unit(who) && health == 0 { g.log(blow(.Died, 0, who, 0), mut k) }
-        g.hurt[i] = g.hurt[g.hurt.len() - 1]
-        let _ = g.hurt.try_pop()
-    }
-    // Most sessions fight now and then, and rest long.
-    if g.hurt.is_empty() { g.hurt = [] }
+/// Says who has died. The world notes it as it writes the health down, so no unit has to be watched.
+fn Game.dying(g: Game, mut w: world.World, mut k: Kit) {
+    for who in w.objects.take_fallen() { g.log(blow(.Died, 0, who, 0), mut k) }
 }
 
 priv fn Game.missed(g: Game, kind: BlowKind, by: u64, to: u64, spell: u32, why: u8, mut k: Kit) {

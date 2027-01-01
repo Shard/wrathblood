@@ -5,8 +5,8 @@
 /// Differences:
 /// - Nothing is asked for before `Calendar.ask`: the answer is 10 KB, and the game itself asks at every
 ///   login. Invitations come by themselves, and can be answered without the whole.
-/// - Of the holidays only those that go on or come next are kept, by their id. WrathPlus keeps the
-///   realm's 26 dates of each, and one row for each day.
+/// - Of the holidays only the id, when they are and their filter are kept. WrathPlus keeps one row for each day. It takes the
+///   first stage of each for the holiday, and every year and every week for the year 2031, so that Winter Veil never shows.
 /// - What WrathPlus calls a draft is a `CalendarPlan` that whoever plans holds, and `CalendarBook.picks`,
 ///   the guests to be. We ourselves are always sent as one of them, confirmed and as the maker. WrathPlus
 ///   leaves us out. From both the realm makes the same event.
@@ -16,9 +16,8 @@
 /// - Whoever signed up is marked so at once, not only when the event is opened again, and our own place
 ///   in the list follows when we sign up or are taken off a guild's event.
 /// - Answers of guests are told also when the event isn't open.
-/// Left out: the alarm a quarter of an hour before, since nothing here runs by the clock, the weekly
-/// resets of raids, of which the realm sends none, the order of guests in a window, and their notes,
-/// which nobody can write.
+/// Left out: the guests' notes, which nobody can write. The alarm a quarter of an hour before and the order
+/// of guests are the window's, in agentapi/front_calendar.blood.
 ///
 /// Times are by the realm's clock, and packed as `proto.calendar.Moment` reads them. Texts of others are
 /// made UTF-8 here.
@@ -63,6 +62,7 @@ pub struct CalendarBook {
     pub events: Vec<CalendarEvent>,
     pub lockouts: Vec<CalendarLockout>,
     pub holidays: Vec<CalendarHoliday>,
+    pub resets: Vec<CalendarReset>,
     /// Who shall be invited to the event we plan, besides us.
     pub picks: Vec<CalendarGuest>,
     open: Vec<OpenEvent>,
@@ -101,9 +101,74 @@ pub struct CalendarEvent {
 @derive(Copy, Eq, Show)
 pub struct CalendarLockout { pub instance: u64, pub map: u32, pub difficulty: u32, pub opens: proto.calendar.Moment }
 
-/// Goes on, or is the next time: `id` in Holidays.dbc, when it begins, and for how many hours.
+/// `id` in Holidays.dbc. It shows `after` hours from each of its dates and for `hours`, and with `every` again after so many
+/// more. The dates are packed times with 0 for none. `filter` is which of the calendar's filters it falls under: 0 the
+/// weekly holidays, 1 the Darkmoon Faire, 2 the battlegrounds, and any other none.
+@derive(Eq, Show)
+pub struct CalendarHoliday { pub id: u32, pub after: u32, pub hours: u32, pub every: u32, pub filter: u32, pub dates: [u32; 26] }
+
+/// When the time of a holiday began that reaches into these seconds since 2000.
+pub fn CalendarHoliday.over(h: CalendarHoliday, from: u64, until: u64) -> Option<proto.calendar.Moment> {
+    let after = h.after.to_u64() * 3600
+    for d in h.dates {
+        if d == 0 || until <= after { continue }
+        let .Some(date) = last_before(d, until - after) else { continue }
+        let begins = date + after
+        if h.every != 0 { begins += (until - 1 - begins) / (h.every.to_u64() * 3600) * (h.every.to_u64() * 3600) }
+        if begins + h.hours.to_u64() * 3600 > from { return .Some(proto.calendar.Moment.from_seconds(begins)) }
+    }
+    .None
+}
+
+/// The last time before `until` that a holiday's date means. Where all bits of a part are set it means any: Winter Veil
+/// has a day of every year, and the fishing contest every Sunday.
+priv fn last_before(packed: u32, until: u64) -> Option<u64> {
+    if until == 0 { return .None }
+    let (month, day, weekday) = ((packed >> 20) & 0xf, (packed >> 14) & 0x3f, (packed >> 11) & 7)
+    if (packed >> 24) & 0x1f != 0x1f {
+        let s = proto.calendar.Moment.of(packed)?.seconds()
+        return if s < until { .Some(s) } else { .None }
+    }
+    let (hour, minute) = (((packed >> 6) & 0x1f).to_u8(), (packed & 0x3f).to_u8())
+    let latest = proto.calendar.Moment.from_seconds(until - 1)
+    for back in 0u64..8 {
+        let m = if month == 0xf && day == 0x3f {
+            proto.calendar.Moment { hour, minute, ..proto.calendar.Moment.from_seconds((until - 1).saturating_sub(back * 86_400)) }
+        } else { proto.calendar.Moment { year: latest.year - back.to_u16(), month: month.to_u8() + 1, day: day.to_u8() + 1, hour, minute } }
+        if m.exists() && m.seconds() < until && (month != 0xf || weekday == 7 || m.weekday().to_u32() == weekday) { return .Some(m.seconds()) }
+    }
+    .None
+}
+
+/// A holiday's hours are stages, one behind the other. The calendar shows the first that has flags: before the Darkmoon
+/// Faire opens it is set up for two days.
+priv fn holiday_from(h: proto.calendar.Holiday) -> CalendarHoliday {
+    let (after, hours, all) = (0u32, 0u32, 0u32)
+    for i in 0u64..10 {
+        if h.hours[i] == 0u32 { break }
+        if hours == 0 { if h.flags[i] != 0u32 { hours = h.hours[i] } else { after = after.saturating_add(h.hours[i]) } }
+        all = all.saturating_add(h.hours[i])
+    }
+    if hours == 0 {
+        after = 0
+        hours = if h.hours[0] == 0u32 { 24 } else { h.hours[0] }
+    }
+    CalendarHoliday { id: h.id, after, hours, every: if h.looping != 0 { all } else { 0 }, filter: h.filter, dates: h.dates }
+}
+
+/// A raid that opens anew for everybody: on `map`, at `first` seconds since 2000 and every `period` before and after.
 @derive(Copy, Eq, Show)
-pub struct CalendarHoliday { pub id: u32, pub begins: u32, pub hours: u32 }
+pub struct CalendarReset { pub map: u32, pub first: i64, pub period: u32 }
+
+/// When it opens in the day that begins at these seconds since 2000.
+pub fn CalendarReset.on(r: CalendarReset, day: u64) -> Option<proto.calendar.Moment> {
+    if r.period == 0 { return .None }
+    let (from, every) = (std.num.min(day, 1u64 << 40).to_i64(), r.period.to_i64())
+    let at = r.first + (from - r.first) / every * every
+    if at < from { at += every }
+    if at - every >= from { at -= every }
+    if at >= from + 86_400 { .None } else { .Some(proto.calendar.Moment.from_seconds(at.to_u64())) }
+}
 
 /// `answered` is a packed time, 0 or the beginning of 2000 for never. `level` is 0 when nobody said.
 @derive(Copy, Eq, Show)
@@ -179,7 +244,7 @@ priv fn Calendar.start(mut c: Calendar) {
     if !c.book.is_empty() { return }
     c.book = Vec.with_capacity(1)
     c.book.push(CalendarBook {
-        whole: false, events: [], lockouts: [], holidays: [], picks: [], open: [], asked: 0, unanswered: 0, clock_s: 0, clock_ms: 0,
+        whole: false, events: [], lockouts: [], holidays: [], resets: [], picks: [], open: [], asked: 0, unanswered: 0, clock_s: 0, clock_ms: 0,
         waits_until_ms: 0, ask_at_ms: 0, add_at_ms: 0, invite_at_ms: 0, said: Sayings.new(),
     })
 }
@@ -428,20 +493,6 @@ priv fn lockout_from(l: proto.calendar.Lockout, now_s: u64) -> CalendarLockout {
     CalendarLockout { instance: l.instance, map: l.map, difficulty: l.difficulty, opens: proto.calendar.Moment.from_seconds(now_s.saturating_add(l.seconds.to_u64())) }
 }
 
-/// When a holiday goes on or comes next. `.None` when all its days are over.
-priv fn holiday_from(h: proto.calendar.Holiday, now_s: u64) -> Option<CalendarHoliday> {
-    let hours = if h.hours[0] == 0u32 { 24u32 } else { h.hours[0] }
-    let best: Option<(u64, u32)> = .None
-    for d in h.dates {
-        let .Some(m) = proto.calendar.Moment.of(d) else { continue }
-        let begins = m.seconds()
-        if begins.saturating_add(hours.to_u64() * 3600) <= now_s { continue }
-        if best is .Some((b, _)) && b <= begins { continue }
-        best = .Some((begins, m.packed()))
-    }
-    .Some(CalendarHoliday { id: h.id, begins: best?.1, hours })
-}
-
 priv fn Calendar.is_open(c: Calendar, event: u64) -> bool { c.opened() is .Some(o) && o.event == event }
 
 priv fn Calendar.take_all(mut c: Calendar, all: proto.calendar.Calendar, now_ms: u64) {
@@ -469,8 +520,16 @@ priv fn Calendar.take_all(mut c: Calendar, all: proto.calendar.Calendar, now_ms:
     c.book[0].lockouts = move lockouts
     let holidays: Vec<CalendarHoliday> = []
     let days = all.holidays
-    while holidays.len() < EVENTS_KEPT && days.next() is .Some(h) { if holiday_from(h, now_s) is .Some(x) { holidays.push(x) } }
+    while holidays.len() < EVENTS_KEPT && days.next() is .Some(h) { holidays.push(holiday_from(h)) }
     c.book[0].holidays = move holidays
+    // Their times are seconds since 1970 of the world, which the two clocks of this packet set against the realm's.
+    let shift = c.book[0].clock_s.to_i64() - all.unix.to_i64() + all.resets_from.to_i64()
+    let resets: Vec<CalendarReset> = []
+    let weeks = all.resets
+    while resets.len() < EVENTS_KEPT && weeks.next() is .Some(r) {
+        if r.period > 0 { resets.push(CalendarReset { map: r.map.to_u32(), first: shift + r.offset.to_i64(), period: r.period.to_u32() }) }
+    }
+    c.book[0].resets = move resets
     c.book[0].whole = true
 }
 
@@ -951,7 +1010,7 @@ pub fn Calendar.set_moderator(c: Calendar, who: u64, moderator: bool, guild: Gui
 pub fn Calendar.heap(c: Calendar) -> u64 {
     let n = c.book.cap() * std.mem.size_of<CalendarBook>()
     for b in c.book {
-        n += b.events.cap() * std.mem.size_of<CalendarEvent>() + b.lockouts.cap() * std.mem.size_of<CalendarLockout>() + b.holidays.cap() * std.mem.size_of<CalendarHoliday>()
+        n += b.events.cap() * std.mem.size_of<CalendarEvent>() + b.lockouts.cap() * std.mem.size_of<CalendarLockout>() + b.holidays.cap() * std.mem.size_of<CalendarHoliday>() + b.resets.cap() * std.mem.size_of<CalendarReset>()
         n += b.picks.cap() * std.mem.size_of<CalendarGuest>() + b.open.cap() * std.mem.size_of<OpenEvent>() + b.said.heap()
         for e in b.events { n += e.title.len() }
         for o in b.open { n += o.title.len() + o.text.len() + o.guests.cap() * std.mem.size_of<CalendarGuest>() }
