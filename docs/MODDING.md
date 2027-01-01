@@ -212,7 +212,7 @@ Others see you where you go, but not your poses. For them, have the server play 
 
 ## Mods from the server
 
-A server's mods can run Lua in your interface, if you allow it:
+A server's mods can run Lua in your interface and send you files, if you allow it:
 
 ```sh
 wrathblood setup --server-mods on
@@ -222,7 +222,27 @@ wrathblood setup --server-mods on
 
 On [Leyline](https://github.com/Shard/leyline) that is the `client.lua` in a mod's folder: [its guide](https://github.com/Shard/leyline/blob/master/docs/MODDING.md#client-code) shows how it talks with the server's half. You don't need Leyline's addon for it. If you have it in `~/.wrathblood/AddOns`, it does the work instead.
 
-Models, textures and tables don't come from the server. Players need the mod's folder for those.
+### Files from the server
+
+A Leyline sends what is in its mods' `client` folders to everybody who plays with `wrathblood play` and has allowed its mods. Nobody has to copy a folder by hand.
+
+1. You come into the world, and wrathblood compares the server's files with yours. If some are missing or older, it asks you once: which mods, how many files and how large. Nothing is fetched before you press Yes.
+2. **Yes** fetches only what you don't have, with a small bar at the top of the screen. **No** leaves everything as it is until the server has something newer again.
+3. Models, textures and animations count at once. Tables, sounds, addons, pictures of the interface, land and buildings count when you log in again: the window then closes and opens once more by itself. The chat says which it is.
+
+Files that the server takes away go here too, without a question.
+
+- **They count only on that server.** Each server has a folder of its own, `~/.wrathblood/ServerMods/ADDRESS-PORT`. With another server, or with `--server-mods off`, nothing of it is loaded. To get rid of it, delete the folder.
+- **If you have the same mod yourself,** the server's state of it counts on that server and yours everywhere else, since both halves of a mod have to fit. If yours is the same to the last byte, nothing is fetched and yours counts. All of the server's files go before yours.
+- **Your own folder of mods is never touched,** and you don't need to have one.
+- **Lua in them runs like an addon.** It only counts as part of an addon, `Interface/AddOns/Name/`. A server can't replace the game's own windows, such as the login screen.
+- **Blood code is only stored.** wrathblood never builds or runs it by itself. It tells you that the mod has code and which folder to build from: `tools/build --mods ~/.wrathblood/ServerMods/ADDRESS-PORT/mods`. Read it first.
+- If the line breaks, everything stays as it was, and what has come already isn't fetched again.
+- If a server's files keep the game from starting, `WOW_SERVER_MODS=off wrathblood play` goes without them.
+
+Agents and hosts fetch nothing, and a window with Leyline's own addon doesn't either. `wrathblood watch` shows your own mods only.
+
+The files come from the server whose address you typed, over its login port. Every name, size and SHA-256 is checked here again, and there can be 4,096 files, 64 MB each and 512 MB in all. [Leyline's guide](https://github.com/Shard/leyline/blob/master/docs/MODDING.md#how-they-are-sent) has the messages, and so does [`src/wire/parcels.blood`](../src/wire/parcels.blood).
 
 ## What an addon can do
 
@@ -241,6 +261,7 @@ Addons get the same Lua as in the game. wrathblood runs the game's own interface
 
 - A file that lies in your client's folder as it is, outside of a mod, isn't loaded. Put it into a mod.
 - The list of addons before you enter the world doesn't show those that come with a mod.
+- `tools/build --mods` takes one folder. Who wants the code of his own mods and of a server's in one build has to put them together.
 - A model in a window has no fog.
 - A mod's own code isn't loaded while you play. You build it in, and wrathblood tells you at the start when it isn't there or has changed.
 

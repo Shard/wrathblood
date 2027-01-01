@@ -1,0 +1,134 @@
+/// What a leyline server's mods have for clients, as it crosses the network: the offer in the world, the list of files, and
+/// the files themselves over a line of their own to the logon server. docs/MODDING.md has the whole talk.
+///
+/// | In the world, after `LEY` and a tab, whispered to oneself | |
+/// |---|---|
+/// | `F` hash `\1` size | From the server: the list of its files has this SHA-256 and this many bytes |
+/// | `w` | To the server: a key, please |
+/// | `K` 32 digits | From the server: the key, good once and for a minute |
+///
+/// | On the line of its own | |
+/// |---|---|
+/// | 0x35, 16 bytes | To the server: the key |
+/// | 0x36, u32 | To the server: a file by its line in the list, from 1, or the list as 0 |
+/// | 0x31, u16, bytes | From the server: the next piece of what was asked for |
+/// | 0x34 | From the server: it isn't to be had any more |
+///
+/// The server is somebody else's computer, so a list is taken whole or not at all, and every name in it must be one that
+/// can lead nowhere but into the folder that it is meant for.
+///
+/// New here: WrathPlus has nothing like it. 0x31 and 0x34 are those of the patches that Blizzard's logon server sent.
+namespace wire
+
+/// Goes before what the server whispers, and a tab after it.
+pub const PARCEL_WISH: str = "w"
+
+/// More than this nobody takes, and leyline has the same limits.
+pub const MOST_PARCELS: u64 = 4096
+pub const LARGEST_PARCEL: u64 = 64 << 20
+pub const MOST_OF_ALL: u64 = 512 << 20
+/// A list of so many files with the longest names.
+pub const LONGEST_LIST: u64 = MOST_PARCELS * 280
+priv const LONGEST_NAME: u64 = 200
+priv const MOST_PARTS: u64 = 16
+const KEY_LEN: u64 = 16
+
+/// What the server whispers.
+@derive(Eq, Show)
+pub enum ParcelWord { Offer { hash: str, size: u64 }, Key(Vec<u8>) }
+
+/// Reads what comes after the tab. None for anything else.
+pub fn parcel_word(text: [u8]) -> Option<ParcelWord> {
+    if text.is_empty() || !(text[0] == 'F' || text[0] == 'K') { return .None }
+    let .Ok(s) = try std.text.from_utf8(text[1..].to_vec()) else { return .None }
+    if text[0] == 'K' {
+        if s.len() != 2 * KEY_LEN || !std.enc.is_lower_hex(s) { return .None }
+        let key: Option<Vec<u8>> = try std.enc.hex_decode_vec(s)
+        return .Some(.Key(key?))
+    }
+    if s.len() < 66 || s.byte(64) != 1u8 || !std.enc.is_lower_hex(s[..64]) { return .None }
+    let size = whole(s[65..])?
+    if size > LONGEST_LIST { return .None }
+    .Some(.Offer { hash: s[..64].clone(), size })
+}
+
+/// Digits as a number, written in the one way that there is. Ten of them are more than any of ours has.
+priv fn whole(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 || (s.len() > 1 && s.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() { let b = s.byte(i); if b < '0' || b > '9' { return .None }; n = n * 10 + (b - '0').to_u64() }
+    .Some(n)
+}
+
+pub fn put_parcel_key(mut b: std.bytes.Bytes, key: [u8]) { b.push_byte(0x35); b.push_bytes(key) }
+pub fn put_parcel_ask(mut b: std.bytes.Bytes, line: u32) { b.push_byte(0x36); b.push_u32_le(line) }
+
+/// What the bytes that came begin with.
+@derive(Copy, Eq, Show)
+pub enum Piece {
+    /// The next one isn't whole yet.
+    More
+    /// So many bytes of a file, after three of its own.
+    Bytes(u64)
+    Over
+    Junk
+}
+pub const PIECE_HEAD: u64 = 3
+pub fn piece_of(b: [u8]) -> Piece {
+    let r = std.bytes.Reader.new(b)
+    let .Some(op) = r.u8() else { return .More }
+    if op == 0x34 { return .Over }
+    if op != 0x31 { return .Junk }
+    let .Some(n) = r.u16_le() else { return .More }
+    if n == 0 { return .Junk }
+    if r.remaining() < n.to_u64() { .More } else { .Bytes(n.to_u64()) }
+}
+
+/// One file of the server's: `name` begins with its mod, as in `spin/Creature/Wolf/Wolf.m2`, and `hash` is its SHA-256.
+@derive(Eq, Show)
+pub struct Parcel { pub name: str, pub size: u64, pub hash: str }
+/// The mod's name.
+pub fn Parcel.mod(p: Parcel) -> str { p.name.split("/")[0].clone() }
+/// The file's name below the mod's folder `client`.
+pub fn Parcel.inner(p: Parcel) -> str { p.name[std.num.min(p.mod().len() + 1, p.name.len())..].clone() }
+
+/// Whether this name stays below the folder it is put into, on every system, and is the same file on each of them.
+pub fn is_tame(name: str) -> bool {
+    if name.is_empty() || name.len() > LONGEST_NAME { return false }
+    for i in 0..name.len() { let b = name.byte(i); if b < ' ' || b > '~' || b is '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' { return false } }
+    let parts = name.split("/")
+    parts.len() <= MOST_PARTS && !parts.any({ p => p.is_empty() || p.starts_with(".") || p.starts_with(" ") || p.ends_with(".") || p.ends_with(" ") })
+}
+
+/// Reads the list: a line for each file, `hash size mod/path`, in the order of their names in small letters. None when
+/// there is anything wrong with it, such as two names that differ only in their capitals, or more than the limits allow.
+pub fn parcels_of(list: [u8]) -> Option<Vec<Parcel>> {
+    if list.len() > LONGEST_LIST { return .None }
+    let out: Vec<Parcel> = []
+    if list.is_empty() { return .Some(out) }
+    let .Ok(text) = try std.text.from_utf8(list.to_vec()) else { return .None }
+    if !text.ends_with("\n") { return .None }
+    let (sum, last, mod) = (0u64, "", "")
+    let names: Set<str> = Set.new()
+    let lines = text.split("\n")
+    // What comes after the last one.
+    let _ = lines.try_pop()
+    for line in lines {
+        if line.len() < 68 || line.byte(64) != ' ' || !std.enc.is_lower_hex(line[..64]) { return .None }
+        let rest = line[65..].clone()
+        let gap = (try rest.find(" ")).ok()?
+        let p = Parcel { name: rest[gap + 1..].clone(), size: whole(rest[..gap])?, hash: line[..64].clone() }
+        sum += p.size
+        if !is_tame(p.name) || !p.name.contains("/") || p.size > LARGEST_PARCEL || sum > MOST_OF_ALL || out.len() == MOST_PARCELS { return .None }
+        let low = std.text.ascii_lower_str(p.name)
+        if !out.is_empty() && !(last.cmp(low) is .Less) { return .None }
+        // A file can't be another's folder, and a mod is written in one way.
+        for i in 0..low.len() { if low.byte(i) == '/' && names.contains(low[0..i].clone()) { return .None } }
+        if std.text.eq_ignore_ascii_case(mod, p.mod()) && mod != p.mod() { return .None }
+        mod = p.mod()
+        let _ = names.insert(low.clone())
+        last = move low
+        out.push(move p)
+    }
+    .Some(out)
+}

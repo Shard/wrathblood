@@ -15,7 +15,7 @@ WrathPlus runs one process per client. Each one draws every frame and loads the 
 | `session` | The life of one client as a state machine: bytes and time in, bytes out | yes |
 | `shard` | Sockets, timers and threads: many sessions on one worker | no |
 | `archive` | The client's MPQ archives and their patch order | files |
-| `mods` | Packs what mods bring for clients into one more archive | files |
+| `mods` | Packs what mods bring for clients into one more archive, and keeps what servers sent of theirs | files |
 | `gamedata` | Read-only game tables, shared by every session | yes |
 | `play` | What a character has and does: bags, spells, quests, groups, talk | yes |
 | `game` | One played character: packets to `play`, the server's orders, walking, and what happened as news | yes |
@@ -52,6 +52,7 @@ A client talks to servers that somebody else runs, and one bad server must not h
 
 - **Fill the memory.** One packet may be 8 MiB, and a server could begin one for every session. All sessions of a shard together may hold 64 MiB of unfinished packets, and 1 GiB of what they see (`shard.Config.max_unfinished`, `max_objects_bytes`). One session sees at most 8,192 objects. When a limit is passed, the session that holds the most loses its connection and logs in again.
 - **Fill one place of the index.** Objects are found by their GUID through a hash, and the server chooses the GUIDs. Each session's hash starts from 16 secret random bytes, so nobody can choose GUIDs that all fall on the same place and make every lookup slow (`world.Objects.keyed`).
+- **Put a file where it doesn't belong.** A leyline may send files of its mods to a window, if its player allows that and says yes. A list with one name that could lead out of its folder is refused whole (`src/wire/parcels.blood`), every file is checked by its SHA-256, and the new state takes the old one's place at once or not at all (`src/mods/fetched.blood`). Nothing of it is run but addons. Only the window has the thread for it (`src/wrathblood/courier.blood`): agents and hosts never tell a server that they could take files.
 - **Waste our time with small packets.** Some packets hold many others, packed: one KB can unpack to 350,000 empty ones. Such a packet may have 1,024 in it and 64 KiB unpacked (`src/proto/moves_packed.blood`), and of a path we keep 1,000 points. Servers send a few dozen. In a trial, a server that did its worst took a third of a core this way and held other sessions up for 22 ms.
 
 ## One turn of a shard

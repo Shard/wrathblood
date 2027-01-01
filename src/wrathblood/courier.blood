@@ -1,0 +1,194 @@
+/// Fetches what a leyline server's mods have for clients, on a thread of the window's. Nobody else has this thread, so an agent
+/// or a host pays nothing for it. wire/parcels.blood has the messages and mods/fetched.blood the folders; the window decides,
+/// and asks the player: see its fetch.blood.
+///
+/// It dials the logon server that the player himself named, and no address that somebody in the world tells it.
+///
+/// New here: WrathPlus has nothing like it.
+namespace wrathblood
+
+/// What the window wants. `turn` comes back with the answers, so that it knows those to an earlier question.
+pub struct FetchAsk {
+    pub turn: u64
+    pub what: FetchWish
+    /// The animations that the game knows by now: see `Places.with_mods_now`.
+    pub moves: Vec<str> = []
+}
+pub enum FetchWish {
+    /// The server has a list with this hash and so many bytes.
+    Look { server: str, hash: str, size: u64 }
+    /// A key, for whatever is to be fetched next.
+    Key(Vec<u8>)
+    /// The player doesn't want these files.
+    Refuse
+}
+pub struct FetchTold { pub turn: u64, pub what: FetchNews }
+pub enum FetchNews {
+    /// All is as the server has it, or the player didn't want it.
+    Same
+    WantsKey
+    Lacks { mods: Vec<str>, files: u64, bytes: u64, newer: bool }
+    /// From 0 to 1.
+    Comes(f64)
+    /// The new state is in place. Without places the mods can't be read, and `said` tells why. `later`: some of it counts only
+    /// from the next start on. `gone`: nothing came, something only went.
+    There { places: Option<Places>, said: str, later: bool, gone: bool }
+    Failed(str)
+}
+
+priv const PATIENCE_NS: u64 = 20_000_000_000
+priv const DIAL_S: i64 = 5
+/// How long it sleeps while nothing comes.
+priv const DOZE_NS: u64 = 5_000_000
+priv const TELL_NS: u64 = 100_000_000
+
+/// What it is at.
+priv struct Errand { turn: u64 = 0, server: str = "", hash: str = "", size: u64 = 0, list: Option<Vec<u8>> = .None, plan: Option<mods.Plan> = .None }
+/// Why something didn't come, or that there is something else to do by now.
+priv enum Stopped { Why(str), Other }
+
+/// The thread itself. It ends when `asks` is closed, also in the middle of a file.
+pub fn carry_files(places: Places, home: str, asks: std.sync.Channel<FetchAsk>, told: std.sync.Channel<FetchTold>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } {
+    let e = Errand {}
+    let waiting: Vec<FetchAsk> = []
+    loop {
+        if waiting.is_empty() { let .Ok(a) = try asks.recv() else { return }; waiting.push(move a) }
+        // Whatever came meanwhile: only the last list counts, and a key that came before it is of no use.
+        let _ = asks.drain(mut waiting)
+        let a = (try waiting.remove(0)).ok()
+        let .Some(a) = move a else { continue }
+        let moves = a.moves.clone()
+        let news: FetchNews = match move a.what {
+            .Look { server, hash, size } => { e = Errand { turn: a.turn, server, hash, size }; e.look(places, home, moves) },
+            .Key(k) => if a.turn != e.turn { continue } else if e.plan is .Some(_) { e.fetch(k, places, home, moves, asks, mut waiting, told) } else { e.fetch_list(k, places, home, moves, asks, mut waiting) },
+            .Refuse => { if a.turn == e.turn { mods.Store.of(home, e.server).refuse(e.hash) }; continue },
+        }
+        if news is .Failed(why) && why.is_empty() { continue }
+        let _ = told.try_send(FetchTold { turn: e.turn, what: move news })
+    }
+}
+
+/// Looks whether the server's list is another than ours.
+priv fn Errand.look(mut e: Errand, places: Places, home: str, moves: [str]) -> FetchNews needs { std.sys.Fs, std.sys.Random } {
+    let s = mods.Store.of(home, e.server)
+    if s.refused() == e.hash { return .Same }
+    if e.size == 0 { e.list = .Some([]) } else if s.mark() == e.hash { e.list = .Some(s.list()) } else { return .WantsKey }
+    e.judge(places, home, moves)
+}
+
+/// The list is here: what does it mean for us?
+priv fn Errand.judge(mut e: Errand, places: Places, home: str, moves: [str]) -> FetchNews needs { std.sys.Fs, std.sys.Random } {
+    let s = mods.Store.of(home, e.server)
+    let p: Option<mods.Plan> = if e.list is .Some(l) { s.compare(l, places.own()) } else { .None }
+    let .Some(p) = move p else { return .Failed("the server's list of files makes no sense") }
+    if !p.lacks.is_empty() {
+        let news = FetchNews.Lacks { mods: p.mods.clone(), files: p.lacks.len(), bytes: p.bytes, newer: p.newer }
+        e.plan = .Some(move p)
+        return news
+    }
+    if !p.changes && (e.size == 0 || s.mark() == e.hash) { return .Same }
+    settle_files(s, p, places, home, moves, true)
+}
+
+/// Puts a whole new state in place, and makes the archive of it while nobody waits for this thread.
+priv fn settle_files(s: mods.Store, p: mods.Plan, places: Places, home: str, moves: [str], gone: bool) -> FetchNews needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(own) = try random_token() else { return .Failed("this computer has no random numbers") }
+    if (try s.settle(p, own[..12].clone())) is .Err(x) { return .Failed("can't write into ${s.dir}: ${x.kind}") }
+    if !p.changes { return .Same }
+    match try (Places { theirs: s.mods(), ..places.clone() }).with_mods_now(home, moves) {
+        .Ok((now, said)) => .There { places: .Some(now), said, later: p.later, gone },
+        .Err(x) => .There { places: .None, said: x.why, later: true, gone },
+    }
+}
+
+/// A line to the logon server, from the key on.
+priv struct FileLine { fd: i32, inbox: std.bytes.Bytes, heard_ns: u64 }
+priv fn Errand.dial(e: Errand, key: [u8], asks: [u32]) -> Result<FileLine, Stopped> needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let (host, port) = wire.host_port(e.server, wire.LOGON_PORT)
+    let name = if std.text.eq_ignore_ascii_case(host, "localhost") { "127.0.0.1" } else { host }
+    let to = (try std.sys.SocketAddr.parse_ip(name, port)).ok()
+    if to is .None && shard.address_of(name) is .Some(x) { to = (try std.sys.SocketAddr.parse_ip(x, port)).ok() }
+    let .Some(to) = to else { return .Err(.Why("there is no address of ${e.server}")) }
+    let fd = (try std.sys.Net.connect(to, .Some(std.os.Timespec { sec: DIAL_S, nsec: 0 }))).ok()
+    let .Some(fd) = move fd else { return .Err(.Why("${e.server} doesn't answer")) }
+    let b = std.bytes.Bytes.new()
+    wire.put_parcel_key(mut b, key)
+    for n in asks { wire.put_parcel_ask(mut b, n) }
+    let sent = (try std.sys.Net.send(fd, b.view_of())) is .Ok(_) && (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_)
+    if !sent { std.sys.Net.close_quiet(move fd); return .Err(.Why("the line to ${e.server} broke")) }
+    .Ok(FileLine { fd: std.os.into_raw(move fd), inbox: std.bytes.Bytes.new(), heard_ns: std.sys.Clock.now() })
+}
+priv fn FileLine.close(l: FileLine) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(l.fd)) }
+
+/// Waits for the next piece and gives its length: it lies behind the first three bytes of the inbox.
+priv fn FileLine.piece(mut l: FileLine, asks: std.sync.Channel<FetchAsk>, mut waiting: Vec<FetchAsk>) -> Result<u64, Stopped> needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match wire.piece_of(l.inbox.view_of()) {
+            .Bytes(n) => return .Ok(n),
+            .Over => return .Err(.Why("the server has others by now")),
+            .Junk => return .Err(.Why("the server sent something else")),
+            .More => (),
+        }
+        let f = std.os.from_raw(l.fd)
+        let got = try std.sys.Net.recv_upto(f, mut l.inbox, 65536)
+        let _ = std.os.into_raw(move f)
+        let now = std.sys.Clock.now()
+        match got {
+            .Ok(n) if n > 0 => { l.heard_ns = now; continue },
+            .Err(x) if x.kind is .WouldBlock => (),
+            _ => return .Err(.Why("the server ended the line")),
+        }
+        if now - l.heard_ns > PATIENCE_NS { return .Err(.Why("nothing comes any more")) }
+        match move asks.recv_timeout(DOZE_NS) { .Ok(a) => { waiting.push(move a); return .Err(.Other) }, .Err(why) => if why != .Timeout { return .Err(.Other) } }
+    }
+}
+
+priv fn Errand.fetch_list(mut e: Errand, key: [u8], places: Places, home: str, moves: [str], asks: std.sync.Channel<FetchAsk>, mut waiting: Vec<FetchAsk>) -> FetchNews needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } {
+    let l = match move e.dial(key, [0]) { .Ok(l) => move l, .Err(x) => return failed(x) }
+    let out: Vec<u8> = []
+    let wrong: Option<Stopped> = .None
+    while wrong is .None && out.len() < e.size {
+        match l.piece(asks, mut waiting) {
+            .Ok(n) => { if out.len() + n > e.size { wrong = .Some(.Why("the server sent something else")) } else { for x in l.inbox.view_range(wire.PIECE_HEAD, wire.PIECE_HEAD + n) { out.push(x) }; l.inbox.consume(wire.PIECE_HEAD + n) } },
+            .Err(x) => wrong = .Some(x),
+        }
+    }
+    l.close()
+    if wrong is .Some(x) { return failed(x) }
+    if mods.hash_of(out) != e.hash { return .Failed("the server's list isn't the one it spoke of") }
+    e.list = .Some(move out)
+    e.judge(places, home, moves)
+}
+priv fn failed(x: Stopped) -> FetchNews { .Failed(if x is .Why(why) { why.clone() } else { "" }) }
+
+/// Fetches all that the plan lacks. What is whole stays for another time, whatever happens.
+priv fn Errand.fetch(mut e: Errand, key: [u8], places: Places, home: str, moves: [str], asks: std.sync.Channel<FetchAsk>, mut waiting: Vec<FetchAsk>, told: std.sync.Channel<FetchTold>) -> FetchNews needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } {
+    let .Some(p) = std.mem.take(mut e.plan) else { return .Failed("there is nothing to fetch") }
+    let s = mods.Store.of(home, e.server)
+    let .Ok(own) = try random_token() else { return .Failed("this computer has no random numbers") }
+    let l = match move e.dial(key, [x.0 for x in p.lacks]) { .Ok(l) => move l, .Err(x) => return failed(x) }
+    let (done, told_ns) = (0u64, 0u64)
+    let wrong: Option<Stopped> = .None
+    for (_, x) in p.lacks {
+        let begun = (try s.begin(x, own[..12].clone())).ok()
+        let .Some(a) = move begun else { wrong = .Some(.Why("can't write into ${s.dir}")); break }
+        while wrong is .None && a.left > 0 {
+            match l.piece(asks, mut waiting) {
+                .Ok(n) => {
+                    if n > a.left { wrong = .Some(.Why("the server sent something else")); break }
+                    if !((try a.take(l.inbox.view_range(wire.PIECE_HEAD, wire.PIECE_HEAD + n))) is .Ok(_)) { wrong = .Some(.Why("can't write into ${s.dir}")) }
+                    l.inbox.consume(wire.PIECE_HEAD + n)
+                    done += n
+                },
+                .Err(x) => wrong = .Some(x),
+            }
+            let now = std.sys.Clock.now()
+            if now - told_ns > TELL_NS { told_ns = now; let _ = told.try_send(FetchTold { turn: e.turn, what: .Comes(done.to_f64() / p.bytes.to_f64()) }) }
+        }
+        if !a.end() && wrong is .None { wrong = .Some(.Why("${x.name} came spoiled")) }
+        if wrong is .Some(_) { break }
+    }
+    l.close()
+    if wrong is .Some(x) { return failed(x) }
+    settle_files(s, p, places, home, moves, false)
+}

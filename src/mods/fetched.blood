@@ -1,0 +1,192 @@
+/// What leyline servers sent of their mods, for those who allow it: in `~/.wrathblood/ServerMods`, a folder for each server,
+/// beside and never in the player's own mods.
+///
+/// | | |
+/// |---|---|
+/// | `mods/` | A folder of mods like any other, and in `.list` the server's list of it |
+/// | `coming/` | Files that came whole, by their SHA-256, until all of them are there |
+/// | `no` | The list that the player didn't want |
+///
+/// `mods` changes as a whole: the new one is made beside it, of what came and of what stays, and the two change places. Whatever
+/// ends the program before that leaves the old one as it was, and what came already isn't fetched twice.
+///
+/// Files that run as the game's own interface are never a server's: only an addon may have Lua, and none of Blizzard's. Else a
+/// server could put its own login screen in place of the game's, which knows the password.
+namespace mods
+
+/// Where the files of one server are.
+@derive(Eq, Show)
+pub struct Store { pub dir: str }
+
+/// `server` is an address as the player gives it. Who leaves out the port means the usual one.
+pub fn Store.of(home: str, server: str) -> Store {
+    let (host, port) = wire.host_port(std.text.ascii_lower_str(server), wire.LOGON_PORT)
+    let name = ""
+    for i in 0..host.len() { let b = host.byte(i); name.push_byte(if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || (b == '.' && i > 0) { b } else { '_' }) }
+    Store { dir: "$home/ServerMods/$name-$port" }
+}
+/// Its folder of mods, whether it is there or not.
+pub fn Store.mods(s: Store) -> str { "${s.dir}/mods" }
+pub fn Store.list(s: Store) -> Vec<u8> needs { std.sys.Fs } { (try std.sys.Fs.read("${s.mods()}/.list")).ok() ?? [] }
+/// The files that are there by now, as a mark, and an empty one when there are none. Another list may mean the same files, when
+/// the player has a mod himself.
+pub fn Store.files_mark(s: Store) -> str needs { std.sys.Fs } {
+    let all = ""
+    for p in wire.parcels_of(s.list()) ?? [] { if has(s.path_of(p), p.size) { all.push("${p.hash} ${p.name}\n") } }
+    if all.is_empty() { "" } else { hash_of(std.bytes.of_str(all)) }
+}
+/// The hash of the list that its files are by, or an empty text.
+pub fn Store.mark(s: Store) -> str needs { std.sys.Fs } { let l = s.list(); if l.is_empty() { "" } else { hash_of(l) } }
+pub fn hash_of(b: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(b)) }
+
+/// The list that the player didn't want. He is asked again when there is another.
+pub fn Store.refused(s: Store) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text("${s.dir}/no")).ok() ?? "" }
+pub fn Store.refuse(s: Store, hash: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all(s.dir); let _ = try std.sys.Fs.write("${s.dir}/no", std.bytes.of_str(hash).clone()) }
+
+/// What a server's list means for us.
+@derive(Eq, Show)
+pub struct Plan {
+    list: Vec<u8>
+    /// The files that are to be there, and what of them is there already, by its hash.
+    wanted: Vec<wire.Parcel>
+    here: Map<str, str>
+    /// What is to be fetched: its line in the list, from 1, and how long it is. Files that are the same come once.
+    pub lacks: Vec<(u32, wire.Parcel)>
+    pub bytes: u64 = 0
+    /// Their mods, and whether we had something of each before.
+    pub mods: Vec<str>
+    pub newer: bool
+    /// Something is another than before, and that it counts only from the next start on.
+    pub changes: bool = false
+    pub later: bool = false
+}
+
+/// Whether a file counts that comes from a server: see above.
+fn may_come(inner: str) -> bool {
+    let p = std.text.ascii_lower_str(inner).split("/")
+    let last = p[p.len() - 1]
+    if ![".lua", ".xml", ".toc", ".wtf"].any({ x => last.ends_with(x) }) || p[0] == "blood" { return true }
+    p.len() >= 4 && p[0] == "interface" && p[1] == "addons" && !p[2].starts_with("blizzard_")
+}
+
+/// Whether a file of a mod counts at once in a game that runs. Of everything else a thread has an archive of its own open, or it
+/// is read once per start.
+fn at_once(inner: str) -> bool {
+    let p = std.text.ascii_lower_str(inner).split("/")
+    // Notes beside the folders, and code, which only a build changes.
+    if p.len() == 1 { return p[0] != "tables.json" }
+    !(p[0] is "interface" | "dbfilesclient" | "sound" | "world" | "fonts" | "wtf")
+}
+
+/// Compares a server's list with what we hold. `own` is the player's folder of mods, or empty: a mod that he has in the very
+/// same state is his. None when the list is not one.
+pub fn Store.compare(s: Store, list: [u8], own: str) -> Option<Plan> needs { std.sys.Fs } {
+    let all = wire.parcels_of(list)?
+    let same = owned(all, own)
+    let old: Vec<wire.Parcel> = [p.clone() for p in wire.parcels_of(s.list()) ?? [] if has(s.path_of(p), p.size)]
+    let here: Map<str, str> = Map.new()
+    let was: Map<str, str> = Map.new()
+    for p in old { here.insert(p.hash.clone(), s.path_of(p)); was.insert(p.name.clone(), p.hash.clone()) }
+    let plan = Plan { list: list.to_vec(), wanted: [], here: Map.new(), lacks: [], mods: [], newer: true }
+    let sought: Set<str> = Set.new()
+    for k in 0..all.len() {
+        let p = all[k]
+        if !may_come(p.inner()) || same.contains(p.mod()) { continue }
+        plan.wanted.push(p.clone())
+        if (was.remove(p.name) ?? "") != p.hash { plan.change(p) }
+        let came = s.coming(p)
+        if here.contains(p.hash) || !sought.insert(p.hash.clone()) || has(came, p.size) { continue }
+        plan.lacks.push((k.to_u32() + 1, p.clone()))
+        plan.bytes += p.size
+        if !plan.mods.contains(p.mod()) { plan.mods.push(p.mod()); if !old.any({ o => o.mod() == p.mod() }) { plan.newer = false } }
+    }
+    // What the server has no more.
+    for p in old { if was.contains(p.name) { plan.change(p) } }
+    plan.here = move here
+    .Some(plan)
+}
+priv fn Plan.change(mut p: Plan, x: wire.Parcel) { p.changes = true; if !at_once(x.inner()) { p.later = true } }
+
+priv fn Store.path_of(s: Store, p: wire.Parcel) -> str { "${s.mods()}/${p.mod()}/client/${p.inner()}" }
+priv fn Store.coming(s: Store, p: wire.Parcel) -> str { "${s.dir}/coming/${p.hash}" }
+priv fn has(path: str, size: u64) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(x) && x.kind is .File && x.len == size }
+
+/// The mods of the list that the player's own folder has in the very same state: the same files that could be in a list, and
+/// each with the same in it.
+priv fn owned(all: [wire.Parcel], own: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if own.is_empty() { return out }
+    for dir in mods_of(own) ?? [] {
+        let theirs: Vec<wire.Parcel> = [p.clone() for p in all if may_come(p.inner()) && std.text.eq_ignore_ascii_case(p.mod(), dir)]
+        if theirs.is_empty() { continue }
+        let found: Vec<Loose> = []
+        walk("$own/$dir/client", "", 0, mut found)
+        let files: Map<str, str> = Map.new()
+        for f in found { let inner = f.name.replace("\\", "/"); if wire.is_tame("$dir/$inner") && may_come(inner) { files.insert(std.text.ascii_lower_str(inner), f.path.clone()) } }
+        // First what costs nothing.
+        if files.len() != theirs.len() { continue }
+        let at = [files.get_cloned(std.text.ascii_lower_str(p.inner())) ?? "" for p in theirs]
+        let sizes = true
+        for k in 0..at.len() { if !((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at[k]))) is .Ok(x) && x.len == theirs[k].size) { sizes = false } }
+        if !sizes { continue }
+        let same = true
+        for k in 0..at.len() { if same && hash_of((try std.sys.Fs.read(at[k])).ok() ?? []) != theirs[k].hash { same = false } }
+        if same { out.push(theirs[0].mod()) }
+    }
+    out
+}
+
+/// A file that is coming in. It counts only when it is whole and has the hash that the list says.
+pub struct Arriving { fd: i32, path: str, half: str, hash: str, sum: std.crypto.Sha256, pub left: u64 }
+
+/// `own` is some text that no other program uses at the same time.
+pub fn Store.begin(s: Store, p: wire.Parcel, own: str) -> Arriving needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${s.dir}/coming")?
+    let path = s.coming(p)
+    let half = "$path.$own"
+    let fd = std.sys.Fs.open(half, .Truncate)?
+    Arriving { fd: std.os.into_raw(move fd), path, half, hash: p.hash.clone(), sum: std.crypto.Sha256.new(), left: p.size }
+}
+/// The next bytes of it, never more than are left.
+pub fn Arriving.take(mut a: Arriving, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(a.fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(f, b)
+    a.fd = std.os.into_raw(move f)
+    if r is .Err(e) { fail e }
+    a.sum.update(b)
+    a.left -= std.num.min(b.len(), a.left)
+}
+/// Whether it is what it should be. Otherwise nothing of it stays.
+pub fn Arriving.end(mut a: Arriving) -> bool needs { std.sys.Fs } {
+    let closed = (try std.sys.Fs.close(std.os.from_raw(a.fd))) is .Ok(_)
+    if closed && a.left == 0 && std.enc.hex_str(a.sum.finish()) == a.hash && (try std.sys.Fs.rename(a.half, a.path)) is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(a.half)
+    false
+}
+
+/// Puts the server's new state in place, as a whole, once all that it lacks has come.
+pub fn Store.settle(s: Store, p: Plan, own: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new = "${s.dir}/new-$own"
+    try { s.make(p, new)? } catch { std.sys.IoError { path, kind } => { let _ = try std.sys.Fs.remove_tree(new); fail std.sys.IoError { path, kind } } }
+    let old = s.mods()
+    if !((try std.sys.Fs.exchange(new, old)) is .Ok(_)) {
+        // The first time there is nothing to change places with, and not every disk can do it.
+        let aside = "${s.dir}/old-$own"
+        let _ = try std.sys.Fs.rename(old, aside)
+        try { std.sys.Fs.rename(new, old)? } catch { std.sys.IoError { path, kind } => { let _ = try std.sys.Fs.rename(aside, old); let _ = try std.sys.Fs.remove_tree(new); fail std.sys.IoError { path, kind } } }
+        let _ = try std.sys.Fs.remove_tree(aside)
+    }
+    // By now what was there before, and all that an earlier time left behind.
+    for e in (try std.sys.Fs.list(s.dir)).ok() ?? [] { if e.name != "mods" { let _ = try std.sys.Fs.remove_tree("${s.dir}/${e.name}") } }
+}
+priv fn Store.make(s: Store, p: Plan, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(new)?
+    for x in p.wanted {
+        let to = "$new/${x.mod()}/client/${x.inner()}"
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? new)?
+        let from = p.here.get_cloned(x.hash) ?? s.coming(x)
+        // What stays is the same file in both folders, and costs no room twice.
+        if !((try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))) is .Ok(_)) { let _ = std.sys.Fs.copy_file(from, to)? }
+    }
+    std.sys.Fs.write("$new/.list", p.list.clone())?
+}

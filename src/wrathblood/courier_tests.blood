@@ -1,0 +1,116 @@
+namespace wrathblood
+
+/// What the server says on one line: all of it, only so many bytes, or with one byte spoiled.
+@derive(Copy, Eq)
+enum Spoil { Nothing, Cut(u64), Flip(u64) }
+
+priv const SERVED: [(str, str); 3] = [("spin/Creature/Wolf/Wolf.m2", "grey wolf"), ("spin/Empty.txt", ""), ("spin/tables.json", "{ \"emotes\": {} }")]
+priv fn list_text(files: [(str, str)]) -> str { let out = ""; for (name, text) in files { out.push("${mods.hash_of(std.bytes.of_str(text))} ${text.len()} $name\n") }; out }
+
+/// Stands in for the server: one line for each of these, until they are through. It answers as leyline does, in pieces of 7.
+priv fn serve_lines(door: std.os.Fd, files: [(str, str)], spoils: std.sync.Channel<Spoil>) needs { std.sys.Net } {
+    while (try spoils.recv()) is .Ok(how) {
+        let .Ok(fd) = try std.sys.Net.accept(door) else { return }
+        let b = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(fd, mut b, 4096)
+        let out = std.bytes.Bytes.new()
+        if b.len() >= 17 && b.byte(0) == 0x35 {
+            let at = 17u64
+            while at + 5 <= b.len() {
+                let n = std.bytes.load_u32_le(b.view_of(), at + 1).to_u64()
+                let text: str = if n == 0 { list_text(files) } else { files[n - 1].1.clone() }
+                let all = std.bytes.of_str(text)
+                let from = 0u64
+                while from < all.len() {
+                    let to = std.num.min(from + 7, all.len())
+                    out.push_byte(0x31); out.push_u16_le((to - from).to_u16()); out.push_bytes(all[from..to])
+                    from = to
+                }
+                at += 5
+            }
+        }
+        let all = out.view_of().to_vec()
+        match how {
+            .Nothing => (),
+            .Cut(n) => while all.len() > n { let _ = all.try_pop() },
+            .Flip(n) => if n < all.len() { all[n] = all[n] ^ 0x15 },
+        }
+        let _ = try std.sys.Net.send(fd, all)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn next_news(told: std.sync.Channel<FetchTold>) -> FetchNews {
+    loop {
+        let .Ok(x) = told.recv_timeout(20_000_000_000) else { return .Failed("nothing was told") }
+        if x.what is .Comes(_) { continue }
+        return x.what
+    }
+}
+priv fn read_at(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "none" }
+
+test "files come whole or not at all, wherever the line breaks and whatever is spoiled on it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("wb-courier")?
+        defer { t.close() ?? () }
+        let home = t.path()
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move door)
+        let server = "127.0.0.1:${std.sys.Net.local_port(door)?}"
+        let places = Places { game: archive.Install { data: "$home/none", locale: "enUS" }, server_mods: .Some(true) }
+        let asks = std.sync.Channel.unbounded<FetchAsk>()
+        defer std.sync.Channel.release(move asks)
+        let told = std.sync.Channel.unbounded<FetchTold>()
+        defer std.sync.Channel.release(move told)
+        let spoils = std.sync.Channel.unbounded<Spoil>()
+        defer std.sync.Channel.release(move spoils)
+        let text = list_text(SERVED)
+        let hash = mods.hash_of(std.bytes.of_str(text))
+        let store = mods.Store.of(home, server)
+        let wolf = "${store.mods()}/spin/client/Creature/Wolf/Wolf.m2"
+        let (bad_lists, bad_files, whole) = (0u64, 0u64, 0u64)
+        let lacked: Vec<u64> = []
+        scope {
+            let stand_in = fork { serve_lines(door, SERVED, spoils) }
+            let courier = fork { carry_files(places, home, asks, told) }
+            let turn = 0u64
+            // Each way to spoil the list, and then each way to spoil the files.
+            let ways: Vec<(Spoil, Spoil)> = []
+            for n in 0..(text.len() + 3 * ((text.len() + 6) / 7)) / 9 { ways.push((.Cut(n * 9), .Nothing)); ways.push((.Flip(n * 9), .Nothing)) }
+            for n in 0..16u64 { ways.push((.Nothing, .Cut(n))); ways.push((.Nothing, .Flip(n))) }
+            for (list, files) in ways {
+                turn += 1
+                let _ = asks.try_send(FetchAsk { turn, what: .Look { server: server.clone(), hash: hash.clone(), size: text.len() } })
+                if !(next_news(told) is .WantsKey) { break }
+                let _ = spoils.try_send(list)
+                let _ = asks.try_send(FetchAsk { turn, what: .Key(Vec.filled<u8>(16, 1)) })
+                match next_news(told) {
+                    .Failed(_) => { bad_lists += 1; continue },
+                    .Lacks { files, .. } => lacked.push(files),
+                    _ => break,
+                }
+                let _ = spoils.try_send(files)
+                let _ = asks.try_send(FetchAsk { turn, what: .Key(Vec.filled<u8>(16, 1)) })
+                if next_news(told) is .Failed(_) { bad_files += 1 }
+                if std.sys.Fs.exists(wolf) ?? true { break }
+            }
+            // And at last all goes well.
+            turn += 1
+            let _ = asks.try_send(FetchAsk { turn, what: .Look { server: server.clone(), hash: hash.clone(), size: text.len() } })
+            let _ = next_news(told)
+            for _i in 0..2u64 {
+                let _ = spoils.try_send(.Nothing)
+                let _ = asks.try_send(FetchAsk { turn, what: .Key(Vec.filled<u8>(16, 1)) })
+                if next_news(told) is .There { later: true, gone: false, .. } { whole += 1 }
+            }
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(spoils)
+            std.tasks.Task.join_ok(move courier)
+            std.tasks.Task.join_ok(move stand_in)
+        }
+        assert bad_lists > 30 && lacked.len() == 32 && bad_files == 32 && whole == 1
+        // Nothing that came whole is fetched twice.
+        assert lacked[0] == 3 && lacked[31] == 1
+        assert read_at(wolf) == "grey wolf" && read_at("${store.mods()}/spin/client/tables.json") == SERVED[2].1 && store.mark() == hash
+    }
+}
