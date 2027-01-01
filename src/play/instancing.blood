@@ -1,7 +1,7 @@
 /// Dungeons and raids: which we are bound to, how hard they are to be, and when they are reset.
 ///
 /// From wrathplus-app-ui/src/{ui_instance,wrath_saved_instances,wrath_unit_popup}.rs and
-/// ui_native/wrath_difficulty.rs. Left out: the names of difficulties, which the lines carry, and how
+/// ui_native/{wrath_difficulty,wrath_encounter}.rs. Left out: the names of difficulties, which the lines carry, and how
 /// a raid that can switch to heroic shows its own.
 namespace play
 
@@ -22,8 +22,8 @@ pub enum InstanceNote {
     SaysMap { line: Line, map: u32, difficulty: u32, number: u32 },
     /// Our body lies outside, so we can't be raised here.
     CorpseOutside,
-    /// The frames of the bosses we fight.
-    Boss(proto.instances.Encounter),
+    /// The list of the bosses we fight changed: `Instances.boss`.
+    Bosses,
 }
 
 pub struct Instances {
@@ -55,7 +55,15 @@ priv struct BoundBook {
     last_ms: u64,
     /// Until when we can leave without being bound.
     warned: Option<(proto.instances.Warning, u64)>,
+    /// The bosses we fight, those of less weight first. Those of the same weight stay as they came.
+    bosses: Vec<Boss>,
 }
+
+@derive(Copy)
+priv struct Boss { who: u64, weight: u8 }
+
+/// The client has no more places.
+const MOST_BOSSES: u64 = 16
 
 /// More than there are instances. What comes past it isn't kept.
 const MOST_BOUND: u64 = 1000
@@ -64,11 +72,11 @@ const MOST_BOUND: u64 = 1000
 const RESET_OFFER_MS: u64 = 90_000_000
 
 priv fn Instances.write(mut i: Instances, on: |mut BoundBook| -> ()) {
-    if i.book is .None { i.book = .Some(Box.new(BoundBook { rows: [], at_ms: 0, last: NOWHERE, last_ms: 0, warned: .None })) }
+    if i.book is .None { i.book = .Some(Box.new(BoundBook { rows: [], at_ms: 0, last: NOWHERE, last_ms: 0, warned: .None, bosses: [] })) }
     let idle = false
     alter(mut i.book, { mut b =>
         on(mut b)
-        idle = b.rows.is_empty() && b.last == NOWHERE && b.warned is .None
+        idle = b.rows.is_empty() && b.last == NOWHERE && b.warned is .None && b.bosses.is_empty()
     })
     if idle { i.book = .None }
 }
@@ -171,10 +179,36 @@ pub fn Instances.packet(mut i: Instances, op: u16, body: [u8], now_ms: u64, mut 
         },
         wire.SMSG_UPDATE_INSTANCE_ENCOUNTER_UNIT => {
             let .Some(e) = proto.instances.read_encounter(body) else { return notes.spoiled() }
-            notes.add(.Instances(.Boss(e)))
+            if i.fight(e) { notes.add(.Instances(.Bosses)) }
         },
         _ => return false,
     }
+    true
+}
+
+/// Puts a boss on the list, takes one off or moves one. Whether the client says that something changed: not of
+/// timers and goals, which it does nothing with, and always of the kind that has it look again.
+priv fn Instances.fight(mut i: Instances, e: proto.instances.Encounter) -> bool {
+    let (who, weight, stays) = match e {
+        .Joins { boss, weight } => (boss, weight, true),
+        .Leaves { boss, .. } => (boss, 0u8, false),
+        .Weighs { boss, weight } => (boss, weight, true),
+        .Other(kind) => return kind == 7,
+        _ => return false,
+    }
+    let listed = i.boss_place(who) is .Some(_)
+    if who == 0 || listed == (e is .Joins { .. }) { return false }
+    i.write({ mut b =>
+        let at = b.bosses.find_index({ x => x.who == who }) ?? b.bosses.len()
+        b.bosses.retain({ x => x.who != who })
+        if stays && b.bosses.len() < MOST_BOSSES {
+            // Whoever had the same weight before him stays before him, and whoever came after him behind.
+            let to: u64 = 0
+            while to < b.bosses.len() && (b.bosses[to].weight < weight || b.bosses[to].weight == weight && to < at) { to += 1 }
+            b.bosses.push(Boss { who, weight })
+            for k in to..b.bosses.len() - 1 { b.bosses.swap(k, b.bosses.len() - 1) }
+        }
+    })
     true
 }
 
@@ -196,6 +230,7 @@ fn Instances.entered(mut i: Instances, map: u32, now_ms: u64, mut notes: Notes, 
         i.write({ mut b => b.warned = .None })
         notes.add(.Instances(.Warned { ms: 0, bosses: 0, extended: false }))
     }
+    if i.boss(0) != 0 { i.write({ mut b => b.bosses.clear() }) }
     let was = i.map
     i.map = map
     i.here = 0
@@ -234,6 +269,19 @@ pub fn Instances.each(i: Instances, now_ms: u64, on: |proto.instances.Bound| -> 
     let b = x.view_of()[0]
     let passed = std.num.min(now_ms.saturating_sub(b.at_ms) / 1000, 0xffff_ffff).to_u32()
     for r in b.rows { on(proto.instances.Bound { seconds: r.seconds.saturating_sub(passed), ..r }) }
+}
+
+/// "boss1" and on: whom we fight, from 0, or 0 for nobody.
+pub fn Instances.boss(i: Instances, place: u64) -> u64 {
+    let .Some(x) = i.book else { return 0 }
+    let b = x.view_of()[0]
+    if place < b.bosses.len() { b.bosses[place].who } else { 0 }
+}
+
+/// His place on that list.
+pub fn Instances.boss_place(i: Instances, who: u64) -> Option<u64> {
+    let .Some(x) = i.book else { return .None }
+    x.view_of()[0].bosses.find_index({ b => b.who == who })
 }
 
 priv fn Instances.lock_stored(i: Instances) -> bool { i.book is .Some(x) && x.view_of()[0].warned is .Some(_) }
@@ -307,5 +355,5 @@ pub fn Instances.answer_warning(i: Instances, stay: bool, now_ms: u64, mut tx: s
 
 pub fn Instances.heap(i: Instances) -> u64 {
     let .Some(b) = i.book else { return 0 }
-    std.mem.size_of<BoundBook>() + b.view_of()[0].rows.cap() * std.mem.size_of<proto.instances.Bound>()
+    std.mem.size_of<BoundBook>() + b.view_of()[0].rows.cap() * std.mem.size_of<proto.instances.Bound>() + b.view_of()[0].bosses.cap() * std.mem.size_of<Boss>()
 }

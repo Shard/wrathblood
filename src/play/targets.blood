@@ -2,8 +2,12 @@
 ///
 /// From wrathplus-app-world/src/target/{scan,script,click,ring}.rs. WrathPlus ranks the nearest
 /// enemies by where they are on the screen first. There is no screen here, so its second half
-/// decides: the distance, with everyone who fights us before the others. Left out: the ring, the
-/// party and raid cycles (ask the party for its members), and targeting by name.
+/// decides: the distance, with everyone who fights us before the others. Left out: the ring, and
+/// targeting by name.
+///
+/// Going back is our own in part. WrathPlus takes the last one that isn't the target and notes the
+/// target after it, so that going back twice ends where it began. Here each step back forgets the one
+/// it leaves, and before the first comes the last, as the client's list goes round.
 namespace play
 
 @derive(Copy, Eq, Show)
@@ -23,11 +27,13 @@ pub struct Targets {
     pub last_friend: u64,
     /// How `now` was when we last looked: a target that dies is let go once.
     stood: Stood,
-    /// Whom the search for the nearest took lately, and until when it passes them over.
+    /// Whom the search for the nearest took lately, the newest last, and until when it passes them over.
     recent: Vec<(u64, u64)>,
+    /// What it looked for then. For anything else it begins anew.
+    side: Side,
 }
 
-pub fn Targets.new() -> Targets { Targets { now: 0, last: 0, last_enemy: 0, last_friend: 0, stood: .Unseen, recent: [] } }
+pub fn Targets.new() -> Targets { Targets { now: 0, last: 0, last_enemy: 0, last_friend: 0, stood: .Unseen, recent: [], side: .Enemy } }
 
 /// How far the search for the nearest looks, in yards.
 pub const SEARCH_YARDS: f32 = 41.0
@@ -113,9 +119,11 @@ pub fn Play.assist(mut p: Play, guid: u64, now_ms: u64, see: See, mut shared: Sh
     its != 0 && see.known(its) && p.select(its, now_ms, see, mut shared, mut notes, mut tx)
 }
 
-/// Whom to look for.
+/// Whom to look for. Members of our party or raid count as they are, also dead ones, and `Any` is every unit.
 @derive(Copy, Eq, Show)
-pub enum Side { Enemy, Friend, EnemyPlayer, FriendPlayer }
+pub enum Side { Enemy, Friend, EnemyPlayer, FriendPlayer, Party, Raid, Any }
+
+priv fn Side.only_players(s: Side) -> bool { s != .Enemy && s != .Friend && s != .Any }
 
 /// The unit has us as its target and is in combat.
 pub fn See.fights_me(s: See, guid: u64) -> bool {
@@ -128,7 +136,7 @@ pub fn See.fights_me(s: See, guid: u64) -> bool {
 pub fn Play.find_near(p: Play, side: Side, now_ms: u64, see: See, shared: Shared) -> Option<u64> {
     let best = Best { guid: 0, rank: 3, score: 0.0 }
     see.objects.each(.Player, { guid => p.weigh(guid, side, now_ms, see, shared, mut best) })
-    if side == .Enemy || side == .Friend { see.objects.each(.Unit, { guid => p.weigh(guid, side, now_ms, see, shared, mut best) }) }
+    if !side.only_players() { see.objects.each(.Unit, { guid => p.weigh(guid, side, now_ms, see, shared, mut best) }) }
     if best.guid == 0 { .None } else { .Some(best.guid) }
 }
 
@@ -137,20 +145,24 @@ pub fn Play.find_near(p: Play, side: Side, now_ms: u64, see: See, shared: Shared
 priv struct Best { guid: u64, rank: u32, score: f32 }
 
 priv fn Play.weigh(p: Play, guid: u64, side: Side, now_ms: u64, see: See, shared: Shared, mut best: Best) {
-    if guid == see.me() { return }
-    // The distance is cheap, and leaves few to look at closely.
-    let .Some(at) = see.objects.position(guid) else { return }
-    let far = apart(at, p.stand.pose())
-    if !(far <= SEARCH_YARDS) || !p.fits(side, guid, see, shared) { return }
-    // Fighting us counts for more than any distance.
-    let ours = side == .Enemy || side == .EnemyPlayer
-    let score = far / SEARCH_YARDS - (if ours && see.fights_me(guid) { 3.0f32 } else { 0.0f32 })
+    let .Some(score) = p.score(guid, side, see, shared) else { return }
     let rank = if guid == p.targets.now { 2u32 } else if p.targets.passed_over(guid, now_ms) { 1u32 } else { 0u32 }
     if rank < best.rank || (rank == best.rank && score < best.score) {
         best.guid = guid
         best.rank = rank
         best.score = score
     }
+}
+
+/// How good a target it is, and lower is better. `.None` for what nobody looks for.
+priv fn Play.score(p: Play, guid: u64, side: Side, see: See, shared: Shared) -> Option<f32> {
+    if guid == see.me() { return .None }
+    // The distance is cheap, and leaves few to look at closely.
+    let far = apart(see.objects.position(guid)?, p.stand.pose())
+    if !(far <= SEARCH_YARDS) || !p.fits(side, guid, see, shared) { return .None }
+    // Fighting us counts for more than any distance.
+    let ours = side == .Enemy || side == .EnemyPlayer
+    .Some(far / SEARCH_YARDS - (if ours && see.fights_me(guid) { 3.0f32 } else { 0.0f32 }))
 }
 
 /// Everyone in view who fights us: who has us as the target in combat, and who swings at us.
@@ -167,6 +179,7 @@ priv fn Targets.passed_over(t: Targets, guid: u64, now_ms: u64) -> bool {
 
 priv fn Play.fits(p: Play, side: Side, guid: u64, see: See, shared: Shared) -> bool {
     if !see.is_unit(guid) { return false }
+    match side { .Any => { return true }, .Party => { return p.in_party(guid) }, .Raid => { return p.in_group(guid) }, _ => () }
     if side == .EnemyPlayer || side == .FriendPlayer { if !see.is_player(guid) { return false } }
     if side == .Enemy || side == .EnemyPlayer {
         if see.looks_dead(guid) || !p.can_attack(guid, see) { return false }
@@ -175,15 +188,58 @@ priv fn Play.fits(p: Play, side: Side, guid: u64, see: See, shared: Shared) -> b
     see.is_player(guid) || !(shared.creature(see.entry(guid)) is .Some(c) && see.tables.is_critter(c.kind))
 }
 
+/// As many of them as `recent` holds.
+const MOST_RECENT: u64 = 32
+
+/// Forgets whom it took too long ago, or while it looked for something else.
+priv fn Targets.look_for(mut t: Targets, side: Side, now_ms: u64) {
+    if t.side != side { t.recent.clear() }
+    t.side = side
+    t.recent.retain({ r => now_ms < r.1 })
+}
+
+priv fn Targets.took(mut t: Targets, guid: u64, now_ms: u64) {
+    t.recent.retain({ r => r.0 != guid })
+    if t.recent.len() < MOST_RECENT { t.recent.push((guid, later(now_ms, RECENT_MS))) }
+}
+
+/// Selects whom `target_near` had before the target of now. With nobody before him it goes on as that does, and
+/// before the first of a round comes the last.
+pub fn Play.target_back(mut p: Play, side: Side, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<u64> {
+    p.targets.look_for(side, now_ms)
+    let here = p.targets.now
+    let came_here = p.targets.passed_over(here, now_ms)
+    p.targets.recent.retain({ r => r.0 != here })
+    let to: u64 = 0
+    while to == 0 && (try p.targets.recent.pop()) is .Ok(r) { if p.score(r.0, side, see, shared) is .Some(_) { to = r.0 } }
+    if to == 0 && came_here {
+        let all: Vec<(f32, u64)> = []
+        see.objects.each(.Player, { guid => if p.score(guid, side, see, shared) is .Some(x) { all.push((x, guid)) } })
+        if !side.only_players() { see.objects.each(.Unit, { guid => if p.score(guid, side, see, shared) is .Some(x) { all.push((x, guid)) } }) }
+        all.retain({ x => x.1 != here })
+        all.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+        all.truncate(MOST_RECENT - 1)
+        if all.is_empty() { to = here } else {
+            p.targets.took(here, now_ms)
+            for x in all { to = x.1; p.targets.took(to, now_ms) }
+        }
+    }
+    if to == 0 { return p.target_near(side, now_ms, see, mut shared, mut notes, mut tx) }
+    p.targets.took(to, now_ms)
+    let _ = p.select(to, now_ms, see, mut shared, mut notes, mut tx)
+    .Some(to)
+}
+
 /// Selects the best target that `find_near` finds.
 pub fn Play.target_near(mut p: Play, side: Side, now_ms: u64, see: See, mut shared: Shared, mut notes: Notes, mut tx: std.bytes.Bytes) -> Option<u64> {
-    p.targets.recent.retain({ r => now_ms < r.1 })
+    p.targets.look_for(side, now_ms)
     let found = p.find_near(side, now_ms, see, shared)
     let .Some(guid) = found else { return .None }
     // Everyone has had a turn: start again.
     if p.targets.passed_over(guid, now_ms) { p.targets.recent.clear() }
-    p.targets.recent.retain({ r => r.0 != guid })
-    if p.targets.recent.len() < 32 { p.targets.recent.push((guid, later(now_ms, RECENT_MS))) }
+    // The way back leads also to one that we chose by hand.
+    else if p.targets.now != 0 && p.targets.now != guid { p.targets.took(p.targets.now, now_ms) }
+    p.targets.took(guid, now_ms)
     let _ = p.select(guid, now_ms, see, mut shared, mut notes, mut tx)
     .Some(guid)
 }

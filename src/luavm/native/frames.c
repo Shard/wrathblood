@@ -355,6 +355,21 @@ int lv_fire_event (lua_State *L) {
   return 0;
 }
 
+/* Whether a frame hears the event. An interface keeps its own lists, and the answer is yes for it. */
+uint32_t lv_hears (uint64_t h, const uint8_t *s, size_t n) {
+  lv_vm *v = (lv_vm *)(uintptr_t)h;
+  lua_State *L = v->cur;
+  int top = lua_gettop(L), k, yes = 0;
+  if (v->ui) return 1;
+  if (!lua_checkstack(L, 8)) return 0;
+  for (k = 0; k < 2 && !yes; k++) {
+    if (k) lua_pushinteger(L, 0); else lua_pushlstring(L, (const char *)s, n);
+    yes = listeners(L, 0) && listener(L, lua_gettop(L), 1) != 0;
+    lua_settop(L, top);
+  }
+  return (uint32_t)yes;
+}
+
 /* What natives have raised, in order. */
 void lv_drain (lua_State *L, lv_vm *v) {
   uint32_t i, n = v->raised;

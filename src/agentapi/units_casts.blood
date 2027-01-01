@@ -3,13 +3,13 @@
 /// From wrathplus-ui/src/script/{wrath_unit_casts,threat,wrath_runes,wrath_totems,shapeshift}.rs and
 /// wrathplus-app-ui/src/{ui_shapeshift,ui_runes,ui_totems}.rs.
 ///
-/// Left out: whether we could interrupt a cast, which is always said to be possible; and the spells of a
-/// shaman's four-totem button.
+/// Whether we could interrupt a cast is from wrathplus-app-world/src/spell/unit_cast.rs. New here: what the server says
+/// of the caster's immunities, and UNIT_SPELLCAST_INTERRUPTIBLE and its opposite, when an aura changes the answer.
 namespace agentapi
 
 /// `UnitCastingInfo` and `UnitChannelInfo`: `name, rank, shown name, icon, start, end, trade skill`, the
-/// times in the milliseconds of `GetTime`; for a cast its number, which its events have too; and that we could
-/// interrupt it. Nothing while the unit does neither.
+/// times in the milliseconds of `GetTime`; for a cast its number, which its events have too; and whether nothing of
+/// ours could interrupt it. Nothing while the unit does neither.
 fn unit_cast_info(mut c: game.Call, m: Mind, vm: luavm.Vm, channel: bool) -> i32 needs { luavm.Lua } {
     let .Some(who) = who_at(c, m, vm, 1) else { return usage(vm, if channel { "UnitChannelInfo(\"unit\")" } else { "UnitCastingInfo(\"unit\")" }) }
     let ours = vm.bytes(1) is .Some(t) && same_text(t, std.bytes.of_str("player"))
@@ -27,44 +27,108 @@ fn unit_cast_info(mut c: game.Call, m: Mind, vm: luavm.Vm, channel: bool) -> i32
     vm.push(lua_ms(c, vm, b.end))
     vm.push_bool(s.attributes(0) & 0x20 != 0)
     if !channel { vm.push(b.count.to_f64()) }
-    vm.push_bool(false)
+    vm.push_bool(m.is_shut(c, who, b))
     if channel { 8 } else { 9 }
+}
+
+// --- What can't be interrupted ------------------------------------------------------------------
+
+/// What we know that ends the casts of others, by the schools of those spells: what interrupts and what silences, and
+/// what does so to all but players.
+@derive(Copy, Eq, Show)
+struct Reach { cuts: u32 = 0, stills: u32 = 0, cuts_beasts: u32 = 0, stills_beasts: u32 = 0 }
+
+// Numbers of the game's: effects, auras and mechanics.
+const APPLIES_AURA: u32 = 6
+const INTERRUPTS: u32 = 68
+const SILENCES: u32 = 27
+const IMMUNE_TO_EFFECT: u32 = 37
+const IMMUNE_TO_AURA: u32 = 38
+const IMMUNE_TO_SCHOOL: u32 = 39
+const IMMUNE_TO_MECHANIC: u32 = 77
+const SILENCED: u32 = 9
+const INTERRUPTED: u32 = 26
+
+fn Reach.learn(mut r: Reach, s: gamedata.Spell) {
+    let school = s.school_mask()
+    for i in 0u64..3 {
+        let .Some(e) = s.effect(i) else { continue }
+        if e.kind() == INTERRUPTS { r.cuts = r.cuts | school } else if e.kind() == APPLIES_AURA && e.aura() == SILENCES { r.stills = r.stills | school }
+    }
+    if s.attributes(7) & 0x800 != 0 { r.cuts_beasts = r.cuts_beasts | school }
+    if s.attributes(7) & 0x1000 != 0 { r.stills_beasts = r.stills_beasts | school }
+}
+
+fn Reach.of(c: game.Call) -> Reach {
+    let r = Reach {}
+    for id in c.game.play.spells.all() { if c.see.spell(id) is .Some(s) { r.learn(s) } }
+    r
+}
+
+/// An aura of the caster's takes from it what the caster is immune to.
+fn Reach.meets(mut r: Reach, aura: gamedata.Spell) {
+    for i in 0u64..3 {
+        let .Some(e) = aura.effect(i) else { continue }
+        if e.kind() != APPLIES_AURA { continue }
+        let what = if e.misc() < 0 { 0xffff_ffffu32 } else { e.misc().to_u32() }
+        match e.aura() {
+            IMMUNE_TO_SCHOOL => r.loses_schools(what),
+            IMMUNE_TO_EFFECT => if what == INTERRUPTS { r.cuts = 0 },
+            IMMUNE_TO_AURA => if what == SILENCES { r.stills = 0 },
+            IMMUNE_TO_MECHANIC => { if what == INTERRUPTED { r.cuts = 0 } else if what == SILENCED { r.stills = 0 } },
+            _ => (),
+        }
+    }
+}
+
+priv fn Reach.loses_schools(mut r: Reach, mask: u32) {
+    r.cuts = r.cuts & ~mask
+    r.stills = r.stills & ~mask
+}
+
+/// Whether a cast of this unit is one that we could end if the unit weren't immune, and is. Who has nothing to end
+/// casts with sees no shield. Only what a silence would prevent has one.
+fn Mind.is_shut(m: Mind, c: game.Call, unit: u64, b: play.Bar) -> bool {
+    let .Some(s) = c.see.spell(b.spell) else { return false }
+    if s.prevention() != 1 || s.attributes(7) & 0x2000 != 0 { return false }
+    let r = m.units.reach ?? Reach.of(c)
+    // Whatever isn't for players joins the rest for all others.
+    if !(wire.kind_of(unit) is .Some(.Player)) {
+        r.cuts = r.cuts | r.cuts_beasts
+        r.stills = r.stills | r.stills_beasts
+    }
+    if r.cuts | r.stills == 0 { return false }
+    r.loses_schools(b.immune[0])
+    if b.immune[1] >> INTERRUPTED & 1 != 0 { r.cuts = 0 }
+    if b.immune[1] >> SILENCED & 1 != 0 { r.stills = 0 }
+    c.game.play.auras.each(unit, c.now, { a => if c.see.spell(a.spell) is .Some(x) { r.meets(x) } })
+    r.cuts | r.stills == 0
+}
+
+/// Remembers whether the cast that somebody with a token has just begun can be interrupted. Of ours nobody asks.
+fn Mind.cast_begins(mut m: Mind, unit: u64, c: game.Call) {
+    m.units.shut.retain({ x => x != unit })
+    if unit == c.see.me() { return }
+    let .Some(b) = c.game.play.casting.bar(unit, c.now) else { return }
+    if m.units.reach is .None { m.units.reach = .Some(Reach.of(c)) }
+    if m.is_shut(c, unit, b) { m.units.shut.push(unit) }
+}
+
+/// An aura of somebody's has come or gone. While he casts, that may change whether we can interrupt him.
+fn Mind.cast_changes(mut m: Mind, unit: u64, c: game.Call) {
+    if unit == c.see.me() { return }
+    let .Some(b) = c.game.play.casting.bar(unit, c.now) else { return }
+    if !has_bar(c, unit, b.spell, b.channel) || tokens_of(c, m, unit).is_empty() { return }
+    let now = m.is_shut(c, unit, b)
+    if now == m.units.shut.any({ x => x == unit }) { return }
+    if now { m.units.shut.push(unit) } else { m.units.shut.retain({ x => x != unit }) }
+    m.for_tokens(if now { "UNIT_SPELLCAST_NOT_INTERRUPTIBLE" } else { "UNIT_SPELLCAST_INTERRUPTIBLE" }, unit, c)
 }
 
 // --- Threat -------------------------------------------------------------------------------------
 
-/// How a creature sees one of its enemies: as an amount, and as a part of the first one's in per cent.
-@derive(Copy)
-priv struct Hate { first: bool, status: u32, raw: u32, value: i32 }
-
-/// One value as a part of the first one's, 250 per cent at most. Both can be negative.
-priv fn part_of(value: i32, first: i32) -> u32 {
-    if first == 0 { return 100 }
-    if value <= 0 { return 0 }
-    let q = value.to_i64() * 100 / first.to_i64()
-    if q < 0 { (q & 0xff).to_u32() } else { std.num.min(q, 250).to_u32() }
-}
-
-priv fn hate(c: game.Call, unit: u64, mob: u64) -> Option<Hate> {
-    if unit == 0 || mob == 0 { return .None }
-    let fight = c.game.play.combat
-    let value = fight.threat(mob, unit).to_i32()
-    let first = fight.hates_most(mob)
-    if value == 0 && first != unit { return .None }
-    // Nobody is said to be the first: it is on the list, and that's all.
-    if first == 0 { return .Some(Hate { first: false, status: 0, raw: 0, value: 0 }) }
-    let most = fight.threat(mob, first).to_i32()
-    if first != unit {
-        let raw = part_of(value, most)
-        return .Some(Hate { first: false, status: if raw >= 100 { 1 } else { 0 }, raw, value })
-    }
-    // The first one is safe unless somebody else is as high.
-    let close = false
-    for kind in [fields.Kind.Player, fields.Kind.Unit] {
-        c.see.objects.each(kind, { g => if g != unit && fight.threat(mob, g) != 0 && part_of(fight.threat(mob, g).to_i32(), most) >= 100 { close = true } })
-    }
-    .Some(Hate { first: true, status: if close { 2 } else { 3 }, raw: 100, value })
-}
+/// All frames that warn of threat look again.
+fn Mind.threat_anew(mut m: Mind, at: u64) { for e in ["UNIT_THREAT_SITUATION_UPDATE", "UNIT_THREAT_LIST_UPDATE"] { m.events.add(e, at) } }
 
 priv fn place_of(c: game.Call, who: u64) -> Option<world.Pose> { if who == c.see.me() { .Some(c.game.play.stand.pose()) } else { c.see.objects.position(who) } }
 
@@ -89,7 +153,7 @@ priv fn token_at(c: game.Call, m: Mind, vm: luavm.Vm, at: i32) -> Option<u64> ne
 /// `UnitDetailedThreatSituation(unit, mob) -> is first, 0 .. 3, scaled per cent, raw per cent, value`
 fn unit_threat_details(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let (.Some(unit), .Some(mob)) = (token_at(c, m, vm, 1), token_at(c, m, vm, 2)) else { return usage(vm, "UnitDetailedThreatSituation(\"unit\" [, \"mob\"])") }
-    let .Some(h) = hate(c, unit, mob) else { return 0 }
+    let .Some(h) = c.game.play.combat.hate(mob, unit) else { return 0 }
     put_flag(vm, h.first)
     vm.push(h.status.to_f64())
     // Those near it take it over at 110 per cent, and others at 130.
@@ -104,15 +168,11 @@ fn unit_threat_details(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { l
 fn unit_threat_situation(mut c: game.Call, m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let how = "UnitThreatSituation(\"unit\" [, \"mob\"])"
     let .Some(unit) = token_at(c, m, vm, 1) else { return usage(vm, how) }
-    let worst: Option<u32> = .None
+    let worst: Option<u8> = .None
     if vm.count() >= 2 && !(vm.kind(2) is .Nil) {
         let .Some(mob) = token_at(c, m, vm, 2) else { return usage(vm, how) }
-        if hate(c, unit, mob) is .Some(h) { worst = .Some(h.status) }
-    } else {
-        let mobs: Vec<u64> = []
-        c.see.objects.each(.Unit, { g => if c.game.play.combat.hates_most(g) != 0 { mobs.push(g) } })
-        for mob in mobs { if hate(c, unit, mob) is .Some(h) && (worst is .None || (worst is .Some(w) && h.status > w)) { worst = .Some(h.status) } }
-    }
+        if c.game.play.combat.hate(mob, unit) is .Some(h) { worst = .Some(h.status) }
+    } else if unit != 0 { worst = c.game.play.combat.danger(unit) }
     if worst is .Some(w) { number(vm, w.to_f64()) } else { 0 }
 }
 
