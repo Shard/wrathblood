@@ -5,7 +5,9 @@
 /// only where the client has lines to show, or everywhere with `all` on: `.None` then means that
 /// nobody kept them. Unlike WrathPlus, and like the game (0x5487d0), a line of another phase doesn't
 /// count: a third of the table is about two battles that nearly nobody is in, in the middle of zones
-/// where everybody walks. The arena's seasons are two such counters, and are kept in every zone, as the
+/// where everybody walks. Of a place that would have lines in another phase only the counters that those lines
+/// show are kept, which the server seldom sends, and when the phase changes the lines are there (0x513960).
+/// The arena's seasons are two such counters, and are kept in every zone, as the
 /// game's arena window asks for them anywhere (ui_battlefield.rs). So are the three about Wintergrasp, whose next
 /// battle the map's window tells in every zone. `$w` in the texts of NPCs is filled in by
 /// agentapi/things_words.blood.
@@ -13,7 +15,7 @@ namespace play
 
 @derive(Copy, Eq, Show)
 pub enum ScoreNote {
-    /// We came to a zone with lines, or left the last.
+    /// We came to a zone or a phase with lines, or left the last.
     Came, Gone,
     /// A counter changed.
     Changed { id: u32, value: i32 },
@@ -25,6 +27,8 @@ pub struct ScoreLines {
     pub all: bool,
     /// The phases we are in, a bit for each.
     phase: u32,
+    /// Where the last counters were for.
+    at: Option<Spot>,
     /// The arena's season, and the one before it. 0 between two seasons, and before the server says.
     pub season: u8,
     pub last_season: u8,
@@ -40,7 +44,7 @@ const SIEGE_QUEUE: u32 = 0x1117
 const SIEGE_WAITS: u32 = 0xed9
 const SIEGE_NEXT: u32 = 0x1102
 
-pub fn ScoreLines.new() -> ScoreLines { ScoreLines { zone: .None, all: false, phase: 1, season: 0, last_season: 0, siege_queue: false, siege_waits: false, siege_next: 0 } }
+pub fn ScoreLines.new() -> ScoreLines { ScoreLines { zone: .None, all: false, phase: 1, at: .None, season: 0, last_season: 0, siege_queue: false, siege_waits: false, siege_next: 0 } }
 
 /// The counters that are kept in every zone.
 priv fn ScoreLines.note_kept(mut s: ScoreLines, x: proto.states.State) {
@@ -55,7 +59,10 @@ priv fn ScoreLines.note_kept(mut s: ScoreLines, x: proto.states.State) {
     }
 }
 
-priv struct ZoneScore { map: u32, zone: u32, area: u32, states: Vec<proto.states.State> }
+@derive(Copy)
+struct Spot { map: u32, zone: u32, area: u32 }
+
+priv struct ZoneScore { states: Vec<proto.states.State> }
 
 /// More counters than any zone has.
 const MOST_STATES: u64 = 2000
@@ -75,34 +82,46 @@ pub fn ScoreLines.packet(mut s: ScoreLines, op: u16, body: [u8], mut notes: Note
             s.siege_waits = false
             s.siege_next = 0
             w.each({ x => s.note_kept(x) })
-            if !s.all && !has_lines(w.map, w.zone, w.area, s.phase, see) {
-                if s.zone is .Some(_) { notes.add(.Scores(.Gone)) }
-                s.zone = .None
+            let had = s.shows(see)
+            s.at = .Some(Spot { map: w.map, zone: w.zone, area: w.area })
+            s.zone = .None
+            if s.all || s.shows(see) {
+                let z = ZoneScore { states: Vec.with_capacity(std.num.min(w.count, MOST_STATES)) }
+                w.each({ x => if z.states.len() < MOST_STATES { z.states.push(x) } })
+                s.zone = .Some(Box.new(move z))
+                notes.add(.Scores(.Came))
                 return true
             }
-            let z = ZoneScore { map: w.map, zone: w.zone, area: w.area, states: Vec.with_capacity(std.num.min(w.count, MOST_STATES)) }
-            w.each({ x => if z.states.len() < MOST_STATES { z.states.push(x) } })
-            s.zone = .Some(Box.new(move z))
-            notes.add(.Scores(.Came))
+            let later = s.shown_elsewhen(see)
+            if !later.is_empty() { w.each({ x => if later.contains(x.id) { let _ = s.write_state(x) } }) }
+            if had { notes.add(.Scores(.Gone)) }
         },
         wire.SMSG_UPDATE_WORLD_STATE => {
             let .Some(x) = proto.states.read_state(body) else { return notes.spoiled() }
             s.note_kept(x)
-            let news = false
-            alter(mut s.zone, { mut z => news = z.write(x) })
-            if news { notes.add(.Scores(.Changed { id: x.id, value: x.value.to_i32() })) }
+            if !s.all && !s.shows(see) && !s.shown_elsewhen(see).contains(x.id) { return true }
+            if s.write_state(x) { notes.add(.Scores(.Changed { id: x.id, value: x.value.to_i32() })) }
         },
         wire.SMSG_SET_PHASE_SHIFT => {
-            // The counters of a zone that has lines only from now on come with the next zone.
             let .Some(phase) = proto.states.read_word(body) else { return notes.spoiled() }
+            if phase == s.phase { return true }
+            let had = s.shows(see)
             s.phase = phase
+            if s.shows(see) { notes.add(.Scores(.Came)) } else if had { notes.add(.Scores(.Gone)) }
         },
         _ => return false,
     }
     true
 }
 
-/// Whether it was something new.
+/// Keeps a counter. Whether it was something new.
+priv fn ScoreLines.write_state(mut s: ScoreLines, x: proto.states.State) -> bool {
+    if s.zone is .None { s.zone = .Some(Box.new(ZoneScore { states: [] })) }
+    let news = false
+    alter(mut s.zone, { mut z => news = z.write(x) })
+    news
+}
+
 priv fn ZoneScore.write(mut z: ZoneScore, x: proto.states.State) -> bool {
     if z.states.find_index({ y => y.id == x.id }) is .Some(i) {
         if z.states[i].value == x.value { return false }
@@ -114,22 +133,35 @@ priv fn ZoneScore.write(mut z: ZoneScore, x: proto.states.State) -> bool {
     x.value != 0u32
 }
 
-/// Whether a row of WorldStateUI belongs to this place.
-priv fn is_here(r: gamedata.Row, map: u32, zone: u32, area: u32, phase: u32) -> bool {
-    (r.u32(3) == 0u32 || (r.u32(3) & phase) != 0u32) && (r.u32(1) == 0xffff_ffffu32 || r.u32(1) == map) && (r.u32(2) == 0u32 || r.u32(2) == zone || r.u32(2) == area)
-}
+/// Whether a row of WorldStateUI belongs to this place, and to one of these phases.
+priv fn Spot.has(p: Spot, r: gamedata.Row) -> bool { (r.u32(1) == 0xffff_ffffu32 || r.u32(1) == p.map) && (r.u32(2) == 0u32 || r.u32(2) == p.zone || r.u32(2) == p.area) }
+priv fn in_phase(r: gamedata.Row, phase: u32) -> bool { r.u32(3) == 0u32 || (r.u32(3) & phase) != 0u32 }
 
 priv fn is_line(r: gamedata.Row) -> bool { r.u32(40) != SCORE_COLUMN && r.u32(40) <= SCORE_TIMER }
 
-fn has_lines(map: u32, zone: u32, area: u32, phase: u32, see: See) -> bool {
+fn Spot.has_lines(p: Spot, phase: u32, see: See) -> bool {
     let rows = see.tables.table(.ScoreLines)
-    for i in 0u64..rows.len() {
-        if rows.at(i) is .Some(r) && is_line(r) && is_here(r, map, zone, area, phase) { return true }
-    }
+    for i in 0u64..rows.len() { if rows.at(i) is .Some(r) && is_line(r) && p.has(r) && in_phase(r, phase) { return true } }
     false
 }
 
-/// A counter. One the server didn't send is 0, and `.None` means that this zone's aren't kept.
+priv fn ScoreLines.shows(s: ScoreLines, see: See) -> bool { s.at is .Some(p) && p.has_lines(s.phase, see) }
+
+/// The counters in the lines that this place has in other phases. Few places have any.
+priv fn ScoreLines.shown_elsewhen(s: ScoreLines, see: See) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let .Some(p) = s.at else { return ids }
+    let rows = see.tables.table(.ScoreLines)
+    for i in 0u64..rows.len() {
+        let .Some(r) = rows.at(i) else { break }
+        if r.u32(3) == 0u32 || in_phase(r, s.phase) || !is_line(r) || !p.has(r) { continue }
+        for k in [39u64, 60, 61, 62] { if r.u32(k) != 0 && !ids.contains(r.u32(k)) { ids.push(r.u32(k)) } }
+        for k in [5u64, 22] { each_part(r.local(k), { part => if part is .Counter(id) && !ids.contains(id) { ids.push(id) } }) }
+    }
+    ids
+}
+
+/// A counter. One the server didn't send is 0, and `.None` means that none of this zone is kept.
 pub fn ScoreLines.value(s: ScoreLines, id: u32) -> Option<i32> {
     let .Some(b) = s.zone else { return .None }
     .Some(b.view_of()[0].value(id))
@@ -141,11 +173,7 @@ priv fn ZoneScore.value(z: ZoneScore, id: u32) -> i32 {
 }
 
 /// The map and zone the counters belong to.
-pub fn ScoreLines.place(s: ScoreLines) -> Option<(u32, u32)> {
-    let .Some(b) = s.zone else { return .None }
-    let z = b.view_of()[0]
-    .Some((z.map, z.zone))
-}
+pub fn ScoreLines.place(s: ScoreLines) -> Option<(u32, u32)> { if s.at is .Some(p) { .Some((p.map, p.zone)) } else { .None } }
 
 /// A line at the top of the screen.
 @derive(Copy)
@@ -162,25 +190,26 @@ pub struct ScoreLine {
 
 /// Each line of the place we are in, in the order of the table.
 pub fn ScoreLines.each(s: ScoreLines, see: See, on: |ScoreLine| -> ()) {
-    let .Some(b) = s.zone else { return }
-    let z = b.view_of()[0]
+    let .Some(p) = s.at else { return }
     let rows = see.tables.table(.ScoreLines)
     for i in 0u64..rows.len() {
         let .Some(r) = rows.at(i) else { return }
-        if !is_line(r) || !is_here(r, z.map, z.zone, z.area, s.phase) { continue }
-        let state = if r.u32(39) == 0u32 { 1 } else { z.value(r.u32(39)) }
-        on(ScoreLine { row: r, kind: r.u32(40), state, extra: [z.value(r.u32(60)), z.value(r.u32(61)), z.value(r.u32(62))] })
+        if !is_line(r) || !p.has(r) || !in_phase(r, s.phase) { continue }
+        let state = if r.u32(39) == 0u32 { 1 } else { s.value(r.u32(39)) ?? 0 }
+        on(ScoreLine { row: r, kind: r.u32(40), state, extra: [s.value(r.u32(60)) ?? 0, s.value(r.u32(61)) ?? 0, s.value(r.u32(62)) ?? 0] })
     }
 }
 
-/// Writes a line's text with the counters in it. `%1776w` stands for counter 1776; another `%` for
-/// itself, and digits behind it are lost. The game has room for 255 bytes.
-pub fn ScoreLines.write(s: ScoreLines, text: [u8], mut out: std.bytes.Bytes) {
-    let end = out.len() + 255
+/// A byte of a line's text, or a counter in it.
+@derive(Copy)
+priv enum Part { Byte(u8), Counter(u32) }
+
+/// `%1776w` stands for counter 1776; another `%` for itself, and digits behind it are lost.
+priv fn each_part(text: [u8], on: |Part| -> ()) {
     let i: u64 = 0
-    while i < text.len() && out.len() < end {
+    while i < text.len() {
         if text[i] != 0x25u8 {
-            out.push_byte(text[i])
+            on(.Byte(text[i]))
             i += 1
             continue
         }
@@ -192,11 +221,21 @@ pub fn ScoreLines.write(s: ScoreLines, text: [u8], mut out: std.bytes.Bytes) {
             i += 1
         }
         if i < text.len() && (text[i] == 0x77u8 || text[i] == 0x57u8) {
-            let value = if id > 0xffff_ffff { 0 } else { s.value(id.to_u32()) ?? 0 }
-            for x in std.bytes.of_str("${value}") { if out.len() < end { out.push_byte(x) } }
+            on(.Counter(if id > 0xffff_ffff { 0 } else { id.to_u32() }))
             i += 1
-        } else { out.push_byte(0x25u8) }
+        } else { on(.Byte(0x25u8)) }
     }
+}
+
+/// Writes a line's text with the counters in it. The game has room for 255 bytes.
+pub fn ScoreLines.write(s: ScoreLines, text: [u8], mut out: std.bytes.Bytes) {
+    let end = out.len() + 255
+    each_part(text, { part =>
+        match part {
+            .Byte(x) => if out.len() < end { out.push_byte(x) },
+            .Counter(id) => for x in std.bytes.of_str("${s.value(id) ?? 0}") { if out.len() < end { out.push_byte(x) } },
+        }
+    })
 }
 
 /// The columns that a battle's score board has beside the usual, by their rows in WorldStateUI: the
