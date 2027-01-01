@@ -11,8 +11,9 @@
 /// flag, and COMBAT_LOG_EVENT goes to Lua's frames only and not into the log of `GET /events`, where every
 /// entry would stand twice.
 ///
-/// Left out: the list of past entries behind CombatLogGetCurrentEntry and its kin. Nobody could afford it
-/// for thousands of clients, and handlers get the entry as arguments.
+/// Only a session with a window keeps past entries, for CombatLogGetCurrentEntry and its kin: the last
+/// 1000 at most, where the client keeps all of the retention time. Nobody could afford it for thousands
+/// of clients, and handlers get the entry as arguments.
 namespace agentapi
 
 const AS_MINE: u32 = 0x1
@@ -203,7 +204,11 @@ fn Mind.struck(mut m: Mind, b: game.Blow, mut c: game.Call) {
     if word == "" { return }
     m.tell_floating(b, mut c)
     let s = Sides { by: log_name(mut c, b.by), to: log_name(mut c, b.to), by_flags: log_flags(c, m, b.by, b.marks & game.BY_TARGET != 0u8), to_flags: log_flags(c, m, b.to, b.marks & game.TO_TARGET != 0u8) }
-    if m.units.listens && m.units.admits(word, b, s, c) {
+    if m.setting.windows {
+        m.past_of_now(c.now)
+        m.agents.front[0].past.push(PastBlow { blow: b, word: word.clone(), at_ms: c.now, by_flags: s.by_flags, to_flags: s.to_flags, by: s.by.view_of().to_vec(), to: s.to.view_of().to_vec() })
+    }
+    if m.units.listens && m.units.admits(word, b, s.by_flags, s.to_flags, c) {
         m.events.add_unlogged("COMBAT_LOG_EVENT", c.now)
         m.log_args(word, b, s, c)
     }
@@ -305,6 +310,132 @@ fn UnitsMind.learn_time(mut u: UnitsMind, now_ms: u64, unix: i64, listens: bool)
     u.listens = listens
 }
 
+// --- Past entries -------------------------------------------------------------------------------
+
+/// How many entries a window's session keeps. The window of the log shows 300.
+const MOST_PAST: u64 = 1000
+
+/// What it takes to tell an entry again.
+struct PastBlow { blow: game.Blow, word: str, at_ms: u64, by_flags: u32, to_flags: u32, by: Vec<u8>, to: Vec<u8> }
+
+/// The last entries, each at its number modulo `MOST_PAST`. `oldest` and `next` are numbers, and so is
+/// `at`, the entry that Lua stands on.
+struct PastLog { all: Vec<PastBlow> = [], oldest: u64 = 0, next: u64 = 0, at: Option<u64> = .None }
+
+fn PastLog.push(mut p: PastLog, move x: PastBlow) {
+    let i = p.next % MOST_PAST
+    if i == p.all.len() { p.all.push(move x) } else { p.all[i] = move x }
+    p.next += 1
+    if p.next - p.oldest > MOST_PAST { p.oldest = p.next - MOST_PAST }
+}
+
+fn PastLog.has(p: PastLog, seq: u64) -> bool { seq >= p.oldest && seq < p.next }
+
+/// Lets those go that are older than the retention time.
+fn PastLog.keep_for(mut p: PastLog, seconds: u64, now_ms: u64) {
+    while p.oldest < p.next && now_ms.saturating_sub(p.all[p.oldest % MOST_PAST].at_ms) > seconds.saturating_mul(1000) { p.oldest += 1 }
+}
+
+/// The CVar `combatLogRetentionTime`, in seconds.
+priv fn retention(m: Mind) -> u64 {
+    let .Some(v) = cvar_of(m, "combatLogRetentionTime") else { return 300 }
+    let n: u64 = 0
+    for d in std.bytes.of_str(v) {
+        if d < 0x30u8 || d > 0x39u8 || n > 100_000_000 { break }
+        n = n * 10 + (d - 0x30u8).to_u64()
+    }
+    n
+}
+
+/// Makes the log ready to be looked at: what is too old is gone.
+priv fn Mind.past_of_now(mut m: Mind, now_ms: u64) {
+    m.need_front()
+    let seconds = retention(m)
+    m.agents.front[0].past.keep_for(seconds, now_ms)
+}
+
+/// Whether the filters let an entry that is there through, or nobody asks them.
+priv fn Mind.shows(m: Mind, seq: u64, all: bool, c: game.Call) -> bool {
+    if all { return true }
+    let x = m.agents.front[0].past.all[seq % MOST_PAST]
+    m.units.admits(x.word, x.blow, x.by_flags, x.to_flags, c)
+}
+
+/// The entry `n` steps of those that show from `from` on, which is the first step when it shows.
+priv fn Mind.walk_past(m: Mind, from: u64, n: u64, forward: bool, all: bool, c: game.Call) -> Option<u64> {
+    let seq = from
+    let left = n
+    while m.agents.front[0].past.has(seq) {
+        if m.shows(seq, all, c) {
+            if left == 0 { return .Some(seq) }
+            left -= 1
+        }
+        if forward { seq += 1 } else if seq == 0 { break } else { seq -= 1 }
+    }
+    .None
+}
+
+/// `CombatLogGetNumEntries([ignoreFilter])`
+fn log_count(mut m: Mind, c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.past_of_now(c.now)
+    let all = vm.truth(1)
+    let n: u64 = 0
+    for seq in m.agents.front[0].past.oldest..m.agents.front[0].past.next { if m.shows(seq, all, c) { n += 1 } }
+    number(vm, n.to_f64())
+}
+
+/// `CombatLogSetCurrentEntry(index[, ignoreFilter])`: 1 is the oldest, 0 the newest, -n the nth before it.
+fn log_set_entry(mut m: Mind, c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "CombatLogSetCurrentEntry(index [,ignoreFilter])") }
+    m.past_of_now(c.now)
+    let (oldest, next) = (m.agents.front[0].past.oldest, m.agents.front[0].past.next)
+    let at = if n >= 1 { m.walk_past(oldest, (n - 1).to_u64(), true, vm.truth(2), c) } else { m.walk_past(next.saturating_sub(1), (0 - n).to_u64(), false, vm.truth(2), c) }
+    m.agents.front[0].past.at = at
+    flag(vm, at is .Some(_))
+}
+
+/// `CombatLogAdvanceEntry(count[, ignoreFilter])`: running off either end leaves no entry. One that the filters
+/// hide by now is no step, so that from there one goes a step further.
+fn log_advance(mut m: Mind, c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = whole(vm.num(1)) else { return usage(vm, "CombatLogAdvanceEntry(count [,ignoreFilter])") }
+    m.past_of_now(c.now)
+    if n != 0 && m.agents.front[0].past.at is .Some(from) {
+        let at = m.walk_past(from, (if n > 0 { n } else { 0 - n }).to_u64(), n > 0, vm.truth(2), c)
+        m.agents.front[0].past.at = at
+    }
+    flag(vm, m.agents.front[0].past.at is .Some(at) && m.agents.front[0].past.has(at))
+}
+
+/// `CombatLogGetCurrentEntry()`: the arguments of its event, or nothing.
+fn log_entry(mut m: Mind, mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    m.past_of_now(c.now)
+    let .Some(seq) = m.agents.front[0].past.at else { return 0 }
+    if !m.agents.front[0].past.has(seq) { return 0 }
+    let PastBlow { blow, word, at_ms, by_flags, to_flags, by, to } = m.agents.front[0].past.all[seq % MOST_PAST].clone()
+    // Its arguments are made as those of an event, which is taken out again.
+    let waiting = std.mem.replace(mut m.events, Events {})
+    m.events.add("", at_ms)
+    m.log_args(word, blow, Sides { by: std.bytes.Bytes.from_vec(move by), to: std.bytes.Bytes.from_vec(move to), by_flags, to_flags }, c)
+    let one = std.mem.replace(mut m.events, move waiting)
+    one.ahead_ms = m.units.ahead_ms
+    one.push(0, goods, vm).to_i32()
+}
+
+fn log_clear(mut m: Mind) -> i32 {
+    if !m.agents.front.is_empty() { m.agents.front[0].past = PastLog {} }
+    0
+}
+
+/// `CombatLogSetRetentionTime(seconds)`
+fn log_set_retention(mut m: Mind, c: game.Call, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
+    let .Some(n) = nearest_whole(vm.num(1)) else { return usage(vm, "CombatLogSetRetentionTime(seconds)") }
+    let value = "${std.num.max(n, 0)}"
+    if !m.settings().is_empty() { let _ = m.set("combatLogRetentionTime", value) }
+    else if m.agents.cvars.find_index({ v => v.name == "combatLogRetentionTime" }) is .Some(i) { m.agents.cvars[i].value = value }
+    else if m.agents.cvars.len() < 256 { m.agents.cvars.push(CVar { name: "combatLogRetentionTime", value }) }
+    0
+}
+
 // --- Filters ------------------------------------------------------------------------------------
 
 /// What `CombatLogAddFilter` lets through to COMBAT_LOG_EVENT.
@@ -327,11 +458,11 @@ fn is_kind_of_unit(v: u32) -> bool { v & 0xffff_0000 != 0 || (v & 0xf != 0 && v 
 priv fn LogSide.takes(x: LogSide, who: u64, flags: u32) -> bool { match x { .Who(g) => g == who, .Flags(f) => is_kind_of_unit(f & flags) } }
 
 /// Without any filter everything gets through.
-priv fn UnitsMind.admits(u: UnitsMind, word: str, b: game.Blow, s: Sides, c: game.Call) -> bool {
+priv fn UnitsMind.admits(u: UnitsMind, word: str, b: game.Blow, by_flags: u32, to_flags: u32, c: game.Call) -> bool {
     if u.filters.is_empty() { return true }
     for f in u.filters {
         if !f.every && !f.events.contains(" $word ") { continue }
-        if !f.by.takes(b.by, s.by_flags) || !f.to.takes(b.to, s.to_flags) { continue }
+        if !f.by.takes(b.by, by_flags) || !f.to.takes(b.to, to_flags) { continue }
         let spell = if b.kind == .World { 0 } else { b.spell }
         if f.spell != 0 && f.spell != spell { continue }
         if !f.spell_name.is_empty() && !(c.see.spell(spell) is .Some(x) && same_text(x.name(), f.spell_name)) { continue }
