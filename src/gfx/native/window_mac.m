@@ -7,12 +7,15 @@
 #include "gx.h"
 
 // The kinds are window.blood's.
-enum { CLOSE = 1, RESIZED, FOCUS, KEY_DOWN, KEY_UP, TEXT, MOVED, BUTTON_DOWN, BUTTON_UP, WHEEL };
+enum { CLOSE = 1, RESIZED, FOCUS, KEY_DOWN, KEY_UP, TEXT, MOVED, BUTTON_DOWN, BUTTON_UP, WHEEL, COMPOSING };
 enum { SHIFT = 1, CONTROL = 2, ALT = 4, COMMAND = 8, REPEAT = 16 };
 typedef struct { uint32_t kind, key, mods, number; float x, y, dx, dy; } GxEvent;
 
 #define QUEUE 512
 #define WINDOWS 8
+// Of the clipboard, and of what an input method is composing.
+#define MOST_TEXT (1u << 20)
+#define MOST_MARKED 256u
 
 typedef struct {
     uint64_t id;
@@ -24,6 +27,9 @@ typedef struct {
     uint32_t w, h;                 // the size last told
     uint32_t flags;                // the modifier keys last seen
     bool held, hidden;
+    bool typing;                   // keys are for a text, and go through the system's input methods
+    __strong NSPasteboard *board;  // the clipboard of a window that stays hidden: not the user's
+    GxEvent kept;                  // the key that an input method has, in case it hands it back
 } Window;
 
 static Window windows[WINDOWS];
@@ -77,9 +83,28 @@ static const uint8_t usb[128] = {
 // No event that a program makes can say how far the mouse went, so gx_window_pretend says it here.
 static NSPoint pretended;
 
-@interface GxView : NSView <NSWindowDelegate, CALayerDelegate>
+@interface GxView : NSView <NSWindowDelegate, CALayerDelegate, NSTextInputClient>
 @property (nonatomic) Window *owner;
+// What an input method or a dead key has begun and not finished. "" for nothing.
+@property (nonatomic, copy) NSString *marked;
+// Where the text goes, in the view's points: the input method's own windows go beside it.
+@property (nonatomic) NSRect at;
+- (void)composed:(NSString *)s;
 @end
+
+// A text that is no longer than that, cut between two characters.
+static NSString *short_of(NSString *s) {
+    return s.length > MOST_MARKED ? [s substringToIndex:[s rangeOfComposedCharacterSequenceAtIndex:MOST_MARKED].location] : [s copy];
+}
+// Each character that a program may take: not the control ones, nor Apple's private ones for arrows
+// and the like.
+static void push_text(Window *w, NSString *s) {
+    NSData *t = [short_of(s) dataUsingEncoding:NSUTF32LittleEndianStringEncoding allowLossyConversion:YES];
+    const uint32_t *c = t.bytes;
+    for (NSUInteger i = 0; i < t.length / 4; i++)
+        if (c[i] >= 32 && c[i] != 127 && !(c[i] >= 0xf700 && c[i] < 0xf900)) push(w, (GxEvent){ .kind = TEXT, .number = c[i] });
+}
+static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString class]] ? [s string] : (NSString *)s; }
 
 @implementation GxView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
@@ -109,14 +134,52 @@ static NSPoint pretended;
     GxEvent k = { .kind = KEY_DOWN, .key = e.keyCode < 128 ? usb[e.keyCode] : 0, .mods = mods_of(e.modifierFlags) | (e.isARepeat ? REPEAT : 0) };
     NSString *plain = [e charactersByApplyingModifiers:0];
     if (plain.length == 1 && [plain characterAtIndex:0] >= 32 && [plain characterAtIndex:0] < 0xf700) k.number = [plain characterAtIndex:0];
-    if (k.key) push(_owner, k);
-    if (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return;
-    NSData *t = [e.characters dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
-    const uint32_t *c = t.bytes;
-    for (NSUInteger i = 0; i < t.length / 4; i++) {
-        // Not the control characters, nor Apple's private ones for arrows and the like.
-        if (c[i] >= 32 && c[i] != 127 && !(c[i] >= 0xf700 && c[i] < 0xf900)) push(_owner, (GxEvent){ .kind = TEXT, .number = c[i] });
-    }
+    bool order = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    bool typing = _owner && _owner->typing && !order;
+    // While something is being composed its keys are the input method's: Enter takes a word, Backspace
+    // undoes a letter. Those it hands back come through doCommandBySelector:.
+    bool composing = typing && self.hasMarkedText;
+    if (_owner) _owner->kept = composing ? k : (GxEvent){ 0 };
+    if (k.key && !composing) push(_owner, k);
+    if (order) return;
+    if (typing) [self interpretKeyEvents:@[ e ]];
+    else push_text(_owner, e.characters);
+    if (_owner) _owner->kept = (GxEvent){ 0 };
+}
+
+// ---- NSTextInputClient: dead keys and input methods ----
+
+- (void)composed:(NSString *)s {
+    bool had = _marked.length != 0;
+    _marked = short_of(s);
+    if (had || _marked.length) push(_owner, (GxEvent){ .kind = COMPOSING });
+}
+- (void)insertText:(id)s replacementRange:(NSRange)r {
+    (void)r;
+    [self composed:@""];
+    push_text(_owner, plain_of(s));
+}
+- (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)r { (void)sel; (void)r; [self composed:plain_of(s)]; }
+// What was marked stays, as it is.
+- (void)unmarkText {
+    NSString *s = _marked;
+    [self composed:@""];
+    if (s.length) push_text(_owner, s);
+}
+- (BOOL)hasMarkedText { return _marked.length != 0; }
+- (NSRange)markedRange { return _marked.length ? NSMakeRange(0, _marked.length) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)selectedRange { return NSMakeRange(_marked.length, 0); }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a { (void)r; (void)a; return nil; }
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
+    (void)r; (void)a;
+    return [self.window convertRectToScreen:[self convertRect:_at toView:nil]];
+}
+// A key that is no text, such as an arrow. It has been told of, unless an input method had it first.
+- (void)doCommandBySelector:(SEL)s {
+    (void)s;
+    if (_owner && _owner->kept.kind) { push(_owner, _owner->kept); _owner->kept = (GxEvent){ 0 }; }
 }
 - (void)keyUp:(NSEvent *)e {
     uint32_t key = e.keyCode < 128 ? usb[e.keyCode] : 0;
@@ -181,6 +244,9 @@ static GxApp *app_delegate;
 static void start(bool quiet) {
     [NSApplication sharedApplication];
     if (!app_delegate) {
+        // A letter that is held down comes again and again, as in the game. Else the system's menu of accents
+        // would open for it. Who has asked his system for that menu everywhere still gets it.
+        [NSUserDefaults.standardUserDefaults registerDefaults:@{ @"ApplePressAndHoldEnabled": @NO }];
         app_delegate = [GxApp new];
         NSApp.delegate = app_delegate;
         NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
@@ -234,13 +300,14 @@ uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, 
             GxView *view = [[GxView alloc] initWithFrame:r];
             view.wantsLayer = YES;
             view.owner = x;
+            view.marked = @"";
             x->window = window;
             x->view = view;
             window.contentView = view;
             window.delegate = view;
             [window makeFirstResponder:view];
             [window center];
-            if (how == 2) x->apart = [CAMetalLayer layer];
+            if (how == 2) { x->apart = [CAMetalLayer layer]; x->board = [NSPasteboard pasteboardWithUniqueName]; }
             else if (how == 1) [window orderBack:nil];
             else { [window makeKeyAndOrderFront:nil]; [NSApp activate]; }
             [view tell];
@@ -332,8 +399,60 @@ void gx_window_close(uint64_t window) {
         ((GxView *)x->view).owner = NULL;
         x->window.delegate = nil;
         [x->window close];
+        [x->board releaseGlobally];
         *x = (Window){ 0 };
         pump(NSDate.distantPast);        // so that it leaves the screen now
+    }
+}
+
+// ---- text ----
+
+// Whether the keys are for a text, and where it is: pixels from the top left.
+void gx_window_typing(uint64_t window, int32_t on, float left, float top, float w, float h) {
+    Window *x = find(window);
+    if (!x) return;
+    @autoreleasepool {
+        GxView *view = (GxView *)x->view;
+        CGFloat scale = x->window.backingScaleFactor;
+        view.at = NSMakeRect(left / scale, (x->h - top - h) / scale, w / scale, h / scale);
+        if (!on && x->typing && view.hasMarkedText) { [view composed:@""]; [view.inputContext discardMarkedText]; }
+        x->typing = on != 0;
+    }
+}
+
+// The text's UTF-8 into `out`, as much as it holds, and how long all of it is.
+static size_t give(NSString *s, uint8_t *out, size_t cap) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    size_t n = d.length < MOST_TEXT ? d.length : MOST_TEXT;
+    if (cap && n) memcpy(out, d.bytes, n < cap ? n : cap);
+    return n;
+}
+
+size_t gx_window_composing(uint64_t window, uint8_t *out, size_t cap) {
+    Window *x = find(window);
+    if (!x) return 0;
+    @autoreleasepool { return give(((GxView *)x->view).marked, out, cap); }
+}
+
+static NSPasteboard *board_of(Window *x) { return x->board ?: NSPasteboard.generalPasteboard; }
+
+size_t gx_window_clipboard(uint64_t window, uint8_t *out, size_t cap) {
+    Window *x = find(window);
+    if (!x) return 0;
+    @autoreleasepool { return give([board_of(x) stringForType:NSPasteboardTypeString] ?: @"", out, cap); }
+}
+
+void gx_window_set_clipboard(uint64_t window, const uint8_t *text, size_t n) {
+    Window *x = find(window);
+    if (!x) return;
+    @autoreleasepool {
+        // A text of the game may hold any bytes.
+        NSString *s = [[NSString alloc] initWithBytes:text length:n encoding:NSUTF8StringEncoding]
+            ?: [[NSString alloc] initWithBytes:text length:n encoding:NSISOLatin1StringEncoding];
+        if (!s) return;
+        NSPasteboard *board = board_of(x);
+        [board clearContents];
+        [board setString:s forType:NSPasteboardTypeString];
     }
 }
 
@@ -364,6 +483,12 @@ void gx_window_pretend(uint64_t window, const GxEvent *e) {
             if (turn) { [x->view scrollWheel:[NSEvent eventWithCGEvent:turn]]; CFRelease(turn); }
         } else if (e->kind == CLOSE) {
             [x->window performClose:nil];
+        } else if (e->kind == TEXT || e->kind == COMPOSING) {
+            // As an input method would say it.
+            uint32_t c = e->number;
+            NSString *s = c ? [[NSString alloc] initWithBytes:&c length:4 encoding:NSUTF32LittleEndianStringEncoding] : @"";
+            if (e->kind == TEXT) [(GxView *)x->view insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
+            else [(GxView *)x->view setMarkedText:s selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
         }
         // AppKit has no buttons for a window that isn't on the screen.
         if (x->apart && e->kind == BUTTON_DOWN) { if (e->number == 2) [x->view rightMouseDown:made]; else [x->view mouseDown:made]; }

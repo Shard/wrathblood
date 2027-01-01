@@ -27,6 +27,7 @@ struct Seated {
     /// Whom the left button clicked since the last picture.
     clicked: Vec<u64> = []
     talk: Talk
+    shutter: Shutter = Shutter {}
     /// The ship that carried us at the last picture, and which way it lay.
     deck: Option<(u64, f32)> = .None
 }
@@ -36,18 +37,48 @@ priv fn run_ui(gear: wrathblood.Gear, folder: str, mut c: game.Call, mut a: agen
     let _ = a.run_with(gear.names, mut c, .Event, "", gear.limits.handler, wrathblood.unix(), { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
 }
 
-/// What the player set for the camera.
-priv fn taste(m: agentapi.Mind) -> Taste {
-    if m.settings().is_empty() { return Taste {} }
-    let s = m.settings()[0]
+/// What the player set for the camera. `settings` has one or none, as `agentapi.Mind.settings` has.
+priv fn taste(settings: [agentapi.Settings]) -> Taste {
+    if settings.is_empty() { return Taste {} }
+    let s = settings[0]
     let most = number(s, "cameraDistanceMax", 15.0) * number(s, "cameraDistanceMaxFactor", 1.0)
-    Taste { invert: s.is_on("mouseInvertPitch"), speed: number(s, "mousespeed", 1.0).clamp(0.5, 1.5).to_f32(), most: most.clamp(0.0, 50.0).to_f32(), style: match number(s, "cameraSmoothStyle", 1.0).clamp(0.0, 9.0).to_u32() { 0 | 3 => 0, 2 => 2, _ => 1 } }
+    Taste {
+        invert: s.is_on("mouseInvertPitch"), speed: number(s, "mousespeed", 1.0).clamp(0.5, 1.5).to_f32(), most: most.clamp(0.0, 50.0).to_f32(),
+        style: following(s, "cameraSmoothStyle"), tracking: following(s, "cameraSmoothTrackingStyle"), follow: rate(s, "cameraYawSmoothSpeed", 180.0), settle: rate(s, "cameraPitchSmoothSpeed", 45.0),
+        yaw_speed: rate(s, "cameraYawMoveSpeed", 180.0), pitch_speed: rate(s, "cameraPitchMoveSpeed", 90.0), pivot: on(s, "cameraPivot", true),
+        water: on(s, "cameraWaterCollision", true), tilt: on(s, "cameraTerrainTilt", false), bob: on(s, "cameraBobbing", false),
+    }
 }
+
+/// A speed of the camera's; out of the game's range it is what it was at the start.
+priv fn rate(s: agentapi.Settings, name: str, otherwise: f64) -> f32 { let v = number(s, name, otherwise); (if v >= 0.1 && v <= 360.0 { v } else { otherwise }).to_f32() }
+priv fn following(s: agentapi.Settings, name: str) -> u32 { match number(s, name, 4.0).clamp(0.0, 9.0).to_u32() { 0 | 3 => 0, 1 => 1, 2 => 2, _ => 4 } }
+priv fn on(s: agentapi.Settings, name: str, otherwise: bool) -> bool { if s.get(name) is .Some(_) { s.is_on(name) } else { otherwise } }
+
+/// How high the water stands over or under a place. A room that is wholly under water has no surface.
+fn level_at(land: ground.Land, map: u32, at: [f32; 3]) -> Option<f32> { if land.water(map, at) is .Some(w) && w.z < ground.FLOODED { .Some(w.z) } else { .None } }
+
+/// What the camera knows of our character.
+priv fn subject(c: game.Call) -> Subject {
+    let me = c.see.me()
+    let stand = c.game.play.stand
+    let unit = c.see.field(me, fields.UNIT_FLAGS)
+    let water: Option<f32> = .None
+    let map = c.game.map
+    if c.land is .Some(l) { l.with { land => water = level_at(land, map, [stand.x, stand.y, stand.z]) } }
+    Subject {
+        flags: c.game.body.at(c.now).flags, speed: stand.speed, mounted: c.see.field(me, fields.UNIT_MOUNT_DISPLAY_ID) != 0,
+        taxi: unit & TAXI_FLIGHT != 0, driven: c.game.body.is_riding(), feared: unit & (CONFUSED | FLEEING) != 0, water,
+    }
+}
+const TAXI_FLIGHT: u32 = 0x10_0000
+const CONFUSED: u32 = 0x40_0000
+const FLEEING: u32 = 0x80_0000
 priv fn number(s: agentapi.Settings, name: str, otherwise: f64) -> f64 { if s.get(name) is .Some(_) { s.number(name) } else { otherwise } }
 
 /// Lets the interface and the character have what the person did, moves both on to now, and looks around.
-fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathblood.Turning, i: u64, mut n: Seated, mut t: Theatre, inputs: Vec<Input>, size: gfx.Size, passed: f32, now: Now, veil: Veil, tables: play.Tables) -> Glance
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua } {
+fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathblood.Turning, i: u64, mut n: Seated, mut t: Theatre, inputs: Vec<Input>, window: gfx.Window, size: gfx.Size, passed: f32, now: Now, veil: Veil, tables: play.Tables) -> Glance
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, luavm.Lua, gfx.Gpu } {
     let g = Glance {}
     let gear = w.gear
     let folder = seats.at(i).folder.clone()
@@ -71,7 +102,7 @@ fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathbl
         if ready {
             let none: Vec<Shape> = []
             // Under the loading screen nobody presses a button.
-            for x in inputs { if !veil.up || x is .Size | .Away { hear(x, mut n, gear, folder, mut c, mut a, mut f, if shows { shapes.view_of() } else { none.view_of() }, eye, size, now) } }
+            for x in inputs { if !veil.up || x is .Size | .Away { hear(x, mut n, gear, folder, mut c, mut a, mut f, if shows { shapes.view_of() } else { none.view_of() }, eye, window, size, now) } }
             veil.tell(tables, mut a.mind, c.now)
             let push = Push { held: f[0].u.input.steer, seconds: passed }
             if is_looking(push.held) { push.dx = n.hands.dx; push.dy = n.hands.dy }
@@ -80,13 +111,16 @@ fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathbl
                     .Do(.ZoomIn(y)) => push.wheel += y,
                     .Do(.ZoomOut(y)) => push.wheel -= y,
                     .Do(.TurnView(d)) => orbit.yaw = whole_turn(orbit.yaw + d * RADIANS),
+                    .Screenshot => n.shutter.asked = true,
                     x => g.asked.push(x.clone()),
                 }
             }
             let deck = c.deck()
             if deck is .Some(x) && n.deck is .Some(y) && x.0 == y.0 { push.turned = half_turn(x.1 - y.1) }
             n.deck = deck
-            f[0].look = orbit.turn(push, c.game.play.stand.facing, taste(a.mind))
+            for ok in std.mem.take(mut n.shutter.done) { a.mind.say(if ok { "SCREENSHOT_SUCCEEDED" } else { "SCREENSHOT_FAILED" }, c.now) }
+            orbit.subject = subject(c)
+            f[0].look = orbit.turn(push, c.game.play.stand.facing, taste(a.mind.settings()))
             f[0].u.parts.facing = .Some(c.game.play.stand.facing)
             if n.talk.turn(spoken, passed, c, a.mind, shapes, mut f[0].u, gear.stock.view_of()[0], a.vm) { run_ui(gear, folder, mut c, mut a, mut f) }
             for (who, button) in f[0].u.plate_clicks() { click_plate(who, f[0].u.words.bytes(button) == b"RightButton", mut n, gear, mut c, mut a, now) }
@@ -190,6 +224,10 @@ fn live(mut s: shard.Shard, mut e: Eyes, mut seats: wrathblood.Seats, w: wrathbl
             for entry in writer.breeds { let _ = c.ask(.Creature, entry.to_u64(), 0) }
         }
         for q in std.mem.take(mut n.questions) { n.answers.push(where_is(mut c, q, shapes, eye)) }
+        if n.shutter.asked && ready {
+            let _ = a.run_with(gear.names, mut c, .Eval, std.bytes.of_str("return date('%m%d%y_%H%M%S')"), gear.limits.handler, wrathblood.unix(), { v, id => wrathblood.front_answer(mut f, gear, folder, v, id) })
+            n.shutter.date = std.text.from_utf8_lossy(a.vm.reply())
+        }
     })
     n.hands.dx = 0.0
     n.hands.dy = 0.0
@@ -229,8 +267,8 @@ priv fn under(c: game.Call, shapes: [Shape], eye: scene.Eye, at: [f32; 2], all: 
 }
 
 /// One thing that the person did.
-priv fn hear(x: Input, mut n: Seated, gear: wrathblood.Gear, folder: str, mut c: game.Call, mut a: agentapi.Agent, mut f: Vec<wrathblood.Front>, shapes: [Shape], eye: scene.Eye, size: gfx.Size, now: Now)
-    needs { std.sys.Fs, std.sys.Clock, luavm.Lua } {
+priv fn hear(x: Input, mut n: Seated, gear: wrathblood.Gear, folder: str, mut c: game.Call, mut a: agentapi.Agent, mut f: Vec<wrathblood.Front>, shapes: [Shape], eye: scene.Eye, window: gfx.Window, size: gfx.Size, now: Now)
+    needs { std.sys.Fs, std.sys.Clock, luavm.Lua, gfx.Gpu } {
     let stock = gear.stock.view_of()[0]
     let px = f[0].u.pixels
     match x {
@@ -273,6 +311,11 @@ priv fn hear(x: Input, mut n: Seated, gear: wrathblood.Gear, folder: str, mut c:
         .Key { name, down, text, again } => {
             if name.is_empty() { let _ = f[0].u.type_text(stock, text) } else { let _ = f[0].u.key(stock, name, down, text, again) }
             run_ui(gear, folder, mut c, mut a, mut f)
+            if clipboard(window, mut f[0].u) { run_ui(gear, folder, mut c, mut a, mut f) }
+        },
+        .Composing => {
+            f[0].u.compose(window.composing())
+            run_ui(gear, folder, mut c, mut a, mut f)
         },
         .Away => {
             f[0].u.keys_gone(stock)
@@ -286,6 +329,16 @@ priv fn hear(x: Input, mut n: Seated, gear: wrathblood.Gear, folder: str, mut c:
         },
         .Close => (),
     }
+}
+
+/// What a key has copied goes to the system, and what it wants pasted comes from there. True for the
+/// latter.
+fn clipboard(window: gfx.Window, mut u: ui.Ui) -> bool needs { gfx.Gpu } {
+    let pasted = false
+    for w in u.take_clipboard() {
+        if w is .Copy(text) { window.set_clipboard(text) } else { let _ = u.paste(window.clipboard()); pasted = true }
+    }
+    pasted
 }
 
 /// A click on a plate is one on its unit.

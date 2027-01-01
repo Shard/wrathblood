@@ -1,0 +1,379 @@
+/// The other kind of outlines that an OpenType face may have: CFF, with its little programs in Type 2 charstrings.
+///
+/// WrathPlus leaves this to swash and skrifa, which its cosmic-text draws with. Written after Adobe's Technical
+/// Notes 5176 and 5177. Left out: the hints, so these letters aren't fitted to the pixels; CFF2, the outlines of
+/// variable faces; a font matrix of its own, since the face's units are those of `head`; the old operators that
+/// calculate, and the one that builds a letter from two others.
+///
+/// The file may be an addon's: every offset is checked against the table, calls go ten deep, and a glyph ends
+/// after `MAX_GLYPH_STEPS` steps. Its bows are cubic, and are told here as a few quadratic ones each.
+namespace ui
+
+/// A list of blocks of bytes: offsets of `size` bytes from `offsets` on, which count from one before `data`.
+@derive(Copy)
+struct Index { count: u32 = 0, size: u32 = 1, offsets: u64 = 0, data: u64 = 0 }
+
+/// Where things are, from the beginning of the table.
+struct Cff {
+    at: u64,
+    len: u64,
+    glyphs: Index,
+    global: Index,
+    /// One list of subroutines, or one for each of a CID face's dictionaries.
+    local: Vec<Index>,
+    /// Where `FDSelect` says which is a glyph's, 0 when there is only one.
+    select: u64 = 0,
+}
+
+/// What a program of the font may keep on its stack, and how deep it may call.
+const MAX_ARGS: u64 = 48
+const MAX_CALLS: u32 = 10
+/// Numbers and operators of one glyph. Letters take some hundreds.
+const MAX_GLYPH_STEPS: u32 = 100_000
+
+/// A number of `size` bytes, 0 outside.
+priv fn cff_number(b: [u8], at: u64, size: u32) -> u64 {
+    let n = 0u64
+    if at > b.len() || size.to_u64() > b.len() - at { return 0 }
+    for i in 0u64..size.to_u64() { n = (n << 8) | b[at + i].to_u64() }
+    n
+}
+
+/// The list that begins at `at`, and where it ends.
+priv fn index(b: [u8], at: u64) -> Option<(Index, u64)> {
+    if at > b.len() || b.len() - at < 2 { return .None }
+    let count = half(b, at)
+    if count == 0 { return .Some((Index {}, at + 2)) }
+    let size = cff_number(b, at + 2, 1).to_u32()
+    if size < 1 || size > 4 { return .None }
+    let offsets = at + 3
+    let data = offsets + (count.to_u64() + 1) * size.to_u64()
+    if data > b.len() { return .None }
+    let last = cff_number(b, offsets + count.to_u64() * size.to_u64(), size)
+    if last < 1 || last - 1 > b.len() - data { return .None }
+    .Some((Index { count, size, offsets, data }, data + last - 1))
+}
+
+/// Where a block of a list is.
+priv fn Index.get(i: Index, b: [u8], n: u64) -> Option<(u64, u64)> {
+    if n >= i.count.to_u64() { return .None }
+    let from = cff_number(b, i.offsets + n * i.size.to_u64(), i.size)
+    let to = cff_number(b, i.offsets + (n + 1) * i.size.to_u64(), i.size)
+    if from < 1 || to < from || i.data > b.len() || to - 1 > b.len() - i.data { return .None }
+    .Some((i.data + from - 1, to - from))
+}
+
+/// The last operands of an operator of a dictionary, `.None` when it isn't there. Two bytes' operators count
+/// from 1200.
+priv fn entry(d: [u8], want: u32) -> Option<[i64; 2]> {
+    let at = 0u64
+    let last: [i64; 2] = [0, 0]
+    while at < d.len() {
+        let c = d[at].to_u32()
+        at += 1
+        let value: i64 = 0
+        if c <= 21 {
+            let op = if c == 12 { let next = cff_number(d, at, 1).to_u32(); at += 1; 1200 + next } else { c }
+            if op == want { return .Some(last) }
+            last = [0, 0]
+            continue
+        }
+        else if c == 28 { let n = cff_number(d, at, 2).to_i64(); value = if n >= 0x8000 { n - 0x10000 } else { n }; at += 2 }
+        else if c == 29 { let n = cff_number(d, at, 4).to_i64(); value = if n >= 0x8000_0000 { n - 0x1_0000_0000 } else { n }; at += 4 }
+        else if c == 30 {
+            // A real, whose digits end with a nibble of all ones. None of those that are read here is one.
+            while at < d.len() { let n = d[at]; at += 1; if n & 0x0f == 0x0f || n >> 4 == 0x0f { break } }
+        }
+        else if c >= 32 && c <= 246 { value = c.to_i64() - 139 }
+        else if c >= 247 && c <= 250 { value = (c.to_i64() - 247) * 256 + cff_number(d, at, 1).to_i64() + 108; at += 1 }
+        else if c >= 251 && c <= 254 { value = -(c.to_i64() - 251) * 256 - cff_number(d, at, 1).to_i64() - 108; at += 1 }
+        last = [last[1], value]
+    }
+    .None
+}
+
+priv fn place(n: i64) -> u64 { if n < 0 { 0 } else { n.to_u64() } }
+
+/// The subroutines of a dictionary's `Private` one.
+priv fn locals(b: [u8], dict: [u8]) -> Index {
+    let .Some(found) = entry(dict, 18) else { return Index {} }
+    let size = place(found[0])
+    let at = place(found[1])
+    if at > b.len() || size > b.len() - at { return Index {} }
+    let .Some(subs) = entry(b[at..at + size], 19) else { return Index {} }
+    if subs[1] <= 0 { return Index {} }
+    if index(b, at + place(subs[1])) is .Some(i) { i.0 } else { Index {} }
+}
+
+/// Reads the table at `at`, `.None` when it isn't one that can be drawn from.
+fn Cff.open(file: [u8], at: u64, len: u64) -> Option<Cff> {
+    if at > file.len() || len > file.len() - at { return .None }
+    let b = file[at..at + len]
+    if b.len() < 4 || b[0] != 1 { return .None }
+    let names = index(b, b[2].to_u64())?
+    let tops = index(b, names.1)?
+    let strings = index(b, tops.1)?
+    let global = index(b, strings.1)?
+    let top = tops.0.get(b, 0)?
+    let dict = b[top.0..top.0 + top.1]
+    // Only Type 2, which is what is taken when nothing is said.
+    if entry(dict, 1206) is .Some(kind) && kind[1] != 2 { return .None }
+    let chars = entry(dict, 17)?
+    let glyphs = index(b, place(chars[1]))?
+    let local: Vec<Index> = []
+    let select = 0u64
+    if entry(dict, 1230) is .Some(_) {
+        let array = entry(dict, 1236)?
+        let dicts = index(b, place(array[1]))?
+        for i in 0u64..std.num.min(dicts.0.count.to_u64(), 256) {
+            let d = dicts.0.get(b, i)?
+            local.push(locals(b, b[d.0..d.0 + d.1]))
+        }
+        let chosen = entry(dict, 1237)?
+        select = place(chosen[1])
+    } else {
+        local.push(locals(b, dict))
+    }
+    .Some(Cff { at, len, glyphs: glyphs.0, global: global.0, local: move local, select })
+}
+
+/// Which dictionary a glyph of a CID face has.
+priv fn Cff.dictionary(c: Cff, b: [u8], glyph: u64) -> u64 {
+    if c.select == 0 || c.select >= b.len() { return 0 }
+    let form = b[c.select]
+    if form == 0 { return cff_number(b, c.select + 1 + glyph, 1) }
+    if form != 3 { return 0 }
+    let ranges = cff_number(b, c.select + 1, 2)
+    // Sorted by their first glyph.
+    let lo = 0u64
+    let hi = ranges
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cff_number(b, c.select + 3 + mid * 3, 2) <= glyph { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { 0 } else { cff_number(b, c.select + 3 + (lo - 1) * 3 + 2, 1) }
+}
+
+// ---- the programs ----
+
+/// What a glyph's program has made so far.
+priv struct Turtle {
+    args: Vec<f32>,
+    at: [f32; 2] = [0.0, 0.0],
+    begin: [f32; 2] = [0.0, 0.0],
+    stems: u64 = 0,
+    steps: u32 = 0,
+    calls: u32 = 0,
+    over: bool = false,
+}
+
+priv fn straight(from: [f32; 2], to: [f32; 2]) -> Curve { Curve { from, by: middle(from, to), to, bent: false } }
+
+/// Back to where the ring began.
+priv fn Turtle.close(mut t: Turtle, mut out: Vec<Curve>) {
+    if t.at != t.begin && out.len() < MAX_CURVES { out.push(straight(t.at, t.begin)) }
+    t.at = t.begin
+}
+
+/// A new ring, told from the last point and not from where the old one is closed to.
+priv fn Turtle.go(mut t: Turtle, dx: f32, dy: f32, mut out: Vec<Curve>) {
+    let to: [f32; 2] = [t.at[0] + dx, t.at[1] + dy]
+    t.close(mut out)
+    t.at = to
+    t.begin = to
+}
+
+priv fn Turtle.line(mut t: Turtle, dx: f32, dy: f32, mut out: Vec<Curve>) {
+    let to: [f32; 2] = [t.at[0] + dx, t.at[1] + dy]
+    if out.len() < MAX_CURVES { out.push(straight(t.at, to)) }
+    t.at = to
+}
+
+/// A cubic bow, each point told from the one before.
+priv fn Turtle.bow(mut t: Turtle, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32, mut out: Vec<Curve>) {
+    let p0 = t.at
+    let p1: [f32; 2] = [p0[0] + dx1, p0[1] + dy1]
+    let p2: [f32; 2] = [p1[0] + dx2, p1[1] + dy2]
+    let p3: [f32; 2] = [p2[0] + dx3, p2[1] + dy3]
+    t.at = p3
+    // One quadratic for a piece is off by sqrt(3)/36 of the third difference, and n pieces by an n cubed
+    // of that. A unit or so of the face is far below a pixel.
+    let far = 0.0481 * std.f32.max(std.f32.abs(p3[0] - 3.0 * p2[0] + 3.0 * p1[0] - p0[0]), std.f32.abs(p3[1] - 3.0 * p2[1] + 3.0 * p1[1] - p0[1]))
+    let n: u32 = 1
+    while n < 16 && far > (n * n * n).to_f32() { n += 1 }
+    let from = p0
+    for k in 1u32..=n {
+        let a = (k - 1).to_f32() / n.to_f32()
+        let z = k.to_f32() / n.to_f32()
+        // The two inner points of the piece from a to z.
+        let one = piece_point(p0, p1, p2, p3, a, a, z)
+        let two = piece_point(p0, p1, p2, p3, a, z, z)
+        let to = if k == n { p3 } else { piece_point(p0, p1, p2, p3, z, z, z) }
+        let by: [f32; 2] = [0.75 * (one[0] + two[0]) - 0.25 * (from[0] + to[0]), 0.75 * (one[1] + two[1]) - 0.25 * (from[1] + to[1])]
+        if out.len() < MAX_CURVES { out.push(Curve { from, by, to, bent: true }) }
+        from = to
+    }
+}
+
+priv fn mix(a: [f32; 2], b: [f32; 2], s: f32) -> [f32; 2] { [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s] }
+
+/// De Casteljau with a different place at each level, which gives the points that control a piece.
+priv fn piece_point(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], u: f32, v: f32, w: f32) -> [f32; 2] {
+    mix(mix(mix(p0, p1, u), mix(p1, p2, u), v), mix(mix(p1, p2, u), mix(p2, p3, u), v), w)
+}
+
+/// The outline of a glyph in the face's units, added to `out`.
+fn Cff.outline(c: Cff, file: [u8], glyph: u32, mut out: Vec<Curve>) {
+    if c.at > file.len() || c.len > file.len() - c.at { return }
+    let b = file[c.at..c.at + c.len]
+    let .Some(code) = c.glyphs.get(b, glyph.to_u64()) else { return }
+    let d = c.dictionary(b, glyph.to_u64())
+    let local = if d < c.local.len() { c.local[d] } else { Index {} }
+    let t = Turtle { args: Vec.with_capacity(MAX_ARGS) }
+    c.run(b, local, code.0, code.1, mut t, mut out)
+    t.close(mut out)
+}
+
+/// What is added to the number of a subroutine.
+priv fn bias(count: u32) -> i32 { if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 } }
+
+priv fn Cff.run(c: Cff, b: [u8], local: Index, from: u64, len: u64, mut t: Turtle, mut out: Vec<Curve>) {
+    let at = from
+    let end = from + len
+    while at < end && !t.over {
+        t.steps += 1
+        if t.steps > MAX_GLYPH_STEPS || out.len() >= MAX_CURVES { t.over = true; return }
+        let v = b[at].to_u32()
+        at += 1
+        if v >= 32 || v == 28 {
+            let n: f32 = 0.0
+            if v == 28 { let x = cff_number(b, at, 2).to_i32(); n = (if x >= 0x8000 { x - 0x10000 } else { x }).to_f32(); at += 2 }
+            else if v <= 246 { n = (v.to_i32() - 139).to_f32() }
+            else if v <= 250 { n = ((v - 247) * 256 + cff_number(b, at, 1).to_u32() + 108).to_f32(); at += 1 }
+            else if v <= 254 { n = -((v - 251) * 256 + cff_number(b, at, 1).to_u32() + 108).to_f32(); at += 1 }
+            else {
+                let x = cff_number(b, at, 4).to_i64()
+                n = (if x >= 0x8000_0000 { x - 0x1_0000_0000 } else { x }).to_f32() / 65536.0
+                at += 4
+            }
+            if t.args.len() >= MAX_ARGS { t.over = true; return }
+            t.args.push(n)
+            continue
+        }
+        // Calls keep the arguments.
+        if v == 10 || v == 29 {
+            let subs = if v == 10 { local } else { c.global }
+            if t.args.len() == 0 { t.over = true; return }
+            let n = t.args[t.args.len() - 1]
+            t.args.truncate(t.args.len() - 1)
+            let which = std.num.clamp(n, -70000.0, 70000.0).to_i32() + bias(subs.count)
+            if which < 0 || t.calls >= MAX_CALLS { t.over = true; return }
+            let .Some(code) = subs.get(b, which.to_u64()) else { t.over = true; return }
+            t.calls += 1
+            c.run(b, local, code.0, code.1, mut t, mut out)
+            t.calls -= 1
+            continue
+        }
+        if v == 11 { return }
+        let n = t.args.len()
+        match v {
+            // The stems of the hints: only their number matters, for the masks.
+            1 | 3 | 18 | 23 => t.stems += n / 2,
+            19 | 20 => {
+                t.stems += n / 2
+                at += (std.num.min(t.stems, 0x10000) + 7) / 8
+            }
+            // The first of these may have the width below its arguments.
+            21 => if n >= 2 { t.go(t.args[n - 2], t.args[n - 1], mut out) },
+            22 => if n >= 1 { t.go(t.args[n - 1], 0.0, mut out) },
+            4 => if n >= 1 { t.go(0.0, t.args[n - 1], mut out) },
+            5 => { let i = 0u64; while i + 2 <= n { t.line(t.args[i], t.args[i + 1], mut out); i += 2 } }
+            6 | 7 => {
+                for i in 0u64..n {
+                    if (i % 2 == 0) == (v == 6) { t.line(t.args[i], 0.0, mut out) } else { t.line(0.0, t.args[i], mut out) }
+                }
+            }
+            8 => { let i = 0u64; while i + 6 <= n { t.six(i, mut out); i += 6 } }
+            24 => {
+                let i = 0u64
+                while i + 8 <= n { t.six(i, mut out); i += 6 }
+                if i + 2 <= n { t.line(t.args[i], t.args[i + 1], mut out) }
+            }
+            25 => {
+                let i = 0u64
+                while i + 8 <= n { t.line(t.args[i], t.args[i + 1], mut out); i += 2 }
+                if i + 6 <= n { t.six(i, mut out) }
+            }
+            // Bows that begin and end upright, or lying.
+            26 | 27 => {
+                let i = n % 2
+                let side = if i == 1 { t.args[0] } else { 0.0 }
+                while i + 4 <= n {
+                    let (a, x, y, z) = (t.args[i], t.args[i + 1], t.args[i + 2], t.args[i + 3])
+                    if v == 26 { t.bow(side, a, x, y, 0.0, z, mut out) } else { t.bow(a, side, x, y, z, 0.0, mut out) }
+                    side = 0.0
+                    i += 4
+                }
+            }
+            // Bows that go from upright to lying and back.
+            30 | 31 => {
+                let lying = v == 31
+                let i = 0u64
+                while i + 4 <= n {
+                    let (a, x, y, z) = (t.args[i], t.args[i + 1], t.args[i + 2], t.args[i + 3])
+                    let last = if i + 5 == n { t.args[i + 4] } else { 0.0 }
+                    if lying { t.bow(a, 0.0, x, y, last, z, mut out) } else { t.bow(0.0, a, x, y, z, last, mut out) }
+                    lying = !lying
+                    i += 4
+                }
+            }
+            12 => {
+                let which = cff_number(b, at, 1)
+                at += 1
+                if !t.flex(which, mut out) { t.over = true }
+            }
+            14 => { t.over = true }
+            // Nothing else is known.
+            _ => { t.over = true }
+        }
+        t.args.clear()
+    }
+}
+
+/// A bow from six arguments.
+priv fn Turtle.six(mut t: Turtle, i: u64, mut out: Vec<Curve>) {
+    let (a, b, c) = (t.args[i], t.args[i + 1], t.args[i + 2])
+    let (d, e, f) = (t.args[i + 3], t.args[i + 4], t.args[i + 5])
+    t.bow(a, b, c, d, e, f, mut out)
+}
+
+/// The four ways to tell two flat bows. False for any other operator of two bytes.
+priv fn Turtle.flex(mut t: Turtle, which: u64, mut out: Vec<Curve>) -> bool {
+    let n = t.args.len()
+    let a = [if i < n { t.args[i] } else { 0.0 } for i in 0u64..13]
+    match which {
+        // `dotsection`, a hint that faces made from older ones have in an i and a j. It draws nothing.
+        0 => {}
+        34 => {
+            t.bow(a[0], 0.0, a[1], a[2], a[3], 0.0, mut out)
+            t.bow(a[4], 0.0, a[5], -a[2], a[6], 0.0, mut out)
+        }
+        35 => {
+            t.bow(a[0], a[1], a[2], a[3], a[4], a[5], mut out)
+            t.bow(a[6], a[7], a[8], a[9], a[10], a[11], mut out)
+        }
+        36 => {
+            t.bow(a[0], a[1], a[2], a[3], a[4], 0.0, mut out)
+            t.bow(a[5], 0.0, a[6], a[7], a[8], -(a[1] + a[3] + a[7]), mut out)
+        }
+        37 => {
+            let dx = a[0] + a[2] + a[4] + a[6] + a[8]
+            let dy = a[1] + a[3] + a[5] + a[7] + a[9]
+            t.bow(a[0], a[1], a[2], a[3], a[4], a[5], mut out)
+            if std.f32.abs(dx) > std.f32.abs(dy) { t.bow(a[6], a[7], a[8], a[9], a[10], -dy, mut out) }
+            else { t.bow(a[6], a[7], a[8], a[9], -dx, a[10], mut out) }
+        }
+        _ => return false,
+    }
+    true
+}
