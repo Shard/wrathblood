@@ -87,6 +87,8 @@ static NSPoint pretended;
 @property (nonatomic) Window *owner;
 // What an input method or a dead key has begun and not finished. "" for nothing.
 @property (nonatomic, copy) NSString *marked;
+// The part of it that is being chosen, with the caret at its end.
+@property (nonatomic) NSRange chosen;
 // Where the text goes, in the view's points: the input method's own windows go beside it.
 @property (nonatomic) NSRect at;
 - (void)composed:(NSString *)s;
@@ -159,7 +161,7 @@ static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString cl
     [self composed:@""];
     push_text(_owner, plain_of(s));
 }
-- (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)r { (void)sel; (void)r; [self composed:plain_of(s)]; }
+- (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)r { (void)r; _chosen = sel; [self composed:plain_of(s)]; }
 // What was marked stays, as it is.
 - (void)unmarkText {
     NSString *s = _marked;
@@ -168,7 +170,7 @@ static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString cl
 }
 - (BOOL)hasMarkedText { return _marked.length != 0; }
 - (NSRange)markedRange { return _marked.length ? NSMakeRange(0, _marked.length) : NSMakeRange(NSNotFound, 0); }
-- (NSRange)selectedRange { return NSMakeRange(_marked.length, 0); }
+- (NSRange)selectedRange { return _marked.length ? _chosen : NSMakeRange(0, 0); }
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)a { (void)r; (void)a; return nil; }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
@@ -428,10 +430,20 @@ static size_t give(NSString *s, uint8_t *out, size_t cap) {
     return n;
 }
 
-size_t gx_window_composing(uint64_t window, uint8_t *out, size_t cap) {
+// `from` and `to`: the bytes that are being chosen.
+size_t gx_window_composing(uint64_t window, uint8_t *out, size_t cap, uint64_t *from, uint64_t *to) {
+    *from = *to = 0;
     Window *x = find(window);
     if (!x) return 0;
-    @autoreleasepool { return give(((GxView *)x->view).marked, out, cap); }
+    @autoreleasepool {
+        GxView *view = (GxView *)x->view;
+        NSString *s = view.marked ?: @"";
+        // An input method may say that it chooses nothing, or what was cut off.
+        NSUInteger n = s.length, a = view.chosen.location < n ? view.chosen.location : n, b = view.chosen.length < n - a ? a + view.chosen.length : n;
+        *from = give([s substringToIndex:a], NULL, 0);
+        *to = give([s substringToIndex:b], NULL, 0);
+        return give(s, out, cap);
+    }
 }
 
 static NSPasteboard *board_of(Window *x) { return x->board ?: NSPasteboard.generalPasteboard; }
@@ -488,7 +500,7 @@ void gx_window_pretend(uint64_t window, const GxEvent *e) {
             uint32_t c = e->number;
             NSString *s = c ? [[NSString alloc] initWithBytes:&c length:4 encoding:NSUTF32LittleEndianStringEncoding] : @"";
             if (e->kind == TEXT) [(GxView *)x->view insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
-            else [(GxView *)x->view setMarkedText:s selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+            else [(GxView *)x->view setMarkedText:s selectedRange:NSMakeRange(s.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
         }
         // AppKit has no buttons for a window that isn't on the screen.
         if (x->apart && e->kind == BUTTON_DOWN) { if (e->number == 2) [x->view rightMouseDown:made]; else [x->view mouseDown:made]; }

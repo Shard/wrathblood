@@ -23,7 +23,7 @@ void gx_window_cursor(uint64_t window, int32_t shown, int32_t held) { (void)wind
 void gx_window_pretend(uint64_t window, const GxEvent *e) { (void)window; (void)e; }
 void gx_window_close(uint64_t window) { (void)window; }
 void gx_window_typing(uint64_t window, int32_t on, float left, float top, float w, float h) { (void)window; (void)on; (void)left; (void)top; (void)w; (void)h; }
-size_t gx_window_composing(uint64_t window, uint8_t *out, size_t cap) { (void)window; (void)out; (void)cap; return 0; }
+size_t gx_window_composing(uint64_t window, uint8_t *out, size_t cap, uint64_t *from, uint64_t *to) { (void)window; (void)out; (void)cap; *from = *to = 0; return 0; }
 size_t gx_window_clipboard(uint64_t window, uint8_t *out, size_t cap) { (void)window; (void)out; (void)cap; return 0; }
 void gx_window_set_clipboard(uint64_t window, const uint8_t *text, size_t n) { (void)window; (void)text; (void)n; }
 #endif
