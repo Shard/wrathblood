@@ -1,23 +1,33 @@
-/// `/screenshot` and `/stream`: pictures of a session, which another program draws.
+/// `/screenshot`, `/stream` and `/point`: pictures of a session, which another program draws, and what is at
+/// one of their pixels.
 ///
-/// From `stream` and `route` in wrathplus-agent/src/server.rs, where the client draws its own. Here a camera
-/// program does, and only while somebody looks. The hub asks for a picture with a `Look`, apart from its other
-/// questions, and `Hub.show` takes the answer. A program without cameras never hears of it: until
-/// `Hub.offer` both addresses answer 501.
+/// From `stream` and `route` in wrathplus-agent/src/server.rs, look.rs and point.rs, where the client draws its
+/// own. Here a camera program does, and only while somebody looks. The hub asks for a picture with a `Look`,
+/// apart from its other questions, and `Hub.show` takes the answer. A program without cameras never hears of
+/// it: until `Hub.offer` all three addresses answer 501.
 ///
-/// Left out: `/point`. What is at a pixel only the cameras could say, from the eye of that very picture, which
-/// they would have to keep and hear the question about: the way to them carries no such thing. The camera's
-/// own place is missing in `X-Agent-Frame` too, and `null` there, which WrathPlus also sends when it has none.
+/// Each picture comes with the place of its camera, and the program keeps the last `FRAMES` of a session: see
+/// `frame_of`. The way through a pixel is worked out here, and what it meets the cameras say, who have the world.
 namespace port
 
 /// Somebody wants to see a session. Answer with `Hub.show`. After 60 seconds the client gets a 504.
 pub struct Look {
     pub ticket: Ticket,
     pub session: u64,
-    /// `/stream`, and not `/screenshot`.
-    pub live: bool,
+    pub seek: Seek,
     /// What stood behind the `?`.
     pub query: str,
+}
+
+/// What is asked for.
+@derive(Copy, Eq, Show)
+pub enum Seek {
+    /// `/screenshot`.
+    Still,
+    /// `/stream`.
+    Live,
+    /// `/point`: a pixel of a picture that was sent, of the newest without a number.
+    Point { u: f32, v: f32, frame: Option<u64> },
 }
 
 pub enum Shown {
@@ -25,6 +35,10 @@ pub enum Shown {
     Still { mime: str, bytes: Vec<u8>, frame: Frame },
     /// Where the stream is, for `/stream`.
     Live { at: str },
+    /// What is at the pixel, for `/point`.
+    Point { found: Pointed },
+    /// There is no such picture or pixel.
+    Astray { why: str },
     /// Nobody draws, and why in words.
     Dark { why: str },
     /// Somebody draws, but not this session now.
@@ -32,7 +46,6 @@ pub enum Shown {
 }
 
 /// What the header `X-Agent-Frame` says of a picture.
-@derive(Copy)
 pub struct Frame {
     /// Counts the pictures.
     pub number: u32,
@@ -40,9 +53,125 @@ pub struct Frame {
     pub h: u32,
     /// Where our character stood.
     pub player: Option<Place>,
+    /// Where the camera was.
+    pub gaze: Option<Gaze> = .None,
 }
 
-/// From now on `/screenshot` and `/stream` are asked for with a `Look`.
+/// A camera's place in the world, and where it looked: `yaw` as units face, and up is positive.
+@derive(Copy)
+pub struct Gaze { pub map: u32, pub at: [f32; 3], pub yaw: f32, pub pitch: f32, pub fovy: f32 }
+
+/// So many pictures of a session can be pointed into.
+pub const FRAMES: u64 = 16
+/// How far the way through a pixel is followed, in yards.
+pub const FARTHEST_POINT: f32 = 1200.0
+/// What it can meet.
+const MET: [str; 4] = ["terrain", "wmo", "doodad", "other"]
+
+/// A picture by its number, or the newest. The last of them is the newest.
+pub fn frame_of(all: [Frame], number: Option<u64>) -> Result<Frame, str> {
+    let .Some(n) = number else { return if all.is_empty() { .Err("no screenshot yet: take one, then point into it") } else { .Ok(all[all.len() - 1].clone()) } }
+    for f in all { if f.number.to_u64() == n { return .Ok(f.clone()) } }
+    .Err("no frame $n: only the last $FRAMES screenshots are kept; take a new one")
+}
+
+/// The way from the camera through a pixel, one yard long. Pixels count from the upper left corner.
+pub fn Frame.ray(f: Frame, u: f32, v: f32) -> Result<(Gaze, [f32; 3]), str> {
+    let (w, h) = (f.w.to_f32(), f.h.to_f32())
+    if !(u >= 0.0 && u <= w && v >= 0.0 && v <= h) || f.w == 0 || f.h == 0 { return .Err("pixel ($u, $v) is outside frame ${f.number}'s ${f.w}x${f.h} image") }
+    let .Some(g) = f.gaze else { return .Err("frame ${f.number} has no world camera (not in the world)") }
+    let high = (g.fovy * 0.5).tan()
+    let (right, up) = ((u / w * 2.0 - 1.0) * high * w / h, (1.0 - v / h * 2.0) * high)
+    let (sy, cy, sp, cp) = (g.yaw.sin(), g.yaw.cos(), g.pitch.sin(), g.pitch.cos())
+    let d = [cy * cp + sy * right - cy * sp * up, sy * cp - cy * right - sy * sp * up, sp + cp * up]
+    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+    .Ok((g, [d[0] / n, d[1] / n, d[2] / n]))
+}
+
+/// What a pixel shows: a place, or only which way it is.
+pub struct Pointed {
+    pub frame: u32,
+    /// The place, and what is there.
+    pub hit: Option<([f32; 3], str)>,
+    /// How far that is from the camera and from us, in yards.
+    pub range: f32,
+    pub distance: Option<f32>,
+    /// Which way it is from us, as units face, and how far we would have to turn, positive to the left.
+    pub bearing: f32,
+    pub turn: Option<f32>,
+    /// How far up the camera looks there.
+    pub pitch: f32,
+    /// Why there is no place.
+    pub why: str,
+}
+
+/// What is at a pixel. `me` is where we are now, and `met` how far away the way through the pixel meets
+/// something and what, 0 to 3 as in `MET`, or why it doesn't.
+pub fn Frame.point(f: Frame, u: f32, v: f32, me: Option<Place>, met: Result<(f32, u8), str>) -> Result<Pointed, str> {
+    let (g, d) = f.ray(u, v)?
+    // On another map the way from here says nothing.
+    let here = if me is .Some(p) && p.map == g.map { me } else { f.player }
+    let yaw = whole_turn(d[1].atan2(d[0]))
+    let out = Pointed { frame: f.number, hit: .None, range: 0.0, distance: .None, bearing: yaw, turn: if here is .Some(p) { .Some(half_turn(yaw - p.facing)) } else { .None }, pitch: d[2].clamp(-1.0, 1.0).asin(), why: "" }
+    match met {
+        .Err(why) => out.why = why.clone(),
+        .Ok((far, what)) => {
+            let at = [g.at[0] + d[0] * far, g.at[1] + d[1] * far, g.at[2] + d[2] * far]
+            out.hit = .Some((at, MET[std.num.min(what.to_u64(), 3)].clone()))
+            out.range = far
+            if here is .Some(p) {
+                let (x, y, z) = (at[0] - p.x, at[1] - p.y, at[2] - p.z)
+                out.distance = .Some((x * x + y * y + z * z).sqrt())
+                if x.hypot(y) > 0.001 {
+                    out.bearing = whole_turn(y.atan2(x))
+                    out.turn = .Some(half_turn(out.bearing - p.facing))
+                }
+            }
+        },
+    }
+    .Ok(move out)
+}
+
+/// The numbers of an answer, rounded as WrathPlus does, by their names in the order of the alphabet. What
+/// there is no number for isn't in it.
+pub fn Pointed.numbers(p: Pointed) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = [("bearing", places(p.bearing, 10000.0))]
+    if p.distance is .Some(d) { out.push(("distance", places(d, 10.0))) }
+    out.push(("frame", p.frame.to_f64()))
+    out.push(("pitch", places(p.pitch, 10000.0)))
+    if p.hit is .Some(_) { out.push(("range", places(p.range, 10.0))) }
+    if p.turn is .Some(t) { out.push(("turn", places(t, 10000.0))) }
+    if p.hit is .Some(h) {
+        let at = h.0
+        out.push(("x", places(at[0], 100.0)))
+        out.push(("y", places(at[1], 100.0)))
+        out.push(("z", places(at[2], 100.0)))
+    }
+    out
+}
+
+fn Pointed.put(p: Pointed, mut to: std.bytes.Bytes) {
+    let first = true
+    for (name, x) in p.numbers() {
+        to.push_byte(if first { '{' } else { ',' })
+        first = false
+        put_text(mut to, name)
+        to.push_byte(':')
+        if name == "frame" { to.push_u64(p.frame.to_u64()) } else { put_num(mut to, x) }
+    }
+    let (key, text) = if p.hit is .Some(h) { ("hit", h.1.clone()) } else { ("why", p.why.clone()) }
+    put_key(mut to, key)
+    put_text(mut to, text)
+    to.push_byte('}')
+}
+
+priv fn places(x: f32, scale: f64) -> f64 { (x.to_f64() * scale).round() / scale }
+priv const TURN: f32 = 6.2831855
+priv fn whole_turn(a: f32) -> f32 { let r = a % TURN; if r < 0.0 { r + TURN } else { r } }
+/// An angle as the shorter way round.
+priv fn half_turn(a: f32) -> f32 { let r = whole_turn(a); if r > TURN * 0.5 { r - TURN } else { r } }
+
+/// From now on `/screenshot`, `/stream` and `/point` are asked for with a `Look`.
 pub fn Hub.offer(mut h: Hub) { h.draws = true }
 
 /// What a camera has to know to let in whoever has a session's token: the token, the contract's name or
@@ -53,13 +182,13 @@ pub fn Hub.pass(h: Hub, session: u64) -> Option<(str, str, u64)> {
     .Some((m.token.clone(), if m.contract is .Some(k) { k.name().clone() } else { "" }, h.rooms[r].opened_ms))
 }
 
-fn Hub.look(mut h: Hub, c: u64, live: bool, query: [u8], now_ms: u64, mut out: Out) {
+fn Hub.look(mut h: Hub, c: u64, seek: Seek, query: [u8], now_ms: u64, mut out: Out) {
     if !h.draws {
         h.fail(c, 501, NO_PICTURES, now_ms, mut out)
         return
     }
-    out.looks.push_back(Look { ticket: Ticket { conn: h.id(c), turn: h.conns[c].turn }, session: h.conns[c].session, live, query: std.text.from_utf8_lossy(query) })
-    h.conns[c].phase = .Asked { job: Box.new(Job.Look { live }) }
+    out.looks.push_back(Look { ticket: Ticket { conn: h.id(c), turn: h.conns[c].turn }, session: h.conns[c].session, seek, query: std.text.from_utf8_lossy(query) })
+    h.conns[c].phase = .Asked { job: Box.new(Job.Look { seek }) }
     h.arm(c, now_ms, ANSWER)
 }
 
@@ -68,9 +197,9 @@ pub fn Hub.show(mut h: Hub, t: Ticket, move what: Shown, now_ms: u64, mut out: O
     let .Some(c) = h.conn(t.conn) else { return }
     if h.conns[c].turn != t.turn { return }
     let .Asked { job } = h.conns[c].phase else { return }
-    let .Look { live } = job.view() else { return }
+    let .Look { seek } = job.view() else { return }
     match move what {
-        .Still { mime, bytes, frame } => if live { h.fail(c, 502, "invalid answer from the cameras", now_ms, mut out) } else {
+        .Still { mime, bytes, frame } => if seek != Seek.Still { h.fail(c, 502, "invalid answer from the cameras", now_ms, mut out) } else {
             let opened = if h.room(h.conns[c].session) is .Some(r) { h.rooms[r].opened_ms } else { now_ms }
             let head = std.bytes.Bytes.new()
             head.push_str("\r\nX-Agent-Frame: ")
@@ -78,12 +207,17 @@ pub fn Hub.show(mut h: Hub, t: Ticket, move what: Shown, now_ms: u64, mut out: O
             out.body.push_bytes(bytes)
             h.reply_as(c, 200, mime, false, now_ms, mut out, std.text.from_utf8_lossy(head))
         },
-        .Live { at } => if !live || !is_plain(at) { h.fail(c, 502, "invalid answer from the cameras", now_ms, mut out) } else {
+        .Live { at } => if seek != Seek.Live || !is_plain(at) { h.fail(c, 502, "invalid answer from the cameras", now_ms, mut out) } else {
             out.body.push_str("{\"stream\":")
             put_text(mut out.body, at)
             out.body.push_byte('}')
             h.reply_as(c, 307, JSON_TEXT, false, now_ms, mut out, "\r\nLocation: $at")
         },
+        .Point { found } => if !(seek is .Point { .. }) { h.fail(c, 502, "invalid answer from the cameras", now_ms, mut out) } else {
+            found.put(mut out.body)
+            h.reply(c, 200, now_ms, mut out)
+        },
+        .Astray { why } => h.fail(c, 404, why, now_ms, mut out),
         .Dark { why } => h.fail(c, 501, why, now_ms, mut out),
         .Unseen { why } => h.fail(c, 503, why, now_ms, mut out),
     }
@@ -97,7 +231,20 @@ priv fn is_plain(at: str) -> bool {
 
 /// As `Frame::meta` in look.rs, whose keys come in the order of the alphabet.
 priv fn Frame.put(f: Frame, ms: u64, mut to: std.bytes.Bytes) {
-    to.push_str("{\"camera\":null,\"frame\":")
+    to.push_str("{\"camera\":")
+    if f.gaze is .Some(g) {
+        to.push_byte('{')
+        let wide = 2.0 * ((g.fovy * 0.5).tan() * f.w.to_f32() / std.num.max(f.h, 1).to_f32()).atan()
+        let all: [(str, f32, f64); 7] = [("fov_h", wide, 10000.0), ("fov_v", g.fovy, 10000.0), ("pitch", g.pitch, 10000.0), ("x", g.at[0], 100.0), ("y", g.at[1], 100.0), ("yaw", g.yaw, 10000.0), ("z", g.at[2], 100.0)]
+        for (name, v, scale) in all {
+            if name != "fov_h" { to.push_byte(',') }
+            put_text(mut to, name)
+            to.push_byte(':')
+            put_num(mut to, places(v, scale))
+        }
+        to.push_byte('}')
+    } else { to.push_str("null") }
+    to.push_str(",\"frame\":")
     to.push_u64(f.number.to_u64())
     key_int(mut to, "height", f.h.to_i64())
     put_key(mut to, "player")

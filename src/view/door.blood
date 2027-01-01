@@ -19,7 +19,7 @@
 /// little-endian. The socket belongs to one user (mode 0600), so there is no token.
 namespace view
 
-const LINK: u8 = 3
+const LINK: u8 = 4
 
 // What a host says.
 const HELLO: u8 = 1
@@ -35,8 +35,10 @@ const VIEW: u8 = 5
 const AWAY: u8 = 6
 /// A single picture is wanted.
 const STILL: u8 = 7
+/// What is on the way from one place to another?
+const POINT: u8 = 8
 
-// What a program with cameras says. HELLO has the port of its streams, STILL the picture.
+// What a program with cameras says. HELLO has the port of its streams, STILL the picture, and POINT what there is.
 const WATCH: u8 = 11
 const LEAVE: u8 = 12
 const AGAIN: u8 = 13
@@ -72,7 +74,21 @@ pub struct Guest {
 pub struct Place { pub who: u32, pub map: u32, pub at: [f32; 3] }
 
 /// What a control port's `GET /screenshot` answers with.
-pub struct Still { pub mime: str, pub w: u32, pub h: u32, pub bytes: Vec<u8> }
+pub struct Still { pub mime: str, pub w: u32, pub h: u32, pub eye: Option<Eye> = .None, pub bytes: Vec<u8> }
+
+/// Where a picture was taken from: see `scene.Eye`.
+@derive(Copy, Eq, Show)
+pub struct Eye { pub map: u32, pub at: [f32; 3], pub yaw: f32, pub pitch: f32, pub fovy: f32 }
+
+/// What cameras answer to a question.
+pub enum Drawn {
+    Picture(Still)
+    /// Something is on the way, so far from its beginning: 0 the ground, 1 a building, 2 a thing that
+    /// belongs to the map, 3 something else.
+    Met { far: f32, what: u8 }
+    /// Nothing is.
+    Clear
+}
 
 priv struct Caller {
     here: bool = false
@@ -101,13 +117,13 @@ pub struct Door {
     fresh: Vec<u64>
     surveyed_ms: u64
     tickets: u32
-    /// Questions for a picture, by ticket and caller, and the answers.
+    /// Questions for a picture or a way, by ticket and caller, and the answers.
     asked: Vec<(u32, u64)>
-    stills: Vec<(u32, Option<Still>)>
+    drawn: Vec<(u32, Option<Drawn>)>
     room: std.bytes.Bytes
 }
 
-pub fn Door.new() -> Door { Door { guests: [], callers: [], seats: [], places: [], fresh: [], surveyed_ms: 0, tickets: 0, asked: [], stills: [], room: std.bytes.Bytes.new() } }
+pub fn Door.new() -> Door { Door { guests: [], callers: [], seats: [], places: [], fresh: [], surveyed_ms: 0, tickets: 0, asked: [], drawn: [], room: std.bytes.Bytes.new() } }
 
 // ---- the host's side ----
 
@@ -142,7 +158,7 @@ pub fn Door.close(mut d: Door, c: u64) {
     let i = d.seats.len()
     while i > 0 { i -= 1; d.rise(i, c) }
     // Nobody will answer these.
-    for (ticket, by) in d.asked { if by == c { d.stills.push((ticket, .None)) } }
+    for (ticket, by) in d.asked { if by == c { d.drawn.push((ticket, .None)) } }
     d.asked.retain({ a => a.1 != c })
     if !d.callers.any({ x => x.here }) { d.callers = [] }
 }
@@ -198,7 +214,7 @@ pub fn Door.stream(d: Door, name: str, query: str) -> Option<str> {
     .Some("http://127.0.0.1:${d.callers[c].port}/s/$whom/stream${if query.is_empty() { "" } else { "?" }}$query")
 }
 
-/// Asks for a picture of a session, for `GET /screenshot`. Returns a ticket for `take_stills`, or
+/// Asks for a picture of a session, for `GET /screenshot`. Returns a ticket for `take_drawn`, or
 /// `.None` while no program with cameras is there.
 pub fn Door.still(mut d: Door, who: u64, query: str) -> Option<u32> {
     let c = d.callers.find_index({ x => x.port != 0 })?
@@ -211,8 +227,20 @@ pub fn Door.still(mut d: Door, who: u64, query: str) -> Option<u32> {
     d.asked.push((d.tickets, c))
     .Some(d.tickets)
 }
-/// Pictures that have come, by their tickets. `.None` for one that nobody can draw now.
-pub fn Door.take_stills(mut d: Door) -> Vec<(u32, Option<Still>)> { std.mem.take(mut d.stills) }
+/// Asks what is first on the way between two places, for `GET /point`. Like `still`.
+pub fn Door.point(mut d: Door, map: u32, from: [f32; 3], to: [f32; 3]) -> Option<u32> {
+    let c = d.callers.find_index({ x => x.port != 0 })?
+    d.tickets = d.tickets.wrapping_add(1)
+    let at = begin(mut d.callers[c].goes, POINT)
+    d.callers[c].goes.push_u32_le(d.tickets)
+    d.callers[c].goes.push_u32_le(map)
+    for p in [from, to] { for x in p { d.callers[c].goes.push_u32_le(x.to_bits()) } }
+    end(mut d.callers[c].goes, at)
+    d.asked.push((d.tickets, c))
+    .Some(d.tickets)
+}
+/// Answers that have come, by their tickets. `.None` for one that nobody can give now.
+pub fn Door.take_drawn(mut d: Door) -> Vec<(u32, Option<Drawn>)> { std.mem.take(mut d.drawn) }
 
 // ---- what a listener does for it: see record.Taped ----
 
@@ -308,11 +336,11 @@ priv fn Door.said(mut d: Door, c: u64, kind: u8, body: [u8], now_ms: u64) -> boo
         d.surveyed_ms = 0
         return true
     }
-    if kind == STILL {
+    if kind == STILL || kind == POINT {
         let .Some(ticket) = r.u32_le() else { return false }
         let .Some(i) = d.asked.find_index({ a => a.0 == ticket && a.1 == c }) else { return true }
         let _ = try d.asked.swap_remove(i)
-        d.stills.push((ticket, read_still(mut r)))
+        d.drawn.push((ticket, if kind == POINT { read_met(mut r) } else if read_still(mut r) is .Some(s) { .Some(.Picture(s)) } else { .None }))
         return true
     }
     let .Some(who) = r.u32_le() else { return false }
@@ -401,13 +429,25 @@ fn put_still(mut b: std.bytes.Bytes, s: Still) {
     put_text(mut b, s.mime)
     b.push_u32_le(s.w)
     b.push_u32_le(s.h)
+    b.push_byte(if s.eye is .Some(_) { 1 } else { 0 })
+    if s.eye is .Some(e) {
+        b.push_u32_le(e.map)
+        for x in [e.at[0], e.at[1], e.at[2], e.yaw, e.pitch, e.fovy] { b.push_u32_le(x.to_bits()) }
+    }
     b.push_bytes(s.bytes)
 }
 fn read_still(mut r: std.bytes.Reader) -> Option<Still> {
     let mime = read_text(mut r)?
     let (w, h) = (r.u32_le()?, r.u32_le()?)
-    .Some(Still { mime, w, h, bytes: r.take(r.remaining())?.to_vec() })
+    let eye: Option<Eye> = if r.u8()? == 0 { .None } else { .Some(Eye { map: r.u32_le()?, at: read_place(mut r)?, yaw: read_real(mut r)?, pitch: read_real(mut r)?, fovy: read_real(mut r)? }) }
+    .Some(Still { mime, w, h, eye, bytes: r.take(r.remaining())?.to_vec() })
 }
+fn read_met(mut r: std.bytes.Reader) -> Option<Drawn> {
+    if r.is_empty() { return .Some(.Clear) }
+    .Some(.Met { far: read_real(mut r)?, what: r.u8()? })
+}
+/// A number that is one.
+priv fn read_real(mut r: std.bytes.Reader) -> Option<f32> { let x = std.f32.from_bits(r.u32_le()?); if x.is_finite() { .Some(x) } else { .None } }
 
 @derive(Copy)
 enum Frame {

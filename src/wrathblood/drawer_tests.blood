@@ -1,0 +1,199 @@
+/// The texts that the server keeps: which copy counts, and that no file of ours is lost for the other.
+namespace wrathblood
+
+test "the newer text counts, and what has changed on neither side stays" {
+    let m = Option.Some(Mark { time: 100, hash: 5 })
+    for (there, mark, here, want) in [
+        // Nobody has one, only the server, only we.
+        (0u32, Option<Mark>.None, Option<(u64, i64)>.None, Deal.Nothing), (50, .None, .None, .Fetch), (0, .None, .Some((5u64, 10i64)), .Send),
+        // The first time on a machine that has its own.
+        (50, .None, .Some((5, 49)), .Fetch), (50, .None, .Some((5, 50)), .Send),
+        // Known to both, and new on one side.
+        (100, m, .Some((5, 90)), .Nothing), (100, m, .Some((6, 90)), .Send), (120, m, .Some((5, 200)), .Fetch), (100, m, .None, .Fetch),
+        // New on both.
+        (120, m, .Some((6, 119)), .Fetch), (120, m, .Some((6, 121)), .Send),
+        // The server has lost it, or has an old one again.
+        (0, m, .Some((5, 90)), .Send), (80, m, .Some((5, 90)), .Send),
+    ] { if deal(there, mark, here) != want { let _ = dbg("$there $mark $here: ${deal(there, mark, here)}"); assert false } }
+}
+
+/// A character without a server, and his files under /me.
+struct Keeper { w: world.World, s: session.Session, scratch: world.Scratch, crew: game.Crew, d: Drawer, now: u64 }
+
+priv fn shelf_at(home: str) -> Shelf { Shelf { home: home.clone(), account: "$home/WTF/Account/ME", realm: "$home/WTF/Account/ME/Bench", own: "$home/WTF/Account/ME/Bench/Tom" } }
+
+priv fn keeper(tables: play.Tables, home: str) -> Keeper needs { std.sys.Fs } {
+    let crew = game.Crew.new(tables)
+    crew.mates.kit.keeps = true
+    let at = shelf_at(home)
+    let marks = at.marks()
+    Keeper { w: world.World.new(), s: session.Session.new(session.Login { account: "ME", password: "b", realm: "Bench", character: "Tom", seed: [1u8; 32] }), scratch: world.Scratch.new(), crew: move crew, d: Drawer { at: move at, since: 1000, marks }, now: 1000 }
+}
+
+priv fn Keeper.hear(mut p: Keeper, op: u16, body: [u8]) { let tx = std.bytes.Bytes.new(); let _ = session.Ear.hear(mut p.crew, 0, op, body, mut p.w, p.now, mut tx) }
+
+/// What he sends meanwhile: for each text that is stored its kind and the text, and for each that is wanted its kind.
+priv fn Keeper.step(mut p: Keeper) -> (bool, Vec<(u32, str)>) needs { std.sys.Fs, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    let d = std.mem.replace(mut p.d, Drawer { at: shelf_at(""), since: 0 })
+    let done = false
+    p.crew.lend_beside(0, mut p.w, p.s, p.now, mut tx, { mut c => done = d.fetch(mut c); if done { d.hand_in(mut c) } })
+    p.d = move d
+    let out: Vec<(u32, str)> = []
+    play.each_sent(tx.view_of(), { op, body =>
+        let kind = std.bytes.load_u32_le(body, 0)
+        if op == wire.CMSG_REQUEST_ACCOUNT_DATA { out.push((kind, "?")) }
+        if op == wire.CMSG_UPDATE_ACCOUNT_DATA { let b = std.bytes.Bytes.new(); b.push_u64_le(0); b.push_bytes(body); out.push((kind, if proto.states.read_saved(b) is .Some(s) && s.text() is .Some(t) { std.text.from_utf8_lossy(t) } else { "broken" })) }
+    })
+    (done, move out)
+}
+
+/// When the server stored each, 0 for the rest.
+priv fn told_times(now: i64, all: [(u32, u32)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(now.to_u32())
+    b.push_byte(1u8)
+    b.push_u32_le(0xff)
+    for k in 0u32..8 { b.push_u32_le(if all.find_index({ x => x.0 == k }) is .Some(i) { all[i].1 } else { 0u32 }) }
+    b
+}
+
+priv fn told_text(kind: u32, time: u32, text: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(7)
+    proto.states.put_text(mut b, kind, time, text)
+    b
+}
+
+test "a player's texts follow him, and ours that was newer than we knew stays beside the other" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs } {
+        let assert .Some(data) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move data)
+        let at = shelf_at("/a")
+        assert keep_file(at.file(MACROS), "macro one\n") && keep_file(at.file(CHAT), "") && keep_file("/a/WTF/Config.wtf", "SET gxVSync \"0\"\nSET autoLootDefault \"1\"\n")
+        let p = keeper(tables, "/a")
+        // Nothing before the server has spoken, and then what it doesn't have.
+        assert p.step() == (false, [])
+        let now = unix() + 500
+        p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(now, []))
+        assert p.step() == (true, [(0u32, "SET autoLootDefault \"1\"\n"), (4u32, "macro one\n"), (7u32, "\n")])
+        // What is written later goes out once, and only if it is another.
+        for (text, want) in [("macro one\n", 0u64), ("macro two\n", 1), ("macro two\n", 0)] {
+            assert keep_file(at.file(MACROS), text)
+            p.d.due = bit_of(MACROS)
+            let (_, sent) = p.step()
+            assert sent.len() == want
+        }
+        let first = p.d.there[MACROS.to_u64()]
+        assert first.to_i64() > now && at.marks() == p.d.marks
+
+        // The same machine again. Meanwhile another one has stored a newer text.
+        let p = keeper(tables, "/a")
+        let at = shelf_at("/a")
+        p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(now, [(0, now.to_u32()), (4, first + 50), (7, now.to_u32())]))
+        assert p.step() == (false, [(4u32, "?")])
+        // Nobody asked for these, and one is of no kind.
+        for k in [0u32, 5, 8, 300, 0xffff_ffff] { p.hear(wire.SMSG_UPDATE_ACCOUNT_DATA, told_text(k, 9, b"no")) }
+        p.hear(wire.SMSG_UPDATE_ACCOUNT_DATA, told_text(4, first + 50, b"from afar\n"))
+        assert p.step() == (true, []) && read_or(at.file(MACROS)) == "from afar\n" && read_or("${at.file(MACROS)}.old") == "macro two\n" && read_file(at.file(OWN_MACROS)) is .None
+
+        // It was changed here without the server, and there as well, and that was later.
+        assert keep_file(at.file(MACROS), "offline\n")
+        let p = keeper(tables, "/a")
+        let later = now.to_u32() + 1000
+        p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(now, [(0, now.to_u32()), (4, later), (7, now.to_u32())]))
+        let _ = p.step()
+        p.hear(wire.SMSG_UPDATE_ACCOUNT_DATA, told_text(4, later, b"again\n"))
+        assert p.step() == (true, []) && read_or(at.file(MACROS)) == "again\n" && read_or("${at.file(MACROS)}.old") == "macro two\n"
+        assert read_or("${at.file(MACROS)}.old-${unix()}") == "offline\n"
+    }
+}
+
+test "junk, and a server that doesn't answer, leave our file as it is, and the server's too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimDisk, std.sys.SimFs } {
+        let assert .Some(data) = gamedata.Data.new("enUS")
+        let tables = play.Tables.new(move data)
+        let at = shelf_at("/b")
+        for broken in [true, false] {
+            assert keep_file(at.file(MACROS), "mine\n")
+            let p = keeper(tables, "/b")
+            p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, [1u8, 2, 3])
+            p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(unix(), [(4, 0xffff_fff0)]))
+            assert p.step() == (false, [(4u32, "?")])
+            if broken {
+                let b = told_text(4, 5, b"some text")
+                let bytes = b.view_range(0, b.len() - 3).to_vec()
+                p.hear(wire.SMSG_UPDATE_ACCOUNT_DATA, bytes)
+            } else { p.now += ANSWER_MS }
+            assert p.step() == (true, []) && read_or(at.file(MACROS)) == "mine\n" && p.d.troubles.len() == (if broken { 1 } else { 0 })
+            // We don't know what the server has there, so nothing goes out.
+            assert keep_file(at.file(MACROS), "mine, and more\n")
+            p.d.due = 0xff
+            assert p.step() == (true, [])
+        }
+        // A text that no server takes isn't sent.
+        let p = keeper(tables, "/c")
+        assert keep_file(shelf_at("/c").file(MACROS), std.text.from_utf8_lossy(Vec.filled(proto.states.LONGEST_TEXT + 1, 0x61u8)))
+        p.hear(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(unix(), []))
+        assert p.step() == (true, []) && p.d.troubles.len() == 1
+    }
+}
+
+test "a session that nobody plays in a window hears nothing of it" {
+    let assert .Some(data) = gamedata.Data.new("enUS")
+    let tables = play.Tables.new(move data)
+    let crew = game.Crew.new(tables)
+    let w = world.World.new()
+    let tx = std.bytes.Bytes.new()
+    for (op, body) in [(wire.SMSG_ACCOUNT_DATA_TIMES, told_times(5, [])), (wire.SMSG_UPDATE_ACCOUNT_DATA, told_text(4, 5, b"x"))] { assert session.Ear.hear(mut crew, 0, op, body, mut w, 1000, mut tx) }
+    assert tx.is_empty() && crew.mates.kit.take_kept(0).is_empty()
+    // With a window it's kept for him alone, and not without end.
+    crew.mates.kit.keeps = true
+    for who in [0u64, 1] { for _ in 0..100 { let _ = session.Ear.hear(mut crew, who, wire.SMSG_UPDATE_ACCOUNT_DATA, told_text(4, 5, b"x"), mut w, 1000, mut tx) } }
+    let n = crew.mates.kit.take_kept(0).len()
+    assert n > 0 && n <= 32 && crew.mates.kit.take_kept(0).is_empty() && tx.is_empty()
+}
+
+test "the account's settings are the player's, and those of the machine stay with it" {
+    let all = [("gxVSync", "0"), ("autoLootDefault", "1"), ("Sound_MusicVolume", "0.1"), ("UIScale", "0.9"), ("MyAddon", "x")]
+    assert own_settings(all, "SET Sound_EnableMusic \"0\"\nSET autoSelfCast \"0\"\n") == "SET autoLootDefault \"1\"\nSET MyAddon \"x\"\nSET Sound_EnableMusic \"0\"\n"
+    assert with_own(all, "SET Sound_MusicVolume \"1\"\nSET autoSelfCast \"0\"\n") == [("gxVSync", "0"), ("Sound_MusicVolume", "0.1"), ("UIScale", "0.9"), ("autoSelfCast", "0")]
+    assert with_others([("trackedQuests", "7")], "SET TrackedQuests \"5\"\nSET other \"1\"\n") == "SET trackedQuests \"7\"\nSET other \"1\"\n"
+}
+
+/// Words that the files are made of, and some that they aren't.
+const WORDS: [str; 44] = [
+    "MACRO", "END", "1", "16777217", "\"A\"", "\"", "INV_Misc", "/say", "VERSION", "ADDEDVERSION", "CHANNELS", "COLORS", "WINDOW", "NAME", "SIZE", "COLOR", "LOCKED", "DOCKED",
+    "SHOWN", "POSITION", "DIMENSIONS", "MESSAGES", "SAY", "General", "ZONECHANNELS", "TOPLEFT", "0.5", "-3", "nan", "1e99", "4294967296", "99999999999999999999", "Y", "bind",
+    "BINDINGMODE", "modifiedclick", "CTRL-J", "ALT-CTRL-SHIFT-BUTTON31", "JUMP", "SET", "trackedQuests", "\"\"", "\u{1F600}", "\u{0}",
+]
+
+test "whatever a server has kept for us, whoever reads the files takes it" (seed: u64) {
+    let assert .Some(data) = gamedata.Data.new("enUS")
+    let tables = play.Tables.new(move data)
+    let p = keeper_beside(tables)
+    let roll = seed | 1
+    for _ in 0..40 {
+        let text = ""
+        for _ in 0u64..blend_up(mut roll) % 200 {
+            text.push(WORDS[blend_up(mut roll) % WORDS.len()])
+            text.push(match blend_up(mut roll) % 6 { 0 | 1 => "\n", 2 => "\r\n", 3 => "", _ => " " })
+        }
+        let stock = ui.Stock.new(ui.Library.new())
+        let u = ui.Ui.new(stock, 1024.0, 768.0, 1)
+        for set in 0u32..3 { u.read_bindings(stock, set, text); let _ = u.write_bindings(stock, set) }
+        let a = agentapi.Agent.asleep(0)
+        a.mind.give_macros(text, text)
+        a.mind.give_settings(agentapi.Settings.new(with_own(read_sets(text), text)))
+        let tx = std.bytes.Bytes.new()
+        p.0.lend_beside(0, mut p.1, p.2, 1000, mut tx, { mut c => a.mind.read_chat(mut c, text); a.mind.track_saved(c, read_sets(text)) })
+        let _ = (a.mind.write_chat(), a.mind.take_macros(false), own_settings(a.mind.settings()[0].changed(), text), with_others(a.mind.tracked(), text))
+    }
+}
+
+priv fn keeper_beside(tables: play.Tables) -> (game.Crew, world.World, session.Session) {
+    (game.Crew.new(tables), world.World.new(), session.Session.new(session.Login { account: "ME", password: "b", realm: "Bench", character: "Tom", seed: [1u8; 32] }))
+}
+
+@overflow(wrap)
+priv fn blend_up(mut x: u64) -> u64 { x = x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407; x >> 33 }
