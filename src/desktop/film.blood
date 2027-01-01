@@ -1,0 +1,266 @@
+/// The game's flights over the land, such as the one that a new character sees before anything else.
+///
+/// SMSG_TRIGGER_CINEMATIC names a row of CinematicSequences.dbc. That one names up to eight rows of
+/// CinematicCamera.dbc, each a shot: a model of which only the camera counts, where in the world it stands, which
+/// way it's turned, and what a voice says meanwhile. The world goes on under it as always. Only the eye is
+/// elsewhere, and so is the land that has to be there. `Film` says what there is to do, picture for picture, and
+/// `Theatre.world` looks through its eye. That the interface goes away, the black bars and the key that ends it
+/// are Blizzard's own (CinematicFrame.xml), which wait for CINEMATIC_START and CINEMATIC_STOP.
+///
+/// From wrathplus-app-world/src/{cinematic,screen_fade}.rs, sound/cinematic.rs there, and
+/// wrathplus-formats/src/cinematics.rs. Different from there: under a loading screen the film begins without
+/// fading anything out, so the land of its first picture is there when the loading screen goes; a shot waits for its
+/// land, and only then its time and its voice begin; and the next land is fetched ahead, since the way is known. Left
+/// out: the angle of the model's camera, which the game doesn't use in a flight either, and keys in files of their
+/// own (`.anim`), which none of the game's cameras has. The game's own films are no flights but videos: see
+/// `FilmFn` in src/ui/model.blood.
+///
+/// Pure: how long a picture took comes in, and what to tell the server and the ears comes out.
+namespace desktop
+
+/// How long it takes to go dark before each cut, and to come back.
+const FADE: f32 = 0.25
+/// So long the picture stays dark for land that doesn't come.
+const DARK_MOST: f32 = 8.0
+/// So many seconds ahead the land is fetched, if that isn't farther than so many yards; and so long before the end
+/// that of our own body.
+const AHEAD: f32 = 3.0
+const AHEAD_FAR: f32 = 300.0
+const HOME_SOON: f32 = 12.0
+
+/// One camera on its way.
+struct Shot { model: models.Model, at: [f32; 3], facing: f32, kit: u32 }
+
+/// What a picture of a film needs: the eye, where it will be soon, and whether our own land should be fetched.
+@derive(Copy)
+struct Look { eye: scene.Eye, ahead: [f32; 3], home: bool }
+
+@derive(Copy, Eq, Show)
+enum Act {
+    /// No film, or what comes after it: the picture may still be on its way back from the dark.
+    None
+    /// It gets dark before the first shot.
+    Opens
+    /// Dark, until the land of the shot is there.
+    Waits
+    Runs
+    /// It gets dark at the end of a shot.
+    Closes
+    /// Dark, until our own land is there again.
+    Returns
+}
+
+struct Film {
+    /// The shots, and which of them it is.
+    shots: Vec<Shot> = []
+    now: u64 = 0
+    /// A film that the server wants and that hasn't begun.
+    next: Vec<Shot> = []
+    act: Act = .None
+    /// Seconds into the shot, and in the dark.
+    passed: f32 = 0.0
+    waited: f32 = 0.0
+    /// From 0 for the whole picture to 1 for none of it.
+    dark: f32 = 0.0
+    /// The player doesn't want to see the rest.
+    skips: bool = false
+    /// Packets for the server.
+    posts: Vec<u32> = []
+    /// What the voice should do: a kit, or 0 for silence.
+    voice: Option<u32> = .None
+}
+
+// ---- files ----
+
+const FILM_TABLE: str = "DBFilesClient\\CinematicSequences.dbc"
+const SHOT_TABLE: str = "DBFilesClient\\CinematicCamera.dbc"
+/// A row names so many shots at most.
+const SHOTS: u64 = 8
+
+/// The rows of the shots of a film, in order: number, file of the model, kit, place and facing.
+fn shot_rows(films: [u8], shots: [u8], id: u32) -> Vec<(u32, str, u32, [f32; 3], f32)> {
+    let out: Vec<(u32, str, u32, [f32; 3], f32)> = []
+    let (.Ok(a), .Ok(b)) = (try { gamedata.Index.of(films, 10)? }, try { gamedata.Index.of(shots, 7)? }) else { return out }
+    let .Some(film) = gamedata.Table.of(films, a, 0).find(id) else { return out }
+    let t = gamedata.Table.of(shots, b, 0)
+    for k in 0u64..SHOTS {
+        // The list ends with the first 0. A number that no row has is passed over.
+        if film.u32(2 + k) == 0 { break }
+        if t.find(film.u32(2 + k)) is .Some(r) { out.push((r.id(), camera_file(std.text.from_utf8_lossy(r.text(1))), r.u32(2), [r.f32(3), r.f32(4), r.f32(5)], r.f32(6))) }
+    }
+    out
+}
+
+/// The tables say `.mdx`, and the files are called `.m2`.
+fn camera_file(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    for end in [".mdx", ".mdl", ".m2"] { if low.ends_with(end) { return "${name[0..name.len() - end.len()]}.m2" } }
+    "$name.m2"
+}
+
+/// The shots of a film that can be played.
+fn read_shots(id: u32, read: |str, mut Vec<u8>| -> bool) -> Vec<Shot> {
+    let (films, shots): (Vec<u8>, Vec<u8>) = ([], [])
+    let out: Vec<Shot> = []
+    if !read(FILM_TABLE, mut films) || !read(SHOT_TABLE, mut shots) { return out }
+    for (_, file, kit, at, facing) in shot_rows(films, shots, id) {
+        let b: Vec<u8> = []
+        if !read(file, mut b) || !in_world(at) || !facing.is_finite() { continue }
+        if move try { models.Model.read(b)? } is .Ok(m) { if !m.cameras.is_empty() && !m.sequences.is_empty() { out.push(Shot { model: move m, at, facing, kit }) } }
+    }
+    out
+}
+
+/// Somewhere that a map can have.
+priv fn in_world(p: [f32; 3]) -> bool { p[0].abs() < 17066.0 && p[1].abs() < 17066.0 && p[2].abs() < 20000.0 }
+
+/// How long it is, in seconds: as long as the first sequence of its model.
+fn Shot.long(s: Shot) -> f32 { s.model.sequences[0].ms.to_f32() / 1000.0 }
+
+/// Where its eye is and where it looks, so many seconds after its begin.
+fn Shot.look(s: Shot, seconds: f32) -> scene.Eye {
+    let c = s.model.camera_now(s.model.keys, 0, models.Moment { sequence: 0, ms: seconds.clamp(0.0, s.long()) * 1000.0, scene_ms: 0.0 })
+    let (from, to) = (s.place(c.at), s.place(c.target))
+    let (x, y, z) = (to[0] - from[0], to[1] - from[1], to[2] - from[2])
+    let eye = scene.Eye { at: from, yaw: y.atan2(x), pitch: z.atan2((x * x + y * y).sqrt()), roll: c.roll % TAU, far: FAR }
+    // A broken file could say anything.
+    if in_world(from) && eye.yaw.is_finite() && eye.pitch.is_finite() && eye.roll.is_finite() { eye } else { scene.Eye { at: s.at, yaw: 0.0, pitch: 0.0, far: FAR } }
+}
+
+priv fn Shot.place(s: Shot, p: models.Vec3) -> [f32; 3] {
+    let (sin, cos) = (s.facing.sin(), s.facing.cos())
+    [s.at[0] + p.x * cos - p.y * sin, s.at[1] + p.x * sin + p.y * cos, s.at[2] + p.z]
+}
+
+/// Takes in what the server wants shown. On the way to another map a film is over, and with the world it's gone.
+fn Film.follow(mut f: Film, stage: session.Stage, mut wanted: Vec<u32>, c: archive.Chain) {
+    if !(stage is .Entering | .InWorld | .Transfer) { if f.reigns() || !f.next.is_empty() { f.leave() }; wanted.clear(); return }
+    if stage is .Transfer && f.reigns() { f.cut() }
+    for id in std.mem.take(mut wanted) { f.want(read_shots(id, { name, mut out => scene.read_file(c, name, mut out) })) }
+}
+
+// ---- the way through a film ----
+
+/// The server wants this one. It waits until the world is there, and the server waits for its end: each of them is
+/// answered once, whether it was seen or not.
+fn Film.want(mut f: Film, move shots: Vec<Shot>) {
+    if shots.is_empty() || !f.next.is_empty() { f.posts.push(wire.CMSG_COMPLETE_CINEMATIC) }
+    if !shots.is_empty() { f.next = move shots }
+}
+
+/// The player has seen enough.
+fn Film.skip(mut f: Film) {
+    if f.is_on() { f.skips = true; return }
+    if !f.next.is_empty() { f.next.clear(); f.posts.push(wire.CMSG_COMPLETE_CINEMATIC) }
+}
+
+/// It is over at once, since we are on the way to another map.
+fn Film.cut(mut f: Film) {
+    if f.is_on() { f.posts.push(wire.CMSG_COMPLETE_CINEMATIC); f.voice = .Some(0) }
+    f.shots.clear()
+    f.act = .None
+    f.dark = 0.0
+    f.skips = false
+}
+
+/// The world is gone, and nobody waits for an answer.
+fn Film.leave(mut f: Film) {
+    f.cut()
+    f.next.clear()
+    f.posts.clear()
+}
+
+/// Whether the eye is the film's: what `InCinematic` says.
+fn Film.is_on(f: Film) -> bool { f.act is .Waits | .Runs | .Closes }
+/// Whether it decides what there is to see, even if that is nothing. Then no loading screen comes.
+fn Film.reigns(f: Film) -> bool { !(f.act is .None) }
+
+/// How the last picture was: under a loading screen, and with its land.
+@derive(Copy)
+struct Last { covered: bool, shows: bool }
+
+/// Once for each picture, while our character is in the world and the interface is there.
+fn Film.turn(mut f: Film, seconds: f32, last: Last) {
+    let Last { covered, shows } = last
+    match f.act {
+        .None => {
+            f.dark = (f.dark - seconds / FADE).max(0.0)
+            if f.next.is_empty() { return }
+            f.act = .Opens
+            if covered { f.begin() }
+        },
+        .Opens => if f.next.is_empty() { f.act = .None } else if f.darkens(seconds) { f.begin() },
+        .Waits => {
+            f.waited += seconds
+            if covered || !shows && f.waited < DARK_MOST { return }
+            f.act = .Runs
+            f.posts.push(wire.CMSG_NEXT_CINEMATIC_CAMERA)
+            f.voice = .Some(f.shots[f.now].kit)
+        },
+        .Runs => {
+            f.passed += seconds
+            f.dark = (f.dark - seconds / FADE).max(0.0)
+            if f.skips || !f.next.is_empty() || f.passed >= f.shots[f.now].long() { f.act = .Closes }
+        },
+        .Closes => {
+            f.passed += seconds
+            if !f.darkens(seconds) { return }
+            if !f.skips && f.next.is_empty() && f.now + 1 < f.shots.len() { f.show(f.now + 1); return }
+            f.posts.push(wire.CMSG_COMPLETE_CINEMATIC)
+            f.voice = .Some(0)
+            if f.skips && !f.next.is_empty() { f.next.clear(); f.posts.push(wire.CMSG_COMPLETE_CINEMATIC) }
+            f.skips = false
+            if !f.next.is_empty() { f.begin(); return }
+            f.shots.clear()
+            f.waited = 0.0
+            f.act = .Returns
+        },
+        .Returns => {
+            f.waited += seconds
+            if shows || f.waited >= DARK_MOST { f.act = .None }
+        },
+    }
+}
+
+/// A little darker. True when nothing is to be seen any more.
+priv fn Film.darkens(mut f: Film, seconds: f32) -> bool { f.dark = (f.dark + seconds / FADE).min(1.0); f.dark >= 1.0 }
+
+priv fn Film.begin(mut f: Film) {
+    f.shots = std.mem.take(mut f.next)
+    f.dark = 1.0
+    f.skips = false
+    f.show(0)
+}
+
+priv fn Film.show(mut f: Film, i: u64) {
+    f.now = i
+    f.passed = 0.0
+    f.waited = 0.0
+    f.act = .Waits
+}
+
+/// Through whose eye the next picture is seen.
+fn Film.look(f: Film) -> Option<Look> {
+    if !f.is_on() { return .None }
+    let s = f.shots[f.now]
+    let eye = s.look(f.passed)
+    let ahead = s.look(f.passed + AHEAD).at
+    .Some(Look { eye, ahead: if apart(ahead, eye.at) <= AHEAD_FAR { ahead } else { eye.at }, home: f.now + 1 == f.shots.len() && f.passed + HOME_SOON > s.long() })
+}
+
+fn Film.take_voice(mut f: Film) -> Option<u32> { std.mem.take(mut f.voice) }
+fn Film.take_posts(mut f: Film) -> Vec<u32> { std.mem.take(mut f.posts) }
+
+/// Puts the two black bars where the window is now: Blizzard's own are made for the size it had when the interface came
+/// up. What is left between them is twice as wide as high, and a bar takes a sixth of the height at most.
+const FILM_BARS: str = """
+    if CinematicFrame and UpperBlackBar and LowerBlackBar then
+        local w, h = CinematicFrame:GetWidth(), CinematicFrame:GetHeight()
+        local bar = max(min((h - min(w / 2, h)) / 2, h / 6), 0)
+        for _, t in ipairs({ UpperBlackBar, LowerBlackBar }) do
+            t:SetWidth(w)
+            t:SetHeight(bar)
+            if bar > 0 then t:Show() else t:Hide() end
+        end
+    end
+    """
