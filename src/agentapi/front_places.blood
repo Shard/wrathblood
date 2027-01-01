@@ -2,8 +2,8 @@
 /// quest belongs on.
 ///
 /// From wrathplus-ui/src/script/wrath_quest_poi.rs and wrath_quest_poi_order.rs. The server's places come once
-/// for all quests of the log: `play.ask_places`. Left out: the blue land of the chosen quest, which is drawn by
-/// the methods of `QuestPOIFrame`, and pushing icons apart that lie on each other.
+/// for all quests of the log: `play.ask_places`. WrathPlus leaves icons on each other. How the game pushes them apart
+/// nobody has read: here the first stays, and the next ones go away from it.
 namespace agentapi
 
 @derive(Copy, Show, bind.Pack)
@@ -32,20 +32,23 @@ const PLACED_QUESTS: u64 = 25
 const ALL_DONE: u32 = 0xffff_ffff
 
 /// A bit for each goal that is still open, or `ALL_DONE`, when it is to be handed in.
-priv fn open_goals(c: game.Call, quest: u32) -> Option<u32> {
+fn open_goals(c: game.Call, quest: u32) -> Option<u32> {
     let l = play.logged(play.log_slot(quest, c.see)?, c.see)?
     if l.state & play.STATE_DONE != 0 { return .Some(ALL_DONE) }
     let mask = 0u32
-    for o in quest_lines(c, quest) { if !o.done() && o.goal < 32 { mask |= 1u32 << o.goal } }
+    for o in quest_lines(c, quest) { if !o.done() && place_bit(o) < 32 { mask |= 1u32 << place_bit(o) } }
     .Some(mask)
 }
 
-priv fn counts_now(mask: u32, p: proto.quest.Place) -> bool {
+/// The goal that a place of the server names for this one. Coming somewhere, or whatever a script waits for, is 16.
+priv fn place_bit(o: play.Objective) -> u32 { if o.want is .Event { 16 } else { o.goal.to_u32() } }
+
+fn counts_now(mask: u32, p: proto.quest.Place) -> bool {
     if mask == ALL_DONE { p.goal == -1 } else { p.goal >= 0 && mask & (1u32 << (p.goal.to_u32() & 31)) != 0 }
 }
 
 /// The middle of its corners.
-priv fn middle_of(p: proto.quest.Place) -> (f32, f32) {
+fn middle_of(p: proto.quest.Place) -> (f32, f32) {
     let (x, y, n, all) = (0.0f32, 0.0f32, 0u32, p.corners)
     while all.next() is .Some(q) { x += q.x.to_f32(); y += q.y.to_f32(); n += 1 }
     let d = if n == 0 { 1.0f32 } else { n.to_f32() }
@@ -65,12 +68,38 @@ priv fn quest_icon(c: game.Call, a: Atlas, s: Shown, quest: u32) -> Option<Quest
         while left.next() is .Some(p) {
             if !counts_now(mask, p) { continue }
             let (x, y) = middle_of(p)
-            if a.place(s, p.map, x, y) is .Some(at) && (at.0 * at.1).abs() > 0.0000001 { return .Some(QuestIcon { done: mask == ALL_DONE, at, goal: p.goal }) }
+            if a.place(s, p.map, x, y, a.floor_by(p.map, p.floor)) is .Some(at) && (at.0 * at.1).abs() > 0.0000001 { return .Some(QuestIcon { done: mask == ALL_DONE, at, goal: p.goal }) }
         }
         return .None
     }
     .None
 }
+
+/// An icon that lay on another one, and where it is now.
+@derive(Copy)
+struct Pushed { quest: u32, from: (f32, f32), to: (f32, f32) }
+
+/// Pushes icons apart that are nearer to each other than `near` pixels of the sheet, until they are `far` apart.
+fn push_apart(icons: [(f32, f32)], near: f32, far: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for i in icons {
+        let (x, y) = (i.0 * SHEET_WIDE, i.1 * SHEET_HIGH)
+        // One that lands on a third is pushed on, but not for ever.
+        for _ in 0u32..8 {
+            let on: Option<(f32, f32)> = .None
+            for o in out { let (dx, dy) = (x - o.0, y - o.1); if on is .None && dx * dx + dy * dy < near * near { on = .Some(o) } }
+            let .Some(o) = on else { break }
+            let (dx, dy) = (x - o.0, y - o.1)
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 0.01 { x = o.0 + dx / d * far; y = o.1 + dy / d * far } else { x = o.0 + far; y = o.1 }
+        }
+        out.push((x.clamp(0.0, SHEET_WIDE), y.clamp(0.0, SHEET_HIGH)))
+    }
+    for i in 0u64..out.len() { out[i] = (out[i].0 / SHEET_WIDE, out[i].1 / SHEET_HIGH) }
+    out
+}
+const SHEET_WIDE: f32 = 1002.0
+const SHEET_HIGH: f32 = 668.0
 
 /// The quests with a place on the shown map: those to hand in, those that are watched, and the rest, so that
 /// the numbers are the same as in the list under the minimap.
@@ -132,13 +161,11 @@ fn QuestPlaceFn.call(f: QuestPlaceFn, mut c: game.Call, mut m: Mind, goods: Good
     let quest: u32 = if vm.num(1) is .Some(x) && x >= 0.5 && x < 4294967295.0 { x.round().to_u32() } else { 0 }
     match f {
         .QuestMapUpdateAllQuests => {
-            if c.game.play.questlog.places() is .None && c.now >= m.agents.land.asked_places && c.see.me() != 0 {
-                m.agents.land.asked_places = c.now.saturating_add(PLACES_AGAIN_MS)
-                play.ask_places(c.see, mut c.kit.tx)
-            }
+            ask_for_places(mut c, mut m)
             let all = quests_shown(c, m, a, s)
             vm.push(all.len().to_f64())
             m.agents.front[0].placed = move all
+            m.push_icons(c, a, s)
             1
         },
         .QuestPOIGetQuestIDByVisibleIndex => {
@@ -158,9 +185,11 @@ fn QuestPlaceFn.call(f: QuestPlaceFn, mut c: game.Call, mut m: Mind, goods: Good
         .QuestPOIGetIconInfo => {
             if vm.num(1) is .None { return vm.fail("Usage: QuestPOIGetIconInfo(questID)") }
             let .Some(i) = quest_icon(c, a, s, quest) else { return 0 }
+            let at = i.at
+            for p in m.agents.front[0].pushed { if p.quest == quest && p.from == i.at { at = p.to } }
             vm.push_bool(i.done)
-            vm.push(i.at.0.to_f64())
-            vm.push(i.at.1.to_f64())
+            vm.push(at.0.to_f64())
+            vm.push(at.1.to_f64())
             vm.push(i.goal.to_f64())
             4
         },
@@ -184,7 +213,72 @@ fn QuestPlaceFn.call(f: QuestPlaceFn, mut c: game.Call, mut m: Mind, goods: Good
             push_flag(vm, o.done())
             3
         },
-        .QuestPOIUpdateIcons | .QuestPOIUpdateTexture => 0,
-        .SetPOIIconOverlapDistance | .SetPOIIconOverlapPushDistance => if vm.num(1) is .None { vm.fail("Usage: ${name_of(f)}(index)") } else { 0 },
+        .QuestPOIUpdateIcons => { m.push_icons(c, a, s); 0 },
+        .QuestPOIUpdateTexture => 0,
+        .SetPOIIconOverlapDistance | .SetPOIIconOverlapPushDistance => {
+            let .Some(x) = vm.num(1) else { return vm.fail("Usage: ${name_of(f)}(index)") }
+            // No icon is pushed to where it would be pushed again.
+            let near = m.agents.front[0].push[0]
+            if x >= 0.0 && x <= 1000.0 {
+                if f is .SetPOIIconOverlapDistance { m.agents.front[0].push[0] = x.to_f32(); if m.agents.front[0].push[1] < x.to_f32() { m.agents.front[0].push[1] = x.to_f32() } }
+                else if x.to_f32() >= near { m.agents.front[0].push[1] = x.to_f32() }
+            }
+            0
+        },
     }
 }
+
+/// Asks for the places of the log's quests if the server's last answer is older than one of them: at once for a new
+/// one, and now and then for one that it doesn't know.
+fn ask_for_places(mut c: game.Call, mut m: Mind) {
+    let lack: u32 = 0
+    for i in 0u8..play.LOG_SLOTS { if play.logged(i, c.see) is .Some(l) && !knows_places(c, l.quest) { lack = mix(lack, l.quest) } }
+    if lack == 0 || c.see.me() == 0 || (c.now < m.agents.land.asked_places && lack == m.agents.front[0].asked_for) { return }
+    m.agents.front[0].asked_for = lack
+    m.agents.land.asked_places = c.now.saturating_add(PLACES_AGAIN_MS)
+    play.ask_places(c.see, mut c.kit.tx)
+}
+
+priv fn Mind.push_icons(mut m: Mind, c: game.Call, a: Atlas, s: Shown) {
+    let was: Vec<(u32, (f32, f32))> = []
+    for q in m.agents.front[0].placed { if quest_icon(c, a, s, q) is .Some(i) { was.push((q, i.at)) } }
+    let k = m.agents.front[0].push
+    let now = push_apart([w.1 for w in was], k[0], k[1])
+    m.agents.front[0].pushed = [Pushed { quest: was[i].0, from: was[i].1, to: now[i] } for i in 0u64..was.len() if now[i] != was[i].1]
+}
+
+/// The land of some quests on the shown map, for a host that draws `QuestPOIFrame`: where their open goals are met.
+pub fn Names.quest_areas(n: Names, c: game.Call, m: Mind, quests: [u32]) -> Vec<ui.QuestArea> {
+    let out: Vec<ui.QuestArea> = []
+    if quests.is_empty() || m.agents.front.is_empty() { return out }
+    let a: view Atlas = n.goods.atlas
+    let s = m.agents.front[0].map.shown
+    let .Some(i) = a.shown(s) else { return out }
+    let here = a.sheets.view_of()[i].id
+    let floor = if a.floor(s.floor) is .Some(k) { a.floors.view_of()[k].index } else { 0 }
+    let .Some(all) = c.game.play.questlog.places() else { return out }
+    while all.next() is .Some(q) {
+        if !quests.any({ x => x == q.quest }) { continue }
+        let .Some(mask) = open_goals(c, q.quest) else { continue }
+        if mask == ALL_DONE { continue }
+        let .Some(row) = log_rows(c).find_index({ r => r.quest == q.quest }) else { continue }
+        let left = q.all
+        while left.next() is .Some(p) {
+            if !counts_now(mask, p) || p.area != here || p.floor != floor { continue }
+            let ring: Vec<[f32; 2]> = []
+            let corners = p.corners
+            while corners.next() is .Some(k) {
+                // It isn't cut at the edge of the sheet: that would bend its sides.
+                let .Some((r, x, y)) = a.lies(s, p.map, k.x.to_f32(), k.y.to_f32(), a.floor_by(p.map, p.floor)) else { continue }
+                let at = [(r.left - y) / (r.left - r.right), (r.top - x) / (r.top - r.bottom)]
+                if (at[0] + at[1]).is_finite() && ring.len() < MOST_CORNERS { ring.push(at) }
+            }
+            if ring.len() < 3 { continue }
+            let line = quest_lines(c, q.quest).find_index({ o => place_bit(o).to_i64() == p.goal.to_i64() })
+            out.push(ui.QuestArea { quest: q.quest, line: (row + 1).to_u32(), objective: if line is .Some(k) { (k + 1).to_u32() } else { p.goal.to_u32() + 1 }, ring })
+        }
+    }
+    out
+}
+/// The most that the server's own places have is twelve.
+const MOST_CORNERS: u64 = 64

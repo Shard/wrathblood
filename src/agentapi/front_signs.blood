@@ -1,0 +1,115 @@
+/// What the map in the corner shows beside those who are near: the towns, the place that a guard pointed out, the
+/// way to the chosen quest, and where somebody of the group points.
+///
+/// From wrathplus-app-world/src/{poi_marker.rs,minimap/ping.rs,minimap/blips/mod.rs} and
+/// wrathplus-app-ui/src/ui_native/wrath_quest_marker.rs. Different: a sign with a counter shows only while that is
+/// set, as on the world map. WrathPlus shows all seven of a tower at once.
+namespace agentapi
+
+/// A sign of the land. `icon`: its cell of POIIcons, for one that shows it when it is near. `sent`: somebody sends
+/// us there, and its arrow is another.
+@derive(Copy, Eq, Show)
+pub struct Sign { pub at: [f32; 3], pub icon: Option<u32>, pub rank: i32, pub sent: bool }
+
+/// Bits of a sign: it is one for the minimap, and has an icon there.
+const SIGN_SHOWS: u32 = 1
+const SIGN_ICON: u32 = 2
+/// Those further away have no arrow.
+const SIGN_YARDS: f32 = 694.444
+
+/// The signs around us. For a host that draws a minimap.
+pub fn Names.signs(n: Names, c: game.Call, m: Mind) -> Vec<Sign> { signs_around(c, m, n.goods.atlas) }
+
+fn signs_around(c: game.Call, m: Mind, a: Atlas) -> Vec<Sign> {
+    let out: Vec<Sign> = []
+    let at = c.game.play.stand
+    for i in 0u64..a.marks.len() {
+        let k = a.marks.view_of()[i]
+        if k.map != c.game.map || k.flags & SIGN_SHOWS == 0 || (k.at[0] - at.x).abs() > SIGN_YARDS || (k.at[1] - at.y).abs() > SIGN_YARDS { continue }
+        let state = if k.state != 0 { c.game.play.scores.value(k.state) ?? 0 } else { 0 }
+        if k.state != 0 && state == 0 { continue }
+        out.push(Sign { at: k.at, icon: if k.flags & SIGN_ICON != 0 { .Some(k.icon_at(state)) } else { .None }, rank: k.rank, sent: false })
+    }
+    if quest_goal(c, m) is .Some(x) { out.push(x) }
+    if c.game.play.places.pointed is .Some(p) { out.push(Sign { at: [p.x, p.y, 0.0], icon: if p.flags & SIGN_ICON != 0 { .Some(p.icon) } else { .None }, rank: p.rank, sent: true }) }
+    out
+}
+
+/// The icon for a value of its counter.
+fn Landmark.icon_at(k: Landmark, state: i32) -> u32 { k.icons[if state >= 1 && state <= 9 { (state - 1).to_u64() } else { 0 }] }
+
+/// Where the chosen quest of the log goes on: the nearest of its places on our map, or the point in its template when
+/// the server knows no places. `0x5dffa0`.
+priv fn quest_goal(c: game.Call, m: Mind) -> Option<Sign> {
+    let quest = chosen_quest(c, m)
+    if quest == 0 { return .None }
+    let mask = open_goals(c, quest)?
+    let at = c.game.play.stand
+    let all = c.game.play.questlog.places()?
+    while all.next() is .Some(q) {
+        if q.quest != quest { continue }
+        let best: Option<(f32, f32, f32)> = .None
+        let left = q.all
+        while left.next() is .Some(p) {
+            if p.map != c.game.map || !counts_now(mask, p) { continue }
+            let (x, y) = middle_of(p)
+            let far = (x - at.x) * (x - at.x) + (y - at.y) * (y - at.y)
+            if best is .Some(b) && !(far < b.0) { continue }
+            best = .Some((far, x, y))
+        }
+        return if best is .Some(b) { .Some(Sign { at: [b.1, b.2, 0.0], icon: .None, rank: 0, sent: true }) } else { .None }
+    }
+    let t = c.kit.shared.quest(quest)?
+    if mask == ALL_DONE || t.map != c.game.map || t.x == 0.0 && t.y == 0.0 { return .None }
+    .Some(Sign { at: [t.x, t.y, 0.0], icon: .None, rank: t.point.to_i32(), sent: true })
+}
+
+// --- Pointing at the minimap -------------------------------------------------------------------------
+
+/// Where somebody pointed last. It stays for good, and the window hides it. `fresh`: Lua hasn't heard of it.
+@derive(Copy)
+struct Pointing { who: u64, at: [f32; 2], fresh: bool }
+
+/// How far the map reaches where nobody shows one, in yards: as far as it does at first.
+const NO_MAP_REACH: f32 = 133.33333
+
+/// We point at a place so many yards to the right of us and up, north being up. The group hears of it.
+pub fn Mind.point_at(mut m: Mind, mut c: game.Call, right: f32, up: f32) {
+    if !is_there(c) || !(right + up).is_finite() { return }
+    let at = [c.game.play.stand.x + up, c.game.play.stand.y - right]
+    m.need_front()
+    m.agents.front[0].ping = .Some(Pointing { who: c.see.me(), at, fresh: true })
+    if !c.game.play.party.members.is_empty() { c.game.play.party.ping(at[0], at[1], mut c.kit.tx) }
+}
+
+/// Somebody of the group points. With windows the host tells Lua of it, since it knows how far the map reaches.
+fn Mind.hear_ping(mut m: Mind, c: game.Call, who: u64, x: f32, y: f32) {
+    if m.setting.windows { m.need_front(); m.agents.front[0].ping = .Some(Pointing { who, at: [x, y], fresh: true }) } else { m.tell_ping(c, who, seat_of(c, [x, y], NO_MAP_REACH)) }
+}
+
+/// Where the last pointing lies on a map that reaches so many yards, as `GetPingPosition` has it. Tells Lua of a new
+/// one. For the host, before each picture.
+pub fn Mind.show_ping(mut m: Mind, c: game.Call, reach: f32) -> [f32; 2] {
+    if m.agents.front.is_empty() { return [0.0, 0.0] }
+    let .Some(p) = m.agents.front[0].ping else { return [0.0, 0.0] }
+    let seat = seat_of(c, p.at, reach)
+    if p.fresh {
+        m.agents.front[0].ping = .Some(Pointing { fresh: false, ..p })
+        m.tell_ping(c, p.who, seat)
+    }
+    seat
+}
+
+/// In widths of the map from its middle, to the right and up.
+priv fn seat_of(c: game.Call, at: [f32; 2], reach: f32) -> [f32; 2] {
+    if !(reach > 0.0) { return [0.0, 0.0] }
+    [(c.game.play.stand.y - at[1]) / (2.0 * reach), (at[0] - c.game.play.stand.x) / (2.0 * reach)]
+}
+
+priv fn Mind.tell_ping(mut m: Mind, c: game.Call, who: u64, seat: [f32; 2]) {
+    let t = tokens_of(c, m, who)
+    m.events.add("MINIMAP_PING", c.now)
+    m.events.str(if who == c.see.me() { "player" } else if t.is_empty() { "party1" } else { t[0] })
+    m.events.num(seat[0].to_f64())
+    m.events.num(seat[1].to_f64())
+}
