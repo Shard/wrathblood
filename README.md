@@ -43,7 +43,7 @@ tools/play server
 
 `wrathblood setup` suggests Leyline's address, so just press Enter there.
 
-Cmd+Enter switches between a window and full screen. The game's own video options have the rest: resolution, windowed full screen, view distance, shadows, textures. Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too. For mods with models, textures, table rows, new animations and code of their own, see [docs/MODDING.md](docs/MODDING.md).
+Cmd+Enter switches between a window and full screen. The game's own video options have the rest: resolution, windowed full screen, view distance, shadows, textures. Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too. Gamepads work as soon as you plug one in: see [docs/GAMEPAD.md](docs/GAMEPAD.md). For mods with models, textures, table rows, new animations and code of their own, see [docs/MODDING.md](docs/MODDING.md).
 
 ## Agents
 

@@ -197,7 +197,7 @@ pub fn Mod.step(mut m: Mod, s: modkit.Sees, mut d: modkit.Does, _feel: |[f32; 3]
 ```
 
 - **The package has the name of the mod's folder,** with "_" for "-", and a `Mod` with a default for every field. What it remembers from step to step is in there. Each character has one of its own.
-- **`Sees` is what you get:** where you are, your buttons, which way the keys point and the camera looks, and the enemies within 30 yards. `feel(feet, by)` says what stops you on a way, such as a wall, and how it stands.
+- **`Sees` is what you get:** where you are, your buttons, which way the keys or a gamepad's stick point and the camera looks, and the enemies within 30 yards. `feel(feet, by)` says what stops you on a way, such as a wall, and how it stands.
 - **`Does` is what you want:** to go by the keys as always, to stand, `Slide` along the ground, `Leap`, or `Fly` at any speed. wrathblood does the walls, steps, slopes and edges, and tells the server where you are as it does for a run.
 - **`plays` is a pose:** an animation of a mod's or of the game's own, such as `Attack1H`, at any moment of it. `.Blow` counts from its start to where the blow falls and on to its end, so a swing lands when you want it to. `lean` turns the whole body over, for flips and spins.
 - **Everything else is Lua's.** `ModButton(mod, n, down)` presses your buttons, `ModSend(mod, text)` sends the code a word, and what it puts into `tells` comes out as the event `MOD_CODE` with the mod's name and the text. `GetModCode(i)` names the mods that are built in. They are only there if any is.
