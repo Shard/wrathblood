@@ -1,6 +1,10 @@
 // From WrathPlus, crates/wrathplus-assets/src/shaders/terrain.wgsl, at 1cba98f. MIT or Apache-2.0.
 // Changed: a chunk's alpha maps and its baked shadow are any channels of one map, and maps are shared by
 // chunks (`map_channels`). WrathPlus has a map of four channels for the alphas and one more for the shadow.
+// WOW_SUN_SHADOWS is new: what stands on the ground shades it, as its baked shadow does.
+#ifdef WOW_SUN_SHADOWS
+#import sun_shadows
+#endif
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
 #import bevy_pbr::mesh_view_bindings::screen_space_ambient_occlusion_texture
 #endif
@@ -165,6 +169,8 @@ fn vertex(in: Vertex) -> TerrainVsOut {
     let h = normalize(l + v);
     let ndoth = max(dot(n, h), 0.0);
     out.specular = clamp(wow_light.light_spec.rgb * pow(ndoth, wow_light.light_spec.w), vec3<f32>(0.0), vec3<f32>(1.0));
+    // "Specular Lighting" is off: the ground has none, and the water keeps its own.
+    if (wow_light.light_spec.w <= 0.0) { out.specular = vec3<f32>(0.0); }
 
     // The whole diffuse sum on the MCNR normal, clamped per vertex: ambient, sun N·L, and the
     // chunk's three nearest point lights with their over-gamut colours raw.
@@ -216,7 +222,8 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     let s3 = textureSampleBias(layer_array, splat_samp, tiled, li.w, view.mip_bias);
     // The alpha and shadow maps (one untiled 64² grid per chunk) share the layers' repeat sampler,
     // so a linear footprint at a chunk edge would wrap to the far edge; a half-texel inset clamps.
-    let auv = clamp(in.uv, vec2<f32>(0.5 / 64.0), vec2<f32>(1.0 - 0.5 / 64.0));
+    let inset = 0.5 / f32(textureDimensions(alpha_array).x);
+    let auv = clamp(in.uv, vec2<f32>(inset), vec2<f32>(1.0 - inset));
     let map = textureSample(alpha_array, splat_samp, auv, ai);
     let maps = map_channels(map, u32(round(in.uv_b.y)));
     let a = maps.rgb;
@@ -269,6 +276,9 @@ fn fragment(in: TerrainVsOut) -> @location(0) vec4<f32> {
     if (maps.w >= 0.0) {
         shadow_lit = 1.0 - maps.w;
     }
+#ifdef WOW_SUN_SHADOWS
+    shadow_lit = min(shadow_lit, sun_seen(in.world_position.xyz, normalize(in.world_normal)));
+#endif
 
     // The `terrainp_s.bls` combine, then an LDR clamp:
     //   diffuse  = tex · primary · (0.3·shadow + 0.7)   (a flat −30% in shadow, no tint)

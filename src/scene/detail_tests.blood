@@ -1,0 +1,108 @@
+/// What the player's options for video change in the world: textures, the land's maps, plants, and how things are read.
+namespace scene
+
+/// A picture in which each size has a byte of its own, from 1 on.
+priv fn sizes(side: u32, texels: models.Texels) -> models.Image {
+    let m = models.Image { width: side, height: side, texels, levels: [], bytes: [] }
+    let (s, n) = (side, 1u8)
+    while s > 0 {
+        let len = texels.bytes(s, s)
+        m.levels.push(models.Level { width: s, height: s, at: m.bytes.len(), len })
+        for _ in 0u64..len { m.bytes.push(n) }
+        n += 1
+        s = s / 2
+    }
+    move m
+}
+
+test "detail: the lower \"Texture Resolution\" begins with a picture's second size, unless it is small" {
+    for (side, first) in [(512u32, 1u32), (64, 1), (32, 0), (4, 0), (1, 0)] { assert first_level(sizes(side, .Bc1)) == first }
+    // With one size only there is nothing to begin with but that.
+    let one = sizes(256, .Rgba8)
+    one.levels.truncate(1)
+    assert first_level(one) == 0
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu } {
+        let .Some(dev) = screenless("textures") else { return }
+        defer dev.close()
+        for texels in [models.Texels.Rgba8, .Bc1, .Bc3] {
+            let m = sizes(128, texels)
+            let (.Some((_, fine)), .Some((_, coarse))) = (put_image(dev, "fine", m, false, 16, false)?, put_image(dev, "coarse", m, false, 16, false, true)?) else { assert false; return }
+            assert fine == m.bytes.len() && coarse == fine - m.levels[0].len && coarse * 3 < fine
+            // The same for what units wear.
+            let c = Costumes.of(small_wardrobe())
+            let .Some(_) = c.upload(dev, m).t else { assert false; return }
+            let all = c.stats.texture_bytes
+            c.coarse = true
+            let .Some(_) = c.upload(dev, m).t else { assert false; return }
+            assert all == fine && c.stats.texture_bytes - all == coarse
+            c.close(dev)
+        }
+        // A file whose second size is broken keeps its first.
+        let odd = sizes(128, .Rgba8)
+        odd.levels[1].width = 77
+        assert put_image(dev, "odd", odd, false, 16, false, true)? is .Some((_, n)) && n == 128 * 128 * 4
+        assert dev.lost() is .None
+    }
+}
+
+test "detail: the lower \"Terrain Blending\" has the middle of four texels for each" {
+    let maps = Vec.filled(ground.ALPHA_BYTES * 2, 0u8)
+    // Of the second map's texel 3 5, from its four: 10, 20, 30 and 41 of green.
+    let at = ground.ALPHA_BYTES + (10u64 * 64 + 6) * 4 + 1
+    for (k, v) in [(at, 10u8), (at + 4, 20), (at + 256, 30), (at + 260, 41)] { maps[k] = v }
+    let out = halved(maps)
+    assert out.len() * 4 == maps.len()
+    for i in 0u64..out.len() { assert out[i] == (if i == 32 * 32 * 4 + (5 * 32 + 3) * 4 + 1 { 25u8 } else { 0 }) }
+}
+
+test "detail: how textures are read, by the steps of \"Texture Filtering\"" {
+    assert filter_of(0) == (false, 1) && filter_of(1) == (true, 1)
+    for (step, most) in [(2u32, 2u32), (3, 4), (4, 8), (5, 16), (77, 16)] { assert filter_of(step) == (true, most) }
+}
+
+test "detail: without \"Specular Lighting\" the ground has no sheen, and the rest of the light stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu } {
+        let .Some(dev) = screenless("the ground's sheen") else { return }
+        defer dev.close()
+        let p = Painter.open(dev, PainterDesc { w: 16, h: 16 })?
+        p.begin(Eye { at: [0.0; 3], yaw: 0.0, pitch: 0.0 }, 0.0)
+        let (with, without) = (p.lit(), { p.shines = false; p.lit() })
+        for i in 0u64..80 { if i == 15 { assert with[i] == 20.0 && without[i] == 0.0 } else { assert with[i] == without[i] } }
+    }
+}
+
+test "detail: fewer particles by \"Particle Density\", near and far" {
+    assert thinned(models.ZERO, [0.0; 3], 1.0) == 1.0 && thinned(models.ZERO, [0.0; 3], 0.1) == 0.1
+    assert thinned(models.ZERO, [900.0, 0.0, 0.0], 1.0) == 0.25 && thinned(models.ZERO, [900.0, 0.0, 0.0], 0.5) == 0.125
+}
+
+test "detail, installed: with each lower option the land has less on the card, and a change brings all of it anew" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gfx.Gpu } {
+        let .Some(c) = game_files("the land's detail")? else { return }
+        defer archive.Chain.close(move c)
+        let .Some(dev) = screenless("the land's detail") else { return }
+        defer dev.close()
+        let p = Painter.open(dev, PainterDesc { w: 64, h: 64 })?
+        let l = Loader.open(mut p)?
+        let w = World.open(l)
+        let at = [-9464.0f32, 62.0, 80.0]
+        let got: Vec<(u64, u64)> = []
+        for detail in [Detail {}, Detail { coarse: true }, Detail { coarse_blend: true }, Detail { cover: 16 }, Detail { cover: 64 }, Detail { cover: 0 }, Detail {}] {
+            let news = l.load(c, Want { map: 0, folder: "Azeroth", at, far: 200.0, detail }, std.u64.MAX)?
+            assert news.bad.is_empty() && news.left == 0 && news.fresh && news.bytes == l.bytes
+            let plants = 0u64
+            for t in news.tiles { plants += t.cover.tufts.len() }
+            got.push((news.bytes, plants))
+            w.hold(move news, mut p)?
+        }
+        std.sys.Stdio.eprintln("bytes and plants: $got")
+        assert got[6] == got[0] && got[1].0 * 10 < got[0].0 * 9 && got[1].1 == got[0].1 && got[2].0 < got[0].0 && got[2].1 == got[0].1
+        assert got[3].1 < got[0].1 && got[4].1 > got[0].1 && got[5].1 == 0
+        // The same detail in the same place has nothing new.
+        let news = l.load(c, Want { map: 0, folder: "Azeroth", at, far: 200.0 }, std.u64.MAX)?
+        assert !news.fresh && news.tiles.is_empty()
+        w.hold(move news, mut p)?
+        w.close()
+        l.close()
+    }
+}

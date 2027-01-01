@@ -194,6 +194,38 @@ var<private> lights: Lights;
 fn fetch_directional_shadow(light: u32, position: vec4<f32>, normal: vec3<f32>, view_z: f32) -> f32 { return 1.0; }
 #endif
 
+#ifdef COMMON_SUN_SHADOWS
+// The map of the sun's shadows, as scene/sun.blood draws it. The rows take a place, measured from the map's middle,
+// to where it lies on the map: -1 to 1 across and up, and in depth, 1 being nearest to the sun.
+struct SunMap {
+    across: vec4<f32>, // w: 1 while there is a map
+    up: vec4<f32>,     // w: how wide a texel is, as a share of the map
+    toward: vec4<f32>, // w: the same in yards
+    middle: vec4<f32>,
+}
+@group(3) @binding(0) var<uniform> sun_map: SunMap;
+@group(3) @binding(1) var sun_depths: texture_depth_2d;
+@group(3) @binding(2) var sun_sampler: sampler_comparison;
+// How much of the sun reaches a place whose surface looks along `n`: 1 where nothing stands between them, and
+// wherever the map doesn't go. The place is taken a little off its surface, or that would shade itself.
+fn sun_seen(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (sun_map.across.w < 0.5) { return 1.0; }
+    let q = p + n * (sun_map.toward.w * 2.0) - sun_map.middle.xyz;
+    let at = vec2<f32>(dot(sun_map.across.xyz, q), dot(sun_map.up.xyz, q));
+    let edge = max(abs(at.x), abs(at.y));
+    if (edge >= 1.0) { return 1.0; }
+    let depth = 0.5 + dot(sun_map.toward.xyz, q) + 0.00005;
+    let uv = vec2<f32>(0.5 + at.x * 0.5, 0.5 - at.y * 0.5);
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            sum += textureSampleCompareLevel(sun_depths, sun_sampler, uv + vec2<f32>(f32(x), f32(y)) * sun_map.up.w, depth);
+        }
+    }
+    return mix(sum / 9.0, 1.0, smoothstep(0.85, 1.0, edge));
+}
+#endif
+
 #ifdef COMMON_FULLSCREEN
 // Bevy's fullscreen.wgsl: one triangle over the whole target, drawn as three vertices.
 struct FullscreenVertexOutput { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }

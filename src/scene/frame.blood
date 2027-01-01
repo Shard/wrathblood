@@ -42,7 +42,7 @@
 /// shaders write depth 0, so the sky fills what the world left open, although it is drawn later.
 ///
 /// From wrathplus-world/src/{sky_order,ffx_glow,mesh_tag,mat_anim_table,rig_palette}.rs and
-/// lighting/global_light.rs. Left out: Plus mode with its shadows and ambient occlusion. The floats
+/// lighting/global_light.rs. Left out: Plus mode with its shadows (those in sun.blood are ours) and ambient occlusion. The floats
 /// that ordered its transparent draws are the variants of `Rung` here.
 namespace scene
 
@@ -130,6 +130,12 @@ pub struct Painter {
     pub white: gfx.Texture
     /// Beyond this many yards nothing grows on the ground.
     pub cover_far: f32
+    /// How much farther than the client's default small scenery shows: "Environment Detail", from 0.5 to 1.5.
+    pub scenery: f32 = 1.0
+    /// How many of their particles sources give off: "Particle Density", from 0.1 to 1.
+    pub smoke: f32 = 1.0
+    /// The ground shines where it is wet: "Specular Lighting".
+    pub shines: bool = true
     /// Set by `begin`.
     pub eye: Eye
     pub sight: Sight
@@ -183,6 +189,8 @@ pub struct Painter {
     priv paint_words: Vec<u32>
     priv brush: gfx.Pipeline
     priv texel_layout: gfx.Layout
+    /// The shadows of sun.blood, for a painter that has them: one or none.
+    priv sun: Vec<Sun>
 }
 
 /// All that is written anew for a picture and that the card reads where it is, one part behind the other:
@@ -197,13 +205,19 @@ priv struct Turn {
     seen: gfx.Group
     row_group: gfx.Group
     texel_group: gfx.Group
+    /// The sun's view of the same, and what the world reads of its map, made for which one.
+    sun_seen: Option<gfx.Group>
+    sun_group: Option<gfx.Group>
+    sun_edition: u32
     /// The frame that reads it, and when it was last of use, counted in pictures.
     sent: u64
     used: u64
 }
 /// Where the parts of a turn begin. Offsets of groups are multiples of 256.
 priv const CLOCK_AT: u64 = 512
-priv const TABLES_AT: u64 = 768
+priv const SUN_VIEW_AT: u64 = 768
+priv const SUN_MAP_AT: u64 = 1280
+priv const TABLES_AT: u64 = 1536
 priv fn whole(n: u64) -> u64 { (n + 255) / 256 * 256 }
 priv fn Turn.rows_at(t: Turn) -> u64 { TABLES_AT + whole((gfx.LIGHT_BONES + t.bones * 3) * 16) }
 priv fn Turn.points_at(t: Turn) -> u64 { t.rows_at() + whole(t.rows * gfx.INSTANCE_BYTES) }
@@ -243,6 +257,11 @@ pub struct PainterDesc {
     pub h: u32 = 720
     /// 4 smooths edges, which the client of the time did by a setting. 1 is its default.
     pub samples: u32 = 1
+    /// How textures are read, as the panel for video counts: 0 bilinear, 1 trilinear, and 2 to 5 anisotropic, 2, 4, 8 and
+    /// 16 times.
+    pub filter: u32 = 1
+    /// Its shaders can take the sun's shadows, once `Painter.set_shadows` asks for some.
+    pub shadows: bool = false
 }
 
 /// Targets, buffers and the shaders every picture needs. All of it stays until the device closes.
@@ -251,7 +270,8 @@ pub fn Painter.open(dev: gfx.Device, desc: PainterDesc) -> Painter needs { gfx.G
     let number_room = dev.buffer("numbers", (MAX_NUMBERS + 1) * NUMBER_BYTES, gfx.UNIFORM | gfx.CHANGES)?
     let white = dev.texture(gfx.TextureDesc { label: "white", w: 1, h: 1, format: .Rgba8, usage: gfx.SAMPLED | gfx.COPY_IN })?
     dev.upload(white, .{}, [255, 255, 255, 255])?
-    let samplers = [plain_sampler(dev, false, false)?, plain_sampler(dev, true, false)?, plain_sampler(dev, false, true)?, plain_sampler(dev, true, true)?]
+    let f = desc.filter
+    let samplers = [plain_sampler(dev, false, false, f)?, plain_sampler(dev, true, false, f)?, plain_sampler(dev, false, true, f)?, plain_sampler(dev, true, true, f)?]
     // Any shader that sees the world has the same first two groups.
     let any = dev.load("groups", ["wow_model"], MODEL_DEFINES, ["m"])?
     let targets = Targets.open(dev, desc.w, desc.h, desc.samples)?
@@ -263,19 +283,23 @@ pub fn Painter.open(dev: gfx.Device, desc: PainterDesc) -> Painter needs { gfx.G
         models: Map.new(), samplers, materials: model_materials(dev)?, model_layout: any.layouts[2],
         turns: [], gather: no_gather(), turn: 0, pictures: 0, view_layout: any.layouts[0], rows_layout: any.layouts[1], number_room, number_uses: [], number_base: 0,
         rows: [], number_words: [], lamps: [], probes: [], rigs: [], bones: [], move_rows: [], solids: [], holed: [], mixes: [], mix_keys: [], quads: no_quads(), quad_words: [], quad_draws: [],
-        paints: [], paint_words: [], brush: brush.0, texel_layout: brush.1,
+        paints: [], paint_words: [], brush: brush.0, texel_layout: brush.1, sun: [],
     }
+    if desc.shadows { p.sun.push(open_sun(dev)?) }
     learn_models(mut p, COMMON_MODELS)?
     move p
 }
 
 priv const NO_STATS: Stats = Stats { draws: 0, instances: 0, triangles: 0, left_out: 0 }
 
-priv fn plain_sampler(dev: gfx.Device, u: bool, v: bool) -> gfx.Sampler needs { gfx.Gpu } fails { gfx.Failed } {
-    dev.sampler("world", gfx.SamplerDesc { u: if u { .Repeat } else { .Clamp }, v: if v { .Repeat } else { .Clamp } })?
+priv fn plain_sampler(dev: gfx.Device, u: bool, v: bool, filter: u32) -> gfx.Sampler needs { gfx.Gpu } fails { gfx.Failed } {
+    let how = filter_of(filter)
+    dev.sampler("world", gfx.SamplerDesc { u: if u { .Repeat } else { .Clamp }, v: if v { .Repeat } else { .Clamp }, mip_linear: how.0, anisotropy: how.1 })?
 }
+/// Whether sizes of a texture are mixed, and how many samples lie along a slope, by `PainterDesc.filter`.
+priv fn filter_of(step: u32) -> (bool, u32) { (step != 0, if step < 2 { 1 } else { 1u32 << std.num.min(step - 1, 4) }) }
 
-/// The samplers of the world's art, trilinear as the client's default is. Whether a texture repeats
+/// The samplers of the world's art, trilinear as the client's default is, or by `PainterDesc.filter`. Whether a texture repeats
 /// belongs to who uses it, not to the file.
 pub fn Painter.sampler(p: Painter, repeats_u: bool, repeats_v: bool) -> gfx.Sampler {
     p.samplers[(if repeats_u { 1u64 } else { 0 }) + (if repeats_v { 2u64 } else { 0 })]
@@ -316,6 +340,7 @@ pub fn Painter.begin(mut p: Painter, eye: Eye, seconds: f64) {
     p.mix_keys.clear()
     p.quad_words.clear()
     p.quad_draws.clear()
+    for s in mut p.sun { s.aim = .None; s.casts.clear(); s.holed.clear() }
     // Row 0 of these two means "none".
     p.rigs.push(Rig { first: 0, tint: 0, at: [0.0, 0.0, 0.0], line: 0.0, side: 0.0 })
     for _ in 0u64..4 { p.move_rows.push(0.0) }
@@ -498,6 +523,7 @@ pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fail
     p.stats.instances = p.rows.len() / 16
     gather(mut p.gather, mut p.solids, mut p.rows)
     gather(mut p.gather, mut p.holed, mut p.rows)
+    for s in mut p.sun { gather(mut p.gather, mut s.casts, mut p.rows); gather(mut p.gather, mut s.holed, mut p.rows) }
     for i in 0u64..64 { p.number_words.push(if i < numbers.len() { numbers[i].to_bits() } else { 0 }) }
     p.fill()?
     p.mix_keys.sort()
@@ -510,6 +536,7 @@ pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fail
         pass.draw(q.first * 3, 3)
         pass.end()
     }
+    p.draw_sun(f, turn)?
     let fog = p.ground ?? p.light.fog
     let clear: [f64; 4] = [fog[0].to_f64(), fog[1].to_f64(), fog[2].to_f64(), 1.0]
     let t = p.targets
@@ -520,7 +547,8 @@ pub fn Painter.finish_in(mut p: Painter, to: gfx.Texture) needs { gfx.Gpu } fail
     }
     let pass = f.pass("world", [many], .Some(gfx.DepthTo { to: t.depth.whole() }))?
     pass.bind(0, turn.seen)
-    let last = Bound { pipe: .None, things: .None, material: .None, at: 0, vertices: .None, from: 0, indices: .None, wide: false }
+    if turn.sun_group is .Some(g) { pass.bind(3, g) }
+    let last = NOT_BOUND
     for d in p.solids { p.draw(pass, mut last, d, turn.row_group) }
     for d in p.holed { p.draw(pass, mut last, d, turn.row_group) }
     for k in p.mix_keys { p.draw(pass, mut last, p.mixes[k & 0xFF_FFFF], turn.row_group) }
@@ -543,9 +571,10 @@ priv struct Bound {
     pipe: Option<gfx.Pipeline>, things: Option<gfx.Group>, material: Option<gfx.Group>, at: u32,
     vertices: Option<gfx.Buffer>, from: u64, indices: Option<gfx.Buffer>, wide: bool,
 }
+priv const NOT_BOUND: Bound = Bound { pipe: .None, things: .None, material: .None, at: 0, vertices: .None, from: 0, indices: .None, wide: false }
 
 @inline
-priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw, rows: gfx.Group) needs { gfx.Gpu } {
+fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw, rows: gfx.Group) needs { gfx.Gpu } {
     if last.pipe != .Some(d.look.pipe) { pass.pipeline(d.look.pipe); last.pipe = .Some(d.look.pipe) }
     let things = d.things ?? rows
     if last.things != .Some(things) { pass.bind(1, things); last.things = .Some(things) }
@@ -560,6 +589,13 @@ priv fn Painter.draw(p: Painter, pass: gfx.Pass, mut last: Bound, d: Draw, rows:
     pass.draw_indexed(d.what)
 }
 
+/// The light's rows for the shaders. "Specular Lighting" off takes the sheen from the ground alone.
+fn Painter.lit(p: Painter) -> [f32; 80] {
+    let rows = light_rows(p.light, p.eye.far)
+    if !p.shines { rows[GROUND_SHINE] = 0.0 }
+    rows
+}
+
 /// Writes the tables where the card reads them, as much of each as this picture uses.
 priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
     let d = p.dev
@@ -570,8 +606,11 @@ priv fn Painter.fill(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed } {
     let room = t.room
     d.write_floats(room, 0, p.eye.camera().view())?
     d.write_floats(room, CLOCK_AT, [(p.seconds % 3600.0).to_f32(), 0.0, 0.0, 0.0])?
+    for s in p.sun {
+        if s.aim is .Some(a) { d.write_floats(room, SUN_VIEW_AT, a.view())?; d.write_floats(room, SUN_MAP_AT, a.rows())? } else { d.write_floats(room, SUN_MAP_AT, [0.0; 16])? }
+    }
     let head = Vec.with_capacity<f32>(84 + p.lamps.len() * 8)
-    for v in light_rows(p.light, p.eye.far) { head.push(v) }
+    for v in p.lit() { head.push(v) }
     p.lamps.sort_by({ (a: Lamp, b: Lamp) -> std.Ordering => (a.far.to_bits()).cmp(b.far.to_bits()) })
     if p.lamps.len() > MAX_LAMPS { p.stats.left_out += p.lamps.len() - MAX_LAMPS; p.lamps.truncate(MAX_LAMPS) }
     for v in [p.lamps.len().to_f32(), 0.0, 0.0, 0.0] { head.push(v) }
@@ -641,6 +680,7 @@ priv fn Painter.take_turn(mut p: Painter) needs { gfx.Gpu } fails { gfx.Failed }
     }
     p.turn = i
     p.turns[i].used = p.pictures
+    p.turn_to_sun(i)?
     let last = p.turns.len() - 1
     if last > i && p.turns[last].used + TURN_STAYS < p.pictures && d.passed(p.turns[last].sent, false) { p.turns[last].release(d); p.turns.truncate(last) }
 }
@@ -650,7 +690,7 @@ priv fn roomier(have: u64, want: u64) -> u64 { if want > have { want + want / 2 
 
 priv fn Painter.make_turn(p: Painter, bones: u64, rows: u64, points: u64, texels: u64) -> Turn needs { gfx.Gpu } fails { gfx.Failed } {
     let d = p.dev
-    let t = Turn { room: p.number_room, bones, rows, points, texels, seen: p.glow.groups[0], row_group: p.glow.groups[0], texel_group: p.glow.groups[0], sent: 0, used: 0 }
+    let t = Turn { room: p.number_room, bones, rows, points, texels, seen: p.glow.groups[0], row_group: p.glow.groups[0], texel_group: p.glow.groups[0], sun_seen: .None, sun_group: .None, sun_edition: 0, sent: 0, used: 0 }
     // A group must bind something, so there is room for one texel more.
     let room = d.buffer("picture", t.texels_at() + texels * 4 + 16, gfx.UNIFORM | gfx.STORAGE | gfx.VERTICES | gfx.CHANGES)?
     t.room = room
@@ -661,7 +701,24 @@ priv fn Painter.make_turn(p: Painter, bones: u64, rows: u64, points: u64, texels
     t.texel_group = d.group("texels", p.texel_layout, [(0, .Part { buffer: room, offset: t.texels_at(), size: texels * 4 + 16 })])?
     t
 }
+/// Gives a turn the groups of the sun's map, if it has none or those of an earlier map.
+priv fn Painter.turn_to_sun(mut p: Painter, i: u64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let d = p.dev
+    for s in p.sun {
+        let t = p.turns[i]
+        if t.sun_edition == s.edition { continue }
+        if t.sun_group is .Some(g) { d.release_group(g) }
+        p.turns[i].sun_group = .Some(d.group("sun", s.layout, [(0, .Part { buffer: t.room, offset: SUN_MAP_AT, size: 64 }), (1, .Texture(s.map ?? s.none)), (2, .Sampler(s.sampler))])?)
+        if t.sun_seen is .None {
+            p.turns[i].sun_seen = .Some(d.group("sun's view", p.view_layout, [
+                (0, .Part { buffer: t.room, offset: SUN_VIEW_AT, size: gfx.VIEW_BYTES }), (11, .Part { buffer: t.room, offset: CLOCK_AT, size: 16 }), (90, .Part { buffer: t.room, offset: TABLES_AT, size: t.rows_at() - TABLES_AT }),
+            ])?)
+        }
+        p.turns[i].sun_edition = s.edition
+    }
+}
 priv fn Turn.release(t: Turn, d: gfx.Device) needs { gfx.Gpu } {
+    for g in [t.sun_seen, t.sun_group] { if g is .Some(x) { d.release_group(x) } }
     d.release_group(t.seen)
     d.release_group(t.row_group)
     d.release_group(t.texel_group)

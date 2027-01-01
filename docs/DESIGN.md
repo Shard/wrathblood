@@ -130,6 +130,8 @@ Whoever plays by hand has Blizzard's own windows. Their Lua and XML, the picture
 - **The screens tell nothing by themselves.** They look at the session once for each picture and make events of what changed since: the words while it connects, each reason for a refusal, the place in line. What they want of the program they write down (`ScreenAsk`), and the password is only there.
 - **The world's news waits** until the character is there and his own interface has come up, so that no event is lost and none comes too early. Until then the picture is the loading screen, a frame of Lua in both interfaces.
 
+**The options for video** are settings of the interface like all others (`agentapi/front_video.blood`), and `desktop/video.blood` does what they say. Most count at once; when textures change, the land is loaded anew behind the one that shows. Their defaults are how the world looks without any option, which is finer than the game's own. Real shadows (`scene/sun.blood`) are one map seen from the sun, off by default. Only a painter that is told `shadows` has the shaders for them, so cameras pay nothing.
+
 ## Sound
 
 Only the window program has sound (`src/sound`, `src/desktop/ears.blood`). For all others `PlaySound` is written down and forgotten.
