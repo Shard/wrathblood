@@ -45,6 +45,8 @@ api -X DELETE localhost:17990/cameras/gate
 
 While the cameras run, `GET /screenshot` and `GET /stream` on a client's control port work as in WrathPlus, with `format`, `quality`, `scale` and `fps`. So does `take_screenshot` of WrathPlus's MCP server, and the page `/view` shows the picture. Without cameras both answer 501 and say how to start them.
 
+`GET /point?u=320&v=180` says what is at a pixel of the last screenshot, or of an older one with `&frame=N`: its place in the world, or only which way it is when nothing is there. `AgentPoint(u, v)` in Lua has the way only, since it can't wait for the cameras.
+
 ```sh
 agent() { curl -s -H "Authorization: Bearer $WOW_AGENT_TOKEN" "$@"; }
 

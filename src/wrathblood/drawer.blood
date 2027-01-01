@@ -1,0 +1,252 @@
+/// What a player has set and written is kept on the server as well, so that it follows him to another machine: the
+/// settings, key bindings, macros and chat windows of his account and of this character.
+///
+/// New here: WrathPlus can read and write these packets (wrathplus-protocol/src/wrath_session_meta.rs) and does nothing
+/// with them. The files, their names and what is in them are the game's own, so its client finds the same. Left out:
+/// where the windows stand, which depends on the screen, and settings of the machine, such as its sound and its
+/// graphics (`stays_here`).
+///
+/// - When a character comes into the world, the server says when each text was stored. The newer one counts. Ours goes
+///   out, or the server's is fetched and written into our file, and the old one stays beside it.
+/// - The interface waits for that, `ANSWER_MS` at most, and then reads its files as ever.
+/// - From then on a file that has changed is sent when it's written. Of what we couldn't compare nothing is sent: it
+///   might be older than the server's.
+///
+/// Only who plays in a window has one (`Front.played`). All others ask and send nothing.
+namespace wrathblood
+
+/// The game's numbers for the texts. 6 is where the windows stand.
+const SETTINGS: u8 = 0
+const OWN_SETTINGS: u8 = 1
+const BINDINGS: u8 = 2
+const OWN_BINDINGS: u8 = 3
+const MACROS: u8 = 4
+const OWN_MACROS: u8 = 5
+const CHAT: u8 = 7
+const KINDS: [u8; 7] = [SETTINGS, OWN_SETTINGS, BINDINGS, OWN_BINDINGS, MACROS, OWN_MACROS, CHAT]
+const ALL_KINDS: u8 = 0b1011_1111
+
+const ANSWER_MS: u64 = 2_000
+
+/// What the server and we had in common last: when it was stored there, and the mark of its bytes.
+@derive(Copy, Eq, Show)
+struct Mark { time: u32, hash: u64 }
+
+/// Where the files are: the player's folder, and those of his account, the realm and the character in it.
+struct Shelf { home: str, account: str, realm: str, own: str }
+
+struct Drawer {
+    at: Shelf,
+    /// When it was opened, by the clock of the loop.
+    since: u64,
+    /// The interface waits no longer.
+    open: bool = false,
+    /// How far the server's clock is ahead of ours, in seconds.
+    ahead: i64 = 0,
+    /// Kinds as bits: the server has said when it stored them; we have asked for the text; ours is now the one that
+    /// counts, and may be sent; the file was written and may be new.
+    told: u8 = 0,
+    waits: u8 = 0,
+    safe: u8 = 0,
+    due: u8 = 0,
+    /// When the server stored each.
+    there: [u32; 8] = [0u32; 8],
+    marks: [Option<Mark>; 8] = [Option<Mark>.None; 8],
+    /// What went wrong, for the log.
+    troubles: Vec<str> = [],
+}
+
+fn bit_of(kind: u8) -> u8 { 1u8 << kind }
+/// A text without a letter would be deleted on the server, and then another machine brings back what was deleted here.
+priv fn as_sent(text: [u8]) -> [u8] { if text.is_empty() { b"\n" } else { text } }
+priv fn hash_of(text: [u8]) -> u64 { std.hash.xxh64(as_sent(text), 0) }
+
+// --- Files ----------------------------------------------------------------------------------------
+
+fn Shelf.file(s: Shelf, kind: u8) -> str {
+    match kind {
+        SETTINGS => "${s.account}/$CHARACTER_SETS", OWN_SETTINGS => "${s.own}/$CHARACTER_SETS",
+        BINDINGS => "${s.account}/$BINDING_FILE", OWN_BINDINGS => "${s.own}/$BINDING_FILE",
+        MACROS => "${s.account}/$MACRO_FILE", OWN_MACROS => "${s.own}/$MACRO_FILE",
+        _ => "${s.own}/$CHAT_FILE",
+    }
+}
+
+/// Our text and when it was written. Before the account had settings of its own, they were with those of the machine.
+fn Shelf.here(s: Shelf, kind: u8) -> Option<(Vec<u8>, i64)> needs { std.sys.Fs } {
+    let path = s.file(kind)
+    if read_file(path) is .Some(b) { return .Some((move b, written(path))) }
+    let old = "${s.home}/WTF/Config.wtf"
+    if kind != SETTINGS { return .None }
+    let .Some(b) = read_file(old) else { return .None }
+    .Some((std.bytes.of_str(own_settings(read_sets(std.text.from_utf8_lossy(b)), "")), written(old)))
+}
+
+/// When a file was written, in seconds.
+priv fn written(path: str) -> i64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(x) { x.modified.ns / 1_000_000_000 } else { 0 } }
+
+/// Keeps our old text beside its file. One that the server has never seen gets a name of its own, so that none is
+/// ever written over.
+fn Shelf.put_aside(s: Shelf, kind: u8, text: [u8], known: bool, now: i64) -> bool needs { std.sys.Fs } {
+    keep_file(if known { "${s.file(kind)}.old" } else { "${s.file(kind)}.old-$now" }, text)
+}
+
+const MARKS_FILE: str = "server-cache.txt"
+
+/// The marks of the account are kept for each realm, since each has other texts.
+fn Shelf.marks(s: Shelf) -> [Option<Mark>; 8] needs { std.sys.Fs } {
+    let all: [Option<Mark>; 8] = [Option<Mark>.None; 8]
+    for (at, own) in [(s.realm.clone(), false), (s.own.clone(), true)] {
+        for line in read_or("$at/$MARKS_FILE").lines() {
+            let p = std.text.split_whitespace(line)
+            if p.len() != 3 { continue }
+            let (.Some(kind), .Some(time), .Some(hash)) = ((try std.num.parse_u32(p[0])).ok(), (try std.num.parse_u32(p[1])).ok(), (try std.num.parse_u64(p[2])).ok()) else { continue }
+            if kind < 8 && is_own(kind.to_u8()) == own { all[kind.to_u64()] = .Some(Mark { time, hash }) }
+        }
+    }
+    all
+}
+
+priv fn is_own(kind: u8) -> bool { kind & 1 != 0 }
+
+priv fn Drawer.keep_marks(d: Drawer, own: bool) needs { std.sys.Fs } {
+    let out = ""
+    for k in KINDS { if is_own(k) == own && d.marks[k.to_u64()] is .Some(m) { out.push("$k ${m.time} ${m.hash}\n") } }
+    let _ = keep_file("${if own { d.at.own } else { d.at.realm }}/$MARKS_FILE", out)
+}
+
+// --- What the server has --------------------------------------------------------------------------
+
+/// What to do with a text at the login.
+@derive(Copy, Eq, Show)
+enum Deal { Nothing, Fetch, Send }
+
+/// `there` is when the server stored its text, 0 for never, and `here` the hash of ours and when it was written.
+fn deal(there: u32, mark: Option<Mark>, here: Option<(u64, i64)>) -> Deal {
+    let .Some((hash, written)) = here else { return if there == 0 { .Nothing } else { .Fetch } }
+    let .Some(m) = mark else { return if there.to_i64() > written { .Fetch } else { .Send } }
+    let (new_there, new_here) = (there > m.time, hash != m.hash)
+    if new_there { return if new_here && written >= there.to_i64() { .Send } else { .Fetch } }
+    // A server that went back to an older copy of its own gets ours again.
+    if new_here || there < m.time { .Send } else { .Nothing }
+}
+
+/// Before the interface reads its files. True when nothing more is to come, or has been waited for long enough.
+fn Drawer.fetch(mut d: Drawer, mut c: game.Call) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if d.open { return true }
+    for (op, body) in c.kit.take_kept(c.game.who) { if op == wire.SMSG_ACCOUNT_DATA_TIMES { d.compare(body, mut c) } else { d.receive(body, mut c) } }
+    d.open = d.told & ALL_KINDS == ALL_KINDS && d.waits == 0 || c.now >= d.since + ANSWER_MS
+    d.open
+}
+
+priv fn Drawer.compare(mut d: Drawer, body: [u8], mut c: game.Call) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(t) = proto.states.read_saved_times(body) else { return }
+    d.ahead = t.now.to_i64() - unix()
+    for k in KINDS {
+        let .Some(there) = t.times[k.to_u64()] else { continue }
+        if d.told & bit_of(k) != 0 { continue }
+        d.told = d.told | bit_of(k)
+        d.there[k.to_u64()] = there
+        let here: Option<(u64, i64)> = if d.at.here(k) is .Some((text, at)) { .Some((hash_of(text), at + d.ahead)) } else { .None }
+        match deal(there, d.marks[k.to_u64()], here) {
+            .Nothing => d.safe = d.safe | bit_of(k),
+            .Send => { d.safe = d.safe | bit_of(k); d.send(k, true, mut c) },
+            .Fetch => {
+                d.waits = d.waits | bit_of(k)
+                let b = std.bytes.Bytes.new()
+                proto.states.put_word(mut b, k.to_u32())
+                c.send(wire.CMSG_REQUEST_ACCOUNT_DATA, b)
+            },
+        }
+    }
+}
+
+priv fn Drawer.receive(mut d: Drawer, body: [u8], mut c: game.Call) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = proto.states.read_saved(body) else { return }
+    if s.kind > 7 || d.waits & bit_of(s.kind.to_u8()) == 0 { return }
+    let k = s.kind.to_u8()
+    d.waits = d.waits & ~bit_of(k)
+    let path = d.at.file(k)
+    let .Some(text) = s.text() else { d.troubles.push("$path: what the server has of it can't be read, so ours stays"); return }
+    let here = d.at.here(k)
+    if text.is_empty() {
+        d.safe = d.safe | bit_of(k)
+        if here is .Some(_) { d.send(k, true, mut c) }
+        return
+    }
+    let same = here is .Some((ours, _)) && ours == text
+    if !same {
+        if here is .Some((ours, _)) && !ours.is_empty() && !d.at.put_aside(k, ours, d.marks[k.to_u64()] is .Some(m) && m.hash == hash_of(ours), unix()) { d.troubles.push("$path: no copy of it can be written, so it stays as it is"); return }
+        if !keep_file(path, text) { d.troubles.push("$path: can't be written"); return }
+    }
+    d.safe = d.safe | bit_of(k)
+    d.there[k.to_u64()] = s.time
+    d.marks[k.to_u64()] = .Some(Mark { time: s.time, hash: hash_of(text) })
+    d.keep_marks(is_own(k))
+}
+
+// --- What we have ---------------------------------------------------------------------------------
+
+/// Sends the files that were written since the last time, where they are new.
+fn Drawer.hand_in(mut d: Drawer, mut c: game.Call) needs { std.sys.Fs, std.sys.Clock } {
+    if d.due == 0 { return }
+    for k in KINDS { if d.due & d.safe & bit_of(k) != 0 { d.send(k, false, mut c) } }
+    d.due = 0
+}
+
+priv fn Drawer.send(mut d: Drawer, k: u8, must: bool, mut c: game.Call) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((text, _)) = d.at.here(k) else { return }
+    let hash = hash_of(text)
+    if !must && d.marks[k.to_u64()] is .Some(m) && m.hash == hash { return }
+    if text.len() > proto.states.LONGEST_TEXT { d.troubles.push("${d.at.file(k)}: too long for the server to keep"); return }
+    // By the server's clock, and later than what is there, whoever's clock went wrong.
+    let time = std.num.clamp(unix() + d.ahead, d.there[k.to_u64()].to_i64() + 1, 0xffff_ffff).to_u32()
+    let b = std.bytes.Bytes.new()
+    proto.states.put_text(mut b, k.to_u32(), time, as_sent(text))
+    c.send(wire.CMSG_UPDATE_ACCOUNT_DATA, b)
+    d.there[k.to_u64()] = time
+    d.marks[k.to_u64()] = .Some(Mark { time, hash })
+    d.keep_marks(is_own(k))
+}
+
+// --- Settings -------------------------------------------------------------------------------------
+
+/// Whether a setting belongs to the machine and not to the player.
+fn stays_here(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for x in ["gx", "sound_", "movierecording", "itunes", "ffx", "m2use", "voicechat"] { if low.starts_with(x) { return true } }
+    for x in std.text.split_whitespace(OF_THE_MACHINE) { if std.text.ascii_lower_str(x) == low { return true } }
+    false
+}
+const OF_THE_MACHINE: str = """
+    realmName realmList accountName lastCharacterIndex locale useEnglishAudio scriptMemory checkAddonVersion farclip shadowLevel
+    extShadowQuality doodadAnim texLodBias baseMip lod anisotropic useWeatherShaders gamma DesktopGamma weatherDensity specular
+    environmentDetail WorldDetail groundEffectDensity groundEffectDist particleDensity projectedTextures componentTextureLevel
+    textureFilteringMode trilinear smallCull frillDensity uiScale useUiScale windowResizeLock enableWoWMouse mousespeed EnableMicrophone
+    VoiceActivationSensitivity PushToTalkButton InboundChatVolume OutboundChatVolume ChatSoundVolume ChatMusicVolume ChatAmbienceVolume
+    """
+
+/// The player's own among all settings, as the account's file has them. `old` is that file: what is in it of the
+/// machine, as another client may have written it, stays.
+fn own_settings(all: [(str, str)], old: str) -> str {
+    let out: Vec<(str, str)> = []
+    for x in all { if !stays_here(x.0) { out.push(x.clone()) } }
+    for x in read_sets(old) { if stays_here(x.0) { out.push(x.clone()) } }
+    write_sets(out)
+}
+
+/// All settings once the account's file has been read: the player's are only those in it.
+fn with_own(all: [(str, str)], own: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for x in all { if stays_here(x.0) { out.push(x.clone()) } }
+    for x in read_sets(own) { if !stays_here(x.0) { out.push(x.clone()) } }
+    move out
+}
+
+/// A character's file with these settings changed. Others in it stay, as another client may have written them.
+fn with_others(ours: [(str, str)], old: str) -> str {
+    let out: Vec<(str, str)> = []
+    for x in ours { out.push(x.clone()) }
+    for x in read_sets(old) { if !ours.any({ o => std.text.eq_ignore_ascii_case(o.0, x.0) }) { out.push(x.clone()) } }
+    write_sets(out)
+}
