@@ -3,8 +3,7 @@
 ///
 /// From WrathPlus's crates/wrathplus-app-ui/src/ui_items/{feed,heirloom}.rs, wrathplus-app-net/src/items.rs
 /// and wrathplus-ui/src/script/tooltip_item/render.rs. Classes and races are named by the game's own
-/// tables: WrathPlus knows neither death knights nor draenei nor blood elves there. Left out: the title
-/// and the owner of a charter.
+/// tables: WrathPlus knows neither death knights nor draenei nor blood elves there.
 namespace agentapi
 
 /// The enchantment's words, whether it shows none, and whether it binds the item.
@@ -29,10 +28,51 @@ fn roll_lines(tables: play.Tables, roll: i32) -> Vec<ui.ItemEnchant> {
 /// Whole seconds, and nothing once they are over.
 priv fn seconds_of(ms: Option<u64>) -> Option<u64> { let v = ms?; if v == 0 { .None } else { .Some(v - v % 1000) } }
 
+/// A charter's title and whose it is, and whether it is a guild's. The server is asked the first time.
+priv fn charter_of_item(mut c: game.Call, vm: luavm.Vm, item: u64) -> Option<(bool, str, str)> needs { luavm.Lua } {
+    if !(template_of(c, c.see.entry(item)) is .Some(t) && t.flags & 0x2000 != 0) { return .None }
+    // The charter's number stands where a lasting enchantment would.
+    let id = c.see.field(item, fields.ITEM_ENCHANTMENT)
+    if id == 0 { return .None }
+    c.game.play.charters.ask_about(id, item, mut c.kit.tx)
+    let found: Option<(bool, std.bytes.Bytes, u64)> = .None
+    if c.game.play.charters.about(id) is .Some(r) { found = .Some((!r.arena, copy_bytes(std.bytes.of_str(r.name)), r.owner)) }
+    let (guilds, title, owner) = found?
+    let whose = called(mut c, vm, owner)
+    .Some((guilds, std.text.from_utf8_lossy(title), whose))
+}
+
+/// What opens a locked kind of item: the first way that its lock has. A key goes by the name that the server tells.
+/// Lockpicking is the one skill that opens items, and only those who can pick locks are told of it.
+priv fn opener(mut c: game.Call, lock: u32, level: u32) -> Option<ui.Opener> {
+    if lock == 0 { return .None }
+    for i in 0u64..8u64 {
+        let w = c.see.tables.lock_way(lock, i)?
+        if w.kind == 0 || w.kind > 3 { continue }
+        if w.kind == 1 && has_template(mut c, w.index) && template_of(c, w.index) is .Some(key) { return .Some(ui.Opener { name: std.text.from_utf8_lossy(key.name) }) }
+        if w.kind != 2 || w.index != 1 || !picks_locks(c) { return .None }
+        let line = c.see.tables.data.skill(LOCKPICKING)?
+        let spare = play.skill_value(LOCKPICKING, c.see).to_i64() - (if w.skill != 0 { w.skill } else { level.saturating_mul(5) }).to_i64()
+        let ease = if spare >= 100 { 4u32 } else if spare >= 50 { 3 } else if spare >= 25 { 2 } else if spare >= 0 { 1 } else { 0 }
+        return .Some(ui.Opener { name: std.text.from_utf8_lossy(line.name()), rank: std.num.max(w.skill, 1u32), ease })
+    }
+    .None
+}
+
+const LOCKPICKING: u32 = 633
+
+priv fn picks_locks(c: game.Call) -> bool {
+    for id in c.game.play.spells.all() { if c.see.spell(id) is .Some(s) && s.effect(0) is .Some(e) && e.kind() == 33 && e.misc() == 1 { return true } }
+    false
+}
+
 /// An item of ours that we can see.
 fn own_item(mut c: game.Call, vm: luavm.Vm, item: u64) -> ui.OwnItem needs { luavm.Lua } {
     let creator = c.see.guid(item, fields.ITEM_CREATOR)
     let made_by = if creator != 0 { called(mut c, vm, creator) } else { "" }
+    let wrapper = c.see.guid(item, fields.ITEM_GIFTCREATOR)
+    let given_by = if wrapper != 0 { called(mut c, vm, wrapper) } else { "" }
+    let petition = charter_of_item(mut c, vm, item)
     let see = c.see
     let tables = see.tables
     let enchants: Vec<ui.ItemEnchant> = []
@@ -48,11 +88,32 @@ fn own_item(mut c: game.Call, vm: luavm.Vm, item: u64) -> ui.OwnItem needs { lua
     let name = std.bytes.Bytes.new()
     if template_of(c, see.entry(item)) is .Some(t) { put_rolled_name(mut name, tables, t.name, see.field(item, fields.ITEM_RANDOM_PROPERTIES_ID).to_i32()) }
     let most = see.field(item, fields.ITEM_MAXDURABILITY)
+    let wait = cooling(c, see.entry(item))
     ui.OwnItem {
         name: std.text.from_utf8_lossy(name), durability: if most > 0 { .Some((see.field(item, fields.ITEM_DURABILITY), most)) } else { .None },
-        creator: made_by, flags, bound, enchants, ms_left: seconds_of(c.game.play.bags.lasts_ms(item, 0, c.now)),
+        creator: made_by, giver: given_by, petition, flags, bound, enchants, ms_left: seconds_of(c.game.play.bags.lasts_ms(item, 0, c.now)),
+        cooldown_ms: if wait.left_ms > 0 && wait.running { .Some(wait.left_ms.to_u64()) } else { .None }, cools_later: wait.left_ms > 0 && !wait.running,
     }
 }
+
+/// How long a thing of ours cools down yet.
+priv fn cooling(c: game.Call, entry: u32) -> play.Wait {
+    let none = play.Wait { start: 0, left_ms: 0, full_ms: 0, running: true }
+    let .Some(t) = template_of(c, entry) else { return none }
+    let .Some(use) = play.use_spell(t) else { return none }
+    c.game.play.cooldowns.of(use.id, entry, use.category, c.now, c.see)
+}
+
+/// One of ours that a click would use or open.
+fn ready_item(mut c: game.Call, vm: luavm.Vm, item: u64) -> ui.OwnItem needs { luavm.Lua } {
+    let own = own_item(mut c, vm, item)
+    own.can_open = own.cooldown_ms is .None
+    own.has_text = own.flags & 0x200 != 0 || (template_of(c, c.see.entry(item)) is .Some(t) && t.page != 0)
+    own
+}
+
+/// Whether its tooltip says something else before long.
+fn ages(x: ui.OwnItem) -> bool { x.cooldown_ms is .Some(_) || x.cools_later || x.ms_left is .Some(_) }
 
 /// Whether we know a spell that lets us hold a weapon in each hand.
 priv fn holds_two(c: game.Call) -> bool {
@@ -127,6 +188,8 @@ priv fn set_facts(mut c: game.Call, goods: Goods, id: u32) -> Option<ui.ItemSet>
 fn item_facts(mut c: game.Call, goods: Goods, entry: u32) -> Option<ui.ItemFacts> {
     if !has_template(mut c, entry) { return .None }
     let item_set = set_facts(mut c, goods, if template_of(c, entry) is .Some(t) { t.set } else { 0 })
+    let (lock, high) = if template_of(c, entry) is .Some(t) { (t.lock, t.item_level) } else { (0u32, 0u32) }
+    let opener = opener(mut c, lock, high)
     let t = template_of(c, entry)?
     let me = c.see.me()
     let level = c.see.level(me)
@@ -166,7 +229,7 @@ fn item_facts(mut c: game.Call, goods: Goods, entry: u32) -> Option<ui.ItemFacts
         name: std.text.from_utf8_lossy(t.name), quality: t.quality, class: t.class, flags: t.flags, seat: t.worn,
         class_name: std.text.from_utf8_lossy(class_name(c.see.tables, t.class)),
         kind: if row is .Some(r) && r.u32(5) & 1 == 0 { std.text.from_utf8_lossy(r.local(10)) } else { "" },
-        kind_ok, hand_ok, bonding: t.binds, unique: std.num.max(t.owned_max, 0i32).to_u32(), starts_quest: t.quest != 0, lock: t.lock, bag_slots: t.bag_slots,
+        kind_ok, hand_ok, bonding: t.binds, unique: std.num.max(t.owned_max, 0i32).to_u32(), starts_quest: t.quest != 0, lock: t.lock, opener, bag_slots: t.bag_slots,
         damages, delay: t.delay_ms, armor: t.armor, block: t.block, stats, resistances: t.resistances, random: t.random_property != 0 || t.random_suffix != 0,
         durability: t.durability, classes: let_in(c, t.classes, false), class_ok: has_mask(t.classes, c.see.class(me)), races: let_in(c, t.races, true),
         race_ok: has_mask(t.races, c.see.race(me)), level: t.level, level_ok: level >= t.level,
