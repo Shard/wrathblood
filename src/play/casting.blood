@@ -10,7 +10,8 @@ pub enum CastNote {
     /// A cast of ours went out, at somebody or something, or 0.
     Sent { spell: u32, target: u64 },
     /// A unit began a cast or a channel. See `Casting.bar`. `count` is the server's number for the cast here and
-    /// below: ours count up, and it is 0 for channels and for what nobody pressed.
+    /// below: ours count up, and it is 0 for channels, for what nobody pressed, and for a cast that was under way when
+    /// the unit came into view.
     Started { unit: u64, spell: u32, count: u8, channel: bool },
     /// It took longer, or a channel lost time.
     Moved { unit: u64 },
@@ -28,9 +29,10 @@ pub enum CastNote {
     Runes,
 }
 
-/// A cast or channel that takes time. `left`: it is ours, and we have asked the server to end it.
+/// A cast or channel that takes time. `left`: it is ours, and we have asked the server to end it. `late`: it was under
+/// way when its unit came into view, and nobody told us its number.
 @derive(Copy)
-priv struct UnitCast { unit: u64, start: u64, ms: u32, spell: u32, count: u8, channel: bool, left: bool = false, immune: [u32; 2] = [0u32; 2] }
+priv struct UnitCast { unit: u64, start: u64, ms: u32, spell: u32, count: u8, channel: bool, left: bool = false, late: bool = false, immune: [u32; 2] = [0u32; 2] }
 
 /// What a cast bar shows. `immune` is what the server said with it: a bit for each school that the caster is immune to,
 /// and one for each mechanic.
@@ -125,11 +127,13 @@ priv fn Casting.put_bar(mut c: Casting, x: UnitCast, now_ms: u64) {
     if x.ms != 0 && c.units.len() < MAX_CASTS { c.units.push(x) }
 }
 
-/// Takes the bar of a unit's cast away, if it is this very cast's. A channel has its own and stays.
-priv fn Casting.end_bar(mut c: Casting, unit: u64, spell: u32, count: u8) -> bool {
-    let before = c.units.len()
-    c.units.retain({ u => u.channel || u.unit != unit || u.spell != spell || u.count != count })
-    c.units.len() != before
+/// Takes the bar of a unit's cast away, if it is this very cast's, and gives the number that the bar was told with. A
+/// channel has its own and stays.
+priv fn Casting.end_bar(mut c: Casting, unit: u64, spell: u32, count: u8) -> Option<u8> {
+    let i = c.units.find_index({ u => !u.channel && u.unit == unit && u.spell == spell && (u.count == count || u.late) })?
+    let told = c.units[i].count
+    c.units.retain({ u => u.channel || u.unit != unit || u.spell != spell || u.count != told })
+    .Some(told)
 }
 
 /// Takes the bar of a unit's channel away, and says which spell's it was.
@@ -296,7 +300,7 @@ pub fn Play.cast_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See,
         wire.SMSG_SPELL_GO => {
             let .Some(g) = proto.spells.read_go(body) else { return notes.spoiled() }
             let bar = p.casting.end_bar(g.caster, g.spell, g.count)
-            notes.add(.Casting(.Done { unit: g.caster, spell: g.spell, count: g.count, bar }))
+            notes.add(.Casting(.Done { unit: g.caster, spell: g.spell, count: bar ?? g.count, bar: bar is .Some(_) }))
             if g.caster == me && me != 0 { p.my_spell_went(g, now_ms, see, mut shared, mut notes) }
         },
         wire.SMSG_CAST_FAILED => {
@@ -307,7 +311,7 @@ pub fn Play.cast_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See,
             let .Some(b) = proto.spells.read_broken(body) else { return notes.spoiled() }
             if b.caster == me { p.casting.over(b.spell) }
             let bar = p.casting.end_bar(b.caster, b.spell, b.count)
-            notes.add(.Casting(.Failed { unit: b.caster, spell: b.spell, count: b.count, reason: b.reason, bar }))
+            notes.add(.Casting(.Failed { unit: b.caster, spell: b.spell, count: bar ?? b.count, reason: b.reason, bar: bar is .Some(_) }))
             // Out of ammunition, or the wrong kind: shooting ends.
             if op == wire.SMSG_SPELL_FAILURE && b.caster == me && b.reason >= 0x34 && b.reason <= 0x36 { p.casting.end_repeat(mut notes.tx) }
         },
@@ -336,6 +340,16 @@ pub fn Play.cast_packet(mut p: Play, op: u16, body: [u8], now_ms: u64, see: See,
             let immune = if p.casting.immune.0 == c.caster { p.casting.immune.1 } else { [0u32; 2] }
             p.casting.put_bar(UnitCast { unit: c.caster, start: now_ms, ms: c.ms, spell: c.spell, count: 0u8, channel: true, immune }, now_ms)
             notes.add(.Casting(.Started { unit: c.caster, spell: c.spell, count: 0u8, channel: true }))
+        },
+        // Somebody came into view who is casting already. It says nothing of the cast's number.
+        wire.SMSG_RESUME_CAST_BAR => {
+            let .Some(r) = proto.spells.read_resumed(body) else { return notes.spoiled() }
+            let .Some(s) = see.spell(r.spell) else { return true }
+            if r.left_ms == 0 || !see.known(r.caster) { return true }
+            let channel = s.attributes(1) & 0x4 != 0
+            let ms = std.num.max(r.full_ms, r.left_ms)
+            p.casting.put_bar(UnitCast { unit: r.caster, start: now_ms.saturating_sub((ms - r.left_ms).to_u64()), ms, spell: r.spell, count: 0u8, channel, late: true }, now_ms)
+            notes.add(.Casting(.Started { unit: r.caster, spell: r.spell, count: 0u8, channel }))
         },
         wire.MSG_CHANNEL_UPDATE => {
             let .Some(c) = proto.spells.read_caster_time(body) else { return notes.spoiled() }
