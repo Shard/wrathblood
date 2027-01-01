@@ -171,6 +171,8 @@ out/wrathblood setup --mods examples/mods
 out/wrathblood play
 ```
 
+With `--to DIR` the programs go there instead of into `out/`, so the plain wrathblood stays beside it.
+
 No file of wrathblood changes for it. Without mods nothing of this is in the program, and it plays like the stock client.
 
 [`examples/mods/dash`](../examples/mods/dash) is a small one: a key that shoots you eight yards ahead in a somersault. The key is under Key Bindings once the mod is on. This is most of it:
