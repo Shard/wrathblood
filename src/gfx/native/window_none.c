@@ -18,6 +18,10 @@ int32_t gx_window_next(uint64_t window, GxEvent *e) { (void)window; (void)e; ret
 void gx_window_wait(uint64_t window, double seconds) { (void)window; (void)seconds; }
 int32_t gx_window_size(uint64_t window, uint32_t *w, uint32_t *h, float *scale) { (void)window; *w = *h = 0; *scale = 1; return 0; }
 void gx_window_resize(uint64_t window, uint32_t w, uint32_t h) { (void)window; (void)w; (void)h; }
+void gx_window_mode(uint64_t window, int32_t mode) { (void)window; (void)mode; }
+int32_t gx_window_mode_now(uint64_t window) { (void)window; return 0; }
+void gx_window_grid(uint64_t window, uint32_t w, uint32_t h) { (void)window; (void)w; (void)h; }
+size_t gx_window_screen(uint64_t window, uint32_t *out, size_t cap) { (void)window; (void)out; (void)cap; return 0; }
 void gx_window_title(uint64_t window, const uint8_t *title, size_t n) { (void)window; (void)title; (void)n; }
 void gx_window_cursor(uint64_t window, int32_t shown, int32_t held) { (void)window; (void)shown; (void)held; }
 void gx_window_pretend(uint64_t window, const GxEvent *e) { (void)window; (void)e; }

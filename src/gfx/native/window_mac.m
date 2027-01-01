@@ -30,7 +30,18 @@ typedef struct {
     bool typing;                   // keys are for a text, and go through the system's input methods
     __strong NSPasteboard *board;  // the clipboard of a window that stays hidden: not the user's
     GxEvent kept;                  // the key that an input method has, in case it hands it back
+    int32_t mode;                  // PLAIN, OVER or FULL, as it is now
+    int32_t wanted;                // as it shall be once the system has done with its turn to or from FULL
+    bool turning;                  // it is in that turn
+    NSRect plain;                  // where it was before it covered the screen
+    uint32_t grid_w, grid_h;       // what is drawn has this size and is stretched to the window, or 0: the window's own
+    __strong NSString *name;
 } Window;
+
+// A window with a frame, one without that covers its screen, and the system's own full screen in a space of its own.
+enum { PLAIN = 0, OVER = 1, FULL = 2 };
+static const NSWindowStyleMask FRAMED = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+static void turn_to(Window *w, int32_t mode);
 
 static Window windows[WINDOWS];
 static uint64_t opened;
@@ -108,6 +119,28 @@ static void push_text(Window *w, NSString *s) {
 }
 static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString class]] ? [s string] : (NSString *)s; }
 
+// Without a frame a window takes no keys and is kept below the menu bar, unless it says otherwise.
+@interface GxWindow : NSWindow
+@end
+@implementation GxWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)s { return self.styleMask & NSWindowStyleMaskTitled ? [super constrainFrameRect:r toScreen:s] : r; }
+@end
+
+// How many of the window's pixels one of the picture's takes, and where the picture begins in it: with a grid of another
+// shape there is black at two sides.
+static CGFloat stretch(Window *w, NSPoint *from) {
+    NSSize s = [w->view convertSizeToBacking:w->view.bounds.size];
+    if (from) *from = NSZeroPoint;
+    if (!w->grid_w || s.width < 1 || s.height < 1) return 1;
+    CGFloat k = MIN(s.width / w->grid_w, s.height / w->grid_h);
+    if (from) *from = NSMakePoint((s.width - w->grid_w * k) / 2, (s.height - w->grid_h * k) / 2);
+    return k;
+}
+// The picture's pixels in a point.
+static CGFloat dense(Window *w) { return w->window.backingScaleFactor / stretch(w, NULL); }
+
 @implementation GxView
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -118,12 +151,16 @@ static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString cl
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
     p = [self convertPointToBacking:p];
     // Pixels from the top left, as everything drawn is measured.
-    return (GxEvent){ .kind = kind, .mods = mods_of(e.modifierFlags), .x = (float)p.x, .y = (float)([self convertSizeToBacking:self.bounds.size].height - p.y) };
+    p.y = [self convertSizeToBacking:self.bounds.size].height - p.y;
+    NSPoint from = NSZeroPoint;
+    CGFloat k = _owner ? stretch(_owner, &from) : 1;
+    return (GxEvent){ .kind = kind, .mods = mods_of(e.modifierFlags), .x = (float)((p.x - from.x) / k), .y = (float)((p.y - from.y) / k) };
 }
 
 - (void)tell {
     NSSize s = [self convertSizeToBacking:self.bounds.size];
     uint32_t w = (uint32_t)s.width, h = (uint32_t)s.height;
+    if (_owner && _owner->grid_w) { w = _owner->grid_w; h = _owner->grid_h; }
     self.layer.contentsScale = self.window.backingScaleFactor;
     if (!_owner || (w == _owner->w && h == _owner->h)) return;
     _owner->w = w; _owner->h = h;
@@ -198,7 +235,7 @@ static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString cl
 
 - (void)move:(NSEvent *)e {
     GxEvent m = [self event:MOVED from:e];
-    CGFloat scale = self.window.backingScaleFactor;
+    CGFloat scale = _owner ? dense(_owner) : 1;
     m.dx = (float)((e.deltaX + pretended.x) * scale); m.dy = (float)((e.deltaY + pretended.y) * scale);
     push(_owner, m);
 }
@@ -229,7 +266,54 @@ static NSString *plain_of(id s) { return [s isKindOfClass:[NSAttributedString cl
 - (BOOL)windowShouldClose:(NSWindow *)w { (void)w; push(_owner, (GxEvent){ .kind = CLOSE }); return NO; }
 - (void)windowDidBecomeKey:(NSNotification *)n { (void)n; push(_owner, (GxEvent){ .kind = FOCUS, .number = 1 }); }
 - (void)windowDidResignKey:(NSNotification *)n { (void)n; if (_owner) _owner->flags = 0; push(_owner, (GxEvent){ .kind = FOCUS }); }
+
+// The user's green button leads here too. Who changed his mind during the turn gets what he wants after it.
+- (void)turned:(int32_t)mode {
+    if (!_owner) return;
+    bool asked = _owner->turning;
+    _owner->turning = false;
+    _owner->mode = mode;
+    if (!asked) _owner->wanted = mode;
+    [self tell];
+    if (_owner->wanted != mode) turn_to(_owner, _owner->wanted);
+}
+- (void)windowWillEnterFullScreen:(NSNotification *)n { (void)n; if (_owner && _owner->mode == PLAIN) _owner->plain = self.window.frame; }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; [self turned:FULL]; }
+- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; [self turned:PLAIN]; }
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; if (_owner) _owner->wanted = PLAIN; [self turned:PLAIN]; }
+- (void)windowDidFailToExitFullScreen:(NSWindow *)w { (void)w; if (_owner) _owner->wanted = FULL; [self turned:FULL]; }
 @end
+
+// What the camera's housing takes of a screen's upper edge, in points. The system's own full screen keeps clear of it.
+static CGFloat notch(NSScreen *s) {
+    if (@available(macOS 12.0, *)) return s.safeAreaInsets.top;
+    return 0;
+}
+
+static void turn_to(Window *w, int32_t mode) {
+    w->wanted = mode;
+    if (w->turning || mode == w->mode) return;
+    NSWindow *window = w->window;
+    bool unseen = w->apart != nil;
+    if (w->mode == FULL && !unseen) { w->turning = true; [window toggleFullScreen:nil]; return; }
+    if (w->mode == PLAIN) w->plain = window.frame;
+    bool covers = mode == OVER || (mode == FULL && unseen);
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+    window.styleMask = covers ? NSWindowStyleMaskBorderless : FRAMED;
+    // The menu bar and the Dock come when the pointer goes to their edge, and only while we are in front.
+    if (!unseen) NSApp.presentationOptions = covers ? NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar : NSApplicationPresentationDefault;
+    [window setFrame:covers ? screen.frame : w->plain display:!unseen];
+    NSRect all = window.contentView.bounds;
+    if (covers) all.size.height -= notch(screen);
+    w->view.frame = all;
+    // A new style forgets both.
+    window.title = w->name ?: @"";
+    window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    [window makeFirstResponder:w->view];
+    if (mode == FULL && !unseen) { w->mode = PLAIN; w->turning = true; [window toggleFullScreen:nil]; return; }
+    w->mode = mode;
+    [(GxView *)w->view tell];
+}
 
 // Quitting from the menu or the Dock asks each window to close; the program decides.
 @interface GxApp : NSObject <NSApplicationDelegate>
@@ -293,10 +377,11 @@ uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, 
             // The size is asked for in pixels; a window is made in points.
             CGFloat scale = NSScreen.mainScreen.backingScaleFactor;
             NSRect r = NSMakeRect(0, 0, w / scale, h / scale);
-            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-            NSWindow *window = [[NSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
+            NSWindow *window = [[GxWindow alloc] initWithContentRect:r styleMask:FRAMED backing:NSBackingStoreBuffered defer:NO];
             window.releasedWhenClosed = NO;
-            window.title = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @"";
+            x->name = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @"";
+            window.title = x->name;
+            window.backgroundColor = NSColor.blackColor;
             window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
             window.acceptsMouseMovedEvents = YES;
             GxView *view = [[GxView alloc] initWithFrame:r];
@@ -305,7 +390,13 @@ uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, 
             view.marked = @"";
             x->window = window;
             x->view = view;
-            window.contentView = view;
+            // The view lies in another one, which is black beside a camera's housing.
+            NSView *whole = [[NSView alloc] initWithFrame:r];
+            whole.wantsLayer = YES;
+            whole.layer.backgroundColor = NSColor.blackColor.CGColor;
+            view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            [whole addSubview:view];
+            window.contentView = whole;
             window.delegate = view;
             [window makeFirstResponder:view];
             [window center];
@@ -363,7 +454,7 @@ int32_t gx_window_size(uint64_t window, uint32_t *w, uint32_t *h, float *scale) 
     Window *x = find(window);
     *w = x ? x->w : 0;
     *h = x ? x->h : 0;
-    *scale = x ? (float)x->window.backingScaleFactor : 1.0f;
+    *scale = x ? (float)dense(x) : 1.0f;
     return x && (x->apart || (x->window.occlusionState & NSWindowOcclusionStateVisible) != 0);
 }
 
@@ -371,13 +462,76 @@ void gx_window_resize(uint64_t window, uint32_t w, uint32_t h) {
     Window *x = find(window);
     if (!x) return;
     CGFloat scale = x->window.backingScaleFactor;
-    @autoreleasepool { [x->window setContentSize:NSMakeSize(w / scale, h / scale)]; }
+    @autoreleasepool {
+        NSSize s = NSMakeSize(w / scale, h / scale);
+        // One that covers its screen has this size once it has a frame again, round the same middle.
+        if (x->mode != PLAIN || x->turning) {
+            NSRect r = [NSWindow frameRectForContentRect:NSMakeRect(0, 0, s.width, s.height) styleMask:FRAMED];
+            x->plain = NSMakeRect(NSMidX(x->plain) - r.size.width / 2, NSMidY(x->plain) - r.size.height / 2, r.size.width, r.size.height);
+        } else [x->window setContentSize:s];
+    }
+}
+
+// `mode`: 0 a window with a frame, 1 one without that covers its screen, 2 the system's full screen. The last takes a
+// moment. A window that is hidden only takes the size.
+void gx_window_mode(uint64_t window, int32_t mode) {
+    Window *x = find(window);
+    if (x && mode >= PLAIN && mode <= FULL) @autoreleasepool { turn_to(x, mode); }
+}
+// What it is, or what it is turning into.
+int32_t gx_window_mode_now(uint64_t window) {
+    Window *x = find(window);
+    return x ? (x->turning ? x->wanted : x->mode) : 0;
+}
+
+// What is drawn gets this size, whatever the window's is, and the system stretches it. 0: the window's own.
+void gx_window_grid(uint64_t window, uint32_t w, uint32_t h) {
+    Window *x = find(window);
+    if (!x) return;
+    if (!w || !h) w = h = 0;
+    if (x->grid_w == w && x->grid_h == h) return;
+    @autoreleasepool {
+        x->grid_w = w; x->grid_h = h;
+        x->view.layer.contentsGravity = w ? kCAGravityResizeAspect : kCAGravityResize;
+        x->view.layer.backgroundColor = NSColor.blackColor.CGColor;
+        [(GxView *)x->view tell];
+    }
+}
+
+// The screen that has the window: first its own size in pixels, without the edge that has the camera, and how often it shows a picture in a second, then
+// whatever else it could be set to, three numbers each. Answers how many there are.
+size_t gx_window_screen(uint64_t window, uint32_t *out, size_t cap) {
+    Window *x = find(window);
+    if (!x) return 0;
+    size_t n = 0;
+    @autoreleasepool {
+        NSScreen *screen = x->window.screen ?: NSScreen.mainScreen;
+        if (!screen) return 0;
+        CGFloat scale = screen.backingScaleFactor;
+        if (n * 3 + 3 <= cap) {
+            out[0] = (uint32_t)(screen.frame.size.width * scale); out[1] = (uint32_t)((screen.frame.size.height - notch(screen)) * scale);
+            out[2] = (uint32_t)screen.maximumFramesPerSecond;
+        }
+        n++;
+        CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        NSDictionary *all = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+        NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)all));
+        for (id m in modes) {
+            CGDisplayModeRef mode = (__bridge CGDisplayModeRef)m;
+            if (n * 3 + 3 <= cap) {
+                out[n * 3] = (uint32_t)CGDisplayModeGetPixelWidth(mode); out[n * 3 + 1] = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+                out[n * 3 + 2] = (uint32_t)(CGDisplayModeGetRefreshRate(mode) + 0.5);
+            }
+            n++;
+        }
+    }
+    return n;
 }
 
 void gx_window_title(uint64_t window, const uint8_t *title, size_t n) {
     Window *x = find(window);
     if (!x) return;
-    @autoreleasepool { x->window.title = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @""; }
+    @autoreleasepool { x->name = [[NSString alloc] initWithBytes:title length:n encoding:NSUTF8StringEncoding] ?: @""; x->window.title = x->name; }
 }
 
 // `held`: the pointer stays where it is and only MOVED's dx and dy tell of the mouse, for turning the camera.
@@ -398,6 +552,7 @@ void gx_window_close(uint64_t window) {
     if (!x) return;
     @autoreleasepool {
         gx_window_cursor(window, 1, 0);
+        if (x->mode == OVER && !x->apart) NSApp.presentationOptions = NSApplicationPresentationDefault;
         ((GxView *)x->view).owner = NULL;
         x->window.delegate = nil;
         [x->window close];
@@ -415,8 +570,10 @@ void gx_window_typing(uint64_t window, int32_t on, float left, float top, float 
     if (!x) return;
     @autoreleasepool {
         GxView *view = (GxView *)x->view;
-        CGFloat scale = x->window.backingScaleFactor;
-        view.at = NSMakeRect(left / scale, (x->h - top - h) / scale, w / scale, h / scale);
+        CGFloat scale = dense(x), dot = x->window.backingScaleFactor;
+        NSPoint from;
+        stretch(x, &from);
+        view.at = NSMakeRect(left / scale + from.x / dot, (x->h - top - h) / scale + from.y / dot, w / scale, h / scale);
         if (!on && x->typing && view.hasMarkedText) { [view composed:@""]; [view.inputContext discardMarkedText]; }
         x->typing = on != 0;
     }
@@ -474,8 +631,10 @@ void gx_window_pretend(uint64_t window, const GxEvent *e) {
     if (!x) return;
     @autoreleasepool {
         NSInteger number = x->window.windowNumber;
-        CGFloat scale = x->window.backingScaleFactor;
-        NSPoint p = NSMakePoint(e->x / scale, (x->h - e->y) / scale);
+        CGFloat scale = dense(x), dot = x->window.backingScaleFactor;
+        NSPoint from;
+        stretch(x, &from);
+        NSPoint p = NSMakePoint(e->x / scale + from.x / dot, (x->h - e->y) / scale + from.y / dot);
         NSEventModifierFlags f = (e->mods & SHIFT ? NSEventModifierFlagShift : 0) | (e->mods & COMMAND ? NSEventModifierFlagCommand : 0);
         NSEvent *made = nil;
         if (e->kind == KEY_DOWN || e->kind == KEY_UP) {

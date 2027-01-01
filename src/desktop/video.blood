@@ -1,0 +1,160 @@
+/// The options for video, as far as they are the window's: its mode, its size, its pace, and how much is drawn.
+///
+/// The player's choices are settings of the game's interface, and come to work when Lua calls `RestartGx()`, which the
+/// game's own panel does. Nothing is made anew for them but the number of samples, which counts from the next start on.
+/// "Windowed" off is the system's full screen, on a Mac a space for itself. "Windowed" with "Maximized" is a window without a
+/// frame over the whole screen: others come before it at once. Command and Enter, or Control, Command and F, go to the
+/// full screen and back.
+///
+/// What a person does to the window itself, by its corner or its green button, is kept as if he had chosen it there.
+///
+/// From wrathplus-app-world/src/video.rs, whose full screen is always without a frame and always has the screen's own
+/// size. Left out, and without work in the panel: triple buffers, the mark of reduced lag, the lock of the window's size, and
+/// the details of textures, shadows and terrain.
+namespace desktop
+
+/// How a window is to be.
+@derive(Copy, Eq, Show)
+struct Shown { mode: gfx.Mode, w: u32, h: u32, grid: (u32, u32), sync: bool, cap: u32, samples: u32 }
+
+struct Video {
+    /// As it was asked for last.
+    now: Shown
+    /// The flags say how the window is, so the settings don't until the player asks.
+    own: bool
+    /// The full screen that Command and Enter goes to.
+    last: gfx.Mode = .Full
+    size: [u32; 2] = [0, 0]
+    /// The size of a window that the settings had last. While they say the same, the window keeps the one that it has: that
+    /// of a flag, or the largest that fits on the screen.
+    set: str = ""
+    /// Since when the window has another size than it was given: the person is pulling at its corner.
+    pulled: f64 = 0.0
+    looked: f64 = -1.0
+    due: u64 = 0
+}
+
+/// From what the settings say. In a window the picture has the window's size; over the whole screen that of the screen,
+/// or a smaller one that the player chose.
+fn Shown.of(s: agentapi.Settings, screen: (u32, u32, u32)) -> Shown {
+    let (w, h) = agentapi.size_of(s.get("gxResolution") ?? "") ?? (2560, 1600)
+    let mode: gfx.Mode = if s.is_on("gxWindow") { if s.is_on("gxMaximize") { .Over } else { .Plain } } else { .Full }
+    let full = agentapi.size_of(s.get("gxFullResolution") ?? "")
+    let grid = match full { .Some(x) if mode != .Plain && (x.0 < screen.0 || x.1 < screen.1) => x, _ => (0u32, 0u32) }
+    let rate = s.number("gxRefresh")
+    let cap = if rate >= 10.0 && rate < screen.2.to_f64() { rate.to_u32() } else { 0 }
+    Shown { mode, w, h, grid, sync: s.is_on("gxVSync"), cap, samples: if s.number("gxMultisample") >= 4.0 { 4 } else { 1 } }
+}
+
+/// The sizes one can choose: what the screen can be set to in its own shape, the usual ones, and the picture's own.
+fn sizes_for(screen: gfx.Screen, now: (u32, u32)) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let shape = screen.w.to_f32() / std.num.max(screen.h, 1).to_f32()
+    for (w, h, _) in screen.modes {
+        if w >= 800 && h >= 600 && ((w.to_f32() / h.to_f32()) / shape - 1.0).abs() < 0.02 { out.push((w, h)) }
+    }
+    for x in [(800u32, 600u32), (1024, 768), (1280, 720), (1280, 1024), (1600, 900), (1600, 1200), (1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160)] { out.push(x) }
+    out.push((screen.w, screen.h))
+    out.retain({ x => x.0 > 0 && x.0 <= screen.w && x.1 <= screen.h })
+    if now.0 > 0 { out.push(now) }
+    out.sort_by({ (a: (u32, u32), b: (u32, u32)) -> std.Ordering => (a.0.to_u64() << 32 | a.1.to_u64()).cmp(b.0.to_u64() << 32 | b.1.to_u64()) })
+    let once: Vec<(u32, u32)> = []
+    for x in out { if once.is_empty() || once[once.len() - 1] != x { once.push(x) } }
+    // A menu of more doesn't fit on the picture. The small ones go first, but never the one that is set.
+    while once.len() > MOST_SIZES { let _ = try { once.remove(if once[0] == now { 1 } else { 0 })? } }
+    once
+}
+const MOST_SIZES: u64 = 20
+
+/// The rates one can choose, the screen's own last.
+fn rates_for(screen: gfx.Screen) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (_, _, r) in screen.modes { if r >= 24 && r < screen.rate && !out.contains(r) { out.push(r) } }
+    for r in [30u32, 60, 120] { if r < screen.rate && !out.contains(r) { out.push(r) } }
+    if screen.rate > 0 { out.push(screen.rate) }
+    out.sort_by({ (a: u32, b: u32) -> std.Ordering => a.cmp(b) })
+    out
+}
+
+/// The mode to go to by the keys.
+fn Video.other(v: Video) -> gfx.Mode { if v.now.mode == .Plain { v.last } else { .Plain } }
+
+priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// What a mode is called in the settings.
+fn keep_mode(mut m: agentapi.Mind, mode: gfx.Mode) {
+    let _ = m.set("gxWindow", bit(mode != .Full))
+    let _ = m.set("gxMaximize", bit(mode == .Over))
+}
+
+/// Makes the window so. True when its pictures need another surface: `Surface.set`.
+fn Video.become(mut v: Video, window: gfx.Window, to: Shown) -> bool needs { gfx.Gpu } {
+    let was = v.now
+    v.now = to
+    if to.mode != .Plain { v.last = to.mode }
+    if (to.w, to.h) != (was.w, was.h) { window.resize(to.w, to.h) }
+    if to.mode != window.mode() { window.turn(to.mode) }
+    window.grid(to.grid.0, to.grid.1)
+    to.sync != was.sync
+}
+
+/// Once a picture: tells the interface what there is, and does what the player asked for. True as `become`.
+fn Video.turn(mut v: Video, window: gfx.Window, size: gfx.Size, mut m: agentapi.Mind, toggles: bool, now: f64) -> bool needs { gfx.Gpu, std.sys.Stdio, std.sys.Clock } {
+    if m.settings().is_empty() { return false }
+    let drawn = (size.w, size.h)
+    if !m.knows_video(drawn) {
+        let screen = window.screen()
+        m.show_video(sizes_for(screen, drawn), drawn, rates_for(screen), [1, 4])
+        m.presets("gxRefresh", "${screen.rate}")
+    }
+    let anew = false
+    let asked = m.take_video_ask()
+    if toggles { keep_mode(mut m, v.other()); asked = true }
+    if asked {
+        let s = window.screen()
+        let to = Shown.of(m.settings()[0], (s.w, s.h, s.rate))
+        let set = m.settings()[0].get("gxResolution") ?? ""
+        if set == v.set { to.w = v.now.w; to.h = v.now.h }
+        v.set = set
+        if to.samples != v.now.samples { wrathblood.log(false, "video: ${to.samples} samples from the next start on") }
+        v.own = false
+        anew = v.become(window, to)
+        v.size = [drawn.0, drawn.1]
+        v.pulled = 0.0
+        return anew
+    }
+    // The button in the frame, or the system, has changed it.
+    let mode = window.mode()
+    if mode != v.now.mode {
+        keep_mode(mut m, mode)
+        let s = window.screen()
+        v.own = false
+        return v.become(window, Shown { w: v.now.w, h: v.now.h, ..Shown.of(m.settings()[0], (s.w, s.h, s.rate)) })
+    }
+    // And the corner of the frame: kept once it has stayed for a moment. A turn of the system's goes through many sizes.
+    if mode != .Plain || v.own { v.pulled = 0.0; return false }
+    if v.size != [drawn.0, drawn.1] { v.size = [drawn.0, drawn.1]; v.pulled = now; return false }
+    if v.pulled > 0.0 && now > v.pulled + PULLED_FOR {
+        v.pulled = 0.0
+        if (v.now.w, v.now.h) != drawn { v.now.w = drawn.0; v.now.h = drawn.1; v.set = "${drawn.0}x${drawn.1}"; let _ = m.set("gxResolution", v.set) }
+    }
+    false
+}
+const PULLED_FOR: f64 = 0.5
+
+/// How much is drawn of the world. A setting that says nothing of use leaves things as they are.
+fn Theatre.heed(mut t: Theatre, settings: [agentapi.Settings], now: f64) {
+    if settings.is_empty() || (now >= t.heeded && now < t.heeded + HEED_EVERY) { return }
+    t.heeded = now
+    let s = settings[0]
+    t.stage.far = far_of(s.number("farclip"))
+    t.orbit.far = t.stage.far
+    t.stage.painter.cover_far = s.number("groundEffectDist").clamp(0.0, 140.0).to_f32()
+    t.scenery.weather.setting = s.number("weatherDensity").clamp(0.0, 3.0).to_u32()
+    let gamma = s.number("gamma")
+    t.gamma = if gamma > 0.0 { gamma.clamp(0.3, 2.8).to_f32() } else { 1.0 }
+}
+const HEED_EVERY: f64 = 0.25
+
+/// From 177 to 1277 yards, as the panel has it.
+fn far_of(x: f64) -> f32 { if x > 0.0 { x.clamp(177.0, 1277.0).to_f32() } else { FAR } }
