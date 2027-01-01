@@ -3,7 +3,9 @@
 /// From wrathplus-ui/src/script/auction.rs, auction/wrath.rs and wrathplus-app-ui/src/ui_auction/mod.rs.
 /// `play.Auctions` keeps the lists as they came.
 ///
-/// Left out: the order isn't asked of the server, so a click on a column sorts the page that is here.
+/// Different here: a search carries the order that was chosen, as the game's does (0x59c0dc) and WrathPlus's
+/// doesn't, so the server sorts the whole of it. The page that comes is sorted here again, as in the game
+/// (0x59e449): not every server means the same by each column.
 namespace agentapi
 
 /// Of a session. Places in the lists are 0 for what was searched, 1 for our bids and 2 for our lots, as Lua's
@@ -15,6 +17,8 @@ struct AuctionMind {
     sorts: Vec<LotSort> = [],
     /// What lies in the window to be sold.
     sells: Option<LotDraft> = .None,
+    /// The window shows where lots are made, so a right click on a thing in a bag puts it there.
+    selling: bool = false,
 }
 
 @derive(Copy)
@@ -101,15 +105,17 @@ priv fn raw_lot(c: game.Call, place: u64, row: u64) -> Option<proto.auctions.Lot
 
 priv fn lot_name(c: game.Call, who: u64) -> str { if who != 0 && c.kit.shared.player(who) is .Some(p) { text_of(p.name) } else { "" } }
 
-/// What a lot is worth in a column, as a number and as a word.
+/// What a lot is worth in a column, as a number and as a word. The least comes first, as in the game (0x59b460):
+/// the best quality, what we bid on, and else what is cheap, short or low.
 priv fn lot_worth(c: game.Call, l: proto.auctions.Lot, key: u8) -> (u64, str) {
     let (level, quality, name) = if template_of(c, l.item) is .Some(t) { (t.level, t.quality, text_of(t.name)) } else { (0u32, 0u32, "") }
-    let next = play.next_bid(l).to_u64()
+    let bid = (if l.bid != 0 { l.bid } else { l.start }).to_u64()
+    let price = if l.buyout != 0 { l.buyout.to_u64() } else { bid }
     match LOT_KEYS[std.num.min(key.to_u64(), 10)] {
-        "level" => (level.to_u64(), ""), "quality" => (quality.to_u64(), ""), "duration" => (play.time_left(l.left_ms).to_u64(), ""),
-        "status" => (if l.bidder == 0 { 0 } else { 1 }, lot_name(c, l.bidder)), "name" => (0, name), "seller" => (0, lot_name(c, l.owner)),
-        "bid" => (l.bid.to_u64(), ""), "quantity" => (l.count.to_u64(), ""), "buyout" => (l.buyout.to_u64(), ""),
-        "buyoutthenbid" => (if l.buyout != 0 { l.buyout.to_u64() } else { next }, ""), _ => (if l.buyout != 0 { std.num.min(l.buyout.to_u64(), next) } else { next }, ""),
+        "level" => (std.num.max(level, 1u32).to_u64(), ""), "quality" => (8 - std.num.min(quality, 8u32).to_u64(), ""), "duration" => (l.left_ms.to_u64(), ""),
+        "status" => (if l.bidder == 0 { 2 } else if l.bidder == c.see.me() { 0 } else { 1 }, ""), "name" => (0, name), "seller" => (0, lot_name(c, l.owner)),
+        "bid" => (bid, ""), "quantity" => (l.count.to_u64(), ""), "buyout" => (l.buyout.to_u64(), ""),
+        "buyoutthenbid" => ((price << 32) | bid, ""), _ => (price, ""),
     }
 }
 
@@ -182,8 +188,28 @@ priv fn carried(c: game.Call, entry: u32) -> u32 {
 priv fn deny(why: Option<play.Denial>, mut m: Mind, goods: Goods, now: u64) { if why is .Some(d) && d is .Says(line) { tell_error(mut m, goods, line.key(), now) } }
 
 fn Mind.lot_landed(mut m: Mind, now: u64) {
-    if m.agents.front.is_empty() || m.agents.front[0].auction.sells is .None { return }
+    if m.agents.front.is_empty() { return }
+    let .Some(was) = m.agents.front[0].auction.sells else { return }
     m.agents.front[0].auction.sells = .None
+    lock_told(mut m, was.at, now)
+    m.events.add("NEW_AUCTION_UPDATE", now)
+}
+
+/// Whether what is to be sold lies here.
+fn lot_has(c: game.Call, m: Mind, at: play.At) -> bool {
+    if c.game.play.auctions.house is .None || m.agents.front.is_empty() { return false }
+    m.agents.front[0].auction.sells is .Some(x) && x.at == at && c.see.item_at(at) == x.item
+}
+
+fn Mind.selling_shown(m: Mind) -> bool { !m.agents.front.is_empty() && m.agents.front[0].auction.selling }
+
+/// A right click on a thing in a bag while a lot is made: it takes the place of what lay there.
+fn Mind.lay_lot(mut m: Mind, at: play.At, item: u64, entry: u32, now: u64) {
+    m.need_front()
+    let was = m.agents.front[0].auction.sells
+    m.agents.front[0].auction.sells = .Some(LotDraft { at, item, entry })
+    if was is .Some(x) { lock_told(mut m, x.at, now) }
+    lock_told(mut m, at, now)
     m.events.add("NEW_AUCTION_UPDATE", now)
 }
 
@@ -303,8 +329,10 @@ fn AuctionFn.call(f: AuctionFn, mut c: game.Call, mut m: Mind, goods: Goods, vm:
                 if row_place(vm, 6, all.len()) is .Some(k) { kind = all[k].0 }
             }
             let quality = vm.num(9) ?? -1.0
+            let order = std.bytes.Bytes.new()
+            for s in m.agents.front[0].auction.sorts { if s.list == 0 { order.push_byte(s.key); order.push_byte(if s.back { 1u8 } else { 0u8 }) } }
             let s = proto.auctions.Search {
-                name: name.view_of(), least_level: std.num.min(count_at(vm, 2), 255).to_u8(), most_level: std.num.min(count_at(vm, 3), 255).to_u8(),
+                order: order.view_of(), name: name.view_of(), least_level: std.num.min(count_at(vm, 2), 255).to_u8(), most_level: std.num.min(count_at(vm, 3), 255).to_u8(),
                 slot: if row_place(vm, 4, LOT_PLACES.len()) is .Some(i) { LOT_PLACES[i].0 } else { proto.auctions.ANY },
                 class: if class is .Some(i) { LOT_CLASSES[i].0 } else { proto.auctions.ANY }, subclass: kind,
                 quality: if quality >= 0.0 && quality < 8.0 { quality.to_u32() } else { proto.auctions.ANY }, usable: switch_at(vm, 8, false),
@@ -383,6 +411,7 @@ fn AuctionFn.call(f: AuctionFn, mut c: game.Call, mut m: Mind, goods: Goods, vm:
                 .Item { at, item, entry, .. } => {
                     drop_held(mut m, c.now)
                     m.agents.front[0].auction.sells = .Some(LotDraft { at, item, entry })
+                    lock_told(mut m, at, c.now)
                     if had is .Some(x) { hold(mut m, .Item { at: x.at, item: x.item, entry: x.entry, count: 0 }, c.now) }
                     m.events.add("NEW_AUCTION_UPDATE", c.now)
                 },
@@ -395,9 +424,13 @@ fn AuctionFn.call(f: AuctionFn, mut c: game.Call, mut m: Mind, goods: Goods, vm:
             }
             0
         },
-        .SetAuctionsTabShowing => { if !(vm.kind(1) is .Bool) { return vm.fail("Usage: SetAuctionsTabShowing(bool)") }; 0 },
+        .SetAuctionsTabShowing => {
+            if !(vm.kind(1) is .Bool) { return vm.fail("Usage: SetAuctionsTabShowing(bool)") }
+            m.agents.front[0].auction.selling = vm.truth(1)
+            0
+        },
         .CloseAuctionHouse => {
-            m.agents.front[0].auction.sells = .None
+            m.lot_landed(c.now)
             c.game.play.auctions.close(mut c.kit.notes)
             0
         },

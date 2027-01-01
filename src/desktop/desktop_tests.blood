@@ -252,3 +252,77 @@ test "a rabbit can be hit, alive and dead, and absurd sizes too" {
     let (lo, hi) = girth(-10.0, 0.5, 2.0)
     assert lo == -3.0 && (hi - 0.35).abs() < 0.001
 }
+
+priv fn sheet(columns: u32, rows: [(u32, [(u64, u32)])]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for w in [0x4342_4457u32, rows.len().to_u32(), columns, columns * 4, 1] { b.push_u32_le(w) }
+    for (id, cells) in rows {
+        for column in 0u64..columns.to_u64() {
+            let word = if column == 0 { id } else { 0u32 }
+            for (at, value) in cells { if at == column { word = value } }
+            b.push_u32_le(word)
+        }
+    }
+    b.push_byte(0u8)
+    b.view_of().to_vec()
+}
+
+/// Skinning, a lock that only key 900 opens, one to pick, and two factions that hate each other.
+priv fn over_tables() -> Option<play.Tables> {
+    let data = gamedata.Data.new("enUS")?
+    let _ = try data.load(.Spell, sheet(234, [(8613u32, [(71u64, 95u32)])]))
+    let _ = try data.load(.FactionTemplate, sheet(14, [(1u32, [(1u64, 1u32), (3u64, 3u32), (4u64, 2u32), (5u64, 12u32)]), (14u32, [(1u64, 14u32), (3u64, 8u32), (5u64, 1u32)])]))
+    let t = play.Tables.new(move data)
+    let _ = try t.load(.Locks, sheet(33, [(5u32, [(1u64, 1u32), (9u64, 900u32)]), (6u32, [(1u64, 2u32), (9u64, 1u32)])]))
+    .Some(move t)
+}
+
+priv fn lies(mut w: world.World, guid: u64, kind: fields.Kind, x: f32, values: [(u16, u32)]) {
+    let place = proto.update.Place { placed: true, x, y: 0.0, z: 0.0, living: true, own: guid == 7 }
+    let .Some(slot) = w.objects.create(guid, kind, place) else { return }
+    for (at, value) in values { w.objects.set(slot, at.to_u64(), value) }
+}
+
+/// The template of an object, as the server answers it.
+priv fn told_of(entry: u32, kind: u32, lock: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in [entry, kind, 1] { b.push_u32_le(w) }
+    b.push_bytes(b"Box\0\0\0\0\0\0\0")
+    for i in 0u32..24u32 { b.push_u32_le(if i == 0 { lock } else { 0u32 }) }
+    b.push_u32_le(1.0f32.to_bits())
+    for _ in 0u32..6u32 { b.push_u32_le(0) }
+    b
+}
+
+test "the pointer over a body to skin, a shut chest, a meeting stone and a trap" {
+    let assert .Some(tables) = over_tables()
+    let crew = game.Crew.new(tables)
+    let login = session.Login { account: "A", password: "b", realm: "", character: "", seed: [1u8; 32] }
+    let (w, s, tx) = (world.World.new(), session.Session.new(move login), std.bytes.Bytes.new())
+    let place = wire.verify_world(wire.Place { map: 0, x: 0.0, y: 0.0, z: 0.0, o: 0.0 })
+    let _ = session.Ear.hear(mut crew, 0, wire.SMSG_LOGIN_VERIFY_WORLD, place, mut w, 1000, mut tx)
+    lies(mut w, 7, .Player, 0.0, [(fields.UNIT_HEALTH, 90), (fields.UNIT_FACTION_TEMPLATE, 1), (fields.UNIT_FLAGS, 8)])
+    let (body, chest, stone, trap) = (0xf130_0000_7100_0001u64, 0xf110_0000_4400_0002u64, 0xf110_0000_4500_0003u64, 0xf110_0000_4600_0004u64)
+    lies(mut w, body, .Unit, 2.0, [(fields.UNIT_MAX_HEALTH, 100), (fields.UNIT_FLAGS, 0x0400_0000)])
+    lies(mut w, chest, .GameObject, 3.0, [(fields.OBJECT_ENTRY, 500), (fields.GAMEOBJECT_BYTES1, 0x0301), (fields.GAMEOBJECT_FLAGS, 2)])
+    lies(mut w, stone, .GameObject, 3.0, [(fields.OBJECT_ENTRY, 501), (fields.GAMEOBJECT_BYTES1, 0x1700), (fields.GAMEOBJECT_FLAGS, 0x10)])
+    lies(mut w, trap, .GameObject, 3.0, [(fields.OBJECT_ENTRY, 502), (fields.GAMEOBJECT_BYTES1, 0x0601), (fields.GAMEOBJECT_FACTION, 14)])
+    for (entry, kind, lock) in [(500u32, 3u32, 5u32), (502, 6, 5)] {
+        let _ = session.Ear.hear(mut crew, 0, wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, told_of(entry, kind, lock).view_of(), mut w, 1000, mut tx)
+    }
+    let over = crew.lend_beside(0, mut w, s, 1000, mut tx, { mut c => [meaning(c, body, false), meaning(c, chest, false), meaning(c, stone, false), meaning(c, trap, false)] })
+    assert over[0] == .Some(("Point", false)) && over[1] == .Some(("Interact", true)) && over[3] == .Some(("Interact", false))
+    assert over[2] == .Some(("Interact", false))
+    let learned = std.bytes.Bytes.new()
+    learned.push_u32_le(8613)
+    learned.push_u16_le(0)
+    let _ = session.Ear.hear(mut crew, 0, wire.SMSG_LEARNED_SPELL, learned.view_of(), mut w, 1000, mut tx)
+    assert crew.lend_beside(0, mut w, s, 1000, mut tx, { mut c => meaning(c, body, false) == .Some(("Skin", false)) })
+    // One with another kind of lock says so, and isn't grey for those who can't pick it.
+    let _ = session.Ear.hear(mut crew, 0, wire.SMSG_GAMEOBJECT_QUERY_RESPONSE, told_of(503, 6, 6).view_of(), mut w, 1000, mut tx)
+    lies(mut w, trap, .GameObject, 3.0, [(fields.OBJECT_ENTRY, 503), (fields.GAMEOBJECT_BYTES1, 0x0601), (fields.GAMEOBJECT_FLAGS, 2), (fields.GAMEOBJECT_FACTION, 14)])
+    assert crew.lend_beside(0, mut w, s, 1000, mut tx, { mut c => meaning(c, trap, false) == .Some(("PickLock", false)) })
+    // A trap of our own side is nothing to us.
+    lies(mut w, trap, .GameObject, 3.0, [(fields.OBJECT_ENTRY, 502), (fields.GAMEOBJECT_BYTES1, 0x0601), (fields.GAMEOBJECT_FACTION, 1)])
+    assert crew.lend_beside(0, mut w, s, 1000, mut tx, { mut c => meaning(c, trap, false) is .None })
+}

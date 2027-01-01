@@ -2,9 +2,9 @@
 ///
 /// From WrathPlus: wrathplus-ui/src/script/{container,cursor,wrath_items,wrath_state_queries,
 /// bind_confirm,explicit_item}.rs, cursor/{bag_verbs,doll,money}.rs, and wrathplus-app-ui/src/
-/// ui_items/{drain,script_use}.rs with ui_bind_confirm.rs. Left out: the pictures of the cursor, gift
-/// wrap, and a click that gives an item to a letter or an auction by itself, since that depends on
-/// a window which nobody has here: `ClickSendMailItemButton` does it.
+/// ui_items/{drain,script_use}.rs with ui_bind_confirm.rs.
+///
+/// Different here: a gift is opened without a lock on its place, which nothing would take off.
 ///
 /// A bag as Lua counts them: 0 the backpack, 1 to 4 the bags, -1 the bank, 5 to 11 its bags, -2 the
 /// keys. Slots begin at 1. What `play` calls `At` is the same place as the wire has it.
@@ -104,7 +104,7 @@ fn is_held(m: Mind, at: play.At) -> bool { m.things.held is .Item { at: from, ..
 /// The thing in a place if nothing holds it: its GUID and entry.
 fn free_item(c: game.Call, m: Mind, at: play.At) -> Option<(u64, u32)> {
     let item = c.see.item_at(at)
-    if item == 0 || c.game.play.bags.locked(at) || letter_has(m, at) { return .None }
+    if item == 0 || c.game.play.bags.locked(at) || letter_has(m, at) || lot_has(c, m, at) || is_paper(m, at) { return .None }
     .Some((item, c.see.entry(item)))
 }
 
@@ -153,7 +153,7 @@ fn get_container_item_info(mut c: game.Call, m: Mind, goods: Goods, vm: luavm.Vm
     let known = template_of(c, entry)
     if known is .Some(t) { push_icon(vm, goods, t.display) } else { vm.push_nil() }
     vm.push((if entry == 0 { 0u32 } else { c.see.stack(item) }).to_f64())
-    push_flag(vm, c.game.play.bags.locked(at) || is_held(m, at) || letter_has(m, at))
+    push_flag(vm, c.game.play.bags.locked(at) || is_held(m, at) || letter_has(m, at) || lot_has(c, m, at) || is_paper(m, at))
     vm.push(if known is .Some(t) && t.worn != 0 { t.quality.to_f64() } else { -1.0 })
     push_flag(vm, c.see.field(item, fields.ITEM_FLAGS) & 0x200 != 0 || (known is .Some(t) && t.page != 0))
     push_flag(vm, known is .Some(t) && t.flags & 4 != 0)
@@ -268,8 +268,22 @@ fn lock_told(mut m: Mind, at: play.At, now: u64) {
     m.events.int(slot.to_i64())
 }
 
+/// Whether the wrapping paper that waits for its thing lies here.
+fn is_paper(m: Mind, at: play.At) -> bool { m.paper() is .Some((paper, _)) && paper == at }
+
+fn Mind.paper(m: Mind) -> Option<(play.At, u64)> { if m.agents.front.is_empty() { .None } else { m.agents.front[0].wrapping } }
+
+fn end_wrap(mut m: Mind, now: u64) {
+    if m.paper() is .Some((paper, _)) {
+        m.agents.front[0].wrapping = .None
+        lock_told(mut m, paper, now)
+    }
+}
+
 /// Puts back what the cursor holds.
 fn drop_held(mut m: Mind, now: u64) {
+    // Wrapping paper that waits for its thing is put back with it.
+    end_wrap(mut m, now)
     let was = m.things.held
     m.things.held = .Nothing
     cursor_told(mut m, now)
@@ -354,8 +368,18 @@ fn pickup_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm
 /// Takes, puts down or swaps what is in a slot of a bag.
 fn pickup_container_item(mut c: game.Call, mut m: Mind, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     if !has_place(vm) { return vm.fail("Usage: PickupContainerItem(index, slot)") }
-    if bag_place(vm) is .Some(at) { click_place(mut c, mut m, at) }
+    if bag_place(vm) is .Some(at) { if !wrap(mut c, mut m, at) { let _ = click_place(mut c, mut m, at) } }
     0
+}
+
+/// The thing that was clicked goes into the paper that waits. An empty place leaves it waiting, and what can't
+/// be wrapped the server says. False when no paper waits, or it is gone.
+priv fn wrap(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
+    let .Some((paper, item)) = m.paper() else { return false }
+    if c.see.item_at(paper) != item { end_wrap(mut m, c.now); return false }
+    if c.see.item_at(at) == 0 || letter_has(m, at) || lot_has(c, m, at) { return true }
+    if c.game.play.wrap_item(paper, at, c.see, mut c.kit.tx) is .None { end_wrap(mut m, c.now) }
+    true
 }
 
 fn click_place(mut c: game.Call, mut m: Mind, at: play.At) -> bool {
@@ -719,7 +743,8 @@ priv fn aim_arg(c: game.Call, m: Mind, vm: luavm.Vm, at: i32) -> Result<play.Aim
     if who == 0 { .Err(true) } else { .Ok(.Unit(who)) }
 }
 
-/// What a right click on a slot does: into or out of the bank, sold, given in a trade, worn, or used.
+/// What a right click on a slot does: into or out of the bank, sold, into the letter that is written or the
+/// auction that is made, given in a trade, put into the guild's bank, worn, opened, or used.
 fn use_container_item(mut c: game.Call, mut m: Mind, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     if !has_place(vm) { return vm.fail("Usage: UseContainerItem(index, slot[, target])") }
     let bag = whole_at(vm, 1) ?? 0
@@ -747,6 +772,14 @@ priv fn use_place(mut c: game.Call, mut m: Mind, goods: Goods, at: play.At, aim:
         let _ = c.game.play.shop.sell(item, 0, mut c.kit.tx)
         return
     }
+    if m.things.draft.showing && c.game.play.letters.mailbox != 0 {
+        enclose(mut c, mut m, goods, at, item, entry)
+        return
+    }
+    if c.game.play.auctions.house is .Some(_) && m.selling_shown() {
+        m.lay_lot(at, item, entry, c.now)
+        return
+    }
     if c.game.play.trading.open {
         trade_into_free(mut c, mut m, at, item)
         return
@@ -766,7 +799,14 @@ priv fn use_place(mut c: game.Call, mut m: Mind, goods: Goods, at: play.At, aim:
     }
     let own = c.see.field(item, fields.ITEM_FLAGS)
     if own & 8 != 0 {
-        let _ = c.game.play.open_item(at, c.see, mut c.kit.tx)
+        let _ = c.game.play.unwrap_item(at, c.see, mut c.kit.tx)
+        return
+    }
+    // Wrapping paper waits for the thing that goes into it.
+    if flags & 0x200 != 0 {
+        m.need_front()
+        m.agents.front[0].wrapping = .Some((at, item))
+        lock_told(mut m, at, c.now)
         return
     }
     if quest == 0 && (page != 0 || own & 0x200 != 0) {
