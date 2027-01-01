@@ -1,4 +1,4 @@
-// From WrathPlus, crates/wrathplus-assets/src/shaders/wow_model.wgsl, at 1cba98f. MIT or Apache-2.0. Unchanged below this line.
+// From WrathPlus, crates/wrathplus-assets/src/shaders/wow_model.wgsl, at 1cba98f. MIT or Apache-2.0. Unchanged below this line but for WOW_WALL_LAYERS.
 // The model pass for M2, WMO and ground-clutter meshes, lit and fogged in gamma space:
 //   M2:           color = clamp01(A + D·I·(4/17)(0.375 + 2μ + 1.875μ²)) × tex × tint, μ = N·L
 //   clutter, WMO: color = clamp(ambient + diffuse·max(N·L, 0)) × tex × tint
@@ -173,6 +173,9 @@ struct WowVsOut {
     // The point-light sum `Σ att·sat(N·L)·colour`, per vertex like the reference FFP.
     @location(8) point_lit: vec3<f32>,
     @location(11) unified_light: vec3<f32>,
+#ifdef WOW_WALL_LAYERS
+    @location(7) layer: f32,
+#endif
 #ifdef WOW_MERGED_FADE
     // A merged blob's per-placement fade alpha, constant over the placement.
     @location(9) merged_fade: f32,
@@ -294,6 +297,10 @@ struct WowVertex {
 #endif
 #ifdef VERTEX_COLORS
     @location(5) color: vec4<f32>,
+#endif
+#ifdef WOW_WALL_LAYERS
+    // A building's second colour, whose alpha says how much of the first texture shows.
+    @location(7) layer: vec4<f32>,
 #endif
 #ifdef WOW_RIG_SKIN
     @location(10) joint_indices: vec4<u32>,
@@ -469,6 +476,9 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
 #ifdef VERTEX_COLORS
     out.color = vertex.color;
 #endif
+#ifdef WOW_WALL_LAYERS
+    out.layer = vertex.layer.a;
+#endif
 
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = vertex.instance_index;
@@ -616,6 +626,24 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
             base_color = vec4<f32>(base_color.rgb * t.rgb * scale, base_color.a);
             if (op != 0u && op != 6u) { base_color.a *= t.a * scale; }
         }
+    }
+#endif
+#ifdef WOW_WALL_LAYERS
+    if (m.stage2.y > 8.5) {
+        // Two layers of a building: the second lies over the first by its own alpha, and the
+        // point's second alpha lets the first show through again. Opacity stays the first's.
+        let first = textureSampleBias(
+            pbr_bindings::base_color_texture,
+            pbr_bindings::base_color_sampler,
+            vo.uv,
+            view.mip_bias,
+        ).rgb;
+        let over = textureSampleBias(second_texture, second_sampler, in.uv_b, view.mip_bias);
+        var tint = pbr_bindings::material.base_color.rgb;
+#ifdef VERTEX_COLORS
+        tint *= vo.color.rgb;
+#endif
+        base_color = vec4<f32>(tint * mix(mix(first, over.rgb, over.a), first, in.layer), base_color.a);
     }
 #endif
     // WMO MOCV alpha is lighting data (the TRANS lerp, the INT glow mask), and the reference's WMO
