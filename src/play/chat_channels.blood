@@ -3,8 +3,8 @@
 ///
 /// From WrathPlus's ui_chat/{edit,channels,native_membership}.rs, input/channel_verbs.rs and formats'
 /// chat_channels.rs. A number belongs to a channel until we leave it: nothing moves up. Difference: a
-/// slot remembers its row of ChatChannels, where WrathPlus finds it by the name each time. Left out:
-/// the guild recruitment channel, which comes and goes with a guild.
+/// slot remembers its row of ChatChannels, where WrathPlus finds it by the name each time. The guild
+/// recruitment channel comes and goes with a guild, as in ui_chat/recruitment.rs: `fit_guild`.
 namespace play
 
 @derive(Copy, Eq, Show)
@@ -89,6 +89,98 @@ pub fn Chat.we_left(mut c: Chat, n: proto.channel.Notice) {
     if n.constant && !c.slots[i].leaving { c.slots[i].state = .Asleep } else { c.slots[i] = ChannelSlot { name: "", id: 0, state: .Asleep, flags: 0, leaving: false } }
 }
 
+/// The word "City", which one area has for its name.
+priv fn city_word(see: See) -> [u8] {
+    let areas = see.tables.data.table(.AreaTable)
+    for i in 0u64..areas.len() { if areas.at(i) is .Some(a) && a.u32(4) & 0x200 != 0 { return a.local(11) } }
+    b""
+}
+
+/// Whether the channels of the game have their numbers, so that our own may be joined behind them.
+pub fn Chat.fitted(c: Chat) -> bool { c.zone != 0 }
+
+/// Joins nothing until `want`: the player's file, which isn't read yet, says what he left for good.
+pub fn Chat.wait(mut c: Chat) { c.waits = true }
+
+/// Which channels of the game we want to be in, from the player's file. `.None` when it doesn't say.
+pub fn Chat.want(mut c: Chat, rows: Option<u32>) {
+    if rows is .Some(_) { c.wanted = rows }
+    c.waits = false
+}
+
+/// The setting `guildRecruitmentChannel`. Switched on, it looks at once whether the channel has to come or go.
+pub fn Chat.recruit(mut c: Chat, on: bool) {
+    if on && c.no_recruiting { c.guild_seen = 0 }
+    c.no_recruiting = !on
+}
+
+/// Whether the recruitment channel was joined since `seen_recruited`, for the window that shows it.
+pub fn Chat.was_recruited(c: Chat) -> bool { c.recruited }
+
+pub fn Chat.seen_recruited(mut c: Chat) { c.recruited = false }
+
+priv fn Chat.wish(mut c: Chat, id: u32, on: bool) {
+    if c.wanted is .Some(w) { c.wanted = .Some(if on { w | row_bit(id) } else { w & (0xffff_ffffu32 ^ row_bit(id)) }) }
+}
+
+/// Joins one of the game's channels by its row, also one that was left by hand. Where it has no place it
+/// takes its number all the same, and sleeps.
+pub fn Chat.join_game(mut c: Chat, id: u32, see: See, mut notes: Notes) {
+    let .Some(row) = see.tables.table(.ChatChannels).find(id) else { return }
+    c.wish(row.id(), true)
+    let .Some(zone) = see.tables.data.zone_of(c.zone) else { return }
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].id == row.id() && !c.slots[i].name.is_empty() && !c.slots[i].leaving { return }
+    }
+    let name = channel_name(row, zone.name(), city_word(see))
+    if name.is_empty() { return }
+    let .Some(at) = c.claim(name, row.id()) else { return }
+    c.slots[at].id = row.id()
+    c.slots[at].leaving = false
+    if zone.flags() & 0x8 != 0 || row.u32(1) & ROW_CITY_ONLY == 0 {
+        c.slots[at].state = .Joined
+        ask_in(name, row.id(), b"", mut notes.tx)
+    } else { c.slots[at].state = .Asleep }
+    notes.add(.Chat(.Slots))
+}
+
+/// The guild recruitment channel: whoever has a guild leaves it, and who has none joins it in a capital.
+/// It happens when our guild changes, and at first sight of it. Outside a capital it waits for one. `guild`
+/// is our guild's id or 0. Call it after `fit_zone`; nearly every call returns at once.
+pub fn Chat.fit_guild(mut c: Chat, guild: u32, rows: gamedata.Table, see: See, mut notes: Notes) {
+    let seen = guild.saturating_add(1)
+    if c.guild_seen != seen {
+        c.guild_seen = seen
+        c.recruit_due = true
+        c.recruit_tried = 0
+    }
+    if !c.recruit_due || c.zone == 0 || c.zone == c.recruit_tried { return }
+    c.recruit_tried = c.zone
+    if c.no_recruiting { c.recruit_due = false; return }
+    let .Some(zone) = see.tables.data.zone_of(c.zone) else { return }
+    for i in 0u64..rows.len() {
+        let .Some(row) = rows.at(i) else { break }
+        if row.u32(1) & ROW_RECRUITING == 0 { continue }
+        if guild != 0 {
+            c.recruit_due = false
+            c.wish(row.id(), false)
+            for k in 0u64..c.slots.len() {
+                if c.slots[k].id != row.id() || c.slots[k].name.is_empty() { continue }
+                c.slots[k].leaving = true
+                if c.slots[k].state == .Asleep {
+                    c.slots[k] = ChannelSlot { name: "", id: 0, state: .Asleep, flags: 0, leaving: false }
+                    notes.add(.Chat(.Slots))
+                } else { ask_out(c.slots[k].name, mut notes.tx) }
+            }
+        } else if zone.flags() & AREA_CAPITAL != 0 {
+            c.recruit_due = false
+            c.recruited = true
+            c.join_game(row.id(), see, mut notes)
+        }
+        return
+    }
+}
+
 /// A bit for each row of ChatChannels.
 priv fn row_bit(id: u32) -> u32 { if id == 0 || id > 32 { 0 } else { 1u32 << (id - 1) } }
 
@@ -120,7 +212,7 @@ pub fn Chat.leave(mut c: Chat, number: u8, mut tx: std.bytes.Bytes) -> Option<Re
     if c.joined(number) is .None { return .Some(.NoSuch) }
     let i = number.to_u64() - 1
     c.slots[i].leaving = true
-    c.unwanted = c.unwanted | row_bit(c.slots[i].id)
+    c.wish(c.slots[i].id, false)
     ask_out(c.slots[i].name, mut tx)
     .None
 }
@@ -157,21 +249,27 @@ const ROW_INITIAL: u32 = 0x1
 const ROW_ZONE: u32 = 0x2
 const ROW_CITY_ONLY: u32 = 0x10
 const ROW_CITY_NAME: u32 = 0x20
+const ROW_RECRUITING: u32 = 0x20000
+// A flag of AreaTable.
+const AREA_CAPITAL: u32 = 0x100
 
-/// Joins General, Trade, LocalDefense and LookingForGroup for the zone that we are in, and leaves
-/// those of the last one, as the client does. Call it at login and when the zone changed, before
+/// Joins General, Trade, LocalDefense and LookingForGroup for the zone that we are in, or whichever are
+/// `wanted`, and leaves those of the last one, as the client does. Call it at login and when the zone changed, before
 /// anything else is joined, also on a server that puts its players into channels by itself: it is
 /// here that Trade gets the number 2 and the first of our own channels 5, wherever we stand. `area`
 /// is where we are, and `rows` is ChatChannels (37 columns).
 pub fn Chat.fit_zone(mut c: Chat, area: u32, rows: gamedata.Table, see: See, mut notes: Notes) {
+    if c.waits { return }
     let .Some(zone) = see.tables.data.zone_of(area) else { return }
     if zone.id() == c.zone { return }
     c.zone = zone.id()
+    let want: u32 = c.wanted ?? 0
+    if c.wanted is .None {
+        for i in 0u64..rows.len() { if rows.at(i) is .Some(row) && row.u32(1) & ROW_INITIAL != 0 { want = want | row_bit(row.id()) } }
+        c.wanted = .Some(want)
+    }
     let in_city = zone.flags() & 0x8 != 0
-    let city: [u8] = b""
-    let areas = see.tables.data.table(.AreaTable)
-    // One row has the word "City" itself.
-    for i in 0u64..areas.len() { if areas.at(i) is .Some(a) && a.u32(4) & 0x200 != 0 { city = a.local(11); break } }
+    let city = city_word(see)
     let moved = false
     let walked: u32 = 0
 
@@ -203,7 +301,7 @@ pub fn Chat.fit_zone(mut c: Chat, area: u32, rows: gamedata.Table, see: See, mut
     for i in 0u64..rows.len() {
         let .Some(row) = rows.at(i) else { break }
         let bit = row_bit(row.id())
-        if row.u32(1) & ROW_INITIAL == 0 || (walked | c.unwanted) & bit != 0 { continue }
+        if want & bit == 0 || walked & bit != 0 { continue }
         let name = channel_name(row, zone.name(), city)
         if name.is_empty() { continue }
         // Its number is its own even where it can't be joined.

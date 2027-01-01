@@ -4,8 +4,13 @@
 /// wrathplus-app-ui/src/ui_chat/settings.rs, which writes the game's own `chat-cache.txt`. FrameXML draws the
 /// windows. What it asks here is only remembered.
 ///
-/// Left out: joining the player's own channels again at login, and adding the groups that a file of an older
-/// version lacks. A wrong window's number does nothing, as in the game.
+/// The player's own channels that he joined for good (`JoinPermanentChannel`, as "/join" does) are in the list
+/// `CHANNELS` at the head of the file, and are joined again at login, behind those of the game: ui_chat/edit.rs.
+/// Which of the game's he wants is in `ZONECHANNELS`, a bit for each, so one that he left stays away. Only a session
+/// with windows reads the file, and it joins nothing before.
+///
+/// Left out: adding the groups that a file of an older version lacks. A wrong window's number does nothing, as in
+/// the game.
 namespace agentapi
 
 /// The kinds of lines in the order of their numbers, with their colours.
@@ -58,7 +63,18 @@ struct ChatWindow {
     height: f64 = 120.0,
 }
 
-struct ChatLooks { types: Vec<ChatType>, windows: Vec<ChatWindow>, groups: Vec<str> }
+struct ChatLooks {
+    types: Vec<ChatType>,
+    windows: Vec<ChatWindow>,
+    groups: Vec<str>,
+    /// The player's own channels to be joined again at the next login; those that wait for the server's yes to be
+    /// among them; and those of the file that are still to be joined.
+    own: Vec<str> = [],
+    asked: Vec<str> = [],
+    due: Vec<str> = [],
+    /// Those of the game that he wants: `play.Chat.wanted`, as it was when the channels last changed.
+    zones: Option<u32> = .None,
+}
 
 fn ChatLooks.new() -> ChatLooks {
     let l = ChatLooks { types: [], windows: [], groups: [] }
@@ -335,7 +351,7 @@ fn ChatLookFn.call(f: ChatLookFn, mut c: game.Call, mut m: Mind, vm: luavm.Vm) -
             let name = (vm.text(2) ?? "").trim().clone()
             if name.is_empty() { return 0 }
             let (name, id) = game_channel(c, name)
-            if !m.agents.front[0].chat.windows[i].channels.any({ x => std.text.eq_ignore_ascii_case(x.0, name) }) && m.agents.front[0].chat.windows[i].channels.len() < 100 { m.agents.front[0].chat.windows[i].channels.push((name, id)) }
+            m.show_channel(i, name, id)
             vm.push(id.to_f64())
             1
         },
@@ -389,13 +405,99 @@ fn own_channels(c: game.Call) -> Vec<(str, u32)> {
     out
 }
 
+// ---- channels that are kept ----
+
+/// A name that may be kept: a channel that players made, and one that a line of the file can hold.
+priv fn keepable(c: game.Call, name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    !b.is_empty() && b.len() < 128 && !b.any({ x => x <= 0x20u8 }) && game_channel(c, name).1 == 0
+}
+
+/// Window `i`, counted from 0, shows a channel from now on.
+fn Mind.show_channel(mut m: Mind, i: u64, name: str, id: u32) {
+    if m.agents.front.is_empty() || i >= m.agents.front[0].chat.windows.len() { return }
+    if m.agents.front[0].chat.windows[i].channels.len() >= 100 || m.agents.front[0].chat.windows[i].channels.any({ x => std.text.eq_ignore_ascii_case(x.0, name) }) { return }
+    m.agents.front[0].chat.windows[i].channels.push((name.clone(), id))
+}
+
+/// No window shows it any more.
+fn Mind.hide_channel(mut m: Mind, name: str) {
+    if m.agents.front.is_empty() { return }
+    for i in 0u64..m.agents.front[0].chat.windows.len() { m.agents.front[0].chat.windows[i].channels.retain({ x => !std.text.eq_ignore_ascii_case(x.0, name) }) }
+}
+
+priv fn put_name(mut list: Vec<str>, name: str) {
+    if list.len() < play.MAX_CHANNELS && !list.any({ x => std.text.eq_ignore_ascii_case(x, name) }) { list.push(name.clone()) }
+}
+
+/// The channel was joined by hand, `for_good` by `JoinPermanentChannel`: then it is kept once the server has let
+/// us in. The last order counts.
+fn Mind.keep_channel(mut m: Mind, c: game.Call, name: str, for_good: bool) {
+    if m.agents.front.is_empty() { return }
+    m.agents.front[0].chat.asked.retain({ x => !std.text.eq_ignore_ascii_case(x, name) })
+    if !for_good || !keepable(c, name) { return }
+    if c.game.play.chat.number_of(std.bytes.of_str(name)) != 0u8 { put_name(mut m.agents.front[0].chat.own, name) } else { put_name(mut m.agents.front[0].chat.asked, name) }
+}
+
+/// Left by hand: not to be joined again.
+fn Mind.drop_channel(mut m: Mind, name: str) {
+    if m.agents.front.is_empty() { return }
+    m.agents.front[0].chat.own.retain({ x => !std.text.eq_ignore_ascii_case(x, name) })
+    m.agents.front[0].chat.asked.retain({ x => !std.text.eq_ignore_ascii_case(x, name) })
+    m.agents.front[0].chat.due.retain({ x => !std.text.eq_ignore_ascii_case(x, name) })
+}
+
+/// recruitment.rs: the first window shows the channel where guilds look for members as soon as it is joined by itself.
+fn Mind.show_recruited(mut m: Mind, c: game.Call) {
+    if m.agents.front.is_empty() || !c.game.play.chat.was_recruited() { return }
+    let before = m.agents.front[0].chat.windows[0].channels.len()
+    for i in 0u64..c.game.play.chat.slots.len() {
+        let id = c.game.play.chat.slots[i].id
+        if is_recruiting(c, id) { m.show_channel(0, short_channel(c, id) ?? "", id) }
+    }
+    if m.agents.front[0].chat.windows[0].channels.len() != before { m.events.add("UPDATE_CHAT_WINDOWS", c.now) }
+}
+
+/// Joins what the file named, once the channels of the game have their numbers, and keeps what the server has
+/// let us into since. Call it when the channels changed.
+fn Mind.settle_channels(mut m: Mind, mut c: game.Call) {
+    if m.agents.front.is_empty() { return }
+    if c.game.play.chat.wanted is .Some(_) { m.agents.front[0].chat.zones = c.game.play.chat.wanted }
+    c.game.play.chat.seen_recruited()
+    for name in std.mem.take(mut m.agents.front[0].chat.asked) {
+        if c.game.play.chat.number_of(std.bytes.of_str(name)) != 0u8 { put_name(mut m.agents.front[0].chat.own, name) } else { put_name(mut m.agents.front[0].chat.asked, name) }
+    }
+    if !c.game.play.chat.fitted() { return }
+    for name in std.mem.take(mut m.agents.front[0].chat.due) {
+        let b = std.bytes.of_str(name)
+        if c.game.play.chat.number_of(b) == 0u8 { let _ = c.game.play.chat.join(b, b"", mut c.kit.tx) }
+    }
+}
+
+/// Whether it is the channel where guilds look for members: a flag of ChatChannels.dbc.
+priv fn is_recruiting(c: game.Call, id: u32) -> bool { c.see.tables.table(.ChatChannels).find(id) is .Some(row) && row.u32(1) & 0x20000 != 0 }
+
+/// One of the game's channels was joined or left by hand. For the one where guilds look for members this switches
+/// off that it comes and goes by itself: `manual_join_or_leave` of ui_chat/input/mod.rs.
+fn Mind.chose_channel(mut m: Mind, mut c: game.Call, id: u32) {
+    if is_recruiting(c, id) {
+        c.game.play.chat.recruit(false)
+        let _ = m.set("guildRecruitmentChannel", "0")
+    }
+    if !m.agents.front.is_empty() && c.game.play.chat.wanted is .Some(_) { m.agents.front[0].chat.zones = c.game.play.chat.wanted }
+}
+
 // ---- the file ----
 
 /// `chat-cache.txt` of the character.
 pub fn Mind.write_chat(m: Mind) -> str {
     if m.agents.front.is_empty() { return "" }
     let l = m.agents.front[0].chat
-    let out = "VERSION 5\nADDEDVERSION 13\nCOLORS\n"
+    let out = "VERSION 5\nADDEDVERSION 13\nCHANNELS\n"
+    for name in l.own { out.push("$name\n") }
+    out.push("END\n")
+    if l.zones is .Some(z) { out.push("ZONECHANNELS $z\n") }
+    out.push("COLORS\n")
     for t in l.types { out.push("${t.name} ${t.color >> 16} ${(t.color >> 8) & 0xff} ${t.color & 0xff} ${if t.by_class { "Y" } else { "N" }}\n") }
     out.push("END\n")
     for i in 0u64..l.windows.len() {
@@ -417,11 +519,12 @@ priv fn one(b: bool) -> u32 { if b { 1 } else { 0 } }
 
 /// Reads such a file, or for an empty text makes the windows as the game does for a new character. Then
 /// tells Lua of them.
-pub fn Mind.read_chat(mut m: Mind, c: game.Call, text: str) {
+pub fn Mind.read_chat(mut m: Mind, mut c: game.Call, text: str) {
     m.need_front()
     m.agents.front[0].chat = ChatLooks.new()
     if text.is_empty() { m.agents.front[0].chat.windows[0].channels = own_channels(c) }
     let (at, list) = (std.u64.MAX, "")
+    let zones: Option<u32> = .None
     for line in text.lines() {
         let l = line.trim()
         let space = std.text.find_byte_in(l, 0, l.len(), ' ')
@@ -435,7 +538,11 @@ pub fn Mind.read_chat(mut m: Mind, c: game.Call, text: str) {
             }
             continue
         }
+        // The list before the windows is of channels to join again.
+        if list == "OWN" { if keepable(c, l) { put_name(mut m.agents.front[0].chat.own, l); put_name(mut m.agents.front[0].chat.due, l) }; continue }
         if key == "COLORS" { list = "COLORS"; continue }
+        if key == "CHANNELS" && at == std.u64.MAX { list = "OWN"; continue }
+        if key == "ZONECHANNELS" && at == std.u64.MAX { zones = (try std.num.parse_u32(rest)).ok(); continue }
         if key == "WINDOW" {
             let n = numbers_of(rest)
             at = if n.len() == 1 && n[0] >= 1.0 && n[0] < 11.0 { n[0].to_u64() - 1 } else { std.u64.MAX }
@@ -468,6 +575,10 @@ pub fn Mind.read_chat(mut m: Mind, c: game.Call, text: str) {
             _ => (),
         }
     }
+    m.agents.front[0].chat.zones = zones
+    if !m.settings().is_empty() { c.game.play.chat.recruit(m.settings()[0].is_on("guildRecruitmentChannel")) }
+    c.want_channels(zones)
+    m.settle_channels(mut c)
     m.tell_chat_windows(c.now, false)
 }
 
