@@ -13,12 +13,15 @@ const MAX_NODES: u32 = 65535
 pub const FALLING: u32 = 0x0000_0200
 pub const PARABOLIC: u32 = 0x0000_0800
 pub const FLYING: u32 = 0x0000_2000
+/// The unit goes on looking the way it did.
+pub const HELD: u32 = 0x0000_4000
 pub const FINAL_SPOT: u32 = 0x0000_8000
 pub const FINAL_TARGET: u32 = 0x0001_0000
 pub const FINAL_ANGLE: u32 = 0x0002_0000
 pub const CATMULL_ROM: u32 = 0x0004_0000
 pub const CYCLIC: u32 = 0x0008_0000
 pub const ANIMATION: u32 = 0x0020_0000
+pub const BACKWARDS: u32 = 0x0800_0000
 /// Both make the points the control points of a curve, and send each in full.
 const SMOOTH: u32 = 0x0004_2000
 
@@ -43,6 +46,9 @@ pub struct Path {
     pub duration_ms: u32 = 0,
     /// How much of the duration was over when the packet was sent.
     pub passed_ms: u32 = 0,
+    /// With PARABOLIC, how sharply the path is bent upwards, in yards a second squared, and after how much of it that begins.
+    pub bow: f32 = 0.0,
+    pub bow_ms: u32 = 0,
     /// Points in the path, the first being `start`. 0 when there is no path.
     pub points: u64 = 0,
     /// Where in the body the points after the first are, and whether all but the last are packed.
@@ -56,11 +62,12 @@ pub fn Path.smooth(p: Path) -> bool { (p.flags & SMOOTH) != 0u32 }
 /// Whether the points give the height. Without it a unit walks on the ground beneath them.
 pub fn Path.flying(p: Path) -> bool { (p.flags & FLYING) != 0u32 }
 
-/// Whether following the points is all there is to it. The others bring a jump or an animation
-/// with them or go round forever, and WrathPlus lets the unit wait at `start` for the next packet.
-pub fn Path.plain(p: Path) -> bool {
-    !p.stop && p.points >= 2 && p.duration_ms > 0u32 && p.passed_ms < p.duration_ms && (p.flags & (CYCLIC | ANIMATION | PARABOLIC)) == 0u32
-}
+/// Whether the unit goes from its last point back to the first and on, for good.
+pub fn Path.round(p: Path) -> bool { (p.flags & CYCLIC) != 0u32 }
+
+/// Whether there is a way to go. In WrathPlus a unit waits at `start` for the next packet if its path brings a jump or a
+/// change of stance with it, or goes round for good.
+pub fn Path.leads(p: Path) -> bool { !p.stop && p.points >= 2 && p.duration_ms > 0u32 && (p.round() || p.passed_ms < p.duration_ms) }
 
 /// Whether our own character must report the end of this path with CMSG_MOVE_SPLINE_DONE, as it does
 /// for each leg of a flight.
@@ -95,8 +102,8 @@ pub fn read(op: u16, body: [u8]) -> Option<Path> {
     if (p.flags & ANIMATION) != 0u32 { r.skip(5)? }
     p.duration_ms = r.u32_le()?
     if (p.flags & PARABOLIC) != 0u32 {
-        let _ = proto.movement.number(mut r)?
-        r.skip(4)?
+        p.bow = bow(proto.movement.number(mut r)?)
+        p.bow_ms = r.u32_le()?
     }
     let count = r.u32_le()?
     if count > MAX_NODES { return .None }
@@ -108,8 +115,14 @@ pub fn read(op: u16, body: [u8]) -> Option<Path> {
         for _i in 0u32..(if p.packed { 1u32 } else { count }) { let _ = point3(mut r)? }
         if p.packed { r.skip((count.to_u64() - 1) * 4)? }
     }
+    // A round on the ground has one more that is no place at all.
+    if p.round() && p.smooth() && p.points >= 3 && p.point(body, p.points - 1) == [0.0f32; 3] { p.points -= 1 }
     if r.is_empty() { .Some(p) } else { .None }
 }
+
+/// The sharpest bow that a path may have. Jumps have some 20.
+pub const MOST_BOW: f32 = 1000.0
+priv fn bow(v: f32) -> f32 { if v.abs() <= MOST_BOW { v } else { 0.0 } }
 
 /// Reads the path inside an object update, right after the unit's speeds. `body` is the whole
 /// packet, and `r` reads it. The GUID is left at 0. A path with a point that is no place at all is
@@ -128,7 +141,9 @@ pub fn read_ongoing(body: [u8], mut r: std.bytes.Reader) -> Option<Path> {
     p.duration_ms = r.u32_le()?
     p.id = r.u32_le()?
     // Two factors on the duration, a jump's gravity and when it starts.
-    r.skip(16)?
+    r.skip(8)?
+    let (up, from) = (loose(mut r)?, r.u32_le()?)
+    if (p.flags & PARABOLIC) != 0u32 { p.bow = bow(up); p.bow_ms = from }
     let count = r.u32_le()?
     if count > MAX_NODES { return .None }
     let nodes = r.pos()
@@ -146,7 +161,9 @@ pub fn read_ongoing(body: [u8], mut r: std.bytes.Reader) -> Option<Path> {
     p.points = count.to_u64()
     // A curve needs a point beyond each end to be worked out, and servers send those too: the last one
     // twice, and before the first either itself or one made up. The unit passes neither.
-    if p.smooth() && p.points >= 4 && p.point(body, p.points - 1) == p.point(body, p.points - 2) {
+    // Round for good, they are the last one before the first, and the second after the first once more.
+    let n = p.points
+    if n >= 4 && (if p.round() { p.point(body, 1) == p.point(body, n - 2) && (p.smooth() || p.start != p.point(body, n - 1)) } else { p.smooth() && p.point(body, n - 1) == p.point(body, n - 2) }) {
         p.start = p.point(body, 1)
         p.at = p.at + 12
         p.points = p.points - 2
