@@ -1,0 +1,330 @@
+/// Doors, gates, chests, mailboxes: whatever of the server's stands in the way of our character.
+///
+/// From wrathplus-app-world/src/{go_anim.rs,entities/display.rs}, where every such thing is a body among the colliders
+/// of the world, and wrathplus-agent/src/nav/walker.rs. Which of them are solid now says `world.Objects.each_solid`,
+/// and their models lie in the land, once for everybody.
+///
+/// - **Whoever is moved by hand** has those near him as guests of his steps, like ships: gangway.blood. They are looked
+///   for again only when one of the server's things has changed, he has come some yards farther, or models have arrived.
+/// - **Whoever walks a route** takes no steps, and the navigation mesh knows no doors. So the way to the next corner is
+///   looked at once before he sets out, and again when a thing changes. Before a closed door he stops and is told:
+///   `Walk.stands_before`. Round anything else a fresh route is asked for, as WrathPlus does when something has stopped him.
+/// - **Nobody is caught** in what appears around him. Faces stop only who comes from outside, so he walks out of it.
+///   And nobody waits for the model of a thing that has just come: until it is there he walks through it.
+///
+/// What differs: WrathPlus's agent runs against a door until it gives up after some tries. Left out: things that stand
+/// aslant, which are solid as if they stood upright, and doors in the way of one who flies on a route.
+namespace game
+
+/// A thing in the way. `reach` is how far it goes from its middle, once its model is there, and `wide` the same seen
+/// from above.
+struct Block { guid: u64, model: ground.TileName, size: f32, reach: f32 = 0.0, wide: f32 = 0.0, at: world.Pose, deck: u64, on: world.Pose, shuts: bool }
+
+/// Those near one who is moved by hand.
+struct Blocks {
+    all: Vec<Block> = [],
+    /// How things were when we looked, and where we were.
+    things: u32 = 0,
+    edition: u64 = 0,
+    at: [f32; 3] = [0.0f32; 3],
+    ghost: bool = false,
+    /// The model of one right here isn't there yet.
+    lacks: bool = false,
+}
+
+/// So far away the models of things are fetched.
+const BLOCKS_FETCH: f32 = 100.0
+/// So far he may go until we look again.
+const ROAM: f32 = 8.0
+/// Nobody has more of them round him.
+const MOST_BLOCKS: u64 = 128
+
+fn Block.of(s: world.Solid) -> Block { Block { guid: s.guid, model: ground.model_name(s.display), size: s.size, at: s.at, deck: s.deck, on: s.on, shuts: s.shuts() } }
+fn Block.guest(b: Block) -> ground.Guest { ground.Guest.stands(b.model, [b.at.x, b.at.y, b.at.z], b.at.facing, b.size).reaching(b.reach) }
+/// Whether its model is there and stops anybody. Then it says how far it reaches: a little more than its faces.
+fn Block.is_solid(mut b: Block, l: ground.Land) -> bool {
+    let .Some(k) = l.bulk(b.model) else { return false }
+    let size = if b.size > 0.01 && b.size < 100.0 { b.size * 1.001 } else { 1.001 }
+    b.reach = k.reach * size
+    b.wide = k.wide * size
+    k.reach > 0.0
+}
+fn Block.away(b: Block, from: [f32; 3]) -> f32 { motion.distance([b.at.x, b.at.y, b.at.z], from) }
+
+/// Looks round for what is solid within `reach` yards, and fetches the models that lack.
+fn Game.look_round(g: Game, see: play.See, c: Country, now_ms: u64, reach: f32, mut tiles: Vec<ground.TileName>) -> Blocks {
+    let at = spot(g.body.at(now_ms))
+    let ghost = see.is_ghost(see.me())
+    let b = Blocks { things: see.objects.things(), at, ghost }
+    let wide = BLOCKS_FETCH.max(reach)
+    let seen: Vec<Block> = []
+    see.objects.each_solid({ s =>
+        let x = Block.of(s)
+        if x.away(at) < wide && !(ghost && !s.stops_ghosts()) { seen.push(x) }
+    })
+    c.there.with { mut t =>
+        b.edition = t.land.edition()
+        for y in seen {
+            let x = y
+            let far = x.away(at)
+            if !t.need_model(x.model, now_ms, mut tiles) { b.lacks = b.lacks || far < ROAM; continue }
+            if x.is_solid(t.land) && far - x.reach < reach && b.all.len() < MOST_BLOCKS { b.all.push(x) }
+        }
+    }
+    b
+}
+
+/// The things that a step of `far` yards may touch.
+fn Game.blocks_for(g: Game, mut h: Hand, see: play.See, c: Country, now_ms: u64, far: f32, mut tiles: Vec<ground.TileName>) -> Vec<Block> {
+    if h.blocks is .Some(x) {
+        let b = x.view()
+        if b.things == see.objects.things() && b.edition == c.edition() && b.ghost == see.is_ghost(see.me()) && motion.distance(b.at, spot(g.body.base)) + far <= ROAM { return b.all.clone() }
+    }
+    let b = g.look_round(see, c, now_ms, ROAM + far + 2.0, mut tiles)
+    let all = b.all.clone()
+    h.blocks = .Some(Box.new(move b))
+    all
+}
+
+// --- For whoever draws ----------------------------------------------------------------------------
+
+/// Doors, chests and the like within `reach` yards, as the eye meets them now. The world itself has none of them.
+pub fn Call.solids(mut c: Call, reach: f32) -> Vec<ground.Guest> {
+    let .Some(l) = c.land else { return [] }
+    let tiles: Vec<ground.TileName> = []
+    let near = [b.guest() for b in c.game.look_round(c.see, l, c.now, reach, mut tiles).all]
+    for t in tiles { c.kit.tiles.push(t) }
+    near
+}
+
+// --- On a route -----------------------------------------------------------------------------------
+
+/// So high over the ground the way is looked along: over whatever one steps onto.
+const WAIST: f32 = 1.1
+/// So far before a closed door he stops.
+const BEFORE: f32 = 0.8
+/// So far from the way a thing may be to be looked at while nobody knows how big it is.
+const ASIDE: f32 = 30.0
+/// Round what reaches farther than this from its middle only the navigation mesh knows a way.
+const SMALL: f32 = 3.5
+/// So much room he leaves beside a thing.
+const ROOM: f32 = 0.6
+/// So often he looks again for models that are on their way, and so many times.
+const MODELS_MS: u64 = 200
+const MODELS_TRIES: u32 = 25
+
+/// What a way runs into, and how far along it that is.
+struct Hit { along: f32, what: Block }
+
+/// What a walk keeps of the things on its way.
+@derive(Copy)
+struct Heed {
+    /// `Objects.things` when he last looked.
+    things: u32 = 0,
+    /// When to look again because models lack, and how often he has.
+    again: Option<u64> = .None,
+    tries: u32 = 0,
+    /// What stands in the way, and whether it opens. He walks up to it.
+    barred: Option<(u64, bool)> = .None,
+    /// It is what he was sent to.
+    ends: bool = false,
+}
+
+/// What a walk leads up to and no farther, or has ended before, and whether that is a door.
+pub fn Walk.stands_before(w: Walk) -> Option<(u64, bool)> { if w.heed is .Some(h) { h.view().barred } else { .None } }
+
+fn Walk.heeds(mut w: Walk, on: |mut Heed| -> ()) {
+    let b = std.mem.take(mut w.heed) ?? Box.new(Heed {})
+    let h = b.view_of_mut()
+    on(mut h[0])
+    w.heed = .Some(move b)
+}
+
+/// How near a place is to a way, seen from above.
+fn beside_way(p: [f32; 3], here: [f32; 3], over: [[f32; 3]]) -> f32 {
+    let (from, least) = (here, level(here, p))
+    for to in over {
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1])
+        let long = dx * dx + dy * dy
+        let u = if long > 1.0e-6 { (((p[0] - from[0]) * dx + (p[1] - from[1]) * dy) / long).max(0.0).min(1.0) } else { 0.0 }
+        least = least.min(level(p, [from[0] + dx * u, from[1] + dy * u, 0.0]))
+        from = to
+    }
+    least
+}
+
+/// The first of these things that a way runs into.
+priv fn first_on(l: ground.Land, near: [Block], here: [f32; 3], over: [[f32; 3]]) -> Option<Hit> {
+    let all = [x.guest() for x in near]
+    let (from, gone) = (here, 0.0f32)
+    for to in over {
+        if l.bars([from[0], from[1], from[2] + WAIST], [to[0], to[1], to[2] + WAIST], all) is .Some(h) {
+            let long = motion.distance(from, to)
+            return .Some(Hit { along: gone + if long > 0.0 { h.0 / long * level(from, to) } else { 0.0 }, what: near[h.1].clone() })
+        }
+        gone += level(from, to)
+        from = to
+    }
+    .None
+}
+
+/// The way over these points up to `yards` along it.
+fn up_to(here: [f32; 3], over: [[f32; 3]], yards: f32) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    let (from, left) = (here, yards)
+    for to in over {
+        let long = level(from, to)
+        if long >= left {
+            if left > 0.05 { out.push(motion.lerp(from, to, left / long)) }
+            return out
+        }
+        out.push(to)
+        left -= long
+        from = to
+    }
+    out
+}
+
+/// The same way, but round a thing whose middle is at `c`: on a circle of `r` yards, on the side that is shorter or on
+/// the other one.
+fn way_round(here: [f32; 3], over: [[f32; 3]], c: [f32; 3], r: f32, other: bool) -> Vec<[f32; 3]> {
+    // Where it comes into the circle, and where it leaves it for the last time.
+    let (into, out_of): (Option<(u64, [f32; 3])>, (u64, [f32; 3])) = (.None, (over.len(), if over.is_empty() { here } else { over[over.len() - 1] }))
+    if level(here, c) < r { into = .Some((0, here)) }
+    let from = here
+    for i in 0u64..over.len() {
+        let to = over[i]
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1])
+        let (ox, oy) = (from[0] - c[0], from[1] - c[1])
+        let (a, b, k) = (dx * dx + dy * dy, ox * dx + oy * dy, ox * ox + oy * oy - r * r)
+        let d = b * b - a * k
+        if a > 1.0e-9 && d > 0.0 {
+            let (t0, t1) = ((-b - d.sqrt()) / a, (-b + d.sqrt()) / a)
+            if into is .None && t0 >= 0.0 && t0 <= 1.0 { into = .Some((i, motion.lerp(from, to, t0))) }
+            if into is .Some(_) && t1 >= 0.0 && t1 <= 1.0 { out_of = (i, motion.lerp(from, to, t1)) }
+        }
+        from = to
+    }
+    let .Some((first, start)) = into else { return over.to_vec() }
+    let end = out_of.1
+    let (a, b) = ((start[1] - c[1]).atan2(start[0] - c[0]), (end[1] - c[1]).atan2(end[0] - c[0]))
+    let turn = (b - a).rem_euclid(std.f32.TAU)
+    if turn > std.f32.PI { turn -= std.f32.TAU }
+    if other { turn -= if turn > 0.0 { std.f32.TAU } else { -std.f32.TAU } }
+    let way: Vec<[f32; 3]> = over[0..std.num.min(first, over.len())].to_vec()
+    way.push(start)
+    // Its corners lie farther out, so that the lines between them only touch the circle.
+    let n = std.num.clamp((turn.abs() / (std.f32.PI / 5.0)).ceil().to_u64(), 1, 10)
+    let wide = r / (turn.abs() / (2 * n).to_f32()).cos()
+    for i in 0u64..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        let (s, k) = (a + turn * u).sin_cos()
+        way.push([c[0] + k * wide, c[1] + s * wide, start[2] + (end[2] - start[2]) * u])
+    }
+    way.push(end)
+    if out_of.0 < over.len() { for p in over[out_of.0..] { way.push(p) } }
+    way
+}
+
+/// The solid things along a way whose models are there. Fetches the others, and says when
+/// to look again.
+priv fn Game.things_along(mut g: Game, see: play.See, c: Country, here: [f32; 3], over: [[f32; 3]], now_ms: u64, mut tiles: Vec<ground.TileName>) -> Vec<Block> {
+    let ghost = see.is_ghost(see.me())
+    let seen: Vec<Block> = []
+    // Whom he goes to isn't in his way.
+    let toward = g.walk.toward
+    see.objects.each_solid({ s =>
+        let x = Block.of(s)
+        if s.guid != toward && s.deck == 0 && !(ghost && !s.stops_ghosts()) && beside_way([x.at.x, x.at.y, x.at.z], here, over) < ASIDE { seen.push(x) }
+    })
+    let near: Vec<Block> = []
+    let lacks = false
+    if !seen.is_empty() {
+        c.there.with { mut t =>
+            for y in seen {
+                let x = y
+                if !t.need_model(x.model, now_ms, mut tiles) { lacks = true; continue }
+                if x.is_solid(t.land) && beside_way([x.at.x, x.at.y, x.at.z], here, over) <= x.wide && near.len() < MOST_BLOCKS { near.push(x) }
+            }
+        }
+    }
+    let things = see.objects.things()
+    if g.walk.heed is .None && seen.is_empty() && things == 0 { return near }
+    g.walk.heeds({ mut h =>
+        h.things = things
+        h.tries = if lacks { h.tries + 1 } else { 0 }
+        h.again = if lacks && h.tries < MODELS_TRIES { .Some(now_ms + MODELS_MS) } else { .None }
+    })
+    near
+}
+
+/// Walks over these points as far as nothing solid stands in the way: round something small, and up to a closed door.
+/// False when that leaves nothing to walk.
+fn Game.set_out(mut g: Game, over: [[f32; 3]], wet: [bool], at: u64, here: [f32; 3], see: play.See, land: Option<view Country>, mut kit: Kit) -> bool {
+    if g.walk.stands_before() is .Some(_) { g.walk.heeds({ mut w => w.barred = .None; w.ends = false }) }
+    let hit: Option<Hit> = .None
+    let way = over.to_vec()
+    if land is .Some(c) && wet.is_empty() && !over.is_empty() {
+        let near = g.things_along(see, c, here, over, at, mut kit.tiles)
+        if !near.is_empty() {
+            c.there.with { mut t =>
+                hit = first_on(t.land, near, here, over)
+                if hit is .Some(h) && !h.what.shuts && h.what.wide <= SMALL {
+                    for other in [false, true] {
+                        let round = way_round(here, over, [h.what.at.x, h.what.at.y, h.what.at.z], h.what.wide + ROOM, other)
+                        if first_on(t.land, near, here, round) is .None { way = round; hit = .None; break }
+                    }
+                }
+            }
+        }
+    }
+    if hit is .Some(h) {
+        let to = over[over.len() - 1]
+        let there = [h.what.at.x, h.what.at.y, h.what.at.z]
+        // Who is sent to the thing itself has come to it.
+        let ends = g.walk.walker.ahead().len() <= 1 && level(to, there) < 0.5
+        if !h.what.shuts && !ends && !g.walk.close && !g.walk.follows && g.walk.walker.round(nav.Circle { x: there[0], y: there[1], r: h.what.wide + ROOM }) {
+            g.body.stop(at)
+            g.walk.state = .Routing
+            return true
+        }
+        g.walk.heeds({ mut w => w.barred = .Some((h.what.guid, h.what.shuts)); w.ends = ends })
+        way = up_to(here, over, h.along - BEFORE)
+    }
+    if way.is_empty() { g.body.stop(at); return false }
+    g.body.wade(way, wet, at)
+    true
+}
+
+/// Looks at the way again if something has changed, and ends the walk of one who stands before what is in his way.
+/// `.None` when all is as it was, and else whether that changed how we move.
+fn Game.heed(mut g: Game, at: u64, here: [f32; 3], see: play.See, land: Option<view Country>, mut kit: Kit) -> Option<bool> {
+    if !(g.walk.state is .Walking) || g.body.is_falling() || g.body.is_riding() || !g.body.is_ours() || g.body.is_rooted() { return .None }
+    let .Some(c) = land else { return .None }
+    let walks = g.body.is_walking()
+    let (things, barred) = (see.objects.things(), g.walk.stands_before() is .Some(_))
+    let news = if g.walk.heed is .Some(h) { h.view().things != things || h.view().again is .Some(t) && at >= t } else { things != 0 }
+    if news {
+        let free = !barred
+        if free && walks && !g.body.is_light() {
+            // Whatever he goes round by now isn't in his way.
+            g.body.settle(at)
+            let rest = g.body.way.view_of()[1..].to_vec()
+            let near = g.things_along(see, c, here, rest, at, mut kit.tiles)
+            if !near.is_empty() { c.there.with { mut t => free = first_on(t.land, near, here, rest) is .None } }
+        }
+        if !free { return .Some(g.leg_on(at, here, see, land, mut kit)) }
+        g.walk.heeds({ mut h => h.things = things })
+        return .None
+    }
+    if !barred || walks { return .None }
+    g.stands_before(here, at, see, land, mut kit)
+    .Some(g.walk.is_on())
+}
+
+/// He has come as far as he can.
+fn Game.stands_before(mut g: Game, here: [f32; 3], at: u64, see: play.See, land: Option<view Country>, mut kit: Kit) {
+    g.body.stop(at)
+    if g.walk.heed is .Some(h) && h.view().ends { return g.arrived(here, at, see, land, mut kit) }
+    g.over(if g.walk.follows { .Stopped } else { .Stuck }, if g.walk.stands_before() is .Some(b) && b.1 { "a closed door is in the way" } else { "something solid is in the way" })
+}

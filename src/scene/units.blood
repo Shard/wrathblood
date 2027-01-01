@@ -45,6 +45,8 @@ pub struct Unit {
     pub facing: f32 = 0.0
     /// Up is positive. It counts while the unit swims or flies.
     pub pitch: f32 = 0.0
+    /// How far it leans into a turn while it flies, in radians: to the left is positive.
+    pub bank: f32 = 0.0
     /// The size that the server gives it. For some objects that is 0, which means their own.
     pub size: f32 = 1.0
     pub doing: Doing = .{}
@@ -101,6 +103,8 @@ pub struct Unit {
     /// The spell that it channels, or 0, and at whom, from its fields.
     pub channels: u32 = 0
     pub channels_at: u64 = 0
+    /// The ship or lift that carries it. What it leaves in the air goes along.
+    pub deck: Option<Deck> = .None
 }
 
 /// What is remembered of a unit.
@@ -156,8 +160,9 @@ pub struct Cast {
     priv near: ground.Nearby
     priv signs: SignKit
     priv reticle: ReticleKit
-    /// Whose models are being drawn, and how many there were so far.
+    /// Whose models are being drawn, on which ship or 0, and how many there were so far.
     priv who: u64
+    priv deck: u64
     priv nth: u64
     /// What is being drawn is out of the picture, and only its lamps count.
     priv only_lamps: bool
@@ -201,7 +206,7 @@ priv const FADE_MS: f64 = 2000.0
 
 pub fn Cast.new() -> Cast {
     Cast {
-        members: [], where: Map.new(), turn: 0, poser: Poser.new(), rider: Poser.new(), layers: [], bones: [], order: [], waits: 0, smoke: no_smoke(), blob: .None, is_open: false, prints: [], near: ground.Nearby.new(), signs: no_signs(), reticle: no_reticle(), who: 0, nth: 0, only_lamps: false, lies: false, opened: 0.0, drapes: [], magic: no_sorcery(), serial: 0, wires: Map.new(), cloths: Map.new(), blade: .None, sweeps: 0, saw: 0, vision: 0, fades: true, stats: .{},
+        members: [], where: Map.new(), turn: 0, poser: Poser.new(), rider: Poser.new(), layers: [], bones: [], order: [], waits: 0, smoke: no_smoke(), blob: .None, is_open: false, prints: [], near: ground.Nearby.new(), signs: no_signs(), reticle: no_reticle(), who: 0, deck: 0, nth: 0, only_lamps: false, lies: false, opened: 0.0, drapes: [], magic: no_sorcery(), serial: 0, wires: Map.new(), cloths: Map.new(), blade: .None, sweeps: 0, saw: 0, vision: 0, fades: true, stats: .{},
     }
 }
 
@@ -279,6 +284,9 @@ pub fn Cast.add(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Cha
         let s = smoke_style(blend, lit)
         if !p.styles.contains(s.name) { p.learn([move s])? }
     }
+    let looks: Vec<ModelKey> = []
+    for k in c.wall_looks { note_look(mut looks, p, k) }
+    if !looks.is_empty() { learn_models(mut p, looks)? }
     for blend in c.drapes { let s = drape_style(blend); if !p.styles.contains(s.name) { p.learn([move s])? } }
     if c.spells.is_open && !p.styles.contains("arc") {
         p.learn([arc_style()])?
@@ -293,6 +301,7 @@ pub fn Cast.add(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Cha
     t.prints.clear()
     t.drapes.clear()
     t.smoke.start()
+    for u in units { if u.deck is .Some(d) { t.smoke.sails(d) } }
     t.ask_all()
 
     // The nearest first, so that what they hide costs little.
@@ -414,6 +423,7 @@ fn Around.bits(a: Around, alpha: f32) -> u32 { Tag { alpha, shade: a.shade, prob
 priv fn Cast.show(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, i: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
     let u = t.members[i].unit
     t.who = u.guid
+    t.deck = if u.deck is .Some(d) { d.guid } else { 0 }
     t.nth = 0
     t.only_lamps = false
     let id = t.members[i].costume
@@ -421,7 +431,7 @@ priv fn Cast.show(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.C
     let .Some(model) = c.made[id.to_u64()].model else {
         // Without a body there is nothing that could wear what spells bring.
         t.members[i].spelled.effects.clear()
-        t.building(mut c, mut p, chain, u, id)?
+        t.building(mut c, mut p, chain, i, now)?
         return
     }
     if t.members[i].since < 0.0 { t.members[i].since = if t.fades { now } else { now - FADE_MS } }
@@ -475,6 +485,7 @@ priv fn Cast.show(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.C
     let lying: u32 = c.shelf[(steed ?? model).to_u64()].m.flags & 3
     let body_scale: f32 = if steed.is_some() { scale * mount_scale } else { scale }
     let stands = upright(yaw, if afloat { u.pitch } else { 0.0 }, body_scale, models.ZERO)
+    if afloat { stands = banked(stands, u.bank) }
     if u.turned is .Some(q) && u.kind is .Object {
         stands = models.Mat.of(models.Vec3 { x: scale, y: scale, z: scale }, unit_turn(q), models.ZERO)
     } else if !afloat && lying & 1 != 0 && !(u.kind is .Object) {
@@ -582,22 +593,39 @@ priv fn Cast.carries_lamp(t: Cast, c: Costumes, i: u64, model: u32, steed: Optio
 }
 priv fn Costumes.shines(c: Costumes, costume: u32) -> bool { if c.made[costume.to_u64()].model is .Some(m) { c.shelf[m.to_u64()].shines } else { false } }
 
-/// An object that is a building.
-priv fn Cast.building(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, u: Unit, id: u32) needs { gfx.Gpu } fails { gfx.Failed } {
-    let file = c.made[id.to_u64()].guise.model.clone()
+/// An object that is a building, member `i`.
+priv fn Cast.building(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain, i: u64, now: f64) needs { gfx.Gpu } fails { gfx.Failed } {
+    let u = t.members[i].unit
+    let file = c.made[t.members[i].costume.to_u64()].guise.model.clone()
     let .Some(h) = c.houses.get_view(file) else { return }
+    if t.members[i].since < 0.0 { t.members[i].since = if t.fades { now } else { now - FADE_MS } }
+    let alpha: f32 = t.members[i].fade(now)
     let stands = if u.turned is .Some(q) { models.Mat.of(models.ONE.times(u.size), unit_turn(q), models.ZERO) } else { upright(u.facing, 0.0, u.size, models.ZERO) }
-    let props = draw_house(h, mut p, u.at, stands, u.room_fog)?
-    t.stats.shown += 1
+    let here = models.Mat { at: stands.at.add(vec3(u.at)), ..stands }
+    let shows = p.sight.sees(u.at, h.reach * u.size) && alpha >= 0.005
+    let shines = h.shines_near(p, u.at, u.size)
+    if shines { h.light(mut p, here) }
+    if !shows && !shines { return }
+    let fades = alpha < 0.992
+    let deep: f32 = p.sight.depth(u.at)
+    if shows { h.draw(mut p, here, u.room_fog, alpha, deep)?; t.stats.shown += 1 }
     let rig = RigDesc { at: to_card(u.at) }
-    let air = Around { shade: u.shade, probe: u.room, room_fog: u.room_fog, bright: false, far: 0.0, alpha: 1.0 }
-    for (prop, there) in props {
+    let air = Around { shade: u.shade, probe: u.room, room_fog: u.room_fog, bright: false, far: 0.0, alpha }
+    for x in h.props.clone() {
+        let there = stands.after(x.at)
         let at = there.at.add(vec3(u.at))
         // Those out of sight, and small ones far off, are left out.
         let far: f32 = p.sight.depth([at.x, at.y, at.z])
-        t.only_lamps = far > 200.0 || !p.sight.sees([at.x, at.y, at.z], 8.0)
-        if t.only_lamps && !c.shines(prop) { continue }
-        t.thing(mut c, mut p, chain, prop, there, rig, Around { far, ..air })?
+        t.only_lamps = !shows || far > 200.0 || !p.sight.sees([at.x, at.y, at.z], 8.0)
+        if t.only_lamps && !c.shines(x.costume) { continue }
+        // What fades with the ship comes after its walls.
+        let on = Around { far: if fades { deep } else { far }, ..air }
+        if x.room is .Some(r) && !t.only_lamps {
+            let .Some(b) = c.houses.get_view(file) else { return }
+            let mid = if c.made[x.costume.to_u64()].model is .Some(m) { let e = c.shelf[m.to_u64()].m.bounds; there.point(e.low.add(e.high).times(0.5)).add(vec3(u.at)) } else { at }
+            if p.probe(b.room_light(r, x.colour, here, mid)) is .Some(n) { on.probe = .Some(n) }
+        }
+        t.thing(mut c, mut p, chain, x.costume, there, rig, on)?
     }
 }
 
@@ -694,7 +722,7 @@ fn Cast.body(mut t: Cast, mut c: Costumes, mut p: Painter, chain: archive.Chain,
     // The numbers are those of the sources here, not of the model's textures.
     let none = models.Keys.none()
     let from = moment.sequence.to_u64()
-    if from < s.keys.len() && s.keys[from] is .Some(k) { t.smoke.add(mut p, s.m, k, art, places, textures)? } else { t.smoke.add(mut p, s.m, none, art, places, textures)? }
+    if from < s.keys.len() && s.keys[from] is .Some(k) { t.smoke.add(mut p, s.m, k, art, t.deck, places, textures)? } else { t.smoke.add(mut p, s.m, none, art, t.deck, places, textures)? }
     t.smoke.strew(mut c, mut p, art, places, air)?
     true
 }
