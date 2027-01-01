@@ -139,6 +139,10 @@ priv fn art(d: Device) -> Art needs { Gpu } fails { Failed } {
     d.upload(half, .{}, shade)?
     for name in ["gx_ambient_occlusion", "screen_space_ambient_occlusion_texture"] { bound.push((name.clone(), .Texture(half))) }
     bound.push(("sampler", .Sampler(repeat)))
+    // No map of the sun.
+    bound.push(("sun_map", .Buffer(d.buffer("sun_map", 64, UNIFORM)?)))
+    bound.push(("sun_depths", .Texture(d.texture(TextureDesc { label: "sun_depths", w: 1, h: 1, format: .Depth32, usage: TARGET | SAMPLED })?)))
+    bound.push(("sun_sampler", .Sampler(d.sampler("sun", SamplerDesc { u: .Clamp, v: .Clamp, mip_linear: false, compare: .Some(.GreaterEqual) })?)))
 
     Art {
         bound, flat: d.buffer_of_words("material", material([1.0, 1.0, 1.0, 1.0], .Opaque, true, false), UNIFORM)?,
@@ -155,7 +159,7 @@ priv fn groups(d: Device, p: Program, a: Art, v: Variant, flat: Buffer) -> Vec<G
         for s in p.slots {
             if s.group.to_u64() != g { continue }
             // Light is called `w` in one shader, and liquid's numbers are in another.
-            let name = if s.binding == 90 { "wow_light" } else if s.kind is .Sampler { "sampler" } else { s.name.clone() }
+            let name = if s.binding == 90 { "wow_light" } else if s.kind is .Sampler && s.name != "sun_sampler" { "sampler" } else { s.name.clone() }
             let b: Option<Bound> = if name == "view" && !(v.depth.is_some()) { .Some(.Buffer(flat)) }
                 else if name == "material" { .Some(.Buffer(if glass { a.blend } else { a.flat })) }
                 else if name == "m" { .Some(.Buffer(a.tone[if v.name.ends_with("mod") { 1u64 } else if v.name.ends_with("mod2x") { 2u64 } else { 0u64 }])) }
@@ -251,13 +255,14 @@ test "sheet: every variant draws" {
 }
 
 // Draws one instance of a quad facing the viewer and gives the pixel in the middle.
-priv fn middle(d: Device, defines: [str], shape: Mesh, rows: [f32; 12], tag: u32, light: [(u64, [f32; 12])]) -> [f32; 4] needs { Gpu } fails { Failed } {
+priv fn middle(d: Device, defines: [str], shape: Mesh, rows: [f32; 12], tag: u32, light: [(u64, [f32; 12])], other: [(str, Bound)] = []) -> [f32; 4] needs { Gpu } fails { Failed } {
     let v = world("one", "wow_model", defines, shape)
     let p = d.load("one", v.files, v.defines, [])?
     let x = d.pipeline(p, PipelineDesc { label: "one", vertices: vertices(shape), targets: [Target { format: .Rgba32Float }], depth: .Some(.{}) })?
     let a = art(d)?
     for i in 0..a.bound.len() {
         let (name, b) = a.bound[i].clone()
+        for (what, x) in other { if what == name { a.bound[i] = (name.clone(), x) } }
         if name == "mesh" { a.bound[i] = ("mesh", .Buffer(d.buffer_of_words("mesh", instance(rows, tag, 0), STORAGE)?)) }
         if name == "wow_light" && b is .Buffer(to) { for (row, what) in light { d.write_floats(to, row * 16, what)? } }
     }
@@ -310,6 +315,36 @@ test "card: instances and skins turn normals as Bevy's inverse transpose does" {
         let twin: Vec<(u64, [f32; 12])> = [t for t in tables]
         twin.push((LIGHT_BONES + 6, tables[1].1))
         assert is(middle(d, rig, .Rig, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 3 << 19, twin)?, 0.5 - r, 0.5, 0.5 + r)
+    }
+}
+
+// The quad in the sun of a map that has something at one depth everywhere.
+priv fn in_the_sun(d: Device, has_map: bool, stands_at: f32, middle_x: f32) -> f32 needs { Gpu } fails { Failed } {
+    let t = d.texture(TextureDesc { label: "sun", w: 64, h: 64, format: .Depth32, usage: TARGET | SAMPLED })?
+    let f = d.frame("sun")?
+    f.pass("sun", [], .Some(DepthTo { to: t.whole(), clear: .Some(stands_at), store: true }))?.end()
+    f.submit()?
+    // 20 yards wide and 100 deep, seen along z, and the quad lies in its middle.
+    let rows = d.buffer_of_floats("sun_map", [0.1, 0.0, 0.0, if has_map { 1.0 } else { 0.0 }, 0.0, 0.1, 0.0, 1.0 / 64.0, 0.0, 0.0, 0.01, 20.0 / 64.0, middle_x, 0.0, 0.0, 0.0], UNIFORM)?
+    let defines: Vec<str> = [x.clone() for x in MESH]
+    defines.push("WOW_SUN_SHADOWS")
+    let c = middle(d, defines, .Model, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0, [], [("sun_map", .Buffer(rows)), ("sun_depths", .Texture(t))])?
+    c[0] + c[1] + c[2]
+}
+
+test "card: what stands between the sun and a place takes the light from it, and nothing else does" {
+    provide { std.sys.Host, Gpu } {
+        let .Some(d) = card("the sun") else { return }
+        defer d.close()
+        let bright = in_the_sun(d, false, 1.0, 0.0)?
+        // Nearer to the sun than the quad, which is at 0.5, and behind it.
+        let (shaded, lit) = (in_the_sun(d, true, 0.6, 0.0)?, in_the_sun(d, true, 0.4, 0.0)?)
+        assert bright > 0.1 && shaded < bright * 0.95 && (lit - bright).abs() < 1e-5
+        // The map ends 10 yards from its middle, and shadows fade before that.
+        let (far, edge) = (in_the_sun(d, true, 0.6, 11.0)?, in_the_sun(d, true, 0.6, 9.3)?)
+        assert (far - bright).abs() < 1e-5 && edge > shaded + 1e-3 && edge < bright - 1e-3
+        // A surface doesn't shade itself.
+        assert (in_the_sun(d, true, 0.5, 0.0)? - bright).abs() < 1e-5
     }
 }
 

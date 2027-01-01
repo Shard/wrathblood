@@ -486,8 +486,9 @@ uint64_t gx_surface(Gx *g, uint64_t window) {
     return id;
 }
 
-// Say how large the pictures are, at the start and whenever the window's size changes.
-int32_t gx_surface_set(Gx *g, uint64_t surface, uint32_t w, uint32_t h, uint32_t format, int32_t sync, int32_t readable) {
+// Say how large the pictures are, at the start and whenever the window's size changes. `ahead` is how many pictures may
+// wait for the screen behind the one that it shows, 1 or 2.
+int32_t gx_surface_set(Gx *g, uint64_t surface, uint32_t w, uint32_t h, uint32_t format, int32_t sync, int32_t readable, uint32_t ahead) {
     gx_enter("surface_set", NULL, 0);
     GxSlot *s = gx_slot(g, surface, GX_SURFACE);
     if (!s) return false;
@@ -502,8 +503,9 @@ int32_t gx_surface_set(Gx *g, uint64_t surface, uint32_t w, uint32_t h, uint32_t
     wgpuSurfaceCapabilitiesFreeMembers(can);
     if (!known) { gx_fail("the window doesn't take format %u", format); return false; }
     if (!usable) { gx_fail("the window's pictures can't be read back here"); return false; }
+    WGPUSurfaceConfigurationExtras more = { .chain = { .sType = (WGPUSType)WGPUSType_SurfaceConfigurationExtras }, .desiredMaximumFrameLatency = ahead };
     WGPUSurfaceConfiguration c = {
-        .device = g->device, .format = format, .usage = usage, .width = w, .height = h, .alphaMode = WGPUCompositeAlphaMode_Auto,
+        .nextInChain = &more.chain, .device = g->device, .format = format, .usage = usage, .width = w, .height = h, .alphaMode = WGPUCompositeAlphaMode_Auto,
         .presentMode = sync || !free_running ? WGPUPresentMode_Fifo : WGPUPresentMode_Immediate,
     };
     wgpuSurfaceConfigure(s->obj, &c);

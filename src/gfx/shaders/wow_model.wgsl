@@ -1,4 +1,8 @@
-// From WrathPlus, crates/wrathplus-assets/src/shaders/wow_model.wgsl, at 1cba98f. MIT or Apache-2.0. Unchanged below this line but for WOW_WALL_LAYERS.
+// From WrathPlus, crates/wrathplus-assets/src/shaders/wow_model.wgsl, at 1cba98f. MIT or Apache-2.0. Unchanged below this line but for WOW_WALL_LAYERS
+// and WOW_SUN_SHADOWS, under which models take the shadows of scene/sun.blood.
+#ifdef WOW_SUN_SHADOWS
+#import sun_shadows
+#endif
 // The model pass for M2, WMO and ground-clutter meshes, lit and fogged in gamma space:
 //   M2:           color = clamp01(A + D·I·(4/17)(0.375 + 2μ + 1.875μ²)) × tex × tint, μ = N·L
 //   clutter, WMO: color = clamp(ambient + diffuse·max(N·L, 0)) × tex × tint
@@ -173,6 +177,10 @@ struct WowVsOut {
     // The point-light sum `Σ att·sat(N·L)·colour`, per vertex like the reference FFP.
     @location(8) point_lit: vec3<f32>,
     @location(11) unified_light: vec3<f32>,
+#ifdef WOW_SUN_SHADOWS
+    // The same with half the sun.
+    @location(12) unified_shade: vec3<f32>,
+#endif
 #ifdef WOW_WALL_LAYERS
     @location(7) layer: f32,
 #endif
@@ -515,6 +523,18 @@ fn vertex(vertex: WowVertex) -> WowVsOut {
             m.wmo_unified.rgb, residual, dot(normalize(out.world_normal), -normalize(wow_light.light_sun.xyz)),
             m.model_flags.z > 0.5, m.model_flags.w > 0.5, m.sidn.w > 0.5, out.point_lit, floor(m.sidn.rgb * 255.0 * 0.5) / 255.0);
     }
+#ifdef WOW_SUN_SHADOWS
+    out.unified_shade = out.unified_light;
+    if (sun_map.across.w > 0.5 && m.wmo_unified.w > 0.5 && m.model_flags.z < 0.5) {
+        var residual = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#ifdef VERTEX_COLORS
+        residual = out.color;
+#endif
+        out.unified_shade = wmo_unified_light(wow_light.light_ambient.rgb, wow_light.light_diffuse.rgb * 0.5,
+            m.wmo_unified.rgb, residual, dot(normalize(out.world_normal), -normalize(wow_light.light_sun.xyz)),
+            false, m.model_flags.w > 0.5, m.sidn.w > 0.5, out.point_lit, floor(m.sidn.rgb * 255.0 * 0.5) / 255.0);
+    }
+#endif
     return out;
 }
 
@@ -770,6 +790,15 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
         // characters stay readable and faithful to WoW's authored ambient balance.
         sun_visibility = mix(1.0, mix(0.42, 1.0, sun_visibility), shadow_fade);
     }
+#ifdef WOW_SUN_SHADOWS
+    // In the shadow of something half of the sun is left, which is what the client gives a doodad on ground that
+    // its baked shadow covers. A surface that hardly looks at the sun has little to lose, and goes over smoothly.
+    var sun_share = 1.0;
+    if (sun_map.across.w > 0.5 && m.model_flags.z < 0.5 && m.model_flags.w < 0.5 && m.sun_scale.x < 1.5) {
+        let facing = clamp(dot(n_lit, L) * 4.0, 0.0, 1.0);
+        if (facing > 0.0) { sun_share = mix(1.0, mix(0.5, 1.0, sun_seen(in.world_position.xyz, n_lit)), facing); }
+    }
+#endif
     var ao = 1.0;
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
     // Indoor lighting is authored/MOCV or a probe mixing ambient and direct lobes.
@@ -786,6 +815,9 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     if (wow_light.sh_c16.w > 0.5 && m.model_flags.z < 0.5) {
         lit_nl = clamp(ambient_nl + wow_light.light_diffuse.rgb * ndotl * sun_visibility, vec3<f32>(0.0), vec3<f32>(1.0));
     }
+#ifdef WOW_SUN_SHADOWS
+    lit_nl = clamp(ambient_nl + wow_light.light_diffuse.rgb * ndotl * sun_share, vec3<f32>(0.0), vec3<f32>(1.0));
+#endif
     // The order-2 SH basis, shared by the exterior lobe and the interior probes.
     let quad = vec4<f32>(n_lit.x * n_lit.y, n_lit.y * n_lit.z, n_lit.z * n_lit.z, n_lit.x * n_lit.z);
     let n1 = vec4<f32>(n_lit, 1.0);
@@ -804,7 +836,11 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     let mat_shade = select(0.0, 1.0, m.sun_scale.x < 0.5);
     let shade_t = max(mat_shade, inst_shade);
     let mid_band = m.sun_scale.x >= 0.5 && m.sun_scale.x < 0.85;
+#ifdef WOW_SUN_SHADOWS
+    let intensity = min(select(mix(2.5, 0.5, shade_t), 1.0, mid_band), sun_share);
+#else
     let intensity = min(select(mix(2.5, 0.5, shade_t), 1.0, mid_band), 1.0);
+#endif
     // One `intensity` multiply covers every sun band (never I²); the c10 `.w` ambient does not
     // scale. `pack_model_core_rows` packs the same closed form.
     let sun_dc = wow_light.grade.yzw * intensity;
@@ -975,6 +1011,9 @@ fn fragment(in: WowVsOut, @builtin(front_facing) is_front: bool) -> WowFragOut {
     var rgb = select(lit_rgb, unlit_rgb, is_emissive) + stage_add;
     if (is_wmo && m.wmo_unified.w > 0.5) {
         rgb = base.rgb * in.unified_light;
+#ifdef WOW_SUN_SHADOWS
+        rgb = base.rgb * mix(in.unified_shade, in.unified_light, sun_share * 2.0 - 1.0);
+#endif
     }
     // An M2 Mod or Mod2x batch draws the bare texel: the reference zeroes its tint·M2Color term and
     // forces the primary colour to the blend identity (`0x70c507`/`0x70c5b8`), so neither the

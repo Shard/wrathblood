@@ -33,6 +33,7 @@ typedef struct {
     int32_t mode;                  // PLAIN, OVER or FULL, as it is now
     int32_t wanted;                // as it shall be once the system has done with its turn to or from FULL
     bool turning;                  // it is in that turn
+    bool locked;                   // nobody can pull at its frame
     NSRect plain;                  // where it was before it covered the screen
     uint32_t grid_w, grid_h;       // what is drawn has this size and is stretched to the window, or 0: the window's own
     __strong NSString *name;
@@ -41,6 +42,7 @@ typedef struct {
 // A window with a frame, one without that covers its screen, and the system's own full screen in a space of its own.
 enum { PLAIN = 0, OVER = 1, FULL = 2 };
 static const NSWindowStyleMask FRAMED = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+static NSWindowStyleMask framed(Window *w) { return w->locked ? FRAMED & ~NSWindowStyleMaskResizable : FRAMED; }
 static void turn_to(Window *w, int32_t mode);
 
 static Window windows[WINDOWS];
@@ -273,6 +275,7 @@ static CGFloat dense(Window *w) { return w->window.backingScaleFactor / stretch(
     bool asked = _owner->turning;
     _owner->turning = false;
     _owner->mode = mode;
+    if (mode == PLAIN) self.window.styleMask = framed(_owner);
     if (!asked) _owner->wanted = mode;
     [self tell];
     if (_owner->wanted != mode) turn_to(_owner, _owner->wanted);
@@ -299,7 +302,7 @@ static void turn_to(Window *w, int32_t mode) {
     if (w->mode == PLAIN) w->plain = window.frame;
     bool covers = mode == OVER || (mode == FULL && unseen);
     NSScreen *screen = window.screen ?: NSScreen.mainScreen;
-    window.styleMask = covers ? NSWindowStyleMaskBorderless : FRAMED;
+    window.styleMask = covers ? NSWindowStyleMaskBorderless : framed(w);
     // The menu bar and the Dock come when the pointer goes to their edge, and only while we are in front.
     if (!unseen) NSApp.presentationOptions = covers ? NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar : NSApplicationPresentationDefault;
     [window setFrame:covers ? screen.frame : w->plain display:!unseen];
@@ -310,7 +313,8 @@ static void turn_to(Window *w, int32_t mode) {
     window.title = w->name ?: @"";
     window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
     [window makeFirstResponder:w->view];
-    if (mode == FULL && !unseen) { w->mode = PLAIN; w->turning = true; [window toggleFullScreen:nil]; return; }
+    // The system takes only a window into its full screen that can have another size.
+    if (mode == FULL && !unseen) { window.styleMask |= NSWindowStyleMaskResizable; w->mode = PLAIN; w->turning = true; [window toggleFullScreen:nil]; return; }
     w->mode = mode;
     [(GxView *)w->view tell];
 }
@@ -419,6 +423,13 @@ void *gx_window_layer(uint64_t window) {
     return w ? (__bridge void *)(w->apart ?: w->view.layer) : NULL;
 }
 
+// How many pictures go round between us and the screen.
+uint32_t gx_window_buffers(uint64_t window) {
+    Window *w = find(window);
+    CALayer *l = w ? (w->apart ?: w->view.layer) : nil;
+    return [l isKindOfClass:CAMetalLayer.class] ? (uint32_t)((CAMetalLayer *)l).maximumDrawableCount : 0;
+}
+
 static void pump(NSDate *until) {
     for (;;) @autoreleasepool {
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
@@ -482,6 +493,23 @@ void gx_window_mode(uint64_t window, int32_t mode) {
 int32_t gx_window_mode_now(uint64_t window) {
     Window *x = find(window);
     return x ? (x->turning ? x->wanted : x->mode) : 0;
+}
+
+// Whether the user may pull at the frame. In another mode it counts once the window has its frame again.
+void gx_window_lock(uint64_t window, int32_t locked) {
+    Window *x = find(window);
+    if (!x || x->locked == (locked != 0)) return;
+    x->locked = locked != 0;
+    if (x->mode == PLAIN && !x->turning) @autoreleasepool {
+        x->window.styleMask = framed(x);
+        // A new style forgets both.
+        x->window.title = x->name ?: @"";
+        [x->window makeFirstResponder:x->view];
+    }
+}
+int32_t gx_window_locked(uint64_t window) {
+    Window *x = find(window);
+    return x && !(x->window.styleMask & NSWindowStyleMaskResizable);
 }
 
 // What is drawn gets this size, whatever the window's is, and the system stretches it. 0: the window's own.

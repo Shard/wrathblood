@@ -20,6 +20,9 @@ int32_t gx_window_size(uint64_t window, uint32_t *w, uint32_t *h, float *scale) 
 void gx_window_resize(uint64_t window, uint32_t w, uint32_t h) { (void)window; (void)w; (void)h; }
 void gx_window_mode(uint64_t window, int32_t mode) { (void)window; (void)mode; }
 int32_t gx_window_mode_now(uint64_t window) { (void)window; return 0; }
+uint32_t gx_window_buffers(uint64_t window) { (void)window; return 0; }
+void gx_window_lock(uint64_t window, int32_t locked) { (void)window; (void)locked; }
+int32_t gx_window_locked(uint64_t window) { (void)window; return 0; }
 void gx_window_grid(uint64_t window, uint32_t w, uint32_t h) { (void)window; (void)w; (void)h; }
 size_t gx_window_screen(uint64_t window, uint32_t *out, size_t cap) { (void)window; (void)out; (void)cap; return 0; }
 void gx_window_title(uint64_t window, const uint8_t *title, size_t n) { (void)window; (void)title; (void)n; }

@@ -35,6 +35,8 @@ pub struct Parcel {
     pub bad: Vec<str>
     /// Tiles that are still missing.
     pub left: u64
+    /// What the loader has on the card by now: textures, models, ground.
+    pub bytes: u64 = 0
 }
 
 /// Where a program wants to look at the world from.
@@ -45,6 +47,20 @@ pub struct Want {
     pub at: [f32; 3]
     /// The last wall, as `Eye.far`.
     pub far: f32
+    pub detail: Detail = .{}
+}
+
+/// How fine the land is that a loader brings, by the player's options for video. As it stands here it has all that the
+/// files have, which is how the world looks without any option. Another detail than before means to load all anew.
+@derive(Copy, Eq, Show)
+pub struct Detail {
+    /// Textures of the land, its models and buildings come without their largest size: "Texture Resolution", `baseMip`.
+    pub coarse: bool = false
+    /// The maps that blend the ground's textures, and its baked shadows, have half as many texels each way: "Terrain
+    /// Blending", `shadowLevel`.
+    pub coarse_blend: bool = false
+    /// How many cells of a chunk are planted, or 0 for bare ground: "Ground Clutter Density", `groundEffectDensity`.
+    pub cover: u32 = COVER_MIDDLE
 }
 
 /// A file that is on the card, how many others need it, and how large it is there.
@@ -104,16 +120,15 @@ pub struct Loader {
     priv texture_rows: Vec<Option<gfx.Texture>>
     /// Bytes on the card.
     pub bytes: u64
-    /// How many cells of a chunk are planted, for tiles that come from now on: `COVER_MIDDLE`, or 0
-    /// for bare ground.
-    pub cover: u32
+    /// What the tiles have that are here.
+    priv detail: Detail
     /// Tiles that come from now on know what their ground sounds like: chimes.blood.
     pub treads: bool
     /// The tables of plants, once a tile needs them, and how many tiles have each plant.
     priv kinds: Option<CoverKinds>
     priv planted: Vec<u32>
     priv cover_material: gfx.Buffer
-    priv samples: u32
+    priv kind: Kind
     /// What the painter has compiled, or gets with a parcel. A new look may take 60 ms, which is no work
     /// for the thread that draws.
     priv known: Set<ModelKey>
@@ -131,7 +146,7 @@ pub fn Loader.open(mut p: Painter) -> Loader needs { gfx.Gpu, std.tasks.Tasks } 
     Loader {
         dev: p.dev, land, kit: p.model_kit(), far_look: p.look("wdl")?, map: .None, folder: "", big_alpha: false, has: [], only: .None, tiles: Map.new(), sites: Map.new(),
         textures: no_shelf(), things: no_shelf(), houses: no_shelf(), thing_needs: Map.new(), tuft_needs: Map.new(), house_needs: Map.new(), texture_rows: [], bytes: 0,
-        cover: COVER_MIDDLE, treads: false, kinds: .None, planted: [], cover_material, samples: p.samples, known: move known, known_smoke: move known_smoke,
+        detail: .{}, treads: false, kinds: .None, planted: [], cover_material, kind: p.kind(), known: move known, known_smoke: move known_smoke,
     }
 }
 
@@ -149,7 +164,7 @@ pub fn Loader.load(mut l: Loader, c: archive.Chain, w: Want, limit: u64) -> Parc
         fresh: false, gone_tiles: [], gone_sites: [], gone_houses: [], gone_things: [], gone_textures: [], things: [], houses: [], sites: [], tiles: [], far: .None, tufts: [], gone_tufts: [], looks: [], smoke_looks: [], bad: [], left: 0,
     }
     let first_site: Option<SitePlan> = .None
-    if l.map != .Some(w.map) || l.folder != w.folder { l.change_map(c, w, mut out)?; first_site = l.only.take() }
+    if l.map != .Some(w.map) || l.folder != w.folder || l.detail != w.detail { l.change_map(c, w, mut out)?; first_site = l.only.take() }
     let window = Window.at(w.at[0], w.at[1], w.far)
     // Gone first, so that its room is free for the rest.
     let old: Vec<(u32, u32)> = []
@@ -161,9 +176,9 @@ pub fn Loader.load(mut l: Loader, c: archive.Chain, w: Want, limit: u64) -> Parc
         if !l.has[(t.1 * 64 + t.0).to_u64()] || l.tiles.contains(t) { continue }
         if names.len() < limit { names.push(t) } else { out.left += 1 }
     }
-    let (land, folder, big, cells, treads) = (l.land, l.folder.clone(), l.big_alpha, l.cover, l.treads)
+    let (land, folder, big, detail, treads) = (l.land, l.folder.clone(), l.big_alpha, l.detail, l.treads)
     let kinds = l.kinds.take() ?? CoverKinds.read({ name, mut out => read_file(c, name, mut out) })
-    let read: Vec<Result<TileNews, gfx.Failed>> = std.tasks.par_map_dynamic(names, 1, { t => try read_tile(land, c, folder, t, big, kinds, cells, treads) })
+    let read: Vec<Result<TileNews, gfx.Failed>> = std.tasks.par_map_dynamic(names, 1, { t => try read_tile(land, c, folder, t, big, kinds, detail, treads) })
     for r in move read { match move r { .Ok(n) => out.tiles.push(move n), .Err(e) => fail e } }
 
     let plants = l.read_tufts(c, kinds, mut out)
@@ -195,6 +210,7 @@ pub fn Loader.load(mut l: Loader, c: archive.Chain, w: Want, limit: u64) -> Parc
         for b in out.tiles[i].bad { out.bad.push(b.clone()) }
     }
     l.dev.flush()?
+    out.bytes = l.bytes
     out
 }
 
@@ -220,6 +236,7 @@ priv fn Loader.change_map(mut l: Loader, c: archive.Chain, w: Want, mut out: Par
     l.planted = []
     l.bytes = 0
     l.map = .Some(w.map)
+    l.detail = w.detail
     l.folder = w.folder.clone()
     l.big_alpha = false
     l.only = .None
@@ -250,7 +267,7 @@ priv fn site_plan(q: ground.Placement) -> SitePlan {
 }
 
 /// Reads one tile. Its ground goes to the card at once.
-priv fn read_tile(k: LandKit, c: archive.Chain, folder: str, t: (u32, u32), big_alpha: bool, kinds: CoverKinds, cells: u32, treads: bool) -> TileNews needs { gfx.Gpu } fails { gfx.Failed } {
+priv fn read_tile(k: LandKit, c: archive.Chain, folder: str, t: (u32, u32), big_alpha: bool, kinds: CoverKinds, detail: Detail, treads: bool) -> TileNews needs { gfx.Gpu } fails { gfx.Failed } {
     let out = TileNews { x: t.0, y: t.1, ground: .None, shade: [], files: [], places: [], sites: [], bad: [], cover: no_cover(), tread: no_tread() }
     let name = ground.tile_file(folder, t.0, t.1)
     let b: Vec<u8> = []
@@ -264,7 +281,7 @@ priv fn read_tile(k: LandKit, c: archive.Chain, folder: str, t: (u32, u32), big_
         if s.image is .None { out.bad.push(f.clone()) }
         skins.push(move s)
     }
-    out.ground = .Some(k.ground(t.0, t.1, mesh, skins)?)
+    out.ground = .Some(k.ground(t.0, t.1, mesh, skins, detail)?)
     let known: Map<str, u32> = Map.new()
     for i in 0u64..a.doodad_count() {
         let .Some(d) = a.doodad(i) else { continue }
@@ -280,7 +297,7 @@ priv fn read_tile(k: LandKit, c: archive.Chain, folder: str, t: (u32, u32), big_
     }
     for i in 0u64..a.wmo_count() { if a.wmo(i) is .Some(q) { out.sites.push(site_plan(q)) } }
     out.shade = mesh.shade.clone()
-    out.cover = Cover.of(kinds, a, t.0, t.1, cells)
+    out.cover = Cover.of(kinds, a, t.0, t.1, detail.cover)
     if treads { out.tread = Tread.of(a) }
     move out
 }
@@ -405,8 +422,8 @@ priv fn Loader.read_textures(mut l: Loader, c: archive.Chain, mut things: Vec<(u
         }
         l.tuft_needs.insert(plants[i].0, move needs)
     }
-    let d = l.dev
-    let read: Vec<Result<Option<(gfx.Texture, u64)>, gfx.Failed>> = std.tasks.par_map_dynamic(files, 4, { f => try read_texture(d, c, f.0) })
+    let (d, coarse) = (l.dev, l.detail.coarse)
+    let read: Vec<Result<Option<(gfx.Texture, u64)>, gfx.Failed>> = std.tasks.par_map_dynamic(files, 4, { f => try read_texture(d, c, f.0, coarse) })
     while l.texture_rows.len() < l.textures.rows.to_u64() { l.texture_rows.push(.None) }
     let i = 0u64
     for r in move read {
@@ -471,7 +488,7 @@ priv fn Loader.learn(mut l: Loader, things: [(u32, ThingArt)], houses: [(u32, Ho
     let names = [s.name.clone() for s in styles]
     let all = [model_style(k) for k in keys]
     for s in move styles { all.push(move s) }
-    let looks = compile_all(l.dev, all, l.samples)?
+    let looks = compile_all(l.dev, all, l.kind)?
     for i in 0u64..keys.len() { out.looks.push((keys[i], looks[i])) }
     for i in 0u64..names.len() { out.smoke_looks.push((names[i].clone(), looks[keys.len() + i])) }
 }

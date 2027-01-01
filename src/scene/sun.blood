@@ -1,0 +1,226 @@
+/// The shadows that things throw in the sun, beside the round ones under units (units_shadow.blood) and those that
+/// the land's files have baked in: the steps of the option "Shadow Quality".
+///
+/// One map, drawn along the sun's light from what stands around the place that the eye looks at, units first and from
+/// step 3 on trees, buildings and objects too. The land and models take the shadow: see `sun_seen` in common.wgsl.
+/// Ground that lies in a baked shadow gets no darker by another, and the land itself throws none, for its baked
+/// shadows have that already. What stands in a room has the light of the room, keeps its round shadow and throws none.
+///
+/// The client's own shadows are in no source that we have, so the sizes here are ours. WrathPlus has none of them in its
+/// classic look; what draws the map is its shader (wow_shadow.wgsl), which it made for the cascades of its Plus mode.
+///
+/// A painter that isn't told `PainterDesc.shadows` has other shaders and none of this. One that is, but has the option
+/// at 0, pays for a look at one number in each pixel.
+namespace scene
+
+/// What a step of the option has: so many texels a side, so many yards from the middle to a side, and whether more
+/// than units throws shadows.
+@derive(Copy, Eq, Show)
+struct SunStep { side: u32, half: f32, scenery: bool }
+pub const SUN_STEPS: u32 = 5
+fn sun_step(n: u32) -> Option<SunStep> {
+    match n {
+        0 => .None,
+        1 => .Some(SunStep { side: 1024, half: 30.0, scenery: false }),
+        2 => .Some(SunStep { side: 2048, half: 45.0, scenery: false }),
+        3 => .Some(SunStep { side: 2048, half: 60.0, scenery: true }),
+        4 => .Some(SunStep { side: 3072, half: 100.0, scenery: true }),
+        _ => .Some(SunStep { side: 4096, half: 160.0, scenery: true }),
+    }
+}
+/// From the map's near end to its far one. What throws a shadow may stand high over the ground that takes it.
+priv const SUN_DEEP: f32 = 1200.0
+/// Where the map's middle lies ahead of the eye, as a share of half its side.
+priv const SUN_AHEAD: f32 = 0.55
+
+/// Where the map lies in this picture. Places and directions are in the shaders' axes.
+@derive(Copy)
+struct SunAim { step: SunStep, middle: [f32; 3], across: [f32; 3], up: [f32; 3], toward: [f32; 3] }
+
+struct Sun {
+    /// The step that the player chose.
+    step: u32
+    aim: Option<SunAim>
+    /// What throws shadows in this picture: solid, and with holes.
+    casts: Vec<Draw>
+    holed: Vec<Draw>
+    /// By mesh and holes, once a step above 0 was asked for.
+    looks: Vec<Look>
+    layout: gfx.Layout
+    sampler: gfx.Sampler
+    /// The map, and one texel in its place while there is none.
+    map: Option<gfx.Texture>
+    none: gfx.Texture
+    side: u32
+    /// Groups that were made for another map count no more.
+    edition: u32
+}
+
+priv fn open_sun(dev: gfx.Device) -> Sun needs { gfx.Gpu } fails { gfx.Failed } {
+    let defines: Vec<str> = [d.clone() for d in MODEL_DEFINES]
+    defines.push(SUN_DEFINE.clone())
+    let any = dev.load("sun", ["wow_model"], defines, ["m"])?
+    Sun {
+        step: 0, aim: .None, casts: [], holed: [], looks: [], layout: any.layouts[3],
+        sampler: dev.sampler("sun", gfx.SamplerDesc { u: .Clamp, v: .Clamp, mip_linear: false, compare: .Some(.GreaterEqual) })?,
+        map: .None, none: dev.texture(gfx.TextureDesc { label: "no sun", w: 1, h: 1, format: .Depth32, usage: gfx.TARGET | gfx.SAMPLED })?, side: 0, edition: 1,
+    }
+}
+
+/// What the shaders of the world define when they take the sun's shadows.
+const SUN_DEFINE: str = "WOW_SUN_SHADOWS"
+/// Whether a style is one of those. A sky lies beyond any map.
+fn takes_sun(s: Style) -> bool { s.files.any({ f => f == "wow_model" || f == "terrain" }) && !s.defines.contains("WOW_SKY_DEPTH") }
+
+/// The player's choice, from 0 to `SUN_STEPS`. It does nothing for a painter without `PainterDesc.shadows`.
+pub fn Painter.set_shadows(mut p: Painter, step: u32) { for s in mut p.sun { s.step = std.num.min(step, SUN_STEPS) } }
+pub fn Painter.shadows(p: Painter) -> u32 { if p.sun.is_empty() { 0 } else { p.sun[0].step } }
+
+/// Lays the map for this picture, once the sky has said where the light comes from and before anything that throws a
+/// shadow is added. `floor` is how high the ground or a building's floor lies under the eye.
+pub fn Painter.aim_sun(mut p: Painter, floor: Option<f32>) needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let d = p.dev
+    let (eye, ahead, way) = (p.eye.at, p.sight.ahead, p.light.sun_way)
+    for s in mut p.sun {
+        let step = sun_step(s.step)
+        let side = if step is .Some(x) { x.side } else { 0 }
+        if side != s.side {
+            if s.map is .Some(old) { d.release_texture(old) }
+            s.map = .None
+            s.side = side
+            s.edition += 1
+            if side > 0 { s.map = .Some(d.texture(gfx.TextureDesc { label: "sun", w: side, h: side, format: .Depth32, usage: gfx.TARGET | gfx.SAMPLED })?) }
+        }
+        let .Some(x) = step else { return }
+        if s.looks.is_empty() { s.looks = sun_looks(d)? }
+        s.aim = .Some(aim_of(x, eye, ahead, way, floor))
+    }
+}
+
+/// The map's place: around what lies a little ahead of the eye. It moves by whole texels, and the light by small steps,
+/// or the edges of all shadows would crawl.
+fn aim_of(step: SunStep, eye: [f32; 3], ahead: [f32; 3], way: [f32; 3], floor: Option<f32>) -> SunAim {
+    let fine = [0.0f32; 3]
+    for i in 0u64..3 { fine[i] = (way[i] * 1000.0).round() / 1000.0 }
+    let w = unit(fine)
+    let toward = to_card([-w[0], -w[1], -w[2]])
+    // Across is level, whatever the light. Straight from above, any way is as good.
+    let across = if toward[0].abs() + toward[2].abs() < 1.0e-4 { [1.0f32, 0.0, 0.0] } else { let k = 1.0 / (toward[0] * toward[0] + toward[2] * toward[2]).sqrt(); [toward[2] * k, 0.0, -toward[0] * k] }
+    let up = [toward[1] * across[2] - toward[2] * across[1], toward[2] * across[0] - toward[0] * across[2], toward[0] * across[1] - toward[1] * across[0]]
+    let far = step.half * SUN_AHEAD
+    let z = eye[2] + ahead[2] * far
+    if floor is .Some(f) { z = f.clamp(eye[2] - 150.0, eye[2]) }
+    let middle = to_card([eye[0] + ahead[0] * far, eye[1] + ahead[1] * far, z])
+    let texel: f64 = step.half.to_f64() * 2.0 / step.side.to_f64()
+    for axis in [across, up] {
+        // In 64 bits, for a map's corner is 17000 yards from its middle.
+        let at = axis[0].to_f64() * middle[0].to_f64() + axis[1].to_f64() * middle[1].to_f64() + axis[2].to_f64() * middle[2].to_f64()
+        let off = ((at / texel).round() * texel - at).to_f32()
+        for i in 0u64..3 { middle[i] += axis[i] * off }
+    }
+    SunAim { step, middle, across, up, toward }
+}
+
+fn SunAim.view(a: SunAim) -> [f32; 72] {
+    let at = [a.middle[0] + a.toward[0] * SUN_DEEP * 0.5, a.middle[1] + a.toward[1] * SUN_DEEP * 0.5, a.middle[2] + a.toward[2] * SUN_DEEP * 0.5]
+    gfx.sun_view(at, a.across, a.up, a.toward, a.step.half, SUN_DEEP, a.step.side)
+}
+
+/// common.wgsl's `SunMap`.
+fn SunAim.rows(a: SunAim) -> [f32; 16] {
+    let (h, d) = (1.0 / a.step.half, 1.0 / SUN_DEEP)
+    let texel = 1.0 / a.step.side.to_f32()
+    [
+        a.across[0] * h, a.across[1] * h, a.across[2] * h, 1.0, a.up[0] * h, a.up[1] * h, a.up[2] * h, texel,
+        a.toward[0] * d, a.toward[1] * d, a.toward[2] * d, texel * a.step.half * 2.0, a.middle[0], a.middle[1], a.middle[2], 0.0,
+    ]
+}
+
+/// How far a place, in the game's axes, lies from the map's middle, across and up it.
+@inline
+fn SunAim.off(a: SunAim, at: [f32; 3]) -> f32 {
+    let c = to_card(at)
+    let q = [c[0] - a.middle[0], c[1] - a.middle[1], c[2] - a.middle[2]]
+    (q[0] * a.across[0] + q[1] * a.across[1] + q[2] * a.across[2]).abs().max((q[0] * a.up[0] + q[1] * a.up[1] + q[2] * a.up[2]).abs())
+}
+
+@inline
+fn Painter.aim_now(p: Painter) -> Option<SunAim> { if p.sun.is_empty() { .None } else { p.sun[0].aim } }
+
+/// Whether the shadow of a ball may fall on the map. `scenery`: it is no unit.
+@inline
+fn Painter.throws(p: Painter, mid: [f32; 3], reach: f32, scenery: bool) -> bool {
+    let .Some(a) = p.aim_now() else { return false }
+    (!scenery || a.step.scenery) && a.off(mid) < a.step.half + reach
+}
+
+/// How much of a shadow on the map shows at a place: the rest is that of the round one. As `sun_seen` has it.
+fn Painter.sun_covers(p: Painter, at: [f32; 3]) -> f32 {
+    let .Some(a) = p.aim_now() else { return 0.0 }
+    let x = ((a.off(at) / a.step.half - 0.85) / 0.15).clamp(0.0, 1.0)
+    1.0 - x * x * (3.0 - 2.0 * x)
+}
+
+/// Draws into the map what would be this draw in the world, which is solid or has holes. Only for what `throws`.
+fn Painter.cast(mut p: Painter, d: Draw, mesh: ModelMesh, holes: bool) {
+    for s in mut p.sun {
+        let x = Draw { look: s.looks[sun_row(mesh, holes)], ..d }
+        if holes { s.holed.push(x) } else { s.casts.push(x) }
+    }
+}
+/// A look for a draw that `cast` gives its own. Only while there is a map.
+fn Painter.sun_any(p: Painter) -> Look { p.sun[0].looks[0] }
+fn Painter.casts(p: Painter) -> u64 { if p.sun.is_empty() { 0 } else { p.sun[0].casts.len() + p.sun[0].holed.len() } }
+
+priv fn sun_row(mesh: ModelMesh, holes: bool) -> u64 { (match mesh { .Still => 0u64, .Rigged => 2, .Wall => 4, .Layered => 6 }) + (if holes { 1u64 } else { 0 }) }
+
+/// How the map is drawn with: both sides of everything, for the light comes from any.
+fn sun_looks(dev: gfx.Device) -> Vec<Look> needs { gfx.Gpu, std.tasks.Tasks } fails { gfx.Failed } {
+    let keys: Vec<(ModelMesh, bool)> = []
+    for mesh in [ModelMesh.Still, .Rigged, .Wall, .Layered] { for holes in [false, true] { keys.push((mesh, holes)) } }
+    let made: Vec<Result<Look, gfx.Failed>> = std.tasks.par_map(keys, { k => try sun_look(dev, k.0, k.1) })
+    let out: Vec<Look> = []
+    for m in move made { match move m { .Ok(l) => out.push(l), .Err(e) => fail e } }
+    out
+}
+
+priv fn sun_look(dev: gfx.Device, mesh: ModelMesh, holes: bool) -> Look needs { gfx.Gpu } fails { gfx.Failed } {
+    let defines: Vec<str> = ["VERTEX_POSITIONS", "VERTEX_UVS", "VERTEX_UVS_A", "VERTEX_OUTPUT_INSTANCE_INDEX"]
+    let attrs: Vec<gfx.Attr> = [at(0, .F32x3, 0)]
+    if is_wall(mesh) {
+        defines.push("VERTEX_COLORS")
+        attrs.push(at(1, .F32x2, models.GROUP_UV))
+        attrs.push(at(7, .Unorm8x4, models.GROUP_COLOUR))
+    } else {
+        defines.push("VERTEX_UVS_B")
+        attrs.push(at(1, .F32x2, models.POINT_UV))
+        attrs.push(at(2, .F32x2, models.POINT_UV2))
+    }
+    if mesh is .Rigged {
+        defines.push("WOW_RIG_SKIN")
+        attrs.push(at(10, .U8x4, models.POINT_BONES))
+        attrs.push(at(11, .Unorm8x4, models.POINT_WEIGHTS))
+    }
+    if holes { defines.push("WOW_SHADOW_FRAGMENT") }
+    let g = dev.load("sun $mesh", ["wow_shadow"], defines, ["m"])?
+    let stride = (match mesh { .Layered => LAYERED_POINT, .Wall => models.GROUP_POINT, _ => models.POINT }).to_u32()
+    let pipe = dev.pipeline(g, gfx.PipelineDesc { label: "sun $mesh", fragment: if holes { "fragment" } else { "" }, vertices: [gfx.Vertices { stride, attrs }], depth: .Some(gfx.Depth {}) })?
+    Look { pipe, things: .Some(g.layouts[1]), material: .Some(g.layouts[2]), steps: 1 }
+}
+
+/// Draws the map, before the world that reads it.
+fn Painter.draw_sun(p: Painter, f: gfx.Frame, turn: Turn) needs { gfx.Gpu } fails { gfx.Failed } {
+    for s in p.sun {
+        let (.Some(map), .Some(seen)) = (s.map, turn.sun_seen) else { return }
+        if s.aim is .None { return }
+        let pass = f.pass("sun", [], .Some(gfx.DepthTo { to: map.whole(), store: true }))?
+        pass.bind(0, seen)
+        let last = NOT_BOUND
+        for d in s.casts { p.draw(pass, mut last, d, turn.row_group) }
+        for d in s.holed { p.draw(pass, mut last, d, turn.row_group) }
+        pass.end()
+    }
+}
+
+/// Bytes of the map on the card.
+pub fn Painter.sun_bytes(p: Painter) -> u64 { if p.sun.is_empty() { 0 } else { p.sun[0].side.to_u64() * p.sun[0].side.to_u64() * 4 } }
