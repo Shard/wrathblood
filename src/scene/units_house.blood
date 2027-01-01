@@ -2,20 +2,29 @@
 /// they are drawn as they stand now, all rooms at once.
 ///
 /// From wrathplus-app-world/src/entities/wmo_props.rs. The files are read and their walls painted by
-/// static_house.blood, as for buildings that are part of the land. Left out: what shows through
-/// doors, the lamps, and fading.
+/// static_house.blood, as for buildings that are part of the land. In WrathPlus they are there and gone at
+/// once, and here they fade like everything else. Left out: what shows
+/// through doors, and that the water covers the part below it also while the ship fades.
 namespace scene
 
 struct UnitHouse {
     rooms: Vec<UnitRoom>
-    /// What stands in it, by its number among the costumes, and where.
-    props: Vec<(u32, models.Mat)>
+    /// What stands in it.
+    props: Vec<HouseProp>
+    /// Its own lamps, and those of each of its groups.
+    lamps: Vec<models.Lamp>
+    lit_by: Vec<Vec<u16>>
     /// How far any of it is from its middle point.
     reach: f32
     textures: Vec<str>
 }
 priv struct UnitRoom { points: gfx.Buffer, indices: gfx.Buffer, mid: models.Vec3, reach: f32, walls: Vec<UnitWall> }
-priv struct UnitWall { first: u32, count: u32, key: ModelKey, holes: bool, group: gfx.Group, numbers: ModelNumbers }
+priv struct UnitWall { first: u32, count: u32, key: ModelKey, holes: bool, group: gfx.Group, numbers: ModelNumbers, faded: gfx.Group }
+
+/// A thing in a building: its number among the costumes, and where it stands. Indoors its light comes from the
+/// room that is the first to name it.
+@derive(Copy)
+priv struct HouseProp { costume: u32, at: models.Mat, room: Option<u32>, colour: u32 }
 
 /// Reads a building with its rooms, which are on the card then, and textures.
 priv fn read_unit_house(dev: gfx.Device, chain: archive.Chain, mut u: archive.Unpacker, have: Map<str, Paper>, file: str) -> Option<Made> needs { gfx.Gpu } {
@@ -36,7 +45,8 @@ priv fn read_unit_house(dev: gfx.Device, chain: archive.Chain, mut u: archive.Un
 
 /// Paints the walls, once the textures are there, and orders what stands inside.
 fn Costumes.build(mut c: Costumes, p: Painter, name: str, b: models.Building, rooms: Vec<RoomArt>) needs { gfx.Gpu } fails { gfx.Failed } {
-    let h = UnitHouse { rooms: [], props: [], reach: 1.0, textures: [texture_key(t) for t in b.textures] }
+    let names = naming(b.doodads.len(), [r.doodads.clone() for r in rooms])
+    let h = UnitHouse { rooms: [], props: [], lamps: b.lamps.clone(), lit_by: [r.lamps.clone() for r in rooms], reach: 1.0, textures: [texture_key(t) for t in b.textures] }
     for r in rooms {
         let (.Some(points), .Some(indices)) = (r.points, r.indices) else { continue }
         let mid = r.low.add(r.high).times(0.5)
@@ -50,7 +60,11 @@ fn Costumes.build(mut c: Costumes, p: Painter, name: str, b: models.Building, ro
             let art = ModelArt {}
             if how.texture.to_u64() < b.textures.len() { if c.textures.lookup(texture_key(b.textures[how.texture.to_u64()])) is .Some(x) { art.one = x.t } }
             let key = wall_key(how)
-            walls.push(UnitWall { first: w.first, count: w.count, key, holes: how.blend is .Holes, group: p.model_group(art, key, how.blend is .Holes)?, numbers: ModelNumbers.wall(b, how, w.lit, r.inside, n) })
+            let (holes, fading) = (how.blend is .Holes, ModelKey { blend: .Fading, ..key })
+            let group = p.model_group(art, key, holes)?
+            walls.push(UnitWall { first: w.first, count: w.count, key, holes, group, numbers: ModelNumbers.wall(b, how, w.lit, r.inside, n), faded: if key.blend is .Solid { p.model_group(art, fading, holes)? } else { group } })
+            // It may begin to fade with the next picture.
+            for k in if key.blend is .Solid { [fading, ModelKey { blend: .Prime, ..key }] } else { [key, key] } { if !c.wall_looks.contains(k) { c.wall_looks.push(k) } }
         }
         h.rooms.push(UnitRoom { points, indices, mid, reach, walls: move walls })
     }
@@ -60,7 +74,9 @@ fn Costumes.build(mut c: Costumes, p: Painter, name: str, b: models.Building, ro
             let d = b.doodads[i]
             if d.model.to_u64() >= b.models.len() || b.models[d.model.to_u64()].is_empty() { continue }
             let id = c.prop(Hung { point: 0, model: b.models[d.model.to_u64()].clone() })
-            h.props.push((id, models.Mat.of(models.ONE.times(d.size), d.turn, d.at)))
+            let (by, inside) = (named(names, i), true)
+            for r in by { if !rooms[r.to_u64()].inside { inside = false } }
+            h.props.push(HouseProp { costume: id, at: models.Mat.of(models.ONE.times(d.size), d.turn, d.at), room: if inside && !by.is_empty() { .Some(by[0].to_u32()) } else { .None }, colour: d.colour })
         }
     }
     c.houses.insert(name.clone(), move h)
@@ -70,24 +86,55 @@ fn UnitHouse.release(h: UnitHouse, dev: gfx.Device) needs { gfx.Gpu } {
     for r in h.rooms {
         dev.release_buffer(r.points)
         dev.release_buffer(r.indices)
-        for w in r.walls { dev.release_group(w.group) }
+        for w in r.walls {
+            dev.release_group(w.group)
+            if w.faded != w.group { dev.release_group(w.faded) }
+        }
     }
 }
 
-/// Draws a building that stands like this, measured from `at`, and gives what stands in it.
-priv fn draw_house(h: UnitHouse, mut p: Painter, at: [f32; 3], stands: models.Mat, room_fog: bool) -> Vec<(u32, models.Mat)> needs { gfx.Gpu } fails { gfx.Failed } {
-    let here = models.Mat { at: stands.at.add(vec3(at)), ..stands }
+/// Whether its lamps shine on anything one could see.
+fn UnitHouse.shines_near(h: UnitHouse, p: Painter, at: [f32; 3], size: f32) -> bool {
+    let d = vec3(at).sub(vec3(p.eye.at)).length()
+    d < LAMP_REACH + h.reach * size
+}
+
+/// Lights the lamps of a building that stands like this. They shine when it is out of sight too.
+fn UnitHouse.light(h: UnitHouse, mut p: Painter, stands: models.Mat) {
+    for l in h.lamps {
+        if l.kind == 0 { p.lamp(list_of(stands.point(l.at)), LAMP_RANGE, list_of(l.colour.times(l.strength.max(0.0)))) }
+    }
+}
+
+/// The light on something in a room of a building that stands like this. `mid` is the middle of the thing.
+fn UnitHouse.room_light(h: UnitHouse, room: u32, colour: u32, stands: models.Mat, mid: models.Vec3) -> [f32; 28] {
+    lit_by_lamps(h.lamps, h.lit_by[room.to_u64()], own_colour(colour), DOODAD_LEAST, stands, mid)
+}
+
+/// Draws a building that stands like this in the world. `far` is how deep in the picture its middle lies.
+fn UnitHouse.draw(h: UnitHouse, mut p: Painter, stands: models.Mat, room_fog: bool, alpha: f32, far: f32) needs { gfx.Gpu } fails { gfx.Failed } {
     let size: f32 = stands.x.length()
-    if !p.sight.sees(at, h.reach * size) { return [] }
-    let row = p.place(placed(here), if room_fog { Tag { room_fog }.bits() } else { 0 })
-    for r in h.rooms {
-        let m = here.point(r.mid)
-        if !p.sight.sees([m.x, m.y, m.z], r.reach * size) { continue }
-        for w in r.walls {
-            let .Some(n) = p.numbers(w.numbers.words()) else { continue }
-            let d = Draw { look: p.model_look(w.key)?, material: .Some(w.group), at: n, vertices: r.points, indices: r.indices, what: gfx.Indexed { first: w.first, count: w.count, instance: row } }
-            if !(w.key.blend is .Solid) { p.mixed(.World, p.sight.depth([m.x, m.y, m.z]), d) } else if w.holes { p.holes(d) } else { p.solid(d) }
+    let row = p.place(placed(stands), Tag { room_fog, alpha }.bits())
+    let fades = alpha < 0.992
+    for turn in 0u64..2 {
+        // While it fades its depth comes first, so that only its near side shows.
+        if turn == 0 && !fades { continue }
+        for r in h.rooms {
+            let m = stands.point(r.mid)
+            if !p.sight.sees([m.x, m.y, m.z], r.reach * size) { continue }
+            for w in r.walls {
+                let solid = w.key.blend is .Solid
+                if turn == 0 && !solid { continue }
+                if !fades || !solid {
+                    let .Some(at) = p.numbers(w.numbers.words()) else { continue }
+                    let d = Draw { look: p.model_look(w.key)?, material: .Some(w.group), at, vertices: r.points, indices: r.indices, what: gfx.Indexed { first: w.first, count: w.count, instance: row } }
+                    if !solid { p.mixed(.World, if fades { far } else { p.sight.depth([m.x, m.y, m.z]) }, d) } else if w.holes { p.holes(d) } else { p.solid(d) }
+                    continue
+                }
+                let key = ModelKey { blend: if turn == 0 { ModelBlend.Prime } else { ModelBlend.Fading }, ..w.key }
+                let .Some(at) = p.numbers(w.numbers.fades(key, w.holes).words()) else { continue }
+                p.mixed(.World, far, Draw { look: p.model_look(key)?, material: .Some(w.faded), at, vertices: r.points, indices: r.indices, what: gfx.Indexed { first: w.first, count: w.count, instance: row } })
+            }
         }
     }
-    [(id, stands.after(m)) for (id, m) in h.props]
 }
