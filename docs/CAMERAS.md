@@ -43,7 +43,7 @@ api -X DELETE localhost:17990/cameras/gate
 
 ## Through a client's own port
 
-While the cameras run, `GET /screenshot` and `GET /stream` on a client's control port work as in WrathPlus, with `format`, `quality`, `scale` and `fps`. So does `take_screenshot` of WrathPlus's MCP server. Without cameras both answer 501 and say how to start them.
+While the cameras run, `GET /screenshot` and `GET /stream` on a client's control port work as in WrathPlus, with `format`, `quality`, `scale` and `fps`. So does `take_screenshot` of WrathPlus's MCP server, and the page `/view` shows the picture. Without cameras both answer 501 and say how to start them.
 
 ```sh
 agent() { curl -s -H "Authorization: Bearer $WOW_AGENT_TOKEN" "$@"; }

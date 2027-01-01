@@ -1,0 +1,231 @@
+/// What the camera does besides turning and walls, each with its box in the interface's options: the
+/// smart pivot, following the ground's slope, the bob of the head, and staying on its side of the water.
+///
+/// From wrathplus-app-world/src/player/{camera_channel,camera_dynamics,camera_water}.rs and the follow
+/// states of camera.rs. Left out: the settings that no options window sets (`cameraPivotDXMax` and DYMin,
+/// the smooth speeds of the pivot and the ground, the tilt's times and the bob's sizes), which keep the
+/// game's values; the bob isn't checked for walls; the eye is held by the water under both ends of its arm, and
+/// not by any between them.
+///
+/// Pure: only a window has a camera, and what it knows of the character comes in.
+namespace desktop
+
+/// What the camera knows of the character.
+@derive(Copy)
+struct Subject {
+    /// 3.3.5a movement flags.
+    flags: u32 = 0
+    speed: f32 = 7.0
+    mounted: bool = false
+    taxi: bool = false
+    /// The server moves him: a path, or fear and confusion.
+    driven: bool = false
+    feared: bool = false
+    /// How high the water stands where he is.
+    water: Option<f32> = .None
+}
+
+fn Subject.goes(s: Subject) -> bool { s.flags & (proto.movement.AHEAD | proto.movement.STRAFE) != 0 }
+
+/// A number that goes to another along a half cosine.
+@derive(Copy)
+struct Glide { live: f32 = 0.0, from: f32 = 0.0, to: f32 = 0.0, passed: f32 = 0.0, takes: f32 = 0.0, going: bool = false }
+
+/// Sets out for `to` at `rate` a second, in `least` to `most` seconds. One that is on its way there goes on.
+fn Glide.arm(mut g: Glide, to: f32, rate: f32, factor: f32, least: f32, most: f32) {
+    if g.going && (g.to - to).abs() < 0.001 { return }
+    let gap = (to - g.live).abs()
+    g.to = to
+    if gap < 0.001 { g.going = false; return }
+    g.from = g.live
+    g.passed = 0.0
+    g.takes = (gap / rate * factor).max(least).min(most)
+    g.going = true
+}
+
+fn Glide.step(mut g: Glide, seconds: f32) {
+    if !g.going { return }
+    g.passed += seconds
+    let s = g.passed / g.takes
+    if !(s < 1.0) { g.live = g.to; g.going = false; return }
+    g.live = g.from + (g.to - g.from) * (1.0 - (3.1415927 * s).cos()) * 0.5
+}
+
+fn Glide.stay(mut g: Glide) { g.to = g.live; g.going = false }
+
+// ---- the smart pivot ----
+
+/// A drag that turns less than this a step, in radians, is one up or down.
+const PIVOT_DX_MAX: f32 = 0.05
+/// Radians a second in which the pivot's tip goes back.
+const PIVOT_RATE: f32 = 1.5707964
+
+/// What is kept between pictures.
+struct Lean {
+    /// How far the view is tipped away from the arm, up being positive.
+    bias: Glide = Glide {}
+    /// A wall or the ground held the arm short at the last picture.
+    clipped: bool = false
+    /// The arm's tilt with the ground, and what the ground ahead asks for.
+    ground: Glide = Glide {}
+    slope: f32 = 0.0
+    since_probe: f32 = 0.1
+    /// While the right button steers, the tilt is part of the pitch.
+    handed: bool = false
+    /// The bob of the head: whether the character is being driven, for how long, and where the eye is moved.
+    bobbing: bool = false
+    bob_for: f32 = 0.0
+    bob: [f32; 3] = [0.0, 0.0, 0.0]
+    bob_from: [f32; 3] = [0.0, 0.0, 0.0]
+    bob_ends: f32 = 0.0
+}
+
+/// A step of the mouse up or down. With the smart pivot, a camera that looks up and lies on the ground
+/// tips its view about where it is. The answer is what is left for the pitch.
+fn Lean.route(mut l: Lean, by: f32, turned: f32, pitch: f32, s: Subject, on: bool) -> f32 {
+    let holds = on && !s.goes() && pitch >= 0.0 && l.clipped
+    let tipped = !l.bias.going && l.bias.live.abs() >= 0.001
+    if tipped || holds && by != 0.0 && turned < PIVOT_DX_MAX {
+        let to = l.bias.live + by
+        if pitch > 0.0 { to = to.min(PITCH_MAX - pitch) }
+        l.bias = Glide { live: to, to }
+        if to >= 0.0 && pitch > 0.0 { return 0.0 }
+    }
+    l.bias.arm(0.0, PIVOT_RATE, 1.0, 0.0, 10.0)
+    by
+}
+
+/// Once a picture: the tip stays while the ground holds the arm, and goes back when it doesn't. It stays too
+/// with who is on a path of the server's, if the camera never follows there.
+fn Lean.pivot(mut l: Lean, pitch: f32, s: Subject, t: Taste, seconds: f32) {
+    if t.pivot && !s.goes() && pitch >= 0.0 && l.clipped || t.tracking == 0 && s.driven { l.bias.stay() }
+    else if l.bias.live.abs() >= 0.001 { l.bias.arm(0.0, PIVOT_RATE, 1.0, 0.0, 10.0) }
+    l.bias.step(seconds)
+}
+
+// ---- the slope of the ground ----
+
+/// Radians a second, and the least and the most seconds of a change.
+const TILT_RATE: f32 = 0.1308997
+const TILT_LEAST: f32 = 3.0
+const TILT_MOST: f32 = 10.0
+
+/// The tilt for a rise over a run: whole steps of five degrees, twenty at most.
+fn slope_pitch(slope: f32) -> f32 {
+    let up = slope.abs()
+    let steps: f32 = if up >= 0.36 { 4.0 } else if up >= 0.27 { 3.0 } else if up >= 0.18 { 2.0 } else if up >= 0.09 { 1.0 } else { 0.0 }
+    let a = steps * 5.0 * RADIANS
+    if slope < 0.0 { -a } else { a }
+}
+
+/// Looks at the ground ahead, ten times a second: a level ray along the facing, and down from where it ends.
+fn Lean.probe(mut l: Lean, on: bool, feet: [f32; 3], facing: f32, open: ([f32; 3], [f32; 3]) -> Option<f32>, seconds: f32) {
+    l.since_probe += seconds
+    if !on { l.slope = 0.0; return }
+    if l.since_probe < 0.1 { return }
+    l.since_probe = 0.0
+    let (x, y) = (facing.cos(), facing.sin())
+    let from = [feet[0], feet[1], feet[2] + 5.0 / 3.0]
+    let far = 10.0f32 / 3.0
+    let reach = if open(from, [from[0] + x * far, from[1] + y * far, from[2]]) is .Some(d) { d - 5.0 / 18.0 } else { far }
+    let ahead = [from[0] + x * reach, from[1] + y * reach, from[2]]
+    let drop = 64.0f32 / 9.0
+    let down = open(ahead, [ahead[0], ahead[1], ahead[2] - drop]) ?? drop
+    l.slope = slope_pitch((ahead[2] - down - feet[2]) / reach.abs().max(0.001))
+}
+
+/// Takes the arm toward the slope, as the following style has it: 0 never, 1 smart, 2 always.
+fn Lean.tilt(mut l: Lean, s: Subject, style: u32, seconds: f32) {
+    let swims = s.flags & proto.movement.SWIMMING != 0
+    let falls = s.flags & proto.movement.FALLING != 0
+    let stands = s.flags & (proto.movement.AHEAD | proto.movement.STRAFE | proto.movement.TURN) == 0
+    if style == 0 || stands && style != 2 && !s.taxi && !swims && !falls && !s.driven && !s.feared { l.ground.stay(); return }
+    let level = s.taxi || swims
+    let factor: f32 = if !level && falls { 0.75 } else { 1.0 }
+    l.ground.arm(if level { 0.0 } else { l.slope }, TILT_RATE, factor, TILT_LEAST * factor, TILT_MOST * factor)
+    l.ground.step(seconds)
+}
+
+/// The tilt that the arm has besides the pitch.
+fn Lean.ground_pitch(l: Lean) -> f32 { if l.handed { 0.0 } else { l.ground.live } }
+
+/// The right button takes the tilt into the pitch and gives back what it is by then. The answer is what
+/// the pitch gains.
+fn Lean.hand_over(mut l: Lean, steers: bool) -> f32 {
+    if steers == l.handed { return 0.0 }
+    l.handed = steers
+    if steers { l.ground.live } else { -l.ground.live }
+}
+
+// ---- the bob of the head ----
+
+const BOB_INCHES: f32 = 2.0
+const BOB_HZ: f32 = 0.8
+const BOB_ENDS: f32 = 0.8
+
+/// A figure of eight while one who sees through the character's eyes runs. Where the eye is moved.
+fn Lean.step_bob(mut l: Lean, on: bool, distance: f32, held: u32, s: Subject, seconds: f32) -> [f32; 3] {
+    // With the right button the left one runs too, and the keys that turn go aside.
+    let keys = ui.STEER_FORWARD | ui.STEER_BACK | ui.STEER_AUTORUN | ui.STEER_LEFT | ui.STEER_RIGHT | if held & ui.STEER_LOOK != 0 { ui.STEER_CAMERA | ui.STEER_TURN_LEFT | ui.STEER_TURN_RIGHT } else { 0 }
+    let goes = held & keys != 0 || s.driven
+    l.bob_for += seconds
+    if goes != l.bobbing {
+        l.bobbing = goes
+        l.bob_for = 0.0
+        if !goes {
+            l.bob_from = l.bob
+            let most = l.bob[0].abs().max(l.bob[1].abs()).max(l.bob[2].abs())
+            l.bob_ends = most / BOB_ENDS
+        }
+    }
+    if on && goes && distance <= 1.0 / 6.0 && !s.mounted && !s.taxi && s.flags & (proto.movement.SWIMMING | proto.movement.FALLING) == 0 {
+        let phase = TAU * BOB_HZ * (s.speed / 7.2).max(0.5).min(1.5) * l.bob_for
+        let (side, up) = (BOB_INCHES / 36.0 * phase.sin(), BOB_INCHES / 36.0 * (2.0 * phase).sin())
+        // The facing is the camera's business: `side` is to the character's left.
+        l.bob = [0.0, side, up]
+    } else if !goes && l.bob_for < l.bob_ends {
+        let left = (1.0 + (3.1415927 * l.bob_for / l.bob_ends).cos()) * 0.5
+        for k in 0u64..3 { l.bob[k] = l.bob_from[k] * left }
+    } else { l.bob = [0.0, 0.0, 0.0] }
+    l.bob
+}
+
+// ---- the water ----
+
+/// How high the camera looks at: over the surface for one who swims on it, with water collision.
+fn water_pivot(surface: Option<f32>, feet: f32, height: f32, on: bool) -> f32 {
+    let .Some(z) = surface else { return height }
+    let deep = z - feet
+    if !on || !(deep > 0.0) { return height }
+    let over = deep - height
+    if over >= 5.0 / 9.0 { return height }
+    if over >= 2.0 / 9.0 { return (5.0f32 / 6.0 + (height - 5.0 / 6.0).max(1.0 / 9.0)).min((deep - 5.0 / 6.0).max(5.0 / 6.0)) }
+    let floor = deep + 2.0 / 9.0
+    (floor + (height - floor).max(1.0 / 9.0)).min(height.max(floor))
+}
+
+/// How long the arm may be that goes back from `at`, against the way `ahead`, so that the eye stays on its side
+/// of the water.
+fn water_reach(at: [f32; 3], ahead: [f32; 3], long: f32, surface: ([f32; 3]) -> Option<f32>) -> f32 {
+    let free = long
+    // The water at the character, and the one at the eye: he may stand on the shore.
+    for far in [false, true] {
+        let .Some(z) = surface(back_by(at, ahead, if far { free } else { 0.0 })) else { continue }
+        let n = level_reach(z, at[2], -ahead[2], free)
+        // It may end before the arm gets there.
+        if n < free && surface(back_by(at, ahead, n)) is .Some(there) && (there - z).abs() < 1.0 { free = n }
+    }
+    free
+}
+
+priv fn back_by(at: [f32; 3], ahead: [f32; 3], n: f32) -> [f32; 3] { [at[0] - ahead[0] * n, at[1] - ahead[1] * n, at[2] - ahead[2] * n] }
+
+/// The same for water that stands at `z` everywhere.
+fn level_reach(z: f32, from: f32, back: f32, long: f32) -> f32 {
+    let side: f32 = if from > z { 1.0 } else { -1.0 }
+    // A little before the surface, for the near plane.
+    let stop = z + side * 0.1
+    let to = from + back * long
+    if (from - stop) * side <= 0.0 || (to - stop) * side >= 0.0 { return long }
+    long * (from - stop) / (from - to)
+}
