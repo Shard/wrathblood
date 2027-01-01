@@ -5,6 +5,9 @@
 /// Moves of other players, blows, emotes and spells pass by and are in no state, so a writer has to
 /// hear the packets too.
 ///
+/// How a mirror image looks is in no field either: the server tells it to who asks. Left out: players who are made to
+/// look like others in this way.
+///
 /// What a writer holds: 450 bytes for each thing in view, and what it heard since the last message.
 ///
 /// Blows are read as in attacker_state in wrathplus-app-world/src/creature_anim/net.rs. There the
@@ -63,6 +66,10 @@ priv struct Known {
     rests: bool = false
 }
 
+/// The copy of somebody, and how it looks once the server has said so.
+@derive(Copy)
+priv struct Copied { guid: u64, turn: u32, look: Option<proto.mirror.Look> = .None }
+
 @derive(Copy)
 priv enum What {
     Move { info: proto.movement.Info, jumps: bool }
@@ -99,6 +106,10 @@ pub struct Writer {
     pub guilds: Vec<u32>
     /// Creatures whose templates aren't known, which say how large a beast is: `shared.ask(.Creature, ..)`.
     pub breeds: Vec<u32>
+    /// Copies of somebody, each once, whose looks nobody knows yet: `ask_looks`.
+    pub copies: Vec<u64> = []
+    /// All copies in view.
+    priv copied: Vec<Copied> = []
     /// Whoever plays sounds wants to know of each blow as the server told it. He takes the list and empties it.
     pub keeps_blows: bool = false
     pub blows: Vec<proto.combat.Swing> = []
@@ -166,7 +177,12 @@ fn Writer.hear_one(mut w: Writer, op: u16, body: [u8], now: u64) {
             if proto.spells.read_go(body) is .Some(g) { w.note(g.caster, now, .Did(.Went(g.spell))) }
             w.note_cast(op, body, now)
         },
-        wire.SMSG_SPELL_START | wire.SMSG_SPELL_FAILURE | wire.SMSG_SPELL_FAILED_OTHER => w.note_cast(op, body, now),
+        wire.SMSG_SPELL_START | wire.SMSG_SPELL_FAILURE | wire.SMSG_SPELL_FAILED_OTHER | wire.SMSG_PLAY_SPELL_VISUAL | wire.SMSG_PLAY_SPELL_IMPACT => w.note_cast(op, body, now),
+        wire.SMSG_MOUNTSPECIAL_ANIM => if proto.spells.read_rearing(body) is .Some(who) { w.note(who, now, .Did(.Rears)) },
+        wire.SMSG_MIRRORIMAGE_DATA => if proto.mirror.read_look(body) is .Some(l) {
+            // In a recording the answer may come before we have seen whom it is about.
+            if w.copied.find_index({ c => c.guid == l.unit }) is .Some(i) { w.copied[i].look = .Some(l) } else if w.copied.len() < MAX_CASTS { w.copied.push(Copied { guid: l.unit, turn: w.turn, look: .Some(l) }) }
+        },
         wire.SMSG_EMOTE => {
             let r = std.bytes.Reader.new(body)
             let id = r.u32_le() ?? 0
@@ -217,6 +233,7 @@ pub fn Writer.write(mut w: Writer, s: Source, now_ms: u64, mut out: std.bytes.By
     w.turn = w.turn.wrapping_add(1)
     w.guilds.clear()
     w.breeds.clear()
+    w.copies.clear()
     let with = s.play.dealing_with()
     if with != w.with && s.see.objects.kind(with) == .Some(fields.Kind.Unit) { w.note(with, now, .Did(.Emote(TALKS))) }
     w.with = with
@@ -247,6 +264,8 @@ pub fn Writer.write(mut w: Writer, s: Source, now_ms: u64, mut out: std.bytes.By
     for k in 0u64..w.list.len() { w.row(w.list[k].to_u64(), s, now, mut out) }
     out.push_byte(0)
     w.heard.clear()
+    // Who went, or is none any more.
+    if !w.copied.is_empty() { let turn = w.turn; w.copied.retain({ c => c.turn == turn }) }
     if !w.casts.is_empty() {
         put_n(mut out, w.casts.len())
         for c in w.casts { c.put(now, mut out) }
@@ -330,6 +349,7 @@ priv fn Writer.row(mut w: Writer, n: u64, s: Source, now: u64, mut out: std.byte
         if s.shared.creature(entry) is .Some(c) { k.family = .Some(c.family) } else if entry != 0 && !w.breeds.contains(entry) { w.breeds.push(entry) }
     }
     let new = state_of(s, k, now, w.with, mut w.guilds)
+    if k.kind is .Creature && s.see.field(k.guid, fields.UNIT_FLAGS2) & proto.mirror.COPY != 0 { w.dress_copy(k.guid, s.shared, mut new) }
     let old = k.state
     let has = 0u64
     if k.is_new { has = has | NEW }
@@ -389,6 +409,26 @@ priv fn Writer.row(mut w: Writer, n: u64, s: Source, now: u64, mut out: std.byte
         put_n(mut out, did)
         for i in 0u64..did { put_act(mut out, acts[i].0, acts[i].1) }
     }
+}
+
+/// Somebody's copy has his looks and his clothes. What it holds is in its own fields.
+priv fn Writer.dress_copy(mut w: Writer, guid: u64, shared: play.Shared, mut x: State) {
+    let .Some(i) = w.copied.find_index({ c => c.guid == guid }) else {
+        w.copied.push(Copied { guid, turn: w.turn })
+        w.copies.push(guid)
+        return
+    }
+    w.copied[i].turn = w.turn
+    let .Some(l) = w.copied[i].look else { return }
+    if l.race == 0 { return }
+    x.own = Features { race: l.race, sex: l.sex, class: l.class, skin: l.made[0], face: l.made[1], hair: l.made[2], hair_colour: l.made[3], beard: l.made[4] }
+    for n in 0u64..proto.mirror.SLOTS.len() { x.worn[proto.mirror.SLOTS[n]] = l.worn[n] }
+    if x.worn[TABARD] != 0 { x.crest = crest_of(shared, l.guild, mut w.guilds) }
+}
+
+/// Asks the server how these look: `Writer.copies`.
+pub fn ask_looks(copies: [u64], mut tx: std.bytes.Bytes) {
+    for unit in copies { play.send_guid(mut tx, wire.CMSG_GET_MIRRORIMAGE_DATA, unit) }
 }
 
 /// Compares how it moves with what the last message had. True if `part` has a step for it now.
@@ -598,6 +638,7 @@ priv fn put_act(mut b: std.bytes.Bytes, a: Act, age: u64) {
         .Hurt { crit } => (3, if crit { 1 } else { 0 }),
         .Went(spell) => (4, spell),
         .Emote(id) => (5, id),
+        .Rears => (6, 0),
     }
     b.push_byte(kind)
     put_n(mut b, x.to_u64())
