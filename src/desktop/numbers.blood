@@ -1,0 +1,338 @@
+/// Numbers and words that float up over units in a fight, and over ourselves for experience and honor.
+///
+/// From wrathplus-app-world/src/combat_text/{law,mod}.rs, which has the look, the times and the places from build 5875.
+/// Who sees what, and the sorts of text that came later, are build 12340's, by its own code (0x722340, 0x71f990,
+/// 0x722440, 0x7191a0, 0x7155d0, and the table at 0xaf4748).
+///
+/// Different from WrathPlus: heals float, honor does, a spell that hurts again and again can hit critically, a shield
+/// of thorns has the colour of spells, a blow whose weapon never comes down shows after a second, and a text that swells
+/// does it in steps of 4 pixels, since each size of a letter is drawn once and kept.
+///
+/// Left out: threat (`threatWorldText`), blows on buildings that fall apart, the picture of the rank beside an honorable
+/// kill, and the word for whoever a spell was thrown back to.
+namespace desktop
+
+/// How one sort of text moves: how many yards it climbs, when it is all there and when it begins to go, in milliseconds,
+/// and how high it is, as a part of the picture's diagonal.
+@derive(Copy)
+struct Sort { climbs: f32, comes: f32, goes: f32, lasts: f32, size: f32, pops: bool = false }
+
+const SMALL: f32 = 0.018333333
+const LARGE: f32 = 0.0275
+const HIT: u64 = 0
+const ABSORBED: u64 = 1
+const CRIT: u64 = 2
+const WORD: u64 = 3
+const LEARNED: u64 = 4
+const HONORED: u64 = 5
+const HEAL: u64 = 6
+const CRIT_HEAL: u64 = 7
+const SORTS: [Sort; 8] = [
+    Sort { climbs: 2.0, comes: 150.0, goes: 760.0, lasts: 1500.0, size: SMALL },
+    Sort { climbs: 2.0, comes: 150.0, goes: 90.0, lasts: 1500.0, size: SMALL },
+    Sort { climbs: 0.0, comes: 150.0, goes: 1000.0, lasts: 1500.0, size: LARGE, pops: true },
+    Sort { climbs: 2.0, comes: 150.0, goes: 1000.0, lasts: 1500.0, size: SMALL },
+    Sort { climbs: 0.0, comes: 500.0, goes: 2000.0, lasts: 4500.0, size: SMALL },
+    Sort { climbs: 0.0, comes: 500.0, goes: 2000.0, lasts: 4500.0, size: SMALL },
+    Sort { climbs: 2.0, comes: 150.0, goes: 760.0, lasts: 1500.0, size: SMALL },
+    Sort { climbs: 0.0, comes: 150.0, goes: 1000.0, lasts: 1500.0, size: LARGE, pops: true },
+]
+
+const WHITE: u32 = 0xffff_ffff
+const GOLD: u32 = 0xffff_de00
+const ORANGE: u32 = 0xffff_8400
+const GREEN: u32 = 0xff00_ff00
+const LEARNED_COLOUR: u32 = 0xff94_008b
+const HONORED_COLOUR: u32 = 0xffe0_ca0a
+
+/// How much of the text and of its shadow is there, 0 to 255.
+fn Sort.shown(s: Sort, ms: f32) -> (u32, u32) {
+    let (text, shadow) = (255.0f32, 127.0f32)
+    if ms < s.comes {
+        // The way in is measured by the whole life: the game's own slip, so it jumps at the end.
+        let t = ms / s.lasts
+        text = 255.0 * t
+        shadow = 127.0 * t
+    } else if ms >= s.goes {
+        let t = (ms - s.goes) / (s.lasts - s.goes)
+        text = 255.0 - 255.0 * t
+        shadow = 255.0 - 127.0 * t
+    }
+    let (a, b) = (text.clamp(0.0, 255.0).to_u32(), shadow.clamp(0.0, 255.0).to_u32())
+    (a, std.num.min(a, b))
+}
+
+/// Its height now, as a part of the diagonal. A critical one swells to twice its size and back.
+fn Sort.height(s: Sort, ms: f32) -> f32 {
+    if !s.pops { return s.size }
+    let t = ms / s.lasts
+    let by: f32 = if t < 0.1 { 0.1 + 19.0 * t } else if t < 0.2 { 2.0 - 10.0 * (t - 0.1) } else { 1.0 }
+    (s.size * by).max(0.001)
+}
+
+priv fn diagonal(w: f32, h: f32) -> f32 { (w * w + h * h).sqrt() }
+/// So many pixels high is that in a picture.
+fn text_px(part: f32, w: f32, h: f32) -> f32 { (part * diagonal(w, h) + 0.5).floor() }
+/// How far to the right and down its shadow lies.
+fn shade_px(w: f32, h: f32) -> [f32; 2] { [(0.002 * w + 0.5).floor(), (0.002 * h + 0.5).floor()] }
+/// The room it keeps free of others, in pixels, for letters so wide.
+fn room_px(ink: f32, part: f32, w: f32, h: f32) -> [f32; 2] {
+    let d = diagonal(w, h)
+    [(ink + (0.002 * d + 0.5).floor()) * d / w, part * d * d / h]
+}
+
+// ---- who sees what ----
+
+/// Whose blow it was: others' never show.
+@derive(Copy, Eq, Show)
+enum Whose { Ours, Pets }
+
+/// What the player set.
+@derive(Copy)
+struct Wants { damage: bool = true, ticks: bool = true, pets: bool = true, pets_spells: bool = true, heals: bool = true }
+
+@derive(Copy, Eq, Show)
+enum Says { Damage(u32), Healed(u32), Missed(u32) }
+
+/// The text of a blow on somebody else, with its sort and its colour. `plain`: a shot that counts as a weapon's blow.
+fn floats(b: game.Blow, by: Whose, plain: bool, w: Wants) -> Option<(Says, u64, u32)> {
+    let critical = b.marks & game.CRITICAL != 0
+    let what: Says = match b.kind {
+        .Heal | .PeriodicHeal => {
+            if by != .Ours || !w.heals || b.n[0] == 0 { return .None }
+            return .Some((.Healed(b.n[0]), if critical { CRIT_HEAL } else { HEAL }, GREEN))
+        },
+        .Swing | .Spell | .Split | .Periodic | .Shield => if b.n[0] != 0 { .Damage(b.n[0]) } else if b.n[5] != 0 { .Missed(10) } else if b.n[4] != 0 { .Missed(5) } else if b.n[3] != 0 { .Missed(2) } else { return .None },
+        .SwingMissed | .SpellMissed | .ShieldMissed => if b.n[0] >= 1 && b.n[0] <= 11 { .Missed(b.n[0]) } else { return .None },
+        _ => return .None,
+    }
+    if !w.damage || b.kind == .Periodic && !w.ticks { return .None }
+    let weapon = b.spell == 0 || plain
+    let colour = match by {
+        .Ours => if weapon { WHITE } else { GOLD },
+        .Pets => if weapon { if !w.pets { return .None }; ORANGE } else { if !w.pets_spells { return .None }; GOLD },
+    }
+    .Some((what, match what { .Missed(10) => ABSORBED, .Missed(_) => WORD, _ => if critical { CRIT } else { HIT } }, colour))
+}
+
+const MISS_KEYS: [str; 12] = ["", "COMBAT_TEXT_MISS", "COMBAT_TEXT_RESIST", "COMBAT_TEXT_DODGE", "COMBAT_TEXT_PARRY", "COMBAT_TEXT_BLOCK", "COMBAT_TEXT_EVADE", "COMBAT_TEXT_IMMUNE", "COMBAT_TEXT_IMMUNE", "COMBAT_TEXT_DEFLECT", "COMBAT_TEXT_ABSORB", "COMBAT_TEXT_REFLECT"]
+
+priv fn words_of(s: Says, goods: agentapi.Goods) -> str {
+    match s { .Damage(n) => "$n", .Healed(n) => "+$n", .Missed(k) => std.text.from_utf8_lossy(goods.text(MISS_KEYS[std.num.min(k, 11).to_u64()])) }
+}
+
+// ---- those that are there ----
+
+/// What may float, as the session's news have it.
+@derive(Copy)
+enum Rising { Struck(game.Blow), Learned(u32), Honored { honor: u32, victim: u64, rank: i32 } }
+
+fn rising(x: game.News) -> Option<Rising> {
+    match x {
+        .Blow(b) => match b.kind { .Swing | .SwingMissed | .Spell | .SpellMissed | .Split | .Periodic | .Shield | .ShieldMissed | .Heal | .PeriodicHeal => .Some(.Struck(b)), _ => .None },
+        .Play(.Progress(.Gained { total, .. })) => .Some(.Learned(total)),
+        .Play(.Honor(.Gained { honor, victim, rank })) => .Some(.Honored { honor, victim, rank }),
+        _ => .None,
+    }
+}
+
+/// A blow that waits for the weapon to come down, or a word for the missile to arrive.
+@derive(Copy)
+struct Held { blow: game.Blow, until: f64 }
+
+/// One text. It stays where its unit was when it began.
+struct Floating { over: u64, place: u32, sort: u64, text: str, colour: u32, at: [f32; 3], from: f64 }
+
+struct Numbers {
+    live: Vec<Floating> = []
+    swings: Vec<Held> = []
+    flying: Vec<Held> = []
+    /// `DAMAGE_TEXT_FONT`, which an addon may set while it loads, and the interface that it was asked of.
+    face: str = "Fonts\\FRIZQT__.TTF"
+    mark: u64 = 0
+}
+
+/// More than that over one unit are dropped.
+const AT_ONCE: u32 = 4
+/// So long a weapon is waited for, in seconds.
+const COMES_DOWN: f64 = 1.0
+/// UNIT_DYNAMIC_FLAGS: there is something to loot.
+const GLITTERS: u32 = 1
+
+/// When a text began that is over.
+const OVER: f64 = -1.0e9
+
+fn Numbers.leave(mut n: Numbers) { n.live.clear(); n.swings.clear(); n.flying.clear() }
+
+fn Numbers.learn_face(mut n: Numbers, u: ui.Ui, vm: luavm.Vm) needs { luavm.Lua } {
+    if n.mark == u.mark() { return }
+    n.mark = u.mark()
+    vm.push_function(b"DAMAGE_TEXT_FONT")
+    if vm.text(-1) is .Some(x) && !x.is_empty() { n.face = move x }
+    vm.pop()
+}
+
+priv fn whose(see: play.See, by: u64) -> Option<Whose> {
+    let me = see.me()
+    if by == 0 { return .None }
+    if by == me { return .Some(.Ours) }
+    if !see.is_unit(by) { return .None }
+    let lord = see.guid(by, fields.UNIT_SUMMONEDBY)
+    if (if lord != 0 { lord } else { see.guid(by, fields.UNIT_CREATEDBY) }) == me { .Some(.Pets) } else { .None }
+}
+
+fn wants(s: agentapi.Settings) -> Wants {
+    Wants { damage: s.is_on("CombatDamage"), ticks: s.is_on("CombatLogPeriodicSpells"), pets: s.is_on("PetMeleeDamage"), pets_spells: s.is_on("PetSpellDamage"), heals: s.is_on("CombatHealing") }
+}
+
+/// Before each picture: what happened since the last one, and whose weapons came down in it.
+fn Numbers.turn(mut n: Numbers, news: [Rising], landed: [u64], shapes: [Shape], see: play.See, m: agentapi.Mind, goods: agentapi.Goods, now: f64) {
+    if m.settings().is_empty() { return }
+    let w = wants(m.settings()[0])
+    n.live.retain({ x => (now - x.from) * 1000.0 < SORTS[x.sort].lasts.to_f64() })
+    for who in landed {
+        let .Some(b) = n.swing_of(who) else { continue }
+        // Who can be looted already shows nothing more, nor does he cry out.
+        if see.field(b.to, fields.UNIT_DYNAMIC_FLAGS) & GLITTERS == 0 { n.show(b, w, shapes, see, goods, now) }
+    }
+    for x in news {
+        match x {
+            .Struck(b) => {
+                if b.to == see.me() || whose(see, b.by) is .None { continue }
+                if b.kind == .Swing || b.kind == .SwingMissed {
+                    // The next swing shows the one before it.
+                    if n.swing_of(b.by) is .Some(old) { n.show(old, w, shapes, see, goods, now) }
+                    n.swings.push(Held { blow: b, until: now + COMES_DOWN })
+                    continue
+                }
+                let takes = if b.kind == .SpellMissed { flight(b, shapes, see) } else { 0.0 }
+                if takes > 0.0 { if n.flying.len() < MOST_HEARD { n.flying.push(Held { blow: b, until: now + takes }) } } else { n.show(b, w, shapes, see, goods, now) }
+            },
+            .Learned(xp) => n.hang(see.me(), LEARNED, "${std.text.from_utf8_lossy(goods.text("XP"))}: $xp", LEARNED_COLOUR, shapes, now),
+            .Honored { honor, victim, rank } => {
+                if honor == 0 || rank < 0 || !see.is_player(victim) { continue }
+                let title = std.text.from_utf8_lossy(goods.text("PVP_RANK_${rank}_${if is_horde(see.race(victim)) { 0u32 } else { 1 }}"))
+                if !title.is_empty() { n.hang(see.me(), HONORED, "${std.text.from_utf8_lossy(goods.text("HK"))}: $title", HONORED_COLOUR, shapes, now) }
+            },
+        }
+    }
+    let due: Vec<game.Blow> = []
+    for s in n.swings { if s.until <= now { due.push(s.blow) } }
+    for s in n.flying { if s.until <= now { due.push(s.blow) } }
+    n.swings.retain({ s => s.until > now })
+    n.flying.retain({ s => s.until > now })
+    for b in due { n.show(b, w, shapes, see, goods, now) }
+}
+
+/// The blow of somebody that waits, which it doesn't any more.
+priv fn Numbers.swing_of(mut n: Numbers, by: u64) -> Option<game.Blow> {
+    let i = n.swings.find_index({ s => s.blow.by == by })?
+    let b = n.swings[i].blow
+    n.swings.retain({ s => s.blow.by != by })
+    .Some(b)
+}
+
+priv fn is_horde(race: u32) -> bool { match race { 2 | 5 | 6 | 8 | 10 => true, _ => false } }
+
+/// How long a spell is on its way, in seconds.
+priv fn flight(b: game.Blow, shapes: [Shape], see: play.See) -> f64 {
+    let speed: f32 = if see.spell(b.spell) is .Some(s) { s.speed() } else { 0.0 }
+    if !(speed > 0.0) { return 0.0 }
+    let .Some(i) = shapes.find_index({ s => s.guid == b.by }) else { return 0.0 }
+    let .Some(k) = shapes.find_index({ s => s.guid == b.to }) else { return 0.0 }
+    (apart(shapes[i].at, shapes[k].at) / speed).clamp(0.0, 10.0).to_f64()
+}
+
+priv fn Numbers.show(mut n: Numbers, b: game.Blow, w: Wants, shapes: [Shape], see: play.See, goods: agentapi.Goods, now: f64) {
+    let .Some(by) = whose(see, b.by) else { return }
+    let plain = false
+    if b.spell != 0 && see.spell(b.spell) is .Some(s) {
+        // What the combat log keeps to itself.
+        if (b.kind == .Periodic || b.kind == .SpellMissed || b.kind == .ShieldMissed) && s.attributes(0) & 0x100 != 0 { return }
+        plain = s.attributes(3) & 0x8000 != 0
+    }
+    if floats(b, by, plain, w) is .Some((what, sort, colour)) { n.hang(b.to, sort, words_of(what, goods), colour, shapes, now) }
+}
+
+/// A new text over somebody who is in the picture.
+priv fn Numbers.hang(mut n: Numbers, over: u64, sort: u64, text: str, colour: u32, shapes: [Shape], now: f64) {
+    let .Some(i) = shapes.find_index({ s => s.guid == over }) else { return }
+    if text.is_empty() { return }
+    for place in 0u32..AT_ONCE {
+        if n.live.any({ x => x.over == over && x.place == place }) { continue }
+        let s = shapes[i]
+        n.live.push(Floating { over, place, sort, text: text.clone(), colour, at: [s.at[0], s.at[1], s.at[2] + s.hi[2] + 0.2 - 1.0 / 3.0], from: now })
+        return
+    }
+}
+
+/// One as the picture shows it. `at` is where its foot wants to be, in pixels from the upper left corner, `part` its height
+/// as a part of the diagonal, and `high` that in pixels.
+struct Written { text: str, colour: u32, alpha: f32, shadow: f32, part: f32, high: f32, at: [f32; 2] }
+
+/// Where they are in this very picture. The newest of a unit comes first and has the first choice. Who leaves the
+/// picture doesn't come back.
+fn Numbers.shown(mut n: Numbers, eye: scene.Eye, now: f64) -> Vec<Written> {
+    let out: Vec<Written> = []
+    if n.live.is_empty() { return out }
+    let (w, h) = (eye.w.to_f32(), eye.h.to_f32())
+    let whom: Vec<u64> = []
+    for x in n.live { if !whom.contains(x.over) { whom.push(x.over) } }
+    for who in whom {
+        for down in 0u32..AT_ONCE {
+            let .Some(i) = n.live.find_index({ x => x.over == who && x.place == AT_ONCE - 1 - down }) else { continue }
+            let x = n.live[i]
+            let s = SORTS[x.sort]
+            let ms = ((now - x.from) * 1000.0).max(0.0).to_f32()
+            let at = spot(eye, [x.at[0], x.at[1], x.at[2] + s.climbs * ms / s.lasts]) ?? [-1.0f32, 0.0, 0.0]
+            if ms >= s.lasts || at[0] < 0.0 || at[0] > w || at[1] < 0.0 || at[1] > h { n.live[i].from = OVER; continue }
+            let (alpha, shadow) = s.shown(ms)
+            if alpha == 0 { continue }
+            let part = s.height(ms)
+            let high = text_px(part, w, h)
+            if s.pops && ms < 0.2 * s.lasts { high = ((high / 4.0).round() * 4.0).max(4.0) }
+            out.push(Written { text: x.text.clone(), colour: x.colour, alpha: alpha.to_f32() / 255.0, shadow: shadow.to_f32() / alpha.to_f32(), part, high, at: [at[0], at[1]] })
+        }
+    }
+    n.live.retain({ x => x.from != OVER })
+    out
+}
+
+/// The height that their lines have in units of the interface. How large they are is in the scale.
+const LINE_UNITS: f32 = 16.0
+
+/// Writes them into quads that lie over the names and under all of the interface.
+fn Signboard.write_numbers(mut b: Signboard, mut u: ui.Ui, stock: ui.Stock, all: [Written], face: str, w: f32, h: f32, first: u64) -> Vec<ui.Quad> {
+    let out: Vec<ui.Quad> = []
+    if all.is_empty() { return out }
+    b.belongs(u)
+    let word = u.words.keep(std.bytes.of_str(face))
+    let (px, by) = (u.pixels, shade_px(w, h))
+    let seats = ui.Seats.new(w, h)
+    for i in 0u64..all.len() {
+        let x = all[i]
+        if i >= b.numbers.len() { b.numbers.push(u.lines.take(move ui.Line.new(ui.NONE))) }
+        let id = b.numbers[i]
+        let scale = x.high / (LINE_UNITS * px)
+        let color = [(x.colour >> 16 & 255).to_f32() / 255.0, (x.colour >> 8 & 255).to_f32() / 255.0, (x.colour & 255).to_f32() / 255.0, 1.0f32]
+        let style = ui.Style { face: word, height: LINE_UNITS, color, holds: 0x03 | 0x08, shadow: [0.0, 0.0, 0.0, x.shadow], shadow_by: [by[0] / (px * scale), -by[1] / (px * scale)] }
+        let same = { let l = u.lines.look(id); l[0].style == style && ui.same_bytes(l[0].text, std.bytes.of_str(x.text)) }
+        if !same {
+            let l = u.lines.edit(id)
+            l[0].style = style
+            l[0].text.clear()
+            l[0].text.push_bytes(std.bytes.of_str(x.text))
+            l[0].version = l[0].version.wrapping_add(1)
+        }
+        let version = { let l = u.lines.look(id); l[0].version }
+        let ink = u.line_pixels(stock, id, scale)
+        let room = room_px(ink, x.part, w, h)
+        let at = seats.sit(ui.Rect { left: x.at[0] - room[0] * 0.5, right: x.at[0] + room[0] * 0.5, top: x.at[1] - room[1], bottom: x.at[1] })
+        let mid = (at.left + at.right) * 0.5
+        out.push(ui.Quad {
+            key: first + i, rect: ui.Rect { left: (mid - ink * 0.5 - 4.0).round() / px, right: (mid + ink * 0.5 + 4.0).round() / px, bottom: (h - at.bottom).round() / px, top: ((h - at.bottom).round() + x.high) / px },
+            clip: .None, alpha: x.alpha, scale, widget: ui.NONE, frame: ui.NONE, version, look: .Text(id),
+        })
+    }
+    out
+}
