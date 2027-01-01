@@ -2,8 +2,9 @@
 /// cursor, ready checks, roles, and the numbers of an item.
 ///
 /// From WrathPlus: wrathplus-ui/src/script/{cursor,cursor/money,wrath_ready_check,wrath_game_queries,
-/// wrath_group,wrath_player_names,wrath_friends_frame,item_stat_table}.rs. `GetItemStats` can't do
-/// heirlooms, which need two more tables, and says so.
+/// wrath_group,wrath_player_names,wrath_friends_frame,item_stat_table}.rs. `GetItemStats` also counts
+/// what a random property or suffix gives and what its spells do for whoever wears it, which WrathPlus leaves out and
+/// build 12340 doesn't (0x6207a0). Without the tables of heirlooms it says so when it is asked for one.
 namespace agentapi
 
 /// Keeps what Lua may ask for later, and asks for the templates of what a window shows as soon as it
@@ -223,6 +224,50 @@ priv fn add_stat(mut all: Vec<i32>, kind: u32, value: i32) {
     if kind == 38 || kind == 39 { all[9] += value }
 }
 
+/// What a passive spell adds for whoever wears the item that has it: 0x61b5e0.
+@overflow(wrap)
+priv fn add_spell(mut all: Vec<i32>, s: gamedata.Spell) {
+    if s.attributes(0) & 0x40 == 0 { return }
+    for i in 0u64..3u64 {
+        let .Some(e) = s.effect(i) else { continue }
+        if e.kind() != 6 { continue }
+        let n = e.base_points() + 1
+        match e.aura() {
+            13 => all[53] += n, 99 => all[8] += n, 124 => all[9] += n, 135 => all[52] += n, 150 => all[26] += n, 158 => all[60] += n, 161 => all[68] += n,
+            // Less resistance of whom we hit.
+            123 => all[58] -= n,
+            85 => if e.misc() >= 0 && e.misc() < 7 { all[61 + e.misc().to_u64()] += n },
+            22 => for k in 0u32..7u32 { if e.misc().to_u32() & (1u32 << k) != 0 { all[k.to_u64()] += n } },
+            189 => for k in 0u32..25u32 {
+                if e.misc().to_u32() & (1u32 << k) == 0 || (k >= 20 && k < 23) { continue }
+                all[11 + (if k == 23 { 37u64 } else if k == 24 { 44 } else { k.to_u64() + 11 })] += n
+            },
+            _ => {},
+        }
+    }
+}
+
+/// What the roll of a link gives: the enchantments of a random property, with what each says itself, or those of a
+/// suffix, which all give what the item's factor makes of them.
+@overflow(wrap)
+priv fn add_roll(mut all: Vec<i32>, see: play.See, move x: ItemCopy) {
+    x.unroll(see.tables)
+    for i in 7u64..12u64 {
+        let .Some(row) = see.tables.table(.Enchantments).find(std.num.max(x.laid[i].id, 0i32).to_u32()) else { continue }
+        let gives = suffix_gives(see.tables, x.roll, x.seed, x.laid[i].id)
+        for k in 0u64..3u64 {
+            let n = if x.roll < 0 { gives } else { (row.i32(5 + k) + row.i32(8 + k)) / 2 }
+            let what = row.u32(11 + k)
+            match row.u32(2 + k) {
+                3 => if see.spell(what) is .Some(s) { add_spell(mut all, s) },
+                4 => if what < 7 { all[what.to_u64()] += n },
+                5 => add_stat(mut all, what, n),
+                _ => {},
+            }
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn fold_sums(mut all: Vec<i32>) {
     if all[8] == all[10] { all[10] = 0 }
@@ -252,6 +297,7 @@ priv fn sums_of(mut c: game.Call, goods: Goods, link: [u8]) -> Result<Option<Ite
     let .Some(t) = template_of(c, id.to_u32()) else { return .Ok(.None) }
     let s = ItemSums { dps: 0.0, all: Vec.with_capacity(SUMS) }
     for _ in 0u64..SUMS { s.all.push(0) }
+    for x in t.spells { if x.id != 0 && c.see.spell(x.id) is .Some(sp) { add_spell(mut s.all, sp) } }
     if t.scaling != 0 {
         if goods.heirlooms.growths.is_empty() { return .Err(true) }
         let named = item_field(link, 8)
@@ -259,7 +305,7 @@ priv fn sums_of(mut c: game.Call, goods: Goods, link: [u8]) -> Result<Option<Ite
         if goods.heirlooms.at(t.scaling, t.scaling_mask, level, c.see.level(c.see.me()), t.level) is .Ok(grown) {
             let .Some(g) = grown else { return .Ok(.Some(s)) }
             for k in 0u64..10 { if g.kinds[k] > 0 { add_stat(mut s.all, g.kinds[k].to_u32(), g.stats[k]) } }
-            if g.armor is .Some(n) { s.all[0] = n } else { add_guard(mut s.all, t) }
+            if g.armor is .Some(n) { s.all[0] += n } else { add_guard(mut s.all, t) }
             if g.dps is .Some(n) { s.dps = n } else { s.dps = hits(t) }
             s.all[56] += g.spell_power
             fold_sums(mut s.all)
@@ -269,7 +315,8 @@ priv fn sums_of(mut c: game.Call, goods: Goods, link: [u8]) -> Result<Option<Ite
     for i in 0u64..std.num.min(t.stat_count.to_u64(), 10) { add_stat(mut s.all, t.stats[i].kind, t.stats[i].value) }
     add_guard(mut s.all, t)
     for x in t.sockets { for k in 0u64..4 { if x.color & (1u32 << k.to_u32()) != 0 { s.all[69 + k] += 1 } } }
-    s.all[60] = std.num.min(t.block, 0x7fff_ffffu32).to_i32()
+    s.all[60] = s.all[60].saturating_add(std.num.min(t.block, 0x7fff_ffffu32).to_i32())
+    add_roll(mut s.all, c.see, copy_in_link(link))
     s.dps = hits(t)
     fold_sums(mut s.all)
     .Ok(.Some(s))
@@ -277,8 +324,8 @@ priv fn sums_of(mut c: game.Call, goods: Goods, link: [u8]) -> Result<Option<Ite
 
 /// Armor and the resistances of a template.
 priv fn add_guard(mut all: Vec<i32>, t: proto.items.Template) {
-    all[0] = std.num.min(t.armor, 0x7fff_ffffu32).to_i32()
-    for i in 0u64..6 { all[i + 1] = t.resistances[i] }
+    all[0] = all[0].saturating_add(std.num.min(t.armor, 0x7fff_ffffu32).to_i32())
+    for i in 0u64..6 { all[i + 1] = all[i + 1].saturating_add(t.resistances[i]) }
 }
 
 /// The damage that a template does in a second.
@@ -327,7 +374,7 @@ priv fn push_sums(vm: luavm.Vm, s: ItemSums, at: i32) -> i32 needs { luavm.Lua }
 const NO_HEIRLOOMS: str = "GetItemStats: the files that say how heirlooms grow aren't loaded"
 
 /// GetItemStats(link [, table]) -> table with the numbers by the names of their texts. Nothing until the
-/// item is known. Like WrathPlus's it leaves out what an enchantment, a suffix or a spell adds.
+/// item is known. An enchantment and the gems in the link don't count, as in the game.
 fn get_item_stats(mut c: game.Call, goods: Goods, vm: luavm.Vm) -> i32 needs { luavm.Lua } {
     let link = vm.bytes(1)
     if link is .None || !(vm.kind(2) is .None || vm.kind(2) is .Nil || vm.kind(2) is .Table) { return vm.fail("Usage: GetItemStats(itemLink[, statTable])") }
