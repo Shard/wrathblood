@@ -29,6 +29,8 @@ typedef struct {
     uint32_t next;                   // the next free place
     uint8_t *map;                    // where the program writes a buffer that it shares with the card
     uint32_t aside;                  // a texture that a loader fills
+    uint64_t window;                 // a surface's
+    struct GxStretch *stretch;       // a surface's, where the system doesn't stretch: see stretch.c
     bool readable;                   // a texture whose bytes a shader may read: see draw.c
 } GxSlot;
 
@@ -111,6 +113,23 @@ static inline WGPUStringView gx_text(const void *s, size_t n) {
 // The bytes of one texel block and its width and height in texels, or false for a format gfx has no name for.
 bool gx_format(uint32_t format, uint32_t *bytes, uint32_t *side);
 
+#ifdef __APPLE__
 // The window's CAMetalLayer, for gx_surface.
 void *gx_window_layer(uint64_t window);
+#else
+// window_sdl.c: what a window is drawn through, or NULL. Whether its pictures have another size than it has, which is then
+// `w` and `h`. And how many pictures wait for it.
+WGPUSurface gx_window_surface(WGPUInstance instance, uint64_t window);
+bool gx_window_stretched(uint64_t window, uint32_t *w, uint32_t *h);
+void gx_window_ahead(uint64_t window, uint32_t ahead);
+
+// stretch.c: pictures of another size than their window's. A surface has one of these while it needs it.
+typedef struct GxStretch GxStretch;
+GxStretch *gx_stretch_open(Gx *g, uint32_t w, uint32_t h, uint32_t format, uint32_t over_w, uint32_t over_h);
+void gx_stretch_close(GxStretch *s);
+bool gx_stretch_fits(const GxStretch *s, uint32_t over_w, uint32_t over_h);
+WGPUTexture gx_stretch_picture(GxStretch *s, WGPUTexture onto);      // the one to draw into, for this picture of the window
+void gx_stretch_show(Gx *g, GxStretch *s);                           // right before the window's picture is shown
+void gx_stretch_shown(GxStretch *s);                                 // right after
+#endif
 #endif

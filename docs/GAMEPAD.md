@@ -2,7 +2,7 @@
 
 Plug a pad in, or pair it by Bluetooth, before you start or while you play. It works at once, beside the mouse and the keyboard. With several pads, the one you used last counts.
 
-macOS has to know the pad. It knows those for PlayStation, Xbox and Switch, and many others. A pad that can pose as several (GameSir, 8BitDo) should pose as one of those: PlayStation, Switch, or Xbox by Bluetooth. In "X-input" mode on a cable macOS usually doesn't see a pad at all. The log says so if one is there that macOS can't make sense of.
+On Linux SDL 3 knows the pads, and nearly all work. On a Mac macOS has to know the pad. It knows those for PlayStation, Xbox and Switch, and many others. A pad that can pose as several (GameSir, 8BitDo) should pose as one of those: PlayStation, Switch, or Xbox by Bluetooth. In "X-input" mode on a cable macOS usually doesn't see a pad at all. The log says so if one is there that macOS can't make sense of.
 
 ## What the buttons do
 
@@ -64,4 +64,4 @@ The names are those of today's World of Warcraft where it has them. `GamePadCame
 
 Key names, `C_GamePad`, the `GAME_PAD_…` events, `OnGamePadButtonDown`, `OnGamePadButtonUp`, `OnGamePadStick`, `EnableGamePadButton` and `EnableGamePadStick` are as in today's game. They appear with the first pad. Until then there is no `C_GamePad`, so an old addon finds the game it was written for. A pad that is there at the login is known before any addon loads; for one that comes later, listen to `GAME_PAD_CONNECTED`, which you may register at any time. `C_GamePad` is there when it comes.
 
-`C_GamePad.GetConfig` and its like have nothing to say: macOS knows the pads, so there are no configurations. Indexes of buttons begin at 0.
+`C_GamePad.GetConfig` and its like have nothing to say: the system (on Linux SDL) knows the pads, so there are no configurations. Indexes of buttons begin at 0.

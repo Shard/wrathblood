@@ -128,7 +128,7 @@ uint64_t gx_put(Gx *g, uint32_t kind, void *obj, GxSlot like) {
     s->view = like.view;
     s->size = like.size;
     s->w = like.w; s->h = like.h; s->layers = like.layers; s->mips = like.mips; s->format = like.format;
-    s->map = like.map; s->aside = like.aside; s->readable = like.readable;
+    s->map = like.map; s->aside = like.aside; s->readable = like.readable; s->window = like.window; s->stretch = like.stretch;
     uint64_t n = atomic_fetch_add(&serial, 1) & 0xfffffffffull;
     uint64_t id = (uint64_t)kind << 56 | n << 20 | i;
     atomic_store_explicit(&s->id, id, memory_order_release);
@@ -144,7 +144,8 @@ void *gx_drop(Gx *g, uint64_t id, GxSlot *was) {
     void *obj = NULL;
     if (s) {
         obj = s->obj;
-        if (was) { was->view = s->view; was->obj = obj; }
+        if (was) { was->view = s->view; was->obj = obj; was->stretch = s->stretch; }
+        s->stretch = NULL;
         atomic_store_explicit(&s->id, 0, memory_order_release);
         s->obj = NULL;
         s->view = NULL;
@@ -225,6 +226,9 @@ void gx_release(Gx *g, uint64_t id) {
     GxSlot was = { 0 };
     uint32_t kind = (uint32_t)(id >> 56);
     void *obj = gx_drop(g, id, &was);
+#ifndef __APPLE__
+    gx_stretch_close(was.stretch);
+#endif
     if (obj && !put_off(g, kind, obj, was.view)) free_object(g, kind, obj, was.view);
 }
 
