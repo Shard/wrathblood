@@ -9,7 +9,7 @@ typedef struct { uint32_t kind, key, mods, number; float x, y, dx, dy; } GxEvent
 void *gx_window_layer(uint64_t window) { (void)window; return NULL; }
 uint64_t gx_window_open(const uint8_t *title, size_t n, uint32_t w, uint32_t h, int32_t how, uint8_t *why, size_t cap, uint64_t *len) {
     (void)title; (void)n; (void)w; (void)h; (void)how;
-    static const char text[] = "gfx has no windows on this system yet";
+    static const char text[] = "there are no windows on this system yet, only pictures and streams: see README.md";
     *len = sizeof text - 1 < cap ? sizeof text - 1 : cap;
     memcpy(why, text, *len);
     return 0;

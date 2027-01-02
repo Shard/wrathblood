@@ -15,7 +15,7 @@ A World of Warcraft 3.3.5a (build 12340) client in Blood, ported from [WrathPlus
 - **Don't copy code from leyline or AzerothCore.** They are GPL; wrathblood is MIT or Apache-2.0. Running them as separate servers to test against is fine.
 - **Never use `pkill`, `killall` or a list from `pgrep` to end programs.** End what you started, by its process ID. On a Mac `pkill -f NAME -n` takes `-n` for a second pattern and ends every program of the owner that has "-n" in its command line: it happened here on 30 December 2026.
 
-## Blood 0.0.26
+## Blood 0.0.30
 
 Blood is pre-alpha and its version is pinned in `workspace.blood`.
 
