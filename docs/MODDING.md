@@ -149,6 +149,13 @@ world.play(friend, "spin/dance", { emote = 10, with = player, ahead = 1.4, turn 
 
 All see the same moment, also those who come later. The second one is seen in front of the player and turned to them, without going there. That way you can make scenes with two or more. Whoever doesn't have the mod sees the `emote`. Leyline's guide has the rest.
 
+`world.play` has the game's own animations too, and can lean a body or turn it over, for creatures as well as players:
+
+```lua
+world.play(boss, "Attack2H", { through = true, speed = 1.5 })
+world.play(player, "Jump", { through = true, seconds = 0.6, spin = { 10.5 } })  -- a somersault
+```
+
 On other servers, make an emote of it in `tables.json`, `"600": { "like": 10, "animation": "spin/dance" }`, and let the server play that. Whoever doesn't have the mod sees no animation then.
 
 ## Moving, carrying and steering
@@ -210,7 +217,7 @@ It's all in [`src/modkit/modkit.blood`](../src/modkit/modkit.blood), which is sh
 
 Whoever is rooted, stunned, dead, swimming, or led by the server goes by the game's rules, whatever a mod says. The server has the last word on where you are. Leyline takes what it's sent, as long as it makes sense; other servers may throw out somebody who moves faster than they should.
 
-Others see you where you go, but not your poses. For them, have the server play an animation with `world.play`.
+**Others see your poses only if the server lets them.** On Leyline a mod there says so with `world.rule(player, "own_moves", true)`, and [the realm's owner must allow mods that trust players' games](https://github.com/Shard/leyline/blob/master/docs/MODDING.md#whom-the-server-believes). You needn't do anything in your code: wrathblood says when a pose begins, and again when it goes on otherwise than it began. On other servers people see where you go, but not your poses.
 
 ## Mods from the server
 
