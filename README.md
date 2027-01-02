@@ -22,7 +22,7 @@ Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Getting started
 
-You need a Mac with Apple silicon, [Blood](https://blood-lang.org) and a 3.3.5a (build 12340) game client. On Linux agents and cameras work, but there is no window to play in yet: see [Linux](#linux).
+You need a Mac with Apple silicon or a PC with Linux, [Blood](https://blood-lang.org) and a 3.3.5a (build 12340) game client. On Linux you also need two packages: see [Linux](#linux).
 
 ```sh
 git clone https://github.com/Shard/wrathblood && cd wrathblood
@@ -43,11 +43,11 @@ tools/play server
 
 `wrathblood setup` suggests Leyline's address, so just press Enter there.
 
-Cmd+Enter switches between a window and full screen. The game's own video options have the rest: resolution, windowed full screen, view distance, shadows, textures. Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too. Gamepads work as soon as you plug one in: see [docs/GAMEPAD.md](docs/GAMEPAD.md). For mods with models, textures, table rows, new animations and code of their own, see [docs/MODDING.md](docs/MODDING.md).
+Cmd+Enter (on Linux Alt+Enter) switches between a window and full screen. The game's own video options have the rest: resolution, windowed full screen, view distance, shadows, textures. Addons go into `~/.wrathblood/AddOns`. Your settings are kept in `~/.wrathblood` too. Gamepads work as soon as you plug one in: see [docs/GAMEPAD.md](docs/GAMEPAD.md). For mods with models, textures, table rows, new animations and code of their own, see [docs/MODDING.md](docs/MODDING.md).
 
 ### Linux
 
-There is no window, sound or gamepad on Linux yet, so `wrathblood play` ends with an error. `agent` and `host` work, and so does `watch` with `--picture`, `--pipe` or its ports, which draws through Vulkan.
+Everything draws through Vulkan. The window, sound and gamepads of `wrathblood play` come from SDL 3, on Wayland and on X11: install `sdl3` (Arch), `SDL3` (Fedora) or `libsdl3-0` (Debian 13, Ubuntu 25.04 and later). It is only loaded when a window opens, so building, `agent`, `host` and `watch` without a window don't need it.
 
 Besides Blood you need git, curl, unzip and clang. The programs that draw need clang 19 or newer, and `tools/build agents` is content with 16:
 
@@ -73,7 +73,7 @@ An agent plays with Lua over HTTP. The control port works like WrathPlus's, and 
 
 ## What's missing
 
-- **Linux for players.** No window, sound or gamepads there yet.
+- **Linux for players is new.** It has been tried on one machine, with an AMD card and KDE, and gamepads only without a real one.
 - **Proof at high levels.** Agents have only played by themselves up to about level 6. Dungeons, raids, battlegrounds and arenas have their windows and functions, but no group has played through one yet.
 - **Other servers.** It has only been tested with Leyline, on the same machine. Servers that use Warden will disconnect you, because wrathblood can't answer it.
 - **The films on the login screen and after some raids.** They are videos, and nothing here can read them.

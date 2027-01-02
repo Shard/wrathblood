@@ -147,7 +147,8 @@ Only the window program has sound (`src/sound`, `src/desktop/ears.blood`). For a
 - **A sound that goes round needs somebody who ends it.** A kit's own loop counts only for a caller who promises that (`Play.kept`): a cast, a channel, an aura, what hums in the world. For all others it sounds once. 282 spells that nobody channels have a loop for their cast, and a dragon's breath would never stop.
 - **Where a file jumps, the mixer bends it back** over 5 ms, because a jump is a click. 5,791 of the game's 20,554 files begin or end away from silence, and 106 of the 755 that go round don't fit themselves.
 - **No device is opened for a hidden window**, with `--mute` or with `--sound-file`.
-- **WAV is read in Blood, MP3 by the system** (`src/sound/native`). On Linux both the speaker and MP3 are still missing, and the program runs without them.
+- **WAV is read in Blood, MP3 by the system** (`src/sound/native`), and on Linux by minimp3, which is built in.
+- **On Linux the window, the speaker and gamepads are SDL 3's**, loaded when the first of them is opened. Programs without a window don't load it, and nothing is linked against it. Without it `play` says what to install.
 
 ## Cameras
 

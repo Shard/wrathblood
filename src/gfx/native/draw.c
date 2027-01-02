@@ -475,13 +475,17 @@ uint64_t gx_submit(Gx *g, uint64_t frame) {
 
 uint64_t gx_surface(Gx *g, uint64_t window) {
     gx_enter("surface", NULL, 0);
+#ifdef __APPLE__
     void *layer = gx_window_layer(window);
     if (!layer) { gx_fail("the window has no layer to draw into"); return 0; }
     WGPUSurfaceSourceMetalLayer metal = { .chain = { .sType = WGPUSType_SurfaceSourceMetalLayer }, .layer = layer };
     WGPUSurfaceDescriptor d = { .nextInChain = &metal.chain };
     WGPUSurface x = wgpuInstanceCreateSurface(g->instance, &d);
+#else
+    WGPUSurface x = gx_window_surface(g->instance, window);
+#endif
     if (!x) gx_fail("the system refused");
-    uint64_t id = gx_failed() ? 0 : gx_put(g, GX_SURFACE, x, (GxSlot){ 0 });
+    uint64_t id = gx_failed() ? 0 : gx_put(g, GX_SURFACE, x, (GxSlot){ .window = window });
     if (!id && x) wgpuSurfaceRelease(x);
     return id;
 }
@@ -495,21 +499,39 @@ int32_t gx_surface_set(Gx *g, uint64_t surface, uint32_t w, uint32_t h, uint32_t
     if (!w || !h || w > g->limits.maxTextureDimension2D || h > g->limits.maxTextureDimension2D) { gx_fail("%ux%u is no size for a window", w, h); return false; }
     WGPUSurfaceCapabilities can = { 0 };
     if (wgpuSurfaceGetCapabilities(s->obj, g->adapter, &can) != WGPUStatus_Success) { gx_fail("this card can't draw into this window"); return false; }
-    bool known = false, free_running = false;
+    bool known = false, free_running = false, newest = false;
     for (size_t i = 0; i < can.formatCount; i++) known |= can.formats[i] == format;
-    for (size_t i = 0; i < can.presentModeCount; i++) free_running |= can.presentModes[i] == WGPUPresentMode_Immediate;
+    for (size_t i = 0; i < can.presentModeCount; i++) {
+        free_running |= can.presentModes[i] == WGPUPresentMode_Immediate;
+        newest |= can.presentModes[i] == WGPUPresentMode_Mailbox;
+    }
     WGPUTextureUsage usage = WGPUTextureUsage_RenderAttachment | (readable ? WGPUTextureUsage_CopySrc : 0);
     bool usable = (can.usages & usage) == usage;
     wgpuSurfaceCapabilitiesFreeMembers(can);
     if (!known) { gx_fail("the window doesn't take format %u", format); return false; }
     if (!usable) { gx_fail("the window's pictures can't be read back here"); return false; }
     WGPUSurfaceConfigurationExtras more = { .chain = { .sType = (WGPUSType)WGPUSType_SurfaceConfigurationExtras }, .desiredMaximumFrameLatency = ahead };
+    uint32_t over_w = w, over_h = h;
+#ifndef __APPLE__
+    bool stretched = gx_window_stretched(s->window, &over_w, &over_h);
+    if (!stretched) { over_w = w; over_h = h; }
+    gx_window_ahead(s->window, ahead);
+#endif
+    // Who doesn't wait for the screen, on a Wayland that shows only whole pictures: the newest one each time.
+    WGPUPresentMode unpaced = free_running ? WGPUPresentMode_Immediate : newest ? WGPUPresentMode_Mailbox : WGPUPresentMode_Fifo;
     WGPUSurfaceConfiguration c = {
-        .nextInChain = &more.chain, .device = g->device, .format = format, .usage = usage, .width = w, .height = h, .alphaMode = WGPUCompositeAlphaMode_Auto,
-        .presentMode = sync || !free_running ? WGPUPresentMode_Fifo : WGPUPresentMode_Immediate,
+        .nextInChain = &more.chain, .device = g->device, .format = format, .usage = usage, .width = over_w, .height = over_h, .alphaMode = WGPUCompositeAlphaMode_Auto,
+        .presentMode = sync ? WGPUPresentMode_Fifo : unpaced,
     };
+#ifndef __APPLE__
+    gx_stretch_close(s->stretch);    // before the surface is another: it may hold one of its pictures
+    s->stretch = NULL;
+#endif
     wgpuSurfaceConfigure(s->obj, &c);
     if (gx_failed()) return false;
+#ifndef __APPLE__
+    if (stretched && !(s->stretch = gx_stretch_open(g, w, h, format, over_w, over_h))) return false;
+#endif
     s->w = w; s->h = h; s->format = format;
     return true;
 }
@@ -522,11 +544,20 @@ uint64_t gx_surface_next(Gx *g, uint64_t surface, int32_t *again) {
     GxSlot *s = gx_slot(g, surface, GX_SURFACE);
     if (!s) return 0;
     if (!s->w) { gx_fail("surface_set was not called"); return 0; }
+#ifndef __APPLE__
+    // Nobody is told of a window that got another size while its pictures have their own.
+    uint32_t over_w, over_h;
+    bool stretched = gx_window_stretched(s->window, &over_w, &over_h);
+    if (stretched != (s->stretch != NULL) || (stretched && !gx_stretch_fits(s->stretch, over_w, over_h))) { *again = 1; return 0; }
+#endif
     WGPUSurfaceTexture t = { 0 };
     wgpuSurfaceGetCurrentTexture(s->obj, &t);
     bool good = t.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal || t.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
     *again = t.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal || t.status == WGPUSurfaceGetCurrentTextureStatus_Outdated || t.status == WGPUSurfaceGetCurrentTextureStatus_Lost;
     if (!good || !t.texture) { if (t.texture) wgpuTextureRelease(t.texture); return 0; }
+#ifndef __APPLE__
+    if (s->stretch) t.texture = gx_stretch_picture(s->stretch, t.texture);
+#endif
     WGPUTextureView v = wgpuTextureCreateView(t.texture, NULL);
     uint64_t id = gx_failed() ? 0 : gx_put(g, GX_TEXTURE, t.texture, (GxSlot){ .view = v, .w = wgpuTextureGetWidth(t.texture), .h = wgpuTextureGetHeight(t.texture), .layers = 1, .mips = 1, .format = s->format });
     if (!id) { if (v) wgpuTextureViewRelease(v); wgpuTextureRelease(t.texture); }
@@ -538,7 +569,13 @@ int32_t gx_surface_show(Gx *g, uint64_t surface, uint64_t picture) {
     gx_enter("surface_show", NULL, 0);
     GxSlot *s = gx_slot(g, surface, GX_SURFACE), *p = gx_slot(g, picture, GX_TEXTURE);
     if (!s || !p) return false;
+#ifndef __APPLE__
+    if (s->stretch) gx_stretch_show(g, s->stretch);
+#endif
     wgpuSurfacePresent(s->obj);
+#ifndef __APPLE__
+    if (s->stretch) gx_stretch_shown(s->stretch);
+#endif
     GxSlot was = { 0 };
     void *t = gx_drop(g, picture, &was);
     if (t) { if (was.view) wgpuTextureViewRelease(was.view); wgpuTextureRelease(t); }
